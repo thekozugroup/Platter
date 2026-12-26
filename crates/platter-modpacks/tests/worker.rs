@@ -1,0 +1,331 @@
+//! Exercise the same stdin/stdout boundary that the API uses. No network,
+//! container runtime, credentials or cached Modrinth responses are required.
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn raw(input: &[u8]) -> Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_platter-modpacks"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn data(request: &Value) -> Value {
+    let mut reply = raw(&serde_json::to_vec(request).unwrap());
+    assert_eq!(reply["ok"], true, "{reply}");
+    reply["data"].take()
+}
+
+fn fails(request: &Value, code: &str) {
+    let reply = raw(&serde_json::to_vec(request).unwrap());
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["code"], code, "{reply}");
+    assert!(reply["data"].is_null());
+}
+
+fn project() -> Value {
+    json!({
+        "id":"Pack1234", "project_type":"modpack", "slug":"sky-isles",
+        "title":"Sky Isles", "server_side":"required", "downloads":1200,
+        "icon_url":"https://cdn.modrinth.com/data/Pack1234/icon.png",
+        "body":"<script>never expose untrusted project HTML</script>"
+    })
+}
+
+fn version(id: &str, number: &str, date: &str) -> Value {
+    json!({
+        "id":id, "project_id":"Pack1234", "name":"Sky Isles", "version_number":number,
+        "version_type":"release", "date_published":date, "status":"listed",
+        "loaders":["fabric"], "game_versions":["1.21.1"],
+        "files":[{"filename":"Sky Isles.mrpack", "primary":true, "size":501,
+            "url":"https://cdn.modrinth.com/data/Pack1234/versions/example.mrpack"}]
+    })
+}
+
+fn request(op: &str) -> Value {
+    json!({
+        "op":op, "projectRef":"sky-isles", "project":project(), "versions":[
+            version("Older123", "1.0", "2025-01-01T01:30:00+02:00"),
+            version("Newer123", "1.1", "2024-12-31T23:58:00Z")
+        ]
+    })
+}
+
+#[test]
+fn search_preserves_pagination_and_removes_client_only_duplicates_and_untrusted_assets() {
+    let mut hit = project();
+    hit["project_id"] = hit["id"].take();
+    hit.as_object_mut().unwrap().remove("id");
+    hit["icon_url"] = json!("https://cdn.modrinth.com.evil.invalid/icon.png");
+    let mut client = hit.clone();
+    client["project_id"] = json!("Client12");
+    client["server_side"] = json!("unsupported");
+    let mut not_pack = hit.clone();
+    not_pack["project_id"] = json!("Plugin12");
+    not_pack["project_type"] = json!("plugin");
+    let results = data(&json!({"op":"search","response":{
+        "offset":20,"limit":10,"total_hits":512,"hits":[client, hit, hit, not_pack, null]
+    }}));
+    assert_eq!(
+        results,
+        json!({
+            "offset":20,"limit":10,"total":512, "hits":[{
+                "id":"Pack1234", "title":"Sky Isles", "slug":"sky-isles",
+                "iconUrl":null,"downloads":1200,"serverSide":"required","description":"",
+                "url":"https://modrinth.com/modpack/sky-isles"
+            }]
+        })
+    );
+}
+
+#[test]
+fn modern_environments_require_server_support_on_the_individual_build() {
+    let mut r = request("detail");
+    r["project"]["environment"] = json!(["client_only", "dedicated_server_only"]);
+    r["project"]["server_side"] = json!("unsupported");
+    r["versions"][0]["environment"] = json!("dedicated_server_only");
+    for incompatible in [
+        json!("singleplayer_only"),
+        json!("client_only"),
+        Value::Null,
+    ] {
+        r["versions"][1]["environment"] = incompatible;
+        let result = data(&r);
+        assert_eq!(result["project"]["serverSide"], "required");
+        assert_eq!(result["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(result["versions"][0]["id"], "Older123");
+    }
+    r["project"]["environment"] = json!(["client_only"]);
+    fails(&r, "bad_request");
+}
+
+#[test]
+fn reject_wrong_project_wrong_type_and_duplicate_version_ids() {
+    for op in ["detail", "pin"] {
+        let mut r = request(op);
+        r["versionId"] = json!("Newer123");
+        r["projectRef"] = json!("wrong-project");
+        fails(&r, "conflict");
+        r["projectRef"] = json!("Pack1234");
+        r["project"]["project_type"] = json!("mod");
+        fails(&r, "bad_request");
+        r["project"] = project();
+        r["versions"][0]["project_id"] = json!("Other123");
+        fails(&r, "conflict");
+        r["versions"][0] = r["versions"][1].clone();
+        fails(&r, "conflict");
+    }
+}
+
+#[test]
+fn pins_only_canonical_validated_fields() {
+    let mut r = request("pin");
+    r["versionId"] = json!("Newer123");
+    r["versions"][1]["loaders"] = json!(["neoforge"]);
+    r["versions"][1]["files"][0]["primary"] = json!(false);
+    let result = data(&r);
+    assert_eq!(
+        result["variables"],
+        json!({
+            "TYPE":"MODRINTH", "MODRINTH_MODPACK":"Pack1234","MODRINTH_VERSION":"Newer123",
+            "MODRINTH_LOADER":"neoforge","VERSION":"1.21.1"
+        })
+    );
+    assert_eq!(result["version"]["size"], 501);
+    assert!(result["version"].get("files").is_none());
+    assert!(result["project"].get("body").is_none());
+    for bad in [
+        "",
+        "1.1",
+        "1.*",
+        "Newer123\n",
+        "../cache",
+        "https://example.org",
+    ] {
+        r["versionId"] = json!(bad);
+        fails(&r, "bad_request");
+    }
+}
+
+#[test]
+fn reject_hidden_broken_or_non_pack_files_and_control_characters() {
+    let mut r = request("pin");
+    r["versionId"] = json!("Newer123");
+    for (path, bad) in [
+        ("/status", json!("unlisted")),
+        ("/status", json!("draft")),
+        ("/version_type", json!("unknown")),
+        ("/date_published", json!("yesterday")),
+        ("/files", json!([])),
+        ("/files/0/size", json!(0)),
+        (
+            "/files/0/url",
+            json!("https://cdn.modrinth.com@bad.example/x"),
+        ),
+        ("/files/0/filename", json!("../example.mrpack")),
+        ("/loaders", json!(["fabric\nTYPE=PAPER"])),
+        ("/game_versions", json!(["LATEST"])),
+        ("/game_versions", json!(["1.21.1\nOP=true"])),
+    ] {
+        let mut invalid = r.clone();
+        *invalid["versions"][1].pointer_mut(path).unwrap() = bad;
+        fails(&invalid, "not_found");
+    }
+    let mut secondary = r["versions"][1]["files"][0].clone();
+    secondary["primary"] = json!(false);
+    r["versions"][1]["files"][0]["filename"] = json!("archive.zip");
+    r["versions"][1]["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(secondary);
+    fails(&r, "not_found");
+}
+
+#[test]
+fn newest_stable_update_uses_timestamps_and_locks_both_loader_and_game() {
+    let mut r = request("detail");
+    r["currentVersion"] = json!("1.0");
+    r["gameVersion"] = json!("LATEST");
+    let mut beta = version("Beta1234", "1.2", "2025-02-01T00:00:00Z");
+    beta["version_type"] = json!("beta");
+    let mut forge = version("Forge123", "1.3", "2025-03-01T00:00:00Z");
+    forge["loaders"] = json!(["forge"]);
+    let mut newer_game = version("Other123", "1.4", "2025-04-01T00:00:00Z");
+    newer_game["game_versions"] = json!(["1.21.4"]);
+    r["versions"]
+        .as_array_mut()
+        .unwrap()
+        .extend([beta, forge, newer_game]);
+    let result = data(&r);
+    assert_eq!(result["current"]["id"], "Older123");
+    assert_eq!(result["versions"].as_array().unwrap().len(), 3);
+    assert_eq!(result["versions"][0]["id"], "Beta1234");
+    assert_eq!(result["update"]["id"], "Newer123");
+    r["currentVersion"] = json!("Newer123");
+    assert!(data(&r)["update"].is_null());
+    r["op"] = json!("pin");
+    for id in ["Forge123", "Other123"] {
+        r["versionId"] = json!(id);
+        fails(&r, "bad_request");
+    }
+    r["loader"] = json!("forge");
+    r["versionId"] = json!("Forge123");
+    fails(&r, "bad_request");
+}
+
+#[test]
+fn unknown_and_multi_target_current_need_explicit_constraints() {
+    let mut r = request("detail");
+    r["versions"][0]["loaders"] = json!(["fabric", "quilt"]);
+    for current in ["Older123", "NotFound"] {
+        r["currentVersion"] = json!(current);
+        let result = data(&r);
+        assert!(result["update"].is_null());
+        assert_eq!(result["versions"], json!([]));
+        let mut pin = r.clone();
+        pin["op"] = json!("pin");
+        pin["versionId"] = json!("Newer123");
+        fails(&pin, "bad_request");
+        pin["gameVersion"] = json!("1.21.1");
+        pin["loader"] = json!("fabric");
+        assert_eq!(data(&pin)["variables"]["MODRINTH_VERSION"], "Newer123");
+    }
+}
+
+#[test]
+fn unpinned_servers_can_choose_a_version_without_a_spurious_update() {
+    let mut r = request("detail");
+    r["currentVersion"] = Value::Null;
+    let result = data(&r);
+    assert!(result["current"].is_null() && result["update"].is_null());
+    assert_eq!(result["versions"].as_array().unwrap().len(), 2);
+    r["op"] = json!("pin");
+    r["versionId"] = json!("Newer123");
+    assert_eq!(data(&r)["variables"]["MODRINTH_VERSION"], "Newer123");
+}
+
+#[test]
+fn legacy_create_prefers_ids_and_only_resolves_unique_numbers_or_latest_stable() {
+    let mut r = request("pin");
+    fails(&r, "bad_request");
+    r["legacy"] = json!(true);
+    r["versions"][1]["version_type"] = json!("alpha");
+    assert_eq!(data(&r)["version"]["id"], "Older123");
+    r["versionId"] = json!("1.1");
+    assert_eq!(data(&r)["version"]["id"], "Newer123");
+    r["versions"][0]["version_number"] = json!("1.1");
+    fails(&r, "bad_request");
+    r["versions"][0]["version_number"] = json!("Newer123");
+    r["versionId"] = json!("Newer123");
+    assert_eq!(data(&r)["version"]["id"], "Newer123");
+    r["versions"][1]["game_versions"] = json!(["1.21", "1.21.1"]);
+    fails(&r, "bad_request");
+    r["gameVersion"] = json!("1.21");
+    assert_eq!(data(&r)["variables"]["VERSION"], "1.21");
+}
+
+#[test]
+fn old_pin_is_resolved_before_the_200_version_display_limit() {
+    let mut r = request("detail");
+    r["currentVersion"] = json!("Older123");
+    for i in 0..205 {
+        r["versions"].as_array_mut().unwrap().push(version(
+            &format!("v{i:07}"),
+            "2.0",
+            "2025-02-01T00:00:00Z",
+        ));
+    }
+    let result = data(&r);
+    assert_eq!(result["versions"].as_array().unwrap().len(), 200);
+    assert_eq!(result["current"]["id"], "Older123");
+    assert_eq!(result["update"]["id"], "v0000000");
+}
+
+#[test]
+fn duplicate_controls_are_rejected_even_when_both_values_are_valid() {
+    let mut r = request("pin");
+    r["legacy"] = json!(false);
+    r["versionId"] = json!("Newer123");
+    r["currentVersion"] = Value::Null;
+    assert_eq!(data(&r)["version"]["id"], "Newer123");
+    let valid = r.to_string();
+    for extra in [
+        r#""op":"pin""#,
+        r#""legacy":true"#,
+        r#""currentVersion":"Older123""#,
+        r#""versionId":"Older123""#,
+        r#""gameVersionTypo":"1.21.1""#,
+    ] {
+        let tampered = format!("{},{}{}", valid.strip_suffix('}').unwrap(), extra, '}');
+        assert_eq!(raw(tampered.as_bytes())["code"], "bad_request");
+    }
+}
+
+#[test]
+fn malformed_control_fields_fail_without_echoing_input() {
+    for text in [
+        r#"{"op":"pin","unknown":"private"}"#,
+        r#"{"op":"pin"}{}"#,
+        r#"{"op":"search""#,
+        "null",
+    ] {
+        let response = raw(text.as_bytes());
+        assert_eq!(response["code"], "bad_request");
+        assert!(!response.to_string().contains("private"));
+    }
+}
+
+#[test]
+fn oversized_payloads_and_excessive_arrays_are_rejected() {
+    let mut r = request("detail");
+    r["versions"] = Value::Array(vec![Value::Null; 4097]);
+    fails(&r, "service_unavailable");
+    let bytes = vec![b' '; 12 * 1024 * 1024 + 1];
+    assert_eq!(raw(&bytes)["code"], "service_unavailable");
+}

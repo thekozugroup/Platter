@@ -1,0 +1,378 @@
+//! A narrow view of the public Modrinth v2 API. Unknown fields are discarded.
+//! https://docs.modrinth.com/openapi.yaml
+use crate::{Error, Result, upstream};
+use chrono::{DateTime, Utc};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+use std::collections::HashSet;
+use std::fmt;
+use std::marker::PhantomData;
+
+// A byte limit alone would allow millions of small objects. Enforce cardinality
+// while parsing, before allocating a Vec for the entire response.
+struct List<T, const MAX: usize>(Vec<T>);
+
+impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for List<T, MAX> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Items<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for Items<List<T, N>> {
+            type Value = List<T, N>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "at most {N} entries")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    if items.len() == N {
+                        return Err(de::Error::invalid_length(N + 1, &self));
+                    }
+                    items.push(item);
+                }
+                Ok(List(items))
+            }
+        }
+        deserializer.deserialize_seq(Items::<Self>(PhantomData))
+    }
+}
+
+pub fn valid_id(value: &str) -> bool {
+    // itzg/mc-image-helper 1.64.1 ProjectRef treats any other version
+    // reference as a version number or name, not an immutable ID.
+    value.len() == 8 && value.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn valid_slug(value: &str) -> bool {
+    !matches!(value, "" | "." | "..")
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
+pub fn valid_loader(value: &str) -> bool {
+    matches!(value, "fabric" | "forge" | "neoforge" | "quilt")
+}
+
+// Match the concrete releases and snapshots accepted by minecraft-java's
+// VERSION_PATTERN. Never copy a symbolic selector from registry metadata.
+pub fn valid_game(value: &str) -> bool {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+    }
+    if value.len() > 32 || !value.is_ascii() {
+        return false;
+    }
+    if let [a, b, b'w', c, d, suffix] = value.as_bytes()
+        && [a, b, c, d].iter().all(|n| n.is_ascii_digit())
+        && suffix.is_ascii_lowercase()
+    {
+        return true;
+    }
+    let release = match value.split_once('-') {
+        None => value,
+        Some((version, suffix)) => {
+            if !suffix
+                .strip_prefix("pre")
+                .or_else(|| suffix.strip_prefix("rc"))
+                .is_some_and(digits)
+            {
+                return false;
+            }
+            version
+        }
+    };
+    release.split('.').count() <= 3 && release.split('.').all(digits)
+}
+
+fn valid_cdn(url: &str) -> bool {
+    url.starts_with("https://cdn.modrinth.com/")
+        && url.len() <= 2048
+        && !url.contains(['\\', '#'])
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn text(value: &str, max: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Side {
+    Required,
+    Optional,
+}
+
+// v2.7 introduced per-version environments. The deprecated server_side field
+// alone can report "unsupported" for a project with a dedicated server build.
+fn environment(value: &str) -> Option<Side> {
+    match value {
+        "client_and_server"
+        | "server_only"
+        | "server_only_client_optional"
+        | "dedicated_server_only" => Some(Side::Required),
+        "client_only_server_optional" | "client_or_server" | "client_or_server_prefers_both" => {
+            Some(Side::Optional)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct Project {
+    #[serde(alias = "project_id")]
+    id: String,
+    project_type: String,
+    slug: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    icon_url: Option<String>,
+    #[serde(default)]
+    downloads: u64,
+    server_side: Option<String>,
+    environment: Option<List<String, 16>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pack {
+    pub id: String,
+    pub slug: String,
+    title: String,
+    description: String,
+    icon_url: Option<String>,
+    downloads: u64,
+    url: String,
+    server_side: Side,
+    #[serde(skip)]
+    requires_environment: bool,
+}
+
+impl Project {
+    fn pack(self) -> Result<Pack> {
+        if self.project_type != "modpack" {
+            return Err(Error::new("bad_request", "Choose a Modrinth modpack."));
+        }
+        if !valid_id(&self.id)
+            || !valid_slug(&self.slug)
+            || !text(&self.title, 512)
+            || self.description.len() > 4096
+            || self.downloads > MAX_SAFE_INTEGER
+        {
+            return Err(Error::UPSTREAM);
+        }
+        let (side, requires_environment) = match self.environment {
+            Some(List(envs)) if !envs.is_empty() => (
+                envs.iter().find_map(|v| environment(v)),
+                envs.iter().any(|v| environment(v).is_none()),
+            ),
+            _ => (
+                match self.server_side.as_deref() {
+                    Some("required") => Some(Side::Required),
+                    Some("optional") => Some(Side::Optional),
+                    _ => None,
+                },
+                false,
+            ),
+        };
+        Ok(Pack {
+            id: self.id,
+            url: format!("https://modrinth.com/modpack/{}", self.slug),
+            slug: self.slug,
+            title: self.title,
+            description: self.description,
+            downloads: self.downloads,
+            icon_url: self.icon_url.filter(|url| valid_cdn(url)),
+            server_side: side.ok_or(Error::new(
+                "bad_request",
+                "This modpack does not declare server support.",
+            ))?,
+            requires_environment,
+        })
+    }
+}
+
+pub fn project(raw: Option<&RawValue>, reference: &str) -> Result<Pack> {
+    if !valid_slug(reference) {
+        return Err(Error::INVALID);
+    }
+    let pack = upstream::<Project>(raw)?.pack()?;
+    if reference != pack.id && !reference.eq_ignore_ascii_case(&pack.slug) {
+        return Err(Error::new(
+            "conflict",
+            "Modrinth returned a different project.",
+        ));
+    }
+    Ok(pack)
+}
+
+#[derive(Deserialize)]
+struct Page<'a> {
+    #[serde(borrow)]
+    hits: List<&'a RawValue, 100>,
+    total_hits: u32,
+    offset: u32,
+    limit: u32,
+}
+
+#[derive(Serialize)]
+pub struct Results {
+    hits: Vec<Pack>,
+    total: u32,
+    offset: u32,
+    limit: u32,
+}
+
+pub fn search(raw: &RawValue) -> Result<Results> {
+    if !raw.get().starts_with('{') {
+        return Err(Error::UPSTREAM);
+    }
+    let page: Page = serde_json::from_str(raw.get()).map_err(|_| Error::UPSTREAM)?;
+    if !(1..=100).contains(&page.limit) || page.hits.0.len() > page.limit as usize {
+        return Err(Error::UPSTREAM);
+    }
+    let mut seen = HashSet::new();
+    let hits = page
+        .hits
+        .0
+        .into_iter()
+        .filter_map(|hit| upstream::<Project>(Some(hit)).ok()?.pack().ok())
+        .filter(|pack| seen.insert(pack.id.clone()))
+        .collect();
+    // Preserve upstream pagination even when individual malformed hits are skipped.
+    Ok(Results {
+        hits,
+        total: page.total_hits,
+        offset: page.offset,
+        limit: page.limit,
+    })
+}
+
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+#[derive(Deserialize)]
+struct File {
+    filename: String,
+    #[serde(default)]
+    primary: bool,
+    size: u64,
+    url: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    Release,
+    Beta,
+    Alpha,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    id: String,
+    project_id: String,
+    status: Option<String>,
+    environment: Option<String>,
+    #[serde(default)]
+    name: String,
+    version_number: String,
+    version_type: Channel,
+    date_published: DateTime<Utc>,
+    game_versions: List<String, 64>,
+    loaders: List<String, 16>,
+    files: List<File, 64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Version {
+    pub id: String,
+    name: String,
+    pub version_number: String,
+    pub version_type: Channel,
+    pub date_published: DateTime<Utc>,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    size: u64,
+}
+
+impl Release {
+    fn version(self, project: &Pack) -> Option<Version> {
+        let supports_server = match self.environment {
+            Some(env) => environment(&env).is_some(),
+            None => !project.requires_environment,
+        };
+        if !supports_server
+            || !matches!(self.status.as_deref(), None | Some("listed"))
+            || !valid_id(&self.id)
+            || !text(&self.version_number, 256)
+        {
+            return None;
+        }
+        // Match mc-image-helper's pickVersionFile, including its first-file
+        // fallback. A secondary .mrpack next to a primary jar is insufficient.
+        let mut primaries = self.files.0.iter().filter(|f| f.primary);
+        let file = primaries.next().or_else(|| self.files.0.first())?;
+        if primaries.next().is_some()
+            || !text(&file.filename, 1024)
+            || file.filename.contains(['/', '\\'])
+            || !file.filename.to_ascii_lowercase().ends_with(".mrpack")
+            || !(1..=MAX_SAFE_INTEGER).contains(&file.size)
+            || !valid_cdn(&file.url)
+        {
+            return None;
+        }
+        let mut game_versions = self.game_versions.0;
+        let mut loaders = self.loaders.0;
+        game_versions.retain(|g| valid_game(g));
+        loaders.retain(|l| valid_loader(l));
+        if game_versions.is_empty() || loaders.is_empty() {
+            return None;
+        }
+        Some(Version {
+            id: self.id,
+            name: if text(&self.name, 512) {
+                self.name
+            } else {
+                self.version_number.clone()
+            },
+            version_number: self.version_number,
+            version_type: self.version_type,
+            date_published: self.date_published,
+            game_versions,
+            loaders,
+            size: file.size,
+        })
+    }
+}
+
+pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Vec<Version>> {
+    let rows: List<&RawValue, 4096> =
+        serde_json::from_str(raw.ok_or(Error::INVALID)?.get()).map_err(|_| Error::UPSTREAM)?;
+    let mut versions = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows.0 {
+        let Ok(release) = upstream::<Release>(Some(row)) else {
+            continue;
+        };
+        if release.project_id != project.id || !seen.insert(release.id.clone()) {
+            return Err(Error::new(
+                "conflict",
+                "Modrinth returned inconsistent version metadata.",
+            ));
+        }
+        if let Some(version) = release.version(project) {
+            versions.push(version);
+        }
+    }
+    versions.sort_unstable_by(|a, b| {
+        b.date_published
+            .cmp(&a.date_published)
+            .then(a.id.cmp(&b.id))
+    });
+    Ok(versions)
+}

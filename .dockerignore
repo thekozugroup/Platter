@@ -43,3 +43,6 @@ CHANGELOG.md
 CONTRIBUTING.md
 SECURITY.md
 install.sh
+
+# Cargo output is platform-specific and built inside the image.
+**/target

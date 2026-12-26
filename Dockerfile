@@ -5,6 +5,15 @@
 # service to keep in sync. "Easily deployable" is the product promise; this file is where
 # it is either kept or broken.
 
+# Build for the target platform on the same libc as the runtime. Cargo and
+# registry sources stay in this layer, outside the deployed control panel.
+FROM rust:1.96-slim-bookworm AS native
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --locked --release --workspace
+
 # ---------------------------------------------------------------------------
 # Base — pnpm via corepack, pinned to the version in package.json
 # ---------------------------------------------------------------------------
@@ -144,6 +153,7 @@ COPY --from=build --chown=platter:platter /app/apps/api/dist ./apps/api/dist
 COPY --from=build --chown=platter:platter /app/apps/api/prisma ./apps/api/prisma
 COPY --from=build --chown=platter:platter /app/apps/api/package.json ./apps/api/
 COPY --from=build --chown=platter:platter /app/apps/web/dist ./web
+COPY --from=native /src/target/release/platter-modpacks ./target/release/platter-modpacks
 COPY --chown=platter:platter package.json pnpm-workspace.yaml ./
 COPY --chown=platter:platter docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh

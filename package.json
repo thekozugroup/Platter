@@ -10,19 +10,22 @@
   },
   "packageManager": "pnpm@10.33.0",
   "scripts": {
-    "build": "pnpm --filter @platter/shared build && pnpm --filter @platter/api build && pnpm --filter @platter/web build",
-    "dev": "pnpm --parallel --filter @platter/api --filter @platter/web dev",
+    "build:native": "cargo build --locked --release --workspace",
+    "check:native": "cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings",
+    "test:native": "cargo test --locked --workspace",
+    "build": "pnpm build:native && pnpm --filter @platter/shared build && pnpm --filter @platter/api build && pnpm --filter @platter/web build",
+    "dev": "pnpm build:native && pnpm --parallel --filter @platter/api --filter @platter/web dev",
     "typecheck": "pnpm -r typecheck",
     "lint": "eslint . --max-warnings=0",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write \"**/*.{ts,tsx,js,json,md,css,yaml,yml}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,js,json,md,css,yaml,yml}\"",
-    "test": "pnpm -r test",
-    "test:e2e": "pnpm --filter @platter/web test:e2e",
+    "test": "pnpm test:native && pnpm build:native && pnpm -r test",
+    "test:e2e": "pnpm build:native && pnpm --filter @platter/web test:e2e",
     "db:generate": "pnpm --filter @platter/api db:generate",
     "db:migrate": "pnpm --filter @platter/api db:migrate",
     "db:seed": "pnpm --filter @platter/api db:seed",
-    "verify": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
+    "verify": "pnpm check:native && pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

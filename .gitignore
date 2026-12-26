@@ -43,3 +43,6 @@ blob-report/
 # install.sh's default target directory, for anyone who runs the installer inside a clone.
 # `.env` above already covers the secret; this keeps the generated compose file out too.
 /platter/
+
+# Rust workspace
+/target/
