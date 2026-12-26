@@ -9,7 +9,7 @@ import {
   type Blueprint,
 } from '@platter/shared';
 import { testPaths } from '../../test/setup.js';
-import { withTimeout } from '../../lib/async.js';
+import { Deferred, withTimeout } from '../../lib/async.js';
 import type { MockDriver } from '../../orchestration/mock.js';
 import type * as Blueprints from '../blueprints.js';
 
@@ -1107,6 +1107,52 @@ describe('boot signals', () => {
 });
 
 describe('kill versus an operation already in flight', () => {
+  it.each(['restartServer', 'reinstallServer'] as const)(
+    'honours a kill while %s is checking whether the current game can be replaced',
+    async (operation) => {
+      const id = await seed({ autoStart: true });
+      await lifecycle.installServer(id);
+      const driver = await driverFor();
+      const entered = new Deferred<void>();
+      const release = new Deferred<void>();
+      const rebuild = vi.spyOn(driver, 'recreate');
+      vi.spyOn(driver, 'assertDataMount').mockImplementationOnce(async () => {
+        entered.resolve(undefined);
+        await release.promise;
+      });
+
+      const pending = lifecycle[operation](id);
+      await entered.promise;
+      await lifecycle.killServer(id);
+      release.resolve(undefined);
+      await pending;
+      expect(await statusOf(id)).toBe('offline');
+      expect(rebuild).not.toHaveBeenCalled();
+      expect((await driver.inspect(id)).running).toBe(false);
+    },
+  );
+
+  it('cancels queued starts through the interrupted tail and permits a fresh start', async () => {
+    const id = await seed({ autoStart: true });
+    await lifecycle.installServer(id);
+    const driver = await driverFor();
+    const start = vi.spyOn(driver, 'start');
+    const gate = new Deferred<void>();
+    const failed = lifecycle.withServerLock(id, async () => {
+      await gate.promise;
+      throw new Error('operation failed');
+    });
+    const stale = lifecycle.startServer(id);
+    await lifecycle.killServer(id);
+    const deliberate = lifecycle.startServer(id);
+    gate.resolve(undefined);
+    await expect(failed).rejects.toThrow('operation failed');
+    await stale;
+    await deliberate;
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(await statusOf(id)).toBe('running');
+  });
+
   it('does not let an interrupted restart bring the container back up', async () => {
     await seed({ blueprintKey: SLOW_STOP.key });
     await lifecycle.installServer(SERVER_ID);

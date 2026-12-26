@@ -149,10 +149,10 @@ const cancelledInstalls = new Set<string>();
  * `killServer` deliberately runs outside the lock, so a restart it interrupts is still
  * sitting between its stop and its start. Without this the restart's second half brings the
  * container straight back up and the most emphatic thing a user can press loses to the
- * operation it is documented to interrupt. An entry is consumed by the operation it
- * cancels, and cleared by the next one to start, so it cannot leak forward.
+ * operation it is documented to interrupt. Mark the exact tail queued at the
+ * time of the kill. Power operations behind it are deliberate new requests.
  */
-const cancelledOperations = new Set<string>();
+const cancelledOperations = new Map<string, Promise<void>>();
 
 let supervisor: NodeJS.Timeout | null = null;
 let supervising = false;
@@ -199,6 +199,9 @@ export async function withServerLock<T>(serverId: string, fn: () => Promise<T>):
   try {
     return await run;
   } finally {
+    // Release the cancellation even on a failed preflight or an unrelated
+    // operation, but never consume a newer kill's marker.
+    if (cancelledOperations.get(serverId) === tail) cancelledOperations.delete(serverId);
     // Only the last link clears the entry; a queued caller behind us still needs it.
     if (operations.get(serverId) === tail) operations.delete(serverId);
   }
@@ -650,6 +653,7 @@ export async function reinstallServer(
   actorId: string | null = null,
 ): Promise<void> {
   await withServerLock(serverId, async () => {
+    if (cancelledOperations.has(serverId)) return;
     const server = await requireServerRow(serverId);
     const status = statusOf(server);
     if (status === 'suspended' || status === 'deleting' || status === 'provisioning') {
@@ -661,11 +665,13 @@ export async function reinstallServer(
 
     if (WAS_ACTIVE.includes(server.status)) {
       await checkBeforeRebuild(server);
+      if (cancelledOperations.has(serverId)) return;
       cancelRunWatcher(serverId);
       await setStatus(serverId, 'stopping', {
         message: `Stopping ${server.name} for the reinstall…`,
       });
       const exitCode = await stopInternal(serverId, {});
+      if (cancelledOperations.has(serverId)) return;
       await setStatus(serverId, 'offline', { exitCode, startedAt: null });
     }
 
@@ -697,7 +703,7 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
   };
 
   cancelledInstalls.delete(serverId);
-  cancelledOperations.delete(serverId);
+  if (cancelledOperations.has(serverId)) return;
   try {
     await setStatus(serverId, 'installing', { message: `Installing ${blueprint.name}…` });
 
@@ -753,10 +759,7 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
 
   // The same check the restart makes: a kill during the install has already put the server
   // where the operator asked for it, and auto-start would immediately contradict them.
-  if (
-    (server.autoStart || options.startWhenDone === true) &&
-    !cancelledOperations.delete(serverId)
-  ) {
+  if ((server.autoStart || options.startWhenDone === true) && !cancelledOperations.has(serverId)) {
     await startInternal(serverId, `Starting ${server.name}…`);
   }
 }
@@ -774,6 +777,7 @@ export interface StopOptions {
 
 export async function startServer(serverId: string, actorId: string | null = null): Promise<void> {
   await withServerLock(serverId, async () => {
+    if (cancelledOperations.has(serverId)) return;
     const server = await requireServerRow(serverId);
     assertAllowed(server, 'start');
     // A human pressing start owns the outcome from here: any restart the supervisor was
@@ -809,6 +813,7 @@ export async function startServer(serverId: string, actorId: string | null = nul
  * and it means a container someone removed by hand simply comes back.
  */
 async function startInternal(serverId: string, message: string): Promise<void> {
+  if (cancelledOperations.has(serverId)) return;
   const loaded = await loadServer(serverId);
   const { server, driver } = loaded;
 
@@ -846,7 +851,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
     throw error;
   }
 
-  if (cancelledOperations.delete(serverId)) {
+  if (cancelledOperations.has(serverId)) {
     // Killed while this start was in flight. `killServer` runs outside the lock precisely so
     // it can interrupt us, and it wrote `offline` — but the container it killed did not
     // exist yet, and `driver.start` has since brought one up. Leaving it there is how the
@@ -1097,7 +1102,8 @@ export async function killServer(serverId: string, actorId: string | null = null
   // An operation is in flight exactly when the lock we are skipping is held. Telling it it
   // has been superseded is the only way a kill can win against a restart that is already
   // past its stop and about to start the container again.
-  if (operations.has(serverId)) cancelledOperations.add(serverId);
+  const interrupted = operations.get(serverId);
+  if (interrupted) cancelledOperations.set(serverId, interrupted);
 
   const wasInstalling = statusOf(server) === 'installing';
   // The install is running under the lock we deliberately did not take, so it is told to
@@ -1129,20 +1135,21 @@ export async function restartServer(
   options: StopOptions = {},
 ): Promise<void> {
   await withServerLock(serverId, async () => {
+    if (cancelledOperations.has(serverId)) return;
     const server = await requireServerRow(serverId);
     assertAllowed(server, 'restart');
     await checkBeforeRebuild(server);
 
     const who = await actorLabel(actorId);
+    if (cancelledOperations.has(serverId)) return;
     clearCrashRecord(serverId);
     cancelRunWatcher(serverId);
-    cancelledOperations.delete(serverId);
 
     await setStatus(serverId, 'restarting', {
       message: withActor(`Restarting ${server.name}…`, who),
     });
     const exitCode = await stopInternal(serverId, options);
-    if (cancelledOperations.delete(serverId)) {
+    if (cancelledOperations.has(serverId)) {
       // Killed mid-restart. The kill already wrote the status it wanted; starting the
       // container back up here would undo the most emphatic thing a user can press.
       getLogHub(serverId).system(`The restart of ${server.name} was stopped.`);
