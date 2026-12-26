@@ -38,8 +38,20 @@ grants authority the other does not.
 
 ## Minting a key
 
-Settings → API keys in the web UI, or over the API. Sign in first; **a key cannot mint another
-key** — that route requires an interactive session.
+Sign in and open **Account → API keys**. Only an interactive session can
+create a key. The web form starts with **View servers** and a **90-day**
+lifetime. This gives you a regular rotation date and limits how long a
+forgotten key can work. For a trial, choose **1 day**. **No expiry** keeps
+a key active until you revoke it.
+
+Copy the token before closing the one-time display. If clipboard access is
+blocked, select the token and copy it manually. To rotate a key, create a
+replacement, update your client and verify that it connects before revoking
+the old key. Existing keys keep their expiration dates.
+
+To create a key through the API, send `expiresInDays` as a whole number from
+1 to 3650. Each day is 24 hours from issuance. Omitting the field or sending
+`null` creates a key with no expiry.
 
 ```bash
 ACCESS_TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/login \
@@ -174,7 +186,7 @@ Real output (trimmed), with the log line on stderr where it belongs:
 A bad or missing key fails before any protocol traffic, with an instruction rather than a stack:
 
 ```
-Set PLATTER_API_KEY to a Platter API key. Create one under Settings → API keys.
+Set PLATTER_API_KEY to a Platter API key. Create one under Account → API keys.
 ```
 
 ---
@@ -760,8 +772,8 @@ million log lines would be a denial of service against the client.
 **`Set PLATTER_API_KEY to a Platter API key.`** — stdio, no key in the environment. Note that
 Claude Desktop does not inherit your shell; put it in the `env` block of the config.
 
-**`That API key is not valid.`** — wrong key, or it was revoked. Prefixes are visible in Settings →
-API keys; check the one you are sending matches a listed key.
+**`That API key is not valid.`** — wrong key, or it was revoked. Compare the prefix you
+are sending with those listed under **Account → API keys**.
 
 **`That API key has expired.`** — mint a new one. The distinct error code exists so a client can
 tell "rotate me" from "you are wrong".

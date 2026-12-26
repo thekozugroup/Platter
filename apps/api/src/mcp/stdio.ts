@@ -94,7 +94,7 @@ export async function runStdioMcpServer(
   const apiKey = options.apiKey ?? process.env[API_KEY_ENV];
   if (apiKey === undefined || apiKey.length === 0) {
     throw unauthenticated(
-      `Set ${API_KEY_ENV} to a Platter API key. Create one under Settings → API keys.`,
+      `Set ${API_KEY_ENV} to a Platter API key. Create one under Account → API keys.`,
     );
   }
 

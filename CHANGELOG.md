@@ -71,6 +71,13 @@ change behaviour — the entry will say so.
 
 ### Changed
 
+- New keys created in **Account → API keys** expire after 90 days by
+  default. Pick another lifetime or **No expiry** before creating the
+  key. Existing keys and the API's default lifetime stay unchanged.
+- Nodes with servers assigned keep their Docker endpoint and driver.
+  [Reconnect the original daemon](docs/DEPLOYMENT.md#ready-returns-503-with-no-configured-node-is-reachable)
+  if its socket moves. Changing the public host is still supported.
+
 - Review [Valheim schedules, Rust updates and Don't Starve Together shutdown](docs/DEPLOYMENT.md#game-container-settings)
   before the next start. Valheim keeps disabled schedules empty. Rust uses
   the launcher's numeric flags and Don't Starve Together has up to 12
@@ -104,6 +111,11 @@ change behaviour — the entry will say so.
   A restore needs space to stage the destination tree on the same filesystem.
 
 ### Fixed
+
+- Saved allowlists, bans and operator IDs now require `players.read` or
+  `server.update` to view in server settings, including through MCP.
+- A server can no longer reserve ports on a different engine if its
+  selected node changes while Platter checks capacity.
 
 - Require a deliberate **Create server** action. Previously, clicking Next
   on a valid form could also create and start a server.
