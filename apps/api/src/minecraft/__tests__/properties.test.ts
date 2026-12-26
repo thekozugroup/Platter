@@ -1,8 +1,18 @@
 import path from 'node:path';
-import { mkdtemp } from 'node:fs/promises';
+import {
+  mkdtemp,
+  readFile,
+  writeFile,
+  chmod,
+  mkdir,
+  symlink,
+  link,
+  rm,
+  stat,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 /**
  * `properties.ts` reaches `serverDataDir` for its on-disk helpers, which pulls in `config`
@@ -23,6 +33,8 @@ const {
   applyMinecraftProperties,
   parseProperties,
   readMinecraftProperties,
+  readServerProperties,
+  writeServerProperties,
   serverPropertiesPath,
 } = await import('../properties.js');
 
@@ -254,4 +266,105 @@ describe('on disk', () => {
     // able to walk out of the data directory with it.
     expect(path.relative(fileURLToPath(new URL('file:///')), target)).not.toContain('..');
   });
+});
+
+afterAll(async () => {
+  await rm(workdir, { recursive: true, force: true });
+});
+
+describe('bounded server.properties edits', () => {
+  async function setup(id: string) {
+    const filename = serverPropertiesPath(id);
+    await mkdir(path.dirname(filename), { recursive: true });
+    return filename;
+  }
+
+  it('creates a missing file exclusively, then updates the revision after each save', async () => {
+    const id = 'srv_properties_new';
+    const filename = await setup(id);
+    expect(await readServerProperties(id)).toBeNull();
+    const file = parseProperties('motd=untouched\r\n');
+    await writeServerProperties(id, file);
+    await expect(writeServerProperties(id, parseProperties('motd=other'))).rejects.toMatchObject({
+      code: 'already_exists',
+    });
+    await writeServerProperties(id, file.set('motd', 'こんにちは'));
+    await writeServerProperties(id, file.set('pvp', 'true'));
+    expect(await readFile(filename, 'utf8')).toBe('motd=こんにちは\r\npvp=true\r\n');
+  });
+
+  it('preserves comments and formatting, rejecting stale editors and deletes', async () => {
+    const id = 'srv_properties_edit';
+    const filename = await setup(id);
+    await writeFile(filename, MESSY);
+    await chmod(filename, 0o640);
+    const a = await readServerProperties(id);
+    const b = await readServerProperties(id);
+    if (!a || !b) throw new Error('Missing fixture');
+    await writeServerProperties(id, a.set('rcon.port', '25580'));
+    const changed = MESSY.replace('rcon.port : 25575', 'rcon.port : 25580');
+    expect(await readFile(filename, 'utf8')).toBe(changed);
+    expect((await stat(filename)).mode & 0o777).toBe(0o640);
+    await expect(writeServerProperties(id, b.set('pvp', 'false'))).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    expect(await readFile(filename, 'utf8')).toBe(changed);
+    await rm(filename);
+    await expect(writeServerProperties(id, a)).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('rejects truncated views, invalid encodings, binary values and oversized new data', async () => {
+    const id = 'srv_properties_limits';
+    const filename = await setup(id);
+    const huge = Buffer.alloc(256 * 1024 + 1, 65);
+    for (const [data, code] of [
+      [huge, 'payload_too_large'],
+      [Buffer.from('\n'.repeat(8193)), 'payload_too_large'],
+      [Buffer.from([0xff]), 'bad_request'],
+      [Buffer.from([0]), 'bad_request'],
+    ] as const) {
+      await writeFile(filename, data);
+      await expect(readServerProperties(id)).rejects.toMatchObject({ code });
+      expect((await readFile(filename)).equals(data)).toBe(true);
+    }
+    await writeFile(filename, 'pvp=true');
+    const file = await readServerProperties(id);
+    if (!file) throw new Error('Missing fixture');
+    await expect(
+      writeServerProperties(id, file.set('motd', '😀'.repeat(65536))),
+    ).rejects.toMatchObject({ code: 'payload_too_large' });
+    expect(await readFile(filename, 'utf8')).toBe('pvp=true');
+  });
+
+  it('refuses symlinks and multiply linked properties without changing the other file', async () => {
+    const id = 'srv_properties_link';
+    const filename = await setup(id);
+    const unrelated = path.join(workdir, 'operator-copy');
+    await writeFile(filename, 'motd=old');
+    const file = await readServerProperties(id);
+    if (!file) throw new Error('Missing fixture');
+    await writeFile(unrelated, 'motd=operator');
+    for (const create of [symlink, link]) {
+      await rm(filename);
+      await create(unrelated, filename);
+      await expect(readServerProperties(id)).rejects.toMatchObject({ code: 'bad_request' });
+      await expect(writeServerProperties(id, file.set('motd', 'new'))).rejects.toMatchObject({
+        code: 'conflict',
+      });
+      expect(await readFile(unrelated, 'utf8')).toBe('motd=operator');
+    }
+  });
+});
+
+it('does not wait indefinitely for the worker queue during a settings lookup', async () => {
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(AbortSignal.abort());
+  try {
+    await expect(readServerProperties('srv_canceled')).rejects.toMatchObject({
+      code: 'service_unavailable',
+      retryable: true,
+    });
+    expect(timeout).toHaveBeenCalledWith(5_000);
+  } finally {
+    timeout.mockRestore();
+  }
 });

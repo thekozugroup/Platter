@@ -1,5 +1,9 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
 import path from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import { PlatterError } from '@platter/shared';
+import { readNativeFile, writeNativeFile } from '../lib/file-stream.js';
 import { serverDataDir } from '../lib/paths.js';
 import { withDataEdit } from '../lib/restore-guard.js';
 
@@ -264,20 +268,28 @@ export class PropertiesFile {
         continue;
       }
 
-      let raw = line;
+      const first = index;
+      const fragments: string[] = [];
       let logical = content;
       let lastTerminator = terminator;
       while (continues(logical) && index + 1 < lines.length) {
         index += 1;
         const nextLine = lines[index] as string;
         const next = stripTerminator(nextLine);
-        raw += nextLine;
+
         lastTerminator = next.terminator;
-        // Drop the continuing backslash and the next line's leading whitespace, exactly as
-        // `java.util.Properties` does.
-        logical = logical.slice(0, -1) + next.content.replace(/^[ \t\f]+/, '');
+        // Assemble once even for many continuations. Removing one of an
+        // odd run leaves an even number, so only the next fragment can
+        // determine whether the line continues.
+        fragments.push(logical.slice(0, -1));
+        logical = next.content.replace(/^[ \t\f]+/, '');
       }
 
+      const raw = first === index ? line : lines.slice(first, index + 1).join('');
+      if (fragments.length > 0) {
+        fragments.push(logical);
+        logical = fragments.join('');
+      }
       const split = splitEntry(logical);
       records.push({
         kind: 'entry',
@@ -628,12 +640,29 @@ export function applyMinecraftProperties(
 // On disk
 // ---------------------------------------------------------------------------
 
-function isEnoent(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as NodeJS.ErrnoException).code === 'ENOENT'
-  );
+const MAX_PROPERTY_BYTES = 256 * 1024;
+const MAX_PROPERTY_LINES = 8192;
+const revisions = new WeakMap<PropertiesFile, { serverId: string; sha256: string }>();
+
+function checkSize(bytes: number) {
+  if (bytes > MAX_PROPERTY_BYTES)
+    throw new PlatterError(
+      'payload_too_large',
+      'server.properties exceeds 256 KiB. Download and trim it before uploading a replacement.',
+    );
+}
+
+function checkText(text: string) {
+  if (text.includes('\0'))
+    throw new PlatterError('bad_request', 'server.properties contains binary data.');
+  let lines = text.endsWith('\n') ? 0 : 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n' && ++lines > MAX_PROPERTY_LINES)
+      throw new PlatterError(
+        'payload_too_large',
+        'server.properties has more than 8,192 lines. Edit it in Files instead.',
+      );
+  }
 }
 
 export function serverPropertiesPath(serverId: string): string {
@@ -647,16 +676,61 @@ export function serverPropertiesPath(serverId: string): string {
  * writes `server.properties` itself — so it is a value, not an error.
  */
 export async function readServerProperties(serverId: string): Promise<PropertiesFile | null> {
+  // Include time waiting for a read slot. RCON lookups share this pool
+  // with downloads and must be able to fall back when it is saturated.
+  const timeout = AbortSignal.timeout(5_000);
   try {
-    return PropertiesFile.parse(await readFile(serverPropertiesPath(serverId), 'utf8'));
+    const { sizeBytes, stream } = await readNativeFile(
+      serverDataDir(serverId),
+      SERVER_PROPERTIES_FILE,
+      MAX_PROPERTY_BYTES,
+      timeout,
+    );
+    if (sizeBytes > MAX_PROPERTY_BYTES) stream.destroy();
+    checkSize(sizeBytes);
+    const bytes = await buffer(stream);
+    if (bytes.length !== sizeBytes)
+      throw new PlatterError(
+        'conflict',
+        'server.properties changed while it was being read. Reload and try again.',
+      );
+    if (!isUtf8(bytes))
+      throw new PlatterError('bad_request', 'server.properties is not valid UTF-8.');
+    const text = bytes.toString('utf8');
+    checkText(text);
+    const file = PropertiesFile.parse(text);
+    revisions.set(file, { serverId, sha256: createHash('sha256').update(bytes).digest('hex') });
+    return file;
   } catch (error) {
-    if (isEnoent(error)) return null;
+    if (timeout.aborted)
+      throw new PlatterError(
+        'service_unavailable',
+        'Timed out reading server.properties. Try again shortly.',
+        { retryable: true },
+      );
+    if (error instanceof PlatterError && error.code === 'not_found') return null;
     throw error;
   }
 }
 
 export async function writeServerProperties(serverId: string, file: PropertiesFile): Promise<void> {
-  await withDataEdit(serverId, () =>
-    writeFile(serverPropertiesPath(serverId), file.toString(), 'utf8'),
-  );
+  await withDataEdit(serverId, async () => {
+    const revision = revisions.get(file);
+    if (revision && revision.serverId !== serverId)
+      throw new PlatterError('conflict', 'Reload server.properties for this server before saving.');
+    const text = file.toString();
+    checkSize(Buffer.byteLength(text));
+    checkText(text);
+    const result = await writeNativeFile(
+      {
+        root: serverDataDir(serverId),
+        path: SERVER_PROPERTIES_FILE,
+        createOnly: revision === undefined,
+        ifSha256: revision?.sha256,
+      },
+      text,
+    );
+    if (result.warning) console.warn(result.warning);
+    revisions.set(file, { serverId, sha256: createHash('sha256').update(text).digest('hex') });
+  });
 }

@@ -1,8 +1,9 @@
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
 import type { Node as NodeRow, Server as ServerRow } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import { PlatterError, type Blueprint } from '@platter/shared';
+import { z } from 'zod';
+import { runNative } from '../lib/native.js';
+import { workerPool } from '../lib/worker-pool.js';
 import { prisma } from '../db.js';
 import { notFound } from '../lib/errors.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
@@ -21,12 +22,10 @@ import {
   matchPlayerEvent,
   parseBanlistOutput,
   parseListOutput,
-  parseRosterJson,
   parseWhitelistOutput,
   playerCommands,
   type BanEntry,
   type CompiledPlayerSignals,
-  type RosterFileEntry,
 } from '../minecraft/players.js';
 import { readServerProperties } from '../minecraft/properties.js';
 import { tryQueryFull } from '../minecraft/query.js';
@@ -269,6 +268,7 @@ function reconcileOnline(
 // ---------------------------------------------------------------------------
 
 interface ServerContext {
+  properties?: ReturnType<typeof readServerProperties>;
   server: ServerRow;
   node: NodeRow;
   blueprint: Blueprint | null;
@@ -279,6 +279,12 @@ interface ServerContext {
     protocol: string;
   }>;
   variables: Record<string, string>;
+}
+
+// Contexts live for one request only. Share a single read between the
+// RCON password lookup, two parallel ban queries and the roster settings.
+function propertiesFor(context: ServerContext) {
+  return (context.properties ??= readServerProperties(context.server.id));
 }
 
 function parseVariables(raw: string): Record<string, string> {
@@ -401,8 +407,16 @@ async function resolveRcon(context: ServerContext): Promise<RconResolution> {
   let password = configured;
   if (password.length === 0) {
     // The image generates one when the variable is blank and writes it here.
-    const properties = await readServerProperties(server.id);
-    password = properties?.get('rcon.password')?.trim() ?? '';
+    try {
+      password = (await propertiesFor(context))?.get('rcon.password')?.trim() ?? '';
+    } catch {
+      return {
+        ok: false,
+        reason: 'no_password',
+        message:
+          'Platter could not read server.properties. Retry after the server finishes saving, or check the file in Files.',
+      };
+    }
   }
   if (password.length === 0) {
     return {
@@ -472,36 +486,64 @@ export async function rconStatus(
 // The server's roster files
 // ---------------------------------------------------------------------------
 
-async function readRosterFile(
-  serverId: string,
-  file: string,
-  nameKey: 'name' | 'ip' = 'name',
-): Promise<RosterFileEntry[]> {
-  try {
-    return parseRosterJson(
-      await readFile(path.join(serverDataDir(serverId), file), 'utf8'),
-      nameKey,
+const rosterSlot = workerPool(3, 24, 'Too many player lists are pending. Try again shortly.');
+const rosterEntry = z.object({
+  name: z.string().min(1).max(128),
+  level: z.number().int().safe().optional(),
+  reason: z.string().min(1).max(4096).optional(),
+  source: z.string().min(1).max(256).optional(),
+});
+type RosterRow = z.infer<typeof rosterEntry>;
+const rosterFile = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('ready'), entries: z.array(rosterEntry).max(10000) }),
+  z.object({ status: z.literal('missing') }),
+  z.object({ status: z.literal('unavailable') }),
+]);
+
+// A player flag chooses which mutating action the UI offers. Never turn an
+// unsafe, oversize or partially rewritten role file into a negative flag.
+function rows(file: z.infer<typeof rosterFile>, name: string): RosterRow[] {
+  if (file.status === 'unavailable')
+    throw new PlatterError(
+      'service_unavailable',
+      'Could not read ' +
+        name +
+        '. Retry after the server finishes saving, or check the file in Files.',
+      { retryable: true },
     );
-  } catch {
-    // Missing before the first boot, and briefly unreadable while the server rewrites it.
-    // Either way the roster degrades to "no flags" rather than failing the request.
-    return [];
-  }
+  return file.status === 'ready' ? file.entries : [];
+}
+
+function readRoster<T>(
+  serverId: string,
+  scope: 'players' | 'whitelist' | 'bans',
+  schema: z.ZodType<T>,
+) {
+  return rosterSlot(() =>
+    runNative(
+      'platter-storage',
+      [JSON.stringify({ op: 'roster', root: serverDataDir(serverId), scope })],
+      schema,
+      { maxBuffer: 7 * 1024 * 1024, timeoutMs: 10_000 },
+    ),
+  );
 }
 
 interface RosterFlags {
-  ops: Map<string, RosterFileEntry>;
+  ops: Map<string, RosterRow>;
   whitelist: Set<string>;
-  bans: Map<string, RosterFileEntry>;
+  bans: Map<string, RosterRow>;
 }
 
 async function readRosterFlags(serverId: string): Promise<RosterFlags> {
-  const [ops, whitelist, bans] = await Promise.all([
-    readRosterFile(serverId, 'ops.json'),
-    readRosterFile(serverId, 'whitelist.json'),
-    readRosterFile(serverId, 'banned-players.json'),
-  ]);
-
+  const files = await readRoster(
+    serverId,
+    'players',
+    z.object({ ops: rosterFile, whitelist: rosterFile, bans: rosterFile }),
+  );
+  const ops = rows(files.ops, 'ops.json');
+  const whitelist = rows(files.whitelist, 'whitelist.json');
+  const bans = rows(files.bans, 'banned-players.json');
   return {
     ops: new Map(ops.map((entry) => [entry.name.toLowerCase(), entry])),
     whitelist: new Set(whitelist.map((entry) => entry.name.toLowerCase())),
@@ -682,7 +724,7 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
     );
 
   const onlineFromRoster = players.filter((player) => player.online).length;
-  const properties = await readServerProperties(serverId).catch(() => null);
+  const properties = await propertiesFor(context).catch(() => null);
 
   return {
     source: live.source,
@@ -839,19 +881,19 @@ export interface WhitelistView {
  * the same list the server will use on its next start.
  */
 export async function getWhitelist(serverId: string): Promise<WhitelistView> {
-  const properties = await readServerProperties(serverId).catch(() => null);
+  const context = await loadContext(serverId);
+  const properties = await propertiesFor(context).catch(() => null);
   const enabled = properties?.getBoolean('white-list') ?? null;
 
   try {
-    const parsed = parseWhitelistOutput(
-      await runRcon(await loadContext(serverId), playerCommands.whitelistList()),
-    );
+    const parsed = parseWhitelistOutput(await runRcon(context, playerCommands.whitelistList()));
     if (parsed) return { enabled, names: parsed, live: true };
   } catch (error) {
     if (rconFailureOf(error) === null) throw error;
   }
 
-  const file = await readRosterFile(serverId, 'whitelist.json');
+  const files = await readRoster(serverId, 'whitelist', z.object({ whitelist: rosterFile }));
+  const file = rows(files.whitelist, 'whitelist.json');
   return { enabled, names: file.map((entry) => entry.name), live: false };
 }
 
@@ -873,14 +915,13 @@ export async function getBans(serverId: string): Promise<BanView> {
     if (rconFailureOf(error) === null) throw error;
   }
 
-  const [players, ips] = await Promise.all([
-    readRosterFile(serverId, 'banned-players.json'),
-    readRosterFile(serverId, 'banned-ips.json', 'ip'),
-  ]);
-  const toEntry = (entry: RosterFileEntry): BanEntry => ({
+  const files = await readRoster(serverId, 'bans', z.object({ bans: rosterFile, ips: rosterFile }));
+  const players = rows(files.bans, 'banned-players.json');
+  const ips = rows(files.ips, 'banned-ips.json');
+  const toEntry = (entry: RosterRow): BanEntry => ({
     target: entry.name,
-    source: entry.source,
-    reason: entry.reason,
+    source: entry.source ?? null,
+    reason: entry.reason ?? null,
   });
   return { players: players.map(toEntry), ips: ips.map(toEntry), live: false };
 }
