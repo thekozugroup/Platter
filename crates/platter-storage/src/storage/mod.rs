@@ -13,6 +13,7 @@ mod stage;
 pub(crate) mod stream;
 mod sync;
 mod walk;
+mod zip;
 
 use crate::{Error, Output, Request, Result, Stats};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -44,11 +45,11 @@ const LIMIT: Error = Error::new(
 );
 const CORRUPT: Error = Error::new(
     "bad_request",
-    "The backup is corrupt, incomplete or not a supported tar.gz archive.",
+    "The archive is corrupt, incomplete or in an unsupported format.",
 );
 const UNSAFE: Error = Error::new(
     "bad_request",
-    "The backup or server directory contains an unsafe path, link or special file.",
+    "The archive or server directory contains an unsafe path, link or special file.",
 );
 const CHANGED: Error = Error::new(
     "conflict",

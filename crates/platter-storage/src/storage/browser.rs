@@ -377,10 +377,30 @@ pub(super) fn extract(
     if !info.is_file() {
         return Err(Error::REQUEST);
     }
+    let before = fs::fstat(&file)?;
     let mut stage = Stage::new(root.parent().ok_or(Error::REQUEST)?, max_bytes)?;
-    archive::extract(file, archive::Source::Browser(destination), &mut stage)?;
+    if archive
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        super::zip::extract(file.try_clone()?, destination, &mut stage)?;
+    } else {
+        archive::extract(
+            file.try_clone()?,
+            archive::Source::Browser(destination),
+            &mut stage,
+        )?;
+    }
     let moves = plan(&live, destination, &mut stage)?;
-    stage.publish(|retain| apply(&live, &moves, retain))
+    stage.publish(|retain| {
+        // Hold the original inode open through staging. Refuse both in-place
+        // edits and a different file appearing under the same name.
+        let (current, _) = source(&live, archive).map_err(|_| CHANGED)?;
+        if !super::stream::unchanged(&before, &fs::fstat(&current)?) {
+            return Err(CHANGED);
+        }
+        apply(&live, &moves, retain)
+    })
 }
 
 #[cfg(test)]

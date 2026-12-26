@@ -281,6 +281,59 @@ fn rejects_wrong_digest_lengths_corrupt_archives_and_incomplete_frames() {
 }
 
 #[test]
+fn checks_streamed_zip64_indexes_with_ordinary_central_sizes() {
+    // A non-seekable writer (e.g. Python zipfile with force_zip64=True)
+    // reserves both local sizes before it knows the final, small lengths.
+    let document = index(json!([row("mods/leaf.jar")])).to_string();
+    for compress in [false, true] {
+        let original = archive(&[(INDEX, document.as_bytes())], compress);
+        let central = original
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        assert_eq!(&original[central - 16..central - 12], b"PK\x07\x08");
+        let name_end = 30 + INDEX.len();
+        assert_eq!(&original[28..30], &[0, 0]);
+        for signed in [false, true] {
+            let mut mixed = original[..name_end].to_vec();
+            mixed[4..6].copy_from_slice(&45u16.to_le_bytes());
+            mixed[18..26].fill(0xff);
+            mixed[28..30].copy_from_slice(&20u16.to_le_bytes());
+            mixed.extend_from_slice(&[1, 0, 16, 0]);
+            mixed.extend_from_slice(&[0; 16]);
+            mixed.extend_from_slice(&original[name_end..central - 16]);
+            if signed {
+                mixed.extend_from_slice(b"PK\x07\x08");
+            }
+            let crc = mixed.len();
+            mixed.extend_from_slice(&original[central - 12..central - 4]);
+            mixed.extend_from_slice(&[0; 4]);
+            mixed.extend_from_slice(&original[central - 4..central]);
+            mixed.extend_from_slice(&[0; 4]);
+            let directory = mixed.len();
+            mixed.extend_from_slice(&original[central..]);
+            mixed[directory + 6..directory + 8].copy_from_slice(&45u16.to_le_bytes());
+            let offset = mixed.len() - 6;
+            mixed[offset..offset + 4].copy_from_slice(&(directory as u32).to_le_bytes());
+            assert_eq!(compare(&original, &mixed)["data"]["unchanged"], 1);
+            for field in [
+                name_end + 4,
+                crc,
+                crc + 4,
+                crc + 8,
+                crc + 12,
+                crc + 16,
+                offset,
+            ] {
+                let mut bad = mixed.clone();
+                bad[field] ^= 1;
+                rejected(compare(&original, &bad));
+            }
+        }
+    }
+}
+
+#[test]
 fn exact_index_limit_and_sparse_or_false_size_claims_are_bounded() {
     let mut doc = index(json!([])).to_string();
     doc.extend(std::iter::repeat_n(' ', 4 * 1024 * 1024 - doc.len()));

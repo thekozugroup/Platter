@@ -1338,3 +1338,179 @@ fn roster_fails_closed_on_malformed_linked_oversized_and_special_sources() {
     mkfifoat(CWD, &file, Mode::RWXU).unwrap();
     assert_eq!(status(), unavailable);
 }
+
+mod zip {
+    use super::*;
+    use flate2::write::DeflateEncoder;
+    use rawzip::{CompressionMethod, ZipArchiveWriter, time::UtcDateTime};
+
+    fn build(members: &[(&str, &[u8])], compress: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut zip = ZipArchiveWriter::new(&mut bytes);
+        for &(name, data) in members {
+            if name.ends_with('/') {
+                zip.new_dir(name).unix_permissions(0o755).create().unwrap();
+                continue;
+            }
+            let method = if compress {
+                CompressionMethod::DEFLATE
+            } else {
+                CompressionMethod::STORE
+            };
+            let (mut file, config) = zip
+                .new_file(name)
+                .compression_method(method)
+                .unix_permissions(0o6751)
+                .last_modified(UtcDateTime::from_unix(1_700_000_000))
+                .start()
+                .unwrap();
+            let descriptor = if compress {
+                let mut writer = config.wrap(DeflateEncoder::new(&mut file, Compression::fast()));
+                writer.write_all(data).unwrap();
+                let (encoder, descriptor) = writer.finish().unwrap();
+                encoder.finish().unwrap();
+                descriptor
+            } else {
+                let mut writer = config.wrap(&mut file);
+                writer.write_all(data).unwrap();
+                writer.finish().unwrap().1
+            };
+            file.finish(descriptor).unwrap();
+        }
+        zip.finish().unwrap();
+        bytes
+    }
+
+    fn position(bytes: &[u8], pattern: &[u8]) -> usize {
+        bytes
+            .windows(pattern.len())
+            .position(|s| s == pattern)
+            .unwrap()
+    }
+
+    fn refuses(bytes: &[u8]) {
+        let f = Fixture::new();
+        fs::write(f.root.join("map.zip"), bytes).unwrap();
+        let result = f.unpack("map.zip", "destination", 1 << 20);
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(
+            matches!(
+                result["code"].as_str(),
+                Some("conflict" | "bad_request" | "insufficient_resources")
+            ),
+            "{result}"
+        );
+        assert!(!f.root.join("destination").exists());
+        assert_eq!(fs::read(f.root.join("world/level.dat")).unwrap(), b"old");
+        assert_eq!(fs::read(f.root.join("map.zip")).unwrap(), bytes);
+        f.no_staging();
+    }
+
+    #[test]
+    fn stored_and_deflated_directories_empty_files_unicode_and_executable_modes() {
+        for compress in [false, true] {
+            let f = Fixture::new();
+            let ino = f.root.metadata().unwrap().ino();
+            let data = vec![42u8; 1024 * 1024];
+            let zip = build(
+                &[
+                    ("new/", b""),
+                    ("new/雪 region/file", &data),
+                    ("new/empty", b""),
+                    ("world/add", b"123"),
+                ],
+                compress,
+            );
+            fs::write(f.root.join("MAP.Zip"), &zip).unwrap();
+            let result = f.unpack("MAP.Zip", "", data.len() as u64 + 3);
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["data"]["bytes"], data.len() + 3);
+            assert_eq!(fs::read(f.root.join("world/level.dat")).unwrap(), b"old");
+            assert_eq!(fs::read(f.root.join("world/add")).unwrap(), b"123");
+            assert_eq!(fs::read(f.root.join("new/empty")).unwrap(), b"");
+            let extracted = f.root.join("new/雪 region/file");
+            assert_eq!(fs::read(&extracted).unwrap(), data);
+            assert_eq!(extracted.metadata().unwrap().mode() & 0o7777, 0o751);
+            assert_eq!(extracted.metadata().unwrap().mtime(), 1_700_000_000);
+            assert_eq!(f.root.metadata().unwrap().ino(), ino);
+            f.no_staging();
+        }
+    }
+
+    #[test]
+    fn boundaries_paths_and_unsupported_types_are_checked_before_publication() {
+        let valid = build(&[("first", b"ok"), ("x234567", b"content")], false);
+        let local = position(&valid, b"x234567");
+        let central = valid.windows(7).rposition(|s| s == b"x234567").unwrap() - 46;
+        for path in [
+            b"../name",
+            b"/unsafe",
+            b"c:/name",
+            b"a\\b.txt",
+            b"a//name",
+            b"a/./bad",
+            b"a\0b.txt",
+        ] {
+            let mut bad = valid.clone();
+            bad[local..local + 7].copy_from_slice(path);
+            bad[central + 46..central + 53].copy_from_slice(path);
+            refuses(&bad);
+        }
+        for kind in [0o120777u32, 0o010777, 0o060777, 0o140777, 0o040755] {
+            let mut bad = valid.clone();
+            bad[central + 38..central + 42].copy_from_slice(&(kind << 16).to_le_bytes());
+            refuses(&bad);
+        }
+        for (offset, value) in [(8, 1), (8, 0x40), (10, 99)] {
+            let mut bad = valid.clone();
+            bad[central + offset] |= value;
+            bad[local - 30 + offset - 2] |= value;
+            refuses(&bad);
+        }
+        for (offset, value) in [
+            (local, 1),
+            (position(&valid, b"content"), 1),
+            // Last byte of the second file's data descriptor.
+            (position(&valid, b"PK\x01\x02") - 1, 1),
+            (central + 16, 1),
+            (central + 42, 1),
+        ] {
+            let mut bad = valid.clone();
+            bad[offset] ^= value;
+            refuses(&bad);
+        }
+        let mut overlap = valid.clone();
+        overlap[central + 42..central + 46].fill(0);
+        refuses(&overlap);
+        refuses(&valid[..valid.len() - 1]);
+        refuses(&[&valid[..], b"junk"].concat());
+        refuses(&build(&[("a", b"1"), ("a", b"2")], true));
+        refuses(&build(&[("a/b", b"1"), ("a", b"2")], true));
+        refuses(&build(&[("a", b"2"), ("a/b", b"1")], true));
+        refuses(&build(&[(&"a".repeat(256), b"x")], false));
+        refuses(&build(&[(&format!("{}x", "a/".repeat(128)), b"x")], false));
+    }
+
+    #[test]
+    fn respects_budget_no_clobber_links_and_backup_format() {
+        let f = Fixture::new();
+        let zip = build(&[("safe", b"ok"), ("world/level.dat", b"clobber")], true);
+        let archive = f.root.join("map.zip");
+        fs::write(&archive, &zip).unwrap();
+        assert_eq!(
+            f.unpack("map.zip", "new", 8)["code"],
+            "insufficient_resources"
+        );
+        assert!(!f.root.join("new").exists());
+        assert_eq!(f.unpack("map.zip", "", 9)["code"], "conflict");
+        assert!(!f.root.join("safe").exists());
+        assert_eq!(fs::read(f.root.join("world/level.dat")).unwrap(), b"old");
+        symlink(&archive, f.root.join("alias.zip")).unwrap();
+        assert_eq!(f.unpack("alias.zip", "new", 9)["ok"], false);
+        fs::hard_link(&archive, f.root.join("second.zip")).unwrap();
+        assert_eq!(f.unpack("map.zip", "new", 9)["ok"], false);
+        assert!(!f.root.join("new").exists());
+        f.expect_failure(f.request(&zip, true));
+        f.no_staging();
+    }
+}

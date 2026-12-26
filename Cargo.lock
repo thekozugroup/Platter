@@ -196,6 +196,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "flate2",
+ "platter-zip",
  "rawzip",
  "serde",
  "serde_json",
@@ -208,12 +209,22 @@ name = "platter-storage"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "platter-zip",
+ "rawzip",
  "rustix",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
  "tar",
+ "tempfile",
+]
+
+[[package]]
+name = "platter-zip"
+version = "0.1.0"
+dependencies = [
+ "rawzip",
  "tempfile",
 ]
 

@@ -3,7 +3,8 @@
 use super::{INVALID_INDEX, Metadata};
 use crate::{Error, Result};
 use flate2::{Decompress, FlushDecompress, Status};
-use rawzip::{CompressionMethod, ZipArchive};
+use platter_zip::Directory;
+use rawzip::CompressionMethod;
 use sha2::{Digest, Sha512};
 use std::io::{Read, Seek, Write};
 
@@ -38,68 +39,34 @@ pub(super) fn read_index(input: &mut impl Read, meta: &Metadata) -> Result<Vec<u
 
     file.rewind().map_err(|_| TEMP_SPACE)?;
     buffer.resize(rawzip::RECOMMENDED_BUFFER_SIZE, 0);
-    let zip = ZipArchive::from_file(file, &mut buffer).map_err(|_| INVALID_INDEX)?;
-    if zip.end_offset() != meta.size || !(1..=MAX_ENTRIES).contains(&zip.entries_hint()) {
-        return Err(INVALID_INDEX);
-    }
+    let zip = Directory::open(file, meta.size, MAX_ENTRIES, meta.size, || true)
+        .map_err(|_| INVALID_INDEX)?;
     let mut selected = None;
     let mut entries = zip.entries(&mut buffer);
-    let mut count = 0;
+    let mut local = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
     while let Some(entry) = entries.next_entry().map_err(|_| INVALID_INDEX)? {
-        count += 1;
-        if count > zip.entries_hint() {
-            return Err(INVALID_INDEX);
-        }
-        let path = entry.file_path();
-        if path.as_bytes() != INDEX {
+        if entry.file_path().as_bytes() != INDEX {
             continue;
         }
-        // Central directory names are not unique by construction. Reject a
-        // second index, encryption, links and contradictory size hints.
-        let flags = entry.flags();
+        // Verify just the unique root index. No override data is decoded.
         if selected.is_some()
             || !matches!(entry.mode().value() & 0o170000, 0 | 0o100000)
-            || flags.is_encrypted()
-            || flags.has_strong_encryption()
-            || flags.is_masked()
             || !(1..=MAX_INDEX).contains(&entry.uncompressed_size_hint())
             || !(1..=2 * MAX_INDEX).contains(&entry.compressed_size_hint())
         {
             return Err(INVALID_INDEX);
         }
-        selected = Some((entry.wayfinder(), entry.compression_method(), flags));
-    }
-    if count != zip.entries_hint() {
-        return Err(INVALID_INDEX);
+        let member = zip.member(&entry, &mut local).map_err(|_| INVALID_INDEX)?;
+        selected = Some((
+            member,
+            entry.compression_method(),
+            entry.compressed_size_hint(),
+        ));
     }
 
-    let (location, method, flags) = selected.ok_or(INVALID_INDEX)?;
-    let entry = zip.get_entry(location).map_err(|_| INVALID_INDEX)?;
-    let local = entry.local_header(&mut buffer).map_err(|_| INVALID_INDEX)?;
+    let (entry, method, length) = selected.ok_or(INVALID_INDEX)?;
     let mut reader = entry.reader();
     let expected = reader.claim_verifier();
-    let length = location.compressed_size_hint();
-    if local.file_path().as_bytes() != INDEX
-        || local.flags() != flags
-        || local.compression_method() != method
-        || entry.compressed_data_range().1 > zip.directory_offset()
-    {
-        return Err(INVALID_INDEX);
-    }
-    if let Some(data) = reader.data_descriptor().map_err(|_| INVALID_INDEX)? {
-        if data.crc32() != expected.crc
-            || data.compressed_size() != length
-            || data.uncompressed_size() != expected.uncompressed_size
-        {
-            return Err(INVALID_INDEX);
-        }
-    } else if local.crc32() != expected.crc
-        || local.compressed_size_hint() != length
-        || local.uncompressed_size_hint() != expected.uncompressed_size
-    {
-        return Err(INVALID_INDEX);
-    }
-
     let mut data = vec![0; length as usize];
     reader.read_exact(&mut data).map_err(|_| INVALID_INDEX)?;
     let index = match method {
