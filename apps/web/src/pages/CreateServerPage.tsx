@@ -282,11 +282,13 @@ export function CreateServerPage() {
 
   const resourceErrors = useMemo(
     () => ({
-      memoryMb: apiErrors['limits.memoryMb'],
+      memoryMb:
+        apiErrors['limits.memoryMb'] ??
+        (blueprintKey === 'minecraft-java' ? settingsErrors.MEMORY : undefined),
       diskMb: apiErrors['limits.diskMb'],
       cpuCores: apiErrors['limits.cpuCores'],
     }),
-    [apiErrors],
+    [apiErrors, blueprintKey, settingsErrors.MEMORY],
   );
 
   /** Why the operator cannot leave a step yet, or `null` when they can. */

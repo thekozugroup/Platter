@@ -38,6 +38,7 @@ export const Slider = (props: SliderProps) => {
     showMarkers = false,
     markerLabels = [],
     tabIndex,
+    "aria-describedby": description,
     className,
     children,
     ...rest
@@ -122,6 +123,8 @@ export const Slider = (props: SliderProps) => {
                 "pointer-coarse:after:absolute pointer-coarse:after:h-full pointer-coarse:after:min-h-11",
                 "motion-reduce:transition-none!"
               )}
+              aria-describedby={description}
+              aria-invalid={rest.invalid || undefined}
               data-slot="slider-thumb"
               index={index}
               key={key}

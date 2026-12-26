@@ -1277,7 +1277,10 @@ function DangerCard() {
       </CardHeader>
       <CardContent>
         <Button
-          className={cn(ACTION, 'w-fit')}
+          className={cn(
+            ACTION,
+            'h-auto min-h-11 w-fit max-w-full py-2 wrap-anywhere whitespace-normal',
+          )}
           onClick={() => setOpen(true)}
           size="lg"
           variant="destructive"
@@ -1289,7 +1292,7 @@ function DangerCard() {
         <AlertDialog onOpenChange={({ open: next }) => setOpen(next)} open={open}>
           <AlertDialogContent size="sm">
             <AlertDialogHeader>
-              <AlertDialogTitle className="font-sans text-title-3 font-semibold">
+              <AlertDialogTitle className="font-sans text-title-3 font-semibold wrap-anywhere">
                 Delete {server.name}?
               </AlertDialogTitle>
               <AlertDialogDescription>
@@ -1307,7 +1310,8 @@ function DangerCard() {
 
               <Field>
                 <FieldLabel>
-                  Type <span className="font-mono text-label">{server.name}</span> to confirm
+                  Type <span className="font-mono wrap-anywhere text-label">{server.name}</span> to
+                  confirm
                 </FieldLabel>
                 <Input
                   autoComplete="off"
@@ -1317,17 +1321,17 @@ function DangerCard() {
                   placeholder={server.name}
                   value={typed}
                 />
-                <FieldHelper>
-                  Typing the name out is the point — it is the last chance to notice this is the
-                  wrong server.
-                </FieldHelper>
+                <FieldHelper>Check the name carefully. Deletion is permanent.</FieldHelper>
               </Field>
             </AlertDialogBody>
             <AlertDialogFooter>
               <AlertDialogCancel className={ACTION}>Keep it</AlertDialogCancel>
               <Button
                 aria-describedby={matches ? undefined : 'delete-confirm-hint'}
-                className={ACTION}
+                className={cn(
+                  ACTION,
+                  'h-auto min-h-11 max-w-full py-2 wrap-anywhere whitespace-normal',
+                )}
                 disabled={!matches}
                 isLoading={remove.isPending}
                 onClick={() =>

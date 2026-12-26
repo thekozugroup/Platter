@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { BlueprintVariable } from '@platter/shared';
 import { ChevronDown } from 'pixelarticons/react/ChevronDown.js';
 import { ExternalLink } from 'pixelarticons/react/ExternalLink.js';
@@ -353,6 +353,13 @@ export function VariableFields({
   const { advanced: advancedMode } = useAdvancedMode();
   const [showAdvanced, setShowAdvanced] = useState(false);
   const advancedOpen = showAdvanced || advancedMode || advancedHasError;
+  const advancedHeading = useRef<HTMLHeadingElement>(null);
+
+  // The disclosure disappears when opened. Keep focus at the start of the
+  // new section only for an explicit request, never on automatic validation.
+  useEffect(() => {
+    if (showAdvanced) advancedHeading.current?.focus();
+  }, [showAdvanced]);
 
   const required = promoted.filter((variable) => variable.required);
   const optional = promoted.filter((variable) => !variable.required);
@@ -404,7 +411,7 @@ export function VariableFields({
           {!advancedOpen ? (
             <Button
               aria-expanded={false}
-              className="h-11 w-fit rounded-button px-4 text-subhead font-medium text-label-secondary"
+              className="h-auto min-h-11 w-fit max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal text-label-secondary wrap-anywhere"
               onClick={() => setShowAdvanced(true)}
               variant="ghost"
             >
@@ -414,7 +421,13 @@ export function VariableFields({
           ) : (
             <>
               <div className="flex flex-col gap-1">
-                <h3 className="font-sans text-title-3 font-semibold text-label">Advanced</h3>
+                <h3
+                  className="font-sans text-title-3 font-semibold text-label"
+                  ref={advancedHeading}
+                  tabIndex={-1}
+                >
+                  Advanced
+                </h3>
                 <p className="max-w-prose text-subhead text-label-secondary">
                   Version pins, JVM flags and the settings only some server types read. Leave a
                   field empty and the blueprint picks for you.
