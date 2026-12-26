@@ -44,7 +44,12 @@ import { newId } from '../lib/ids.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import { withDataEdit } from '../lib/restore-guard.js';
 import { getDriver } from '../orchestration/registry.js';
-import { allocatePorts, releasePorts } from './allocations.js';
+import {
+  allocatePorts,
+  claimAllocations,
+  releasePorts,
+  releaseReservations,
+} from './allocations.js';
 import { getBlueprint } from './blueprints.js';
 import { liveDiskUsage } from './disk-usage.js';
 import { installServer, withServerLock, withStoppedServer } from './lifecycle.js';
@@ -647,8 +652,12 @@ interface NodeUsage {
   diskMb: number;
 }
 
-async function usageOfNode(nodeId: string, excludeServerId?: string): Promise<NodeUsage> {
-  const totals = await prisma.server.aggregate({
+async function usageOfNode(
+  nodeId: string,
+  excludeServerId?: string,
+  db: Prisma.TransactionClient = prisma,
+): Promise<NodeUsage> {
+  const totals = await db.server.aggregate({
     where: excludeServerId ? { nodeId, id: { not: excludeServerId } } : { nodeId },
     _sum: { memoryMb: true, diskMb: true },
   });
@@ -664,32 +673,51 @@ function capacityOf(node: NodeRow): NodeUsage {
   };
 }
 
-function assertFits(node: NodeRow, used: NodeUsage, limits: ResourceLimits): void {
+function capacityProblem(node: NodeRow, used: NodeUsage, limits: NodeUsage, previous?: NodeUsage) {
   const capacity = capacityOf(node);
-  if (used.memoryMb + limits.memoryMb > capacity.memoryMb) {
-    throw new PlatterError(
-      'insufficient_resources',
-      `${node.name} has ${formatMegabytes(Math.max(0, capacity.memoryMb - used.memoryMb))} of memory left, and this server needs ${formatMegabytes(limits.memoryMb)}.`,
-    );
+  // A node can already be over capacity after a resize. Allow reductions
+  // and edits that do not increase demand on the exhausted resource.
+  for (const key of ['memoryMb', 'diskMb'] as const) {
+    if (previous && limits[key] <= previous[key]) continue;
+    const remaining = Math.max(0, capacity[key] - used[key]);
+    if (limits[key] > remaining) {
+      const kind = key === 'memoryMb' ? 'memory' : 'disk';
+      return `${node.name} has ${formatMegabytes(remaining)} of ${kind} left, and this server needs ${formatMegabytes(limits[key])}.`;
+    }
   }
-  if (used.diskMb + limits.diskMb > capacity.diskMb) {
-    throw new PlatterError(
-      'insufficient_resources',
-      `${node.name} has ${formatMegabytes(Math.max(0, capacity.diskMb - used.diskMb))} of disk left, and this server needs ${formatMegabytes(limits.diskMb)}.`,
-    );
-  }
+  return null;
+}
+
+async function checkReservation(
+  tx: Prisma.TransactionClient,
+  nodeId: string,
+  limits: NodeUsage,
+  previous?: ServerRecord,
+) {
+  const node = await tx.node.findUnique({ where: { id: nodeId } });
+  if (!node) throw notFound('node');
+  const problem = capacityProblem(
+    node,
+    await usageOfNode(nodeId, previous?.id, tx),
+    limits,
+    previous,
+  );
+  if (problem)
+    throw new PlatterError('insufficient_resources', problem + ' Refresh capacity and try again.', {
+      retryable: true,
+    });
 }
 
 /**
  * Placement: the caller's node if they named one, otherwise the node with the most free
- * memory. Greedy rather than clever on purpose — a self-hosted panel usually has one
- * node, and "most free memory" is the heuristic an operator would apply by hand.
+ * memory among those with room for both limits.
  */
 async function selectNode(nodeId: string | undefined, limits: ResourceLimits): Promise<NodeRow> {
   if (nodeId !== undefined) {
     const node = await prisma.node.findUnique({ where: { id: nodeId } });
     if (!node) throw validationFailed({ nodeId: ['That node does not exist.'] });
-    assertFits(node, await usageOfNode(node.id), limits);
+    const problem = capacityProblem(node, await usageOfNode(node.id), limits);
+    if (problem) throw new PlatterError('insufficient_resources', problem);
     return node;
   }
 
@@ -701,16 +729,21 @@ async function selectNode(nodeId: string | undefined, limits: ResourceLimits): P
   const candidates = await Promise.all(
     nodes.map(async (node) => {
       const used = await usageOfNode(node.id);
-      return { node, used, freeMemoryMb: capacityOf(node).memoryMb - used.memoryMb };
+      return {
+        node,
+        problem: capacityProblem(node, used, limits),
+        freeMemoryMb: capacityOf(node).memoryMb - used.memoryMb,
+      };
     }),
   );
   candidates.sort((left, right) => right.freeMemoryMb - left.freeMemoryMb);
 
-  const best = candidates[0];
-  // Non-null by construction: `nodes` is non-empty, so `candidates` is too.
+  const best = candidates.find(({ problem }) => !problem);
   if (!best)
-    throw new PlatterError('service_unavailable', 'No node is available to run servers yet.');
-  assertFits(best.node, best.used, limits);
+    throw new PlatterError(
+      'insufficient_resources',
+      candidates[0]?.problem ?? 'No node has enough free memory and disk.',
+    );
   return best.node;
 }
 
@@ -838,28 +871,6 @@ async function rollbackCreate(serverId: string, log: FastifyBaseLogger): Promise
   }
 }
 
-/**
- * Takes ownership of the ports the allocator handed us.
- *
- * The guard on `serverId: null` is what makes two simultaneous creates safe: the
- * allocator can hand the same free row to both, and exactly one `updateMany` claims it.
- * The loser sees a short count and rolls back rather than sharing a port.
- */
-async function claimAllocations(serverId: string, allocationIds: readonly string[]): Promise<void> {
-  if (allocationIds.length === 0) return;
-  const claimed = await prisma.allocation.updateMany({
-    where: { id: { in: [...allocationIds] }, serverId: null },
-    data: { serverId },
-  });
-  if (claimed.count !== allocationIds.length) {
-    throw new PlatterError(
-      'no_allocation_available',
-      'Another server claimed those ports first. Try again.',
-      { retryable: true },
-    );
-  }
-}
-
 export async function createServer(
   input: CreateServerRequest,
   owner: Pick<AuthenticatedUser, 'id' | 'role'>,
@@ -904,33 +915,45 @@ export async function createServer(
   // A provisioning row is visible to other requests before the first install is
   // queued. Keep it busy throughout so it cannot be mistaken for a deferred install.
   return withServerLock(serverId, async () => {
-    await prisma.server.create({
-      data: {
-        id: serverId,
-        name: input.name,
-        description: input.description,
-        blueprintKey: blueprint.key,
-        nodeId: node.id,
-        ownerId: owner.id,
-        status: 'provisioning',
-        memoryMb: limits.memoryMb,
-        diskMb: limits.diskMb,
-        cpuCores: limits.cpuCores,
-        swapMb: limits.swapMb,
-        ioWeight: limits.ioWeight,
-        variables: JSON.stringify(variables),
-        autoStart: input.autoStart,
-        autoRestart: input.autoRestart,
-      },
-    });
+    try {
+      // The initial placement preceded port probes and mount checks. Only
+      // the database transaction may reserve capacity and claim these ports.
+      await prisma.$transaction(async (tx) => {
+        await checkReservation(tx, node.id, limits);
+        await tx.server.create({
+          data: {
+            id: serverId,
+            name: input.name,
+            description: input.description,
+            blueprintKey: blueprint.key,
+            nodeId: node.id,
+            ownerId: owner.id,
+            status: 'provisioning',
+            memoryMb: limits.memoryMb,
+            diskMb: limits.diskMb,
+            cpuCores: limits.cpuCores,
+            swapMb: limits.swapMb,
+            ioWeight: limits.ioWeight,
+            variables: JSON.stringify(variables),
+            autoStart: input.autoStart,
+            autoRestart: input.autoRestart,
+          },
+        });
+
+        await claimAllocations(tx, serverId, allocations);
+      });
+    } catch (error) {
+      await releaseReservations(allocations).catch((cause: unknown) => {
+        log.error(
+          { err: cause, serverId },
+          'could not release unclaimed ports after a failed reservation',
+        );
+      });
+      throw error;
+    }
 
     // Everything from here on has a created row behind it, so every failure has to undo it.
     try {
-      await claimAllocations(
-        serverId,
-        allocations.map((allocation) => allocation.id),
-      );
-
       const created = await prisma.server.findUnique({
         where: { id: serverId },
         include: { allocations: true },
@@ -1007,19 +1030,13 @@ export async function updateServer(
     input.variables || checksHeap ? parseServerVariables(server.variables, server.id, log) : {};
   const previousHeap = { value: stored['MEMORY'], memoryMb: server.memoryMb };
 
-  if (input.limits) {
-    const limits: ResourceLimits = { ...toLimits(server), ...input.limits };
+  const limits = input.limits ? { ...toLimits(server), ...input.limits } : undefined;
+  if (limits) {
     if (checksHeap && !input.variables) {
       const problem = minecraftHeapProblem(previousHeap.value, limits.memoryMb, previousHeap);
       if (problem) throw validationFailed({ 'limits.memoryMb': [problem] });
     }
-    if (blueprint) {
-      assertMeetsBlueprintMinimums(blueprint, limits);
-      const node = await prisma.node.findUnique({ where: { id: server.nodeId } });
-      // Capacity is re-checked against every *other* server on the node, so raising this
-      // one's memory cannot be validated against its own old figure.
-      if (node) assertFits(node, await usageOfNode(node.id, server.id), limits);
-    }
+    if (blueprint) assertMeetsBlueprintMinimums(blueprint, limits);
     data.memoryMb = limits.memoryMb;
     data.diskMb = limits.diskMb;
     data.cpuCores = limits.cpuCores;
@@ -1075,8 +1092,8 @@ export async function updateServer(
     data.variables = JSON.stringify(values);
   }
 
-  const save = () =>
-    prisma.server
+  const save = (db: Prisma.TransactionClient = prisma) =>
+    db.server
       .update({
         // A PATCH that started before a pack update must never put the old version back.
         where: {
@@ -1085,7 +1102,7 @@ export async function updateServer(
           // A concurrent heap edit and a limit reduction must not both pass
           // against the previous settings and leave a non-starting container.
           ...(input.limits || checksHeap ? { memoryMb: server.memoryMb } : {}),
-          ...(input.limits && { diskMb: server.diskMb }),
+          ...(input.limits && { diskMb: server.diskMb, nodeId: server.nodeId }),
         },
         data,
         include: { allocations: true },
@@ -1101,7 +1118,16 @@ export async function updateServer(
         throw error;
       });
   // A restore's byte budget must stay valid until the tree is published.
-  const updated = await (input.limits ? withDataEdit(server.id, save) : save());
+  const updated = await (limits
+    ? withDataEdit(server.id, () => {
+        if (limits.memoryMb <= server.memoryMb && limits.diskMb <= server.diskMb) return save();
+        // A missing blueprint prevents minimum checks, never the node reservation.
+        return prisma.$transaction(async (tx) => {
+          await checkReservation(tx, server.nodeId, limits, server);
+          return save(tx);
+        });
+      })
+    : save());
   // New limits and variables reach the container when it is next created; the lifecycle
   // service recreates from the row on start, so nothing is applied behind the operator.
   return toServerDto(updated, blueprint, await connectStringFor(updated), permissions, log);

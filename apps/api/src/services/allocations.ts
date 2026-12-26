@@ -1,6 +1,6 @@
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
-import type { Allocation, Node as NodeRow } from '@prisma/client';
+import type { Allocation, Node as NodeRow, Prisma } from '@prisma/client';
 import { LIMITS, PlatterError, type BlueprintPort } from '@platter/shared';
 import { prisma } from '../db.js';
 import { isPrismaKnownError, notFound } from '../lib/errors.js';
@@ -19,7 +19,7 @@ import { parseDockerEndpoint } from '../orchestration/docker.js';
  * the next candidate rather than an error.
  *
  * Rows are handed back with `serverId` still null. The caller claims them with a
- * conditional update (see `claimAllocations` in `services/servers.ts`), which closes the
+ * conditional update (see `claimAllocations`), which closes the
  * second race: two provisions can be handed the same recycled free row, and exactly one
  * of them wins the claim.
  */
@@ -79,20 +79,51 @@ const MAX_RESERVATIONS = 10_000;
 
 type Protocol = 'tcp' | 'udp';
 
-/** allocation id -> when this process stops hiding it. */
-const reservations = new Map<string, number>();
+// Object identity distinguishes even two successive reservations with
+// identical address, port and label. Rows stay private to the provision.
+interface Reservation {
+  row?: Allocation;
+  expiresAt: number;
+}
+const reservations = new Map<string, Reservation>();
 
 function pruneReservations(now: number): void {
-  for (const [id, expiresAt] of reservations) {
-    if (expiresAt <= now) reservations.delete(id);
+  for (const [id, lease] of reservations) {
+    if (lease.expiresAt <= now) reservations.delete(id);
   }
-  if (reservations.size <= MAX_RESERVATIONS) return;
-  // Nothing should ever get here — entries expire in half a minute — but an unbounded map
-  // in a process that runs for months is a bug waiting for an unusual day.
-  const oldestFirst = [...reservations.entries()].sort((left, right) => left[1] - right[1]);
-  for (const [id] of oldestFirst.slice(0, reservations.size - MAX_RESERVATIONS)) {
-    reservations.delete(id);
+}
+
+function reserve(id: string) {
+  if (reservations.size >= MAX_RESERVATIONS) {
+    // Insertion order is sufficient. Never evict a database write in progress.
+    for (const [key, lease] of reservations) {
+      if (Number.isFinite(lease.expiresAt)) {
+        reservations.delete(key);
+        break;
+      }
+    }
+    if (reservations.size >= MAX_RESERVATIONS)
+      throw new PlatterError('rate_limited', 'Too many port reservations. Try again shortly.', {
+        retryable: true,
+      });
   }
+  const lease: Reservation = { expiresAt: Infinity };
+  reservations.set(id, lease);
+  return (row: Allocation) => {
+    lease.row = row;
+    lease.expiresAt = Date.now() + RESERVATION_TTL_MS;
+    return row;
+  };
+}
+
+function owns(row: Allocation): boolean {
+  return reservations.get(row.id)?.row === row;
+}
+
+// Compare the provisional binding as well as local ownership. A different
+// process may have recycled an unowned row since our original read.
+function binding({ id, nodeId, hostIp, hostPort, protocol, portName, primary }: Allocation) {
+  return { id, nodeId, hostIp, hostPort, protocol, portName, primary };
 }
 
 function protocolOf(port: BlueprintPort): Protocol {
@@ -231,28 +262,35 @@ async function claim(request: ClaimRequest): Promise<Allocation | null> {
   if (request.reusableId !== undefined) {
     const existing = await prisma.allocation.findUnique({ where: { id: request.reusableId } });
     if (existing && existing.serverId === null) {
+      // Two creates can both have listed this detached row as free.
+      // Claim it here, before either can change the provisional label.
+      if (reservations.has(existing.id)) return null;
+      const reserved = reserve(existing.id);
       // Guarded on `serverId: null` so a row claimed while we were deciding is not
       // relabelled out from under the server that now owns it. `hostIp` is rewritten too:
       // a recycled row may predate the blueprint marking this port loopback-only.
       try {
         const updated = await prisma.allocation.updateMany({
-          where: { id: existing.id, serverId: null },
+          where: { ...binding(existing), serverId: null },
           data: { hostIp: request.hostIp, portName: request.portName, primary: request.primary },
         });
-        if (updated.count === 0) return null;
+        if (updated.count === 0) {
+          reservations.delete(existing.id);
+          return null;
+        }
       } catch (error) {
+        reservations.delete(existing.id);
         // Moving the row to another interface can collide with a row already there; that
         // number is spoken for either way, so the caller moves on.
         if (isPrismaKnownError(error) && error.code === 'P2002') return null;
         throw error;
       }
-      reservations.set(existing.id, Date.now() + RESERVATION_TTL_MS);
-      return {
+      return reserved({
         ...existing,
         hostIp: request.hostIp,
         portName: request.portName,
         primary: request.primary,
-      };
+      });
     }
     if (existing) return null;
     // The row was deleted since the scan; fall through and insert a fresh one.
@@ -262,20 +300,22 @@ async function claim(request: ClaimRequest): Promise<Allocation | null> {
   // scan lands between our write and our bookkeeping would otherwise see an unreserved
   // free row and adopt it.
   const id = newId('alc');
-  reservations.set(id, Date.now() + RESERVATION_TTL_MS);
+  const reserved = reserve(id);
   try {
-    return await prisma.allocation.create({
-      data: {
-        id,
-        nodeId: request.nodeId,
-        hostIp: request.hostIp,
-        hostPort: request.hostPort,
-        protocol: request.protocol,
-        portName: request.portName,
-        primary: request.primary,
-        serverId: null,
-      },
-    });
+    return reserved(
+      await prisma.allocation.create({
+        data: {
+          id,
+          nodeId: request.nodeId,
+          hostIp: request.hostIp,
+          hostPort: request.hostPort,
+          protocol: request.protocol,
+          portName: request.portName,
+          primary: request.primary,
+          serverId: null,
+        },
+      }),
+    );
   } catch (error) {
     reservations.delete(id);
     // P2002 is the design working: the constraint, not a read, decides who got the port.
@@ -410,7 +450,7 @@ export async function allocatePorts(
     // Rows reserved before the failure are already unowned, but they still carry this
     // server's port name. Clearing it keeps the free pool from advertising reservations
     // for a server that was never created.
-    await detach(claimed.map((row) => row.id));
+    await releaseReservations(claimed);
     throw error;
   }
 }
@@ -451,15 +491,44 @@ async function allocateFromRange(node: NodeRow, pick: RangePick): Promise<Alloca
   throw exhausted(node);
 }
 
-async function detach(allocationIds: readonly string[]): Promise<void> {
-  if (allocationIds.length === 0) return;
-  // Released immediately rather than left to expire: these ports are free again right now,
-  // and the operator retrying a failed create should get the same numbers back.
-  for (const id of allocationIds) reservations.delete(id);
-  await prisma.allocation.updateMany({
-    where: { id: { in: [...allocationIds] }, serverId: null },
-    data: { portName: null, primary: false },
+/** The surrounding capacity transaction must roll back any partial claim. */
+export async function claimAllocations(
+  tx: Prisma.TransactionClient,
+  serverId: string,
+  rows: readonly Allocation[],
+): Promise<void> {
+  if (!rows.length) return;
+  if (rows.every(owns)) {
+    const claimed = await tx.allocation.updateMany({
+      where: { serverId: null, OR: rows.map(binding) },
+      data: { serverId },
+    });
+    // A long wait for SQLite can outlast a lease. Check again before
+    // allowing the transaction to commit.
+    if (claimed.count === rows.length && rows.every(owns)) return;
+  }
+  throw new PlatterError('no_allocation_available', 'The port reservation changed. Try again.', {
+    retryable: true,
   });
+}
+
+/** Clean up only the exact leases that this caller still owns. */
+export async function releaseReservations(rows: readonly Allocation[]): Promise<void> {
+  const current = rows.filter(owns);
+  if (current.length === 0) return;
+  // Do not let pruning recycle a port during cleanup.
+  for (const row of current) {
+    const lease = reservations.get(row.id);
+    if (lease) lease.expiresAt = Infinity;
+  }
+  try {
+    await prisma.allocation.updateMany({
+      where: { serverId: null, OR: current.map(binding) },
+      data: { portName: null, primary: false },
+    });
+  } finally {
+    for (const row of current) if (owns(row)) reservations.delete(row.id);
+  }
 }
 
 /**
@@ -471,13 +540,15 @@ async function detach(allocationIds: readonly string[]): Promise<void> {
  */
 export async function releasePorts(serverId: string): Promise<number> {
   const rows = await prisma.allocation.findMany({ where: { serverId }, select: { id: true } });
+  const leases = rows.map(({ id }) => ({ id, lease: reservations.get(id) }));
   const result = await prisma.allocation.updateMany({
     where: { serverId },
     data: { serverId: null, portName: null, primary: false },
   });
   // A released port is free now, not in thirty seconds: an operator who deletes a server
   // to free up 25565 and immediately recreates it expects that number back.
-  for (const row of rows) reservations.delete(row.id);
+  for (const { id, lease } of leases)
+    if (lease && reservations.get(id) === lease) reservations.delete(id);
   return result.count;
 }
 
