@@ -86,7 +86,7 @@ const server: Server = {
 // Exercise keyboard dismissal after focus enters it, and wait for the portal
 // to close before looking up controls on the underlying page.
 async function dismissReview(user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement) {
-  await waitFor(() => expect(dialog).toContainElement(document.activeElement));
+  await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
   await user.keyboard('{Escape}');
   await waitFor(() => expect(dialog).not.toBeInTheDocument());
 }
