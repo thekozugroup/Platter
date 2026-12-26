@@ -206,3 +206,18 @@ it('waits for console access and forgets its readings on disconnect or revocatio
   expect(result.current.canWrite).toBe(false);
   expect(result.current.connectionState).toBe('closed');
 });
+
+it('closes immediately on a session change and never authenticates a late socket', () => {
+  const { result } = mount();
+  const wire = connections[0]!;
+  act(() => {
+    api.setAccessToken(null);
+    wire.dispatchEvent(new Event('open'));
+    wire.dispatchEvent(new CloseEvent('close', { code: WS_CLOSE.unauthorized }));
+    vi.advanceTimersByTime(30000);
+  });
+  expect(wire.close).toHaveBeenCalled();
+  expect(wire.send).not.toHaveBeenCalled();
+  expect(connections).toHaveLength(1);
+  expect(result.current.connectionState).toBe('closed');
+});

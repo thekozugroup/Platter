@@ -23,8 +23,8 @@ afterEach(() => {
 it('refreshes through the ordinary API and submits only the one-use proof to a same-origin POST', async () => {
   const fetch = vi
     .fn()
-    .mockResolvedValueOnce(json({}, 401))
-    .mockResolvedValueOnce(json({ accessToken: 'renewed' }))
+    .mockResolvedValueOnce(json({ error: { code: 'token_expired', message: 'Expired' } }, 401))
+    .mockResolvedValueOnce(json({ accessToken: 'renewed', user: { id: 'usr_a' } }))
     .mockResolvedValueOnce(json(proof))
     .mockResolvedValueOnce(json({ state: 'pending' }))
     .mockResolvedValueOnce(json({ state: 'accepted', sizeBytes: 20_000_000_000 }));

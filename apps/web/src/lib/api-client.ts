@@ -5,7 +5,9 @@ import {
   isApiErrorBody,
   type ErrorCode,
   type AuthResponse,
+  type SessionUser,
 } from '@platter/shared';
+import { markSession, sessionMarker, withCookieLock } from './browser-session.js';
 
 /**
  * The single HTTP path to the API.
@@ -69,7 +71,7 @@ export class NetworkError extends Error {
   }
 }
 
-type Listener = (token: string | null) => void;
+type Listener = (token: string | null, user?: SessionUser) => void;
 
 export interface RequestOptions extends Omit<RequestInit, 'body' | 'method'> {
   body?: unknown;
@@ -102,26 +104,142 @@ class ApiClient {
    * touch, and a page reload re-mints the access token from it.
    */
   #accessToken: string | null = null;
-  #refreshInFlight: Promise<string | null> | null = null;
+  #refreshInFlight: Promise<AuthResponse> | null = null;
   #listeners = new Set<Listener>();
+  #marker = sessionMarker();
+  #identity: string | null = null;
+  #lifetime = new AbortController();
 
   get accessToken(): string | null {
+    this.checkSession();
     return this.#accessToken;
   }
 
-  setAccessToken(token: string | null): void {
-    this.#accessToken = token;
-    for (const listener of this.#listeners) listener(token);
+  get sessionSignal(): AbortSignal {
+    return this.#lifetime.signal;
   }
 
-  /** Notifies the auth store when a token is set or cleared (including on forced logout). */
+  checkSession(): void {
+    const marker = sessionMarker();
+    if (marker !== this.#marker) {
+      this.#marker = marker;
+      this.setAccessToken(null);
+    }
+  }
+
+  #assertCurrent(signal: AbortSignal): void {
+    this.checkSession();
+    signal.throwIfAborted();
+  }
+
+  setAccessToken(token: string | null, user?: SessionUser): void {
+    this.#accessToken = token;
+    if (token === null) {
+      const previous = this.#lifetime;
+      this.#lifetime = new AbortController();
+      this.#refreshInFlight = null;
+      this.#identity = null;
+      previous.abort();
+    }
+    if (user) this.#identity = user.id;
+    for (const listener of this.#listeners) listener(token, user);
+  }
+
   onTokenChange(listener: Listener): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
 
+  /** Only an explicit sign-in may switch accounts. Other tabs must discard
+   * their UI and credentials instead of adopting the new cookie on a retry. */
+  async signIn(
+    path: '/auth/login' | '/auth/register' | '/auth/totp/recover',
+    body: unknown,
+  ): Promise<SessionUser> {
+    const lifetime = this.sessionSignal;
+    return withCookieLock(async (signal) => {
+      this.#assertCurrent(lifetime);
+      const session = await this.post<AuthResponse>(path, body, { signal, skipAuthRetry: true });
+      this.#assertCurrent(lifetime);
+      this.#marker = markSession('in');
+      this.setAccessToken(null);
+      this.setAccessToken(session.accessToken, session.user);
+      return session.user;
+    });
+  }
+
+  async signOut(): Promise<void> {
+    const token = this.accessToken;
+    if (!token && !this.#refreshInFlight) return;
+    this.#marker = markSession('out');
+    this.setAccessToken(null);
+    const lifetime = this.sessionSignal;
+    // Sign out locally even when the server is offline. A later login
+    // supersedes a logout still waiting its turn for the cookie.
+    await withCookieLock(async (signal) => {
+      this.#assertCurrent(lifetime);
+      await this.post('/auth/logout', undefined, {
+        signal,
+        skipAuthRetry: true,
+        headers: token ? { authorization: `Bearer ${token}` } : undefined,
+      });
+    }).catch(() => undefined);
+  }
+
   async request<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
-    const { body, query, skipAuthRetry, expect, headers, ...rest } = options;
+    const lifetime = this.sessionSignal;
+    const token = this.#accessToken;
+    const accountMutation = method !== 'GET' && buildUrl(path).startsWith(API_PREFIX + '/auth/');
+    try {
+      // A password change clears the cookie. Release its lock before
+      // attempting any renewal, including after a rejection.
+      if (method === 'POST' && buildUrl(path) === API_PREFIX + '/auth/password') {
+        return await withCookieLock((signal) =>
+          this.#request<T>(
+            method,
+            path,
+            {
+              ...options,
+              signal: options.signal ? AbortSignal.any([options.signal, signal]) : signal,
+            },
+            lifetime,
+          ),
+        );
+      }
+      return await this.#request<T>(method, path, options, lifetime);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 401 || !token || options.skipAuthRetry)
+        throw error;
+      this.#assertCurrent(lifetime);
+      if (error.code !== 'token_expired') {
+        if (error.code === 'unauthenticated' && !accountMutation && token === this.#accessToken)
+          this.setAccessToken(null);
+        throw error;
+      }
+      // A late rejection may belong to an older, already renewed token.
+      if (token === this.#accessToken) await this.refreshSession();
+      this.#assertCurrent(lifetime);
+      options.signal?.throwIfAborted();
+      if (accountMutation) {
+        throw new ApiError({
+          code: 'token_expired',
+          status: 401,
+          message: 'Session renewed. Review your changes and submit again.',
+        });
+      }
+      // Only a typed expiry from authentication allows one protected retry.
+      return this.#request<T>(method, path, options, lifetime);
+    }
+  }
+
+  async #request<T>(
+    method: string,
+    path: string,
+    options: RequestOptions,
+    lifetime: AbortSignal,
+  ): Promise<T> {
+    this.#assertCurrent(lifetime);
+    const { body, query, skipAuthRetry: _skip, expect, headers, ...rest } = options;
     const url = buildUrl(path, query);
 
     const requestHeaders = new Headers(headers);
@@ -141,6 +259,7 @@ class ApiClient {
     try {
       response = await fetch(url, {
         ...rest,
+        signal: rest.signal ? AbortSignal.any([lifetime, rest.signal]) : lifetime,
         method,
         headers: requestHeaders,
         body: payload,
@@ -148,77 +267,85 @@ class ApiClient {
         credentials: 'include',
       });
     } catch (cause) {
+      this.#assertCurrent(lifetime);
       if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
       throw new NetworkError(cause);
     }
 
-    if (response.status === 401 && !skipAuthRetry) {
-      const refreshed = await this.#refresh();
-      if (refreshed) {
-        return this.request<T>(method, path, { ...options, skipAuthRetry: true });
-      }
-    }
-
-    // 401 is never "expected": it means the session is gone, and the refresh above already
-    // had its chance. Letting a caller opt out of that would hide a forced logout.
+    this.#assertCurrent(lifetime);
     const expected = response.status !== 401 && (expect?.includes(response.status) ?? false);
-    if (!response.ok && !expected) throw await toApiError(response);
+    if (!response.ok && !expected) {
+      const error = await toApiError(response);
+      this.#assertCurrent(lifetime);
+      throw error;
+    }
     if (response.status === 204) return undefined as T;
-
     const contentType = response.headers.get('content-type') ?? '';
-    if (!contentType.includes('application/json')) return (await response.text()) as T;
-    return (await response.json()) as T;
+    const result = contentType.includes('application/json')
+      ? await response.json()
+      : await response.text();
+    this.#assertCurrent(lifetime);
+    return result as T;
   }
 
-  /**
-   * Refresh, at most once concurrently. Without this guard, a page that fires six queries
-   * on mount would send six refreshes; with rotating refresh tokens, five of those are
-   * replays of a spent token and would log the user out.
-   */
-  /**
-   * Mints a fresh access token, for a caller that cannot go through `request`.
-   *
-   * The console socket is the only one: it authenticates in its first frame rather than
-   * with a header, so nothing about it passes through the 401-and-retry path that keeps
-   * every REST call's token current. A console left open past the token's fifteen minutes
-   * with no other activity on the page reconnected with an expired token, was closed as
-   * unauthorised, and treated that as permanent — the pane went dead until a reload, on a
-   * session that was still perfectly valid.
-   */
-  async ensureFreshToken(): Promise<string | null> {
-    return this.#refresh();
-  }
-
-  async #refresh(): Promise<string | null> {
-    this.#refreshInFlight ??= (async () => {
+  /** Restore, REST retries and console reauthentication share one rotation.
+   * Other tabs serialize use of the cookie and mint their own in-memory tokens. */
+  refreshSession(): Promise<AuthResponse> {
+    if (this.#refreshInFlight) return this.#refreshInFlight;
+    const lifetime = this.sessionSignal;
+    const pending = withCookieLock(async (signal) => {
+      this.#assertCurrent(lifetime);
+      if (this.#marker?.startsWith('out.')) throw new DOMException('Signed out', 'AbortError');
+      let result: AuthResponse;
       try {
-        const result = await this.request<AuthResponse>('POST', '/auth/refresh', {
+        result = await this.post<AuthResponse>('/auth/refresh', undefined, {
+          signal,
           skipAuthRetry: true,
         });
-        this.setAccessToken(result.accessToken);
-        return result.accessToken;
       } catch (error) {
-        /*
-         * Only an *auth* failure ends the session. A refresh can also fail because the API
-         * is rate-limiting (`/auth/login` and `/auth/refresh` share one ten-per-minute
-         * budget), because it restarted, or because the laptop's network dropped — and
-         * signing someone out over a transient 429 discards a session that is still
-         * perfectly valid. Those cases leave the current token alone and let the original
-         * request surface its own error, which is the one worth reading.
-         */
+        this.#assertCurrent(lifetime);
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          // A rejected family is shared. An anonymous cold start has no
+          // identity to revoke. Do not invalidate a newer login or log out
+          // another account on a successful but mismatched refresh below.
+          if (this.#identity || this.#marker?.startsWith('in.'))
+            this.#marker = markSession('expired');
           this.setAccessToken(null);
         }
-        return null;
-      } finally {
-        // Cleared in a microtask so callers awaiting this promise all see the same result.
-        queueMicrotask(() => {
-          this.#refreshInFlight = null;
+        throw error;
+      }
+      this.#assertCurrent(lifetime);
+      if (
+        !result.user?.id ||
+        !result.accessToken ||
+        (this.#identity && result.user.id !== this.#identity)
+      ) {
+        this.setAccessToken(null);
+        throw new ApiError({
+          status: 401,
+          code: 'unauthenticated',
+          message: 'Your account changed. Sign in again.',
         });
       }
-    })();
+      this.setAccessToken(result.accessToken, result.user);
+      return result;
+    }).finally(() => {
+      if (this.#refreshInFlight === pending) this.#refreshInFlight = null;
+    });
+    this.#refreshInFlight = pending;
+    return pending;
+  }
 
-    return this.#refreshInFlight;
+  async ensureFreshToken(previous = this.accessToken): Promise<string | null> {
+    if (!this.accessToken || this.accessToken !== previous) return this.accessToken;
+    try {
+      const lifetime = this.sessionSignal;
+      await this.refreshSession();
+      this.#assertCurrent(lifetime);
+      return this.accessToken;
+    } catch {
+      return null;
+    }
   }
 
   get<T>(path: string, options?: RequestOptions) {
@@ -251,6 +378,8 @@ class ApiClient {
     body: unknown,
     options: { signal?: AbortSignal } = {},
   ): AsyncGenerator<string> {
+    const lifetime = this.sessionSignal;
+    this.#assertCurrent(lifetime);
     const headers = new Headers({
       'content-type': 'application/json',
       accept: 'text/event-stream',
@@ -264,7 +393,7 @@ class ApiClient {
         headers,
         body: JSON.stringify(body),
         credentials: 'include',
-        ...(options.signal ? { signal: options.signal } : {}),
+        signal: options.signal ? AbortSignal.any([lifetime, options.signal]) : lifetime,
       });
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === 'AbortError') return;
@@ -279,6 +408,7 @@ class ApiClient {
     try {
       for (;;) {
         const { done, value } = await reader.read();
+        this.#assertCurrent(lifetime);
         if (done) break;
         buffer += value;
 

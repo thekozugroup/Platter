@@ -1,4 +1,9 @@
-import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
+import {
+  QueryClientProvider,
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from '@tanstack/react-query';
 import {
   createContext,
   useCallback,
@@ -10,7 +15,8 @@ import {
 } from 'react';
 import { roleAtLeast, type AuthResponse, type SessionUser, type UserRole } from '@platter/shared';
 import { ApiError, NetworkError, api } from '@/lib/api-client.js';
-import { queryKeys } from '@/lib/query.js';
+import { createQueryClient, queryKeys } from '@/lib/query.js';
+import { observeSession } from './browser-session.js';
 import { backoffDelay } from '@/lib/utils.js';
 
 /**
@@ -30,6 +36,8 @@ export interface LoginCredentials {
   password: string;
   /** Only sent once the API has asked for it. */
   totp?: string;
+  /** One-use recovery credential instead of an authenticator code. */
+  recoveryCode?: string;
   rememberMe?: boolean;
 }
 
@@ -74,23 +82,20 @@ const RESTORE_MAX_WAIT_MS = 4_000;
  * The silent refresh that turns an httpOnly cookie back into a session.
  *
  * The distinction that matters: a **rejected** refresh (401/403 — no cookie, expired,
- * or replayed) genuinely means "not signed in". A **failed** one does not. `/auth/login`
- * and `/auth/refresh` share one ten-per-minute budget per address, so a handful of quick
- * reloads, or another tab reloading at the same moment, answers 429 — and treating that as
- * a sign-out drops a valid session and the deep link with it. Same for a 502 while the API
- * restarts, or a dropped connection.
+ * or replayed) means the browser needs to sign in. A burst of tab restores
+ * on one network can reach the per-address renewal limit. Keep the current
+ * page through a brief 429, a dropped connection or a 502 while the API
+ * restarts.
  *
  * Those get a short backoff and another go. Only a real rejection, or exhausting the
  * attempts, resolves to anonymous.
  */
 async function restoreSession(): Promise<AuthResponse | null> {
+  const lifetime = api.sessionSignal;
   for (let attempt = 0; attempt < RESTORE_ATTEMPTS; attempt += 1) {
     try {
-      const session = await api.post<AuthResponse>('/auth/refresh', undefined, {
-        skipAuthRetry: true,
-      });
-      api.setAccessToken(session.accessToken);
-      return session;
+      if (lifetime.aborted) return null;
+      return await api.refreshSession();
     } catch (error) {
       const worthRetrying =
         error instanceof NetworkError || (error instanceof ApiError && error.autoRetryable);
@@ -119,80 +124,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let active = true;
-
-    bootstrap.current ??= restoreSession();
-
-    void bootstrap.current.then((session) => {
-      if (!active) return;
-      setUserState(session?.user ?? null);
-      setStatus(session ? 'authenticated' : 'anonymous');
+    const stop = api.onTokenChange((token, current) => {
+      if (!token) {
+        queryClient.clear();
+        setUserState(null);
+        setStatus('anonymous');
+      } else if (current) {
+        setUserState(current);
+        setStatus('authenticated');
+      }
     });
-
+    const unobserve = observeSession(() => api.checkSession());
+    bootstrap.current ??= restoreSession();
+    void bootstrap.current.then((session) => {
+      // A completed refresh already notified subscribers. Never apply a
+      // delayed bootstrap response on top of a logout or a later sign-in.
+      if (active && !session && !api.accessToken) setStatus('anonymous');
+    });
     return () => {
       active = false;
+      stop();
+      unobserve();
     };
-  }, []);
-
-  /*
-   * The API client clears the token by itself when a refresh fails mid-session. Listening
-   * here is what turns that into a real sign-out everywhere instead of a screen full of
-   * silent 401s.
-   */
-  useEffect(
-    () =>
-      api.onTokenChange((token) => {
-        if (token !== null) return;
-        setUserState(null);
-        setStatus((current) => (current === 'loading' ? current : 'anonymous'));
-        queryClient.clear();
-      }),
-    [queryClient],
-  );
-
-  const login = useCallback(
-    async (credentials: LoginCredentials) => {
-      const session = await api.post<AuthResponse>('/auth/login', {
-        email: credentials.email,
-        password: credentials.password,
-        rememberMe: credentials.rememberMe ?? false,
-        ...(credentials.totp ? { totp: credentials.totp } : {}),
-      });
-      // Anything cached from a previous session belongs to a different person.
-      queryClient.clear();
-      api.setAccessToken(session.accessToken);
-      setUserState(session.user);
-      setStatus('authenticated');
-      return session.user;
-    },
-    [queryClient],
-  );
-
-  const register = useCallback(
-    async (input: RegisterInput) => {
-      const session = await api.post<AuthResponse>('/auth/register', input);
-      queryClient.clear();
-      api.setAccessToken(session.accessToken);
-      setUserState(session.user);
-      setStatus('authenticated');
-      return session.user;
-    },
-    [queryClient],
-  );
-
-  const logout = useCallback(async () => {
-    try {
-      await api.post('/auth/logout');
-    } catch {
-      // The server may be unreachable. Signing out locally still has to work — leaving a
-      // session on screen because a request failed is worse than a stale refresh cookie.
-    }
-    api.setAccessToken(null);
-    setUserState(null);
-    setStatus('anonymous');
-    queryClient.clear();
   }, [queryClient]);
 
-  const setUser = useCallback((next: SessionUser) => setUserState(next), []);
+  const login = useCallback(
+    ({ email, password, recoveryCode, totp, rememberMe = false }: LoginCredentials) =>
+      recoveryCode !== undefined
+        ? api.signIn('/auth/totp/recover', { email, password, recoveryCode })
+        : api.signIn('/auth/login', { email, password, rememberMe, ...(totp ? { totp } : {}) }),
+    [],
+  );
+  const register = useCallback((input: RegisterInput) => api.signIn('/auth/register', input), []);
+  const logout = useCallback(() => api.signOut(), []);
+  const setUser = useCallback(
+    (next: SessionUser) => setUserState((previous) => (previous?.id === next.id ? next : previous)),
+    [],
+  );
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -210,7 +178,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [user, status, login, register, logout, setUser],
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider value={value}>
+      {user ? <AccountCache key={user.id + '/' + user.role}>{children}</AccountCache> : children}
+    </AuthContext.Provider>
+  );
+}
+
+// Clearing a cache alone cannot prevent a late mutation callback from
+// restoring optimistic data into the next account's query client.
+function AccountCache({ children }: { children: React.ReactNode }) {
+  const [client] = useState(createQueryClient);
+  useEffect(() => () => client.clear(), [client]);
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
 export function useAuth(): AuthContextValue {
@@ -236,6 +216,8 @@ export interface SystemInfo {
 
 export function useSystemInfo(): UseQueryResult<SystemInfo> {
   return useQuery({
+    // A self-hosted panel may be reachable on the LAN without Internet access.
+    networkMode: 'always',
     queryKey: queryKeys.system.info(),
     queryFn: () => api.get<SystemInfo>('/system/info'),
     // Whether an install needs setup changes exactly once, ever.

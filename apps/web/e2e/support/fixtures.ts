@@ -14,9 +14,8 @@ import {
  *
  * Two things here are load-bearing and worth reading before adding a spec.
  *
- * **One sign-in per worker.** `/auth/login` and `/auth/refresh` share a ten-per-minute
- * budget per source address (`AUTH_RATE_LIMIT`, `apps/api/src/plugins/security.ts`). A suite
- * that opens a fresh context and signs in for every test brute-forces its own API and starts
+ * **One owner sign-in per worker.** Login and refresh have separate
+ * per-address limits. A suite that signs the owner in for each test starts
  * failing on 429 somewhere in the middle — a failure that looks like a product bug and is
  * not. So the signed-in page is a *worker* fixture: it is created once, and every spec in
  * the worker drives it. That is also what a person does. They sign in once and then use the

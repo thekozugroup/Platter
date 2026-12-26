@@ -244,12 +244,18 @@ export async function fetchAuthenticatedBlob(
   query: Record<string, string | number | boolean | undefined | null> | undefined,
   fallbackName: string,
 ): Promise<{ blob: Blob; filename: string }> {
+  const signal = api.sessionSignal;
+  const token = api.accessToken;
+  signal.throwIfAborted();
   const headers = new Headers();
-  if (api.accessToken) headers.set('authorization', `Bearer ${api.accessToken}`);
-  const response = await fetch(api.url(path, query), { headers, credentials: 'include' });
+  if (token) headers.set('authorization', `Bearer ${token}`);
+  const response = await fetch(api.url(path, query), { headers, credentials: 'include', signal });
+  signal.throwIfAborted();
   if (!response.ok) throw new Error('Download failed. Try again.');
 
   const blob = await response.blob();
+  api.checkSession();
+  signal.throwIfAborted();
   const disposition = response.headers.get('content-disposition');
   const match = disposition ? /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition) : null;
   const filename = match?.[1] ? decodeURIComponent(match[1]) : fallbackName;

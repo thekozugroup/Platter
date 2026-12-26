@@ -45,6 +45,8 @@ export class ConsoleSocket {
   /** Allow one refresh between successful handshakes, including long-lived consoles. */
   #retriedAfterRefresh = false;
   #canWrite = false;
+  #session = api.sessionSignal;
+  #sessionEnded = () => this.close();
 
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   #authTimer: ReturnType<typeof setTimeout> | undefined;
@@ -66,6 +68,8 @@ export class ConsoleSocket {
 
   connect(): void {
     this.#closedByUs = false;
+    this.#session = api.sessionSignal;
+    this.#session.addEventListener('abort', this.#sessionEnded, { once: true });
     this.#open();
   }
 
@@ -73,6 +77,7 @@ export class ConsoleSocket {
     this.#clearTimers();
 
     const token = api.accessToken;
+    if (this.#session.aborted) return;
     if (!token) {
       // No token yet — the auth store is still restoring. Retry rather than failing hard.
       this.#scheduleReconnect();
@@ -151,9 +156,15 @@ export class ConsoleSocket {
         if (!this.#retriedAfterRefresh) {
           this.#retriedAfterRefresh = true;
           this.#setState('reconnecting');
-          void api.ensureFreshToken().then((token) => {
+          void api.ensureFreshToken(token).then((token) => {
             if (this.#closedByUs) return;
             if (token === null) {
+              if (api.accessToken && event.code === WS_CLOSE.unauthorized) {
+                this.#retriedAfterRefresh = false;
+                this.#handlers.onError?.('Cannot renew the session right now. Reconnecting.');
+                this.#scheduleReconnect();
+                return;
+              }
               this.#handlers.onAccessChange?.();
               this.#handlers.onError?.('You do not have access to this console.');
               this.#setState('closed');
@@ -287,6 +298,7 @@ export class ConsoleSocket {
   }
 
   close(): void {
+    this.#session.removeEventListener('abort', this.#sessionEnded);
     this.#closedByUs = true;
     this.#clearTimers();
     this.#socket?.close(1000, 'client closed');

@@ -9,10 +9,11 @@ import { defineConfig, devices } from '@playwright/test';
  * and nothing outside the run's temp directory is written to, so this works from a clean
  * checkout and on a machine that is also running Platter for real.
  *
- * Nothing here stubs a Platter response. A server really is created, the API really walks it
+ * The main journeys exercise real Platter responses. A server really is created, the API really walks it
  * through `installing → starting → running` (`apps/api/src/orchestration/mock.ts`), the
  * console socket really carries its output, and the mod proposal really goes through the
- * resolver. Intercepting the network would only prove that the mocks agree with themselves.
+ * resolver. The tab-concurrency tests isolate cookie rotation in a separate
+ * browser context with controlled responses.
  *
  * Ports are deliberately not the development ones — 5199/8791/8793 rather than 5173/8080 —
  * so a run cannot attach to, or fight with, a `pnpm dev` in another terminal.
