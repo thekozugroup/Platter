@@ -144,6 +144,53 @@ it('installs the reviewed Paper plugin on retry after the CDN recovers', async (
   await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+it('filters unknown project types and blocks direct proposal and detail lookups before resolving files', async () => {
+  const { request } = await paperServer('192.0.2.4');
+  const unknown = [
+    { ...project, id: 'NoType01', slug: 'missing-type', project_type: undefined },
+    { ...project, id: 'NewType1', slug: 'future-type', project_type: 'future' },
+  ];
+  // Modrinth v2 can return a plugin with the mod type. Side metadata
+  // may legitimately be unknown even when a build supports the server.
+  const supported = { ...project, project_type: 'mod', server_side: 'unknown' };
+  const hits = [...unknown, supported].map(({ id, slug, project_type, server_side }) => ({
+    ...searchHit,
+    project_id: id,
+    slug,
+    project_type,
+    server_side,
+  }));
+  const artifacts: string[] = [];
+  vi.stubGlobal('fetch', async (input: string | URL) => {
+    const route = new URL(input).pathname.replace(/^\/v2/, '');
+    if (route === '/search')
+      return Response.json({ hits, offset: 0, limit: 20, total_hits: hits.length });
+    if (route.endsWith('/members')) return Response.json(members);
+    const match = [...unknown, supported].find((item) => route === '/project/' + item.slug);
+    if (match) return Response.json(match);
+    artifacts.push(route);
+    if (route === '/project/' + project.id + '/version') return Response.json([version]);
+    return new Response(null, { status: 404 });
+  });
+  expect(await request('GET', '/mods?source=modrinth', 200)).toMatchObject({
+    hits: [{ projectId: project.id, projectType: 'mod', serverSide: 'unknown' }],
+  });
+  for (const item of unknown) {
+    await request('GET', '/mods/modrinth/' + item.slug, 409);
+    await request('POST', '/proposals', 409, {
+      source: 'modrinth',
+      project: item.slug,
+      rationale: 'Check eligibility.',
+    });
+  }
+  expect(artifacts).toEqual([]);
+  expect(await request('GET', '/mods/modrinth/' + project.slug, 200)).toMatchObject({
+    target: 'plugins',
+    compatibleVersions: [{ versionId: version.id }],
+  });
+  expect(artifacts).toEqual(['/project/' + project.id + '/version']);
+});
+
 async function seedPlugins(id: string) {
   const mods = Array.from({ length: 61 }, (_, index) => ({
     source: 'modrinth',

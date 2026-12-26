@@ -76,13 +76,15 @@ export const withModrinthCatalog = workerPool(4, 16, 'Modrinth is busy. Try agai
  */
 const sideSchema = z.enum(['required', 'optional', 'unsupported', 'unknown']).catch('unknown');
 
+// Preserve an unfamiliar hit alongside valid results, but never infer
+// an installable type from a missing or unknown registry field.
 const projectTypeSchema = z
-  .enum(['mod', 'modpack', 'resourcepack', 'shader', 'datapack', 'plugin'])
-  .catch('mod');
+  .enum(['mod', 'modpack', 'resourcepack', 'shader', 'datapack', 'plugin', 'world', 'other'])
+  .catch('other');
 
 const searchHitSchema = z.object({
   project_id: z.string(),
-  project_type: projectTypeSchema.default('mod'),
+  project_type: projectTypeSchema,
   slug: z.string(),
   title: z.string(),
   description: z.string().default(''),
@@ -109,7 +111,7 @@ const searchResponseSchema = z.object({
 const projectSchema = z.object({
   id: z.string(),
   slug: z.string(),
-  project_type: projectTypeSchema.default('mod'),
+  project_type: projectTypeSchema,
   title: z.string(),
   description: z.string().default(''),
   body: z.string().default(''),
@@ -450,17 +452,8 @@ function buildFacets(query: ModSearchQuery): string[][] {
     facets.push(query.categories.map((category) => `categories:${category}`));
   }
   if (query.projectType) {
-    /*
-     * Modrinth has a real `plugin` project type, and a Bukkit-family plugin carries it —
-     * it is not a `mod` with a loader tag. Rewriting `plugin` to `mod` here therefore ANDed
-     * `project_type:mod` against `categories:paper|spigot|bukkit`, which nothing satisfies:
-     * every search on a Paper, Spigot, Purpur, Folia, Pufferfish, Leaf or Bukkit server
-     * returned exactly zero results, browse included, while the same project resolved fine
-     * by name. Those are the most widely run Minecraft server types.
-     *
-     * A hybrid (Mohist, Arclight, Magma, Ketting, Crucible) genuinely loads both, and its
-     * loader list is what says so, so both types are ORed rather than one being guessed.
-     */
+    // v2 supports the plugin search facet even when a matching plugin's
+    // wire type is 'mod'. Hybrids load both families, so OR their facets.
     const types = new Set<string>([query.projectType]);
     const loaders = new Set(query.loaders);
     const acceptsPlugins = [...PLUGIN_LOADER_TAGS].some((tag) => loaders.has(tag));
