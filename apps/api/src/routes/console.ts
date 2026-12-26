@@ -13,6 +13,7 @@ import {
   type ServerStatus,
 } from '@platter/shared';
 import { prisma } from '../db.js';
+import { Deferred } from '../lib/async.js';
 import { redactCommand } from '../lib/redact.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { getDriverForNode } from '../orchestration/registry.js';
@@ -21,7 +22,7 @@ import { recordAudit } from '../services/audit.js';
 import { getBlueprint, supportsConsoleInput } from '../services/blueprints.js';
 import { sendCommand } from '../services/lifecycle.js';
 import { websocketConnections } from '../services/metrics.js';
-import type { AuthContext } from '../plugins/auth.js';
+import { loadAuthUser, type ServerRecord, type SocketAuth } from '../plugins/auth.js';
 
 /**
  * The console socket: one connection per open console, carrying scrollback, live output,
@@ -96,6 +97,7 @@ function countSocket(userId: string, delta: 1 | -1): number {
 }
 
 interface ConsoleAccess {
+  server: ServerRecord;
   status: ServerStatus;
   canWrite: boolean;
 }
@@ -109,27 +111,30 @@ interface ConsoleAccess {
  */
 async function resolveAccess(
   serverId: string,
-  auth: AuthContext,
+  userId: string,
   log: FastifyRequest['log'],
 ): Promise<ConsoleAccess | null> {
-  const server = await prisma.server.findUnique({ where: { id: serverId } });
-  if (!server) return null;
+  const [server, user] = await Promise.all([
+    prisma.server.findUnique({ where: { id: serverId } }),
+    loadAuthUser(userId),
+  ]);
+  if (!server || !user || user.suspended) return null;
 
   const status = presentStatus(server);
   const acceptsInput = supportsConsoleInput(server.blueprintKey);
-  if (roleAtLeast(auth.user.role, 'admin') || server.ownerId === auth.user.id) {
-    return { status, canWrite: acceptsInput };
+  if (roleAtLeast(user.role, 'admin') || server.ownerId === userId) {
+    return { server, status, canWrite: acceptsInput };
   }
 
   const subuser = await prisma.serverSubuser.findUnique({
-    where: { serverId_userId: { serverId, userId: auth.user.id } },
+    where: { serverId_userId: { serverId, userId } },
     select: { permissions: true },
   });
   if (!subuser) return null;
 
   const granted = parseServerPermissions(subuser.permissions, serverId, log);
   if (!granted.includes('console.read')) return null;
-  return { status, canWrite: acceptsInput && granted.includes('console.write') };
+  return { server, status, canWrite: acceptsInput && granted.includes('console.write') };
 }
 
 const consoleRoutes: FastifyPluginAsync = async (fastify) => {
@@ -152,12 +157,15 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
     const { serverId } = request.params as { serverId?: string };
     const log = request.log;
 
-    let authed: AuthContext | null = null;
+    let authed: SocketAuth | null = null;
+    let unwatch: (() => void) | undefined;
+    let expiry: NodeJS.Timeout | undefined;
     let authStarted = false;
     let writes = 0;
     let pendingBytes = 0;
     let writeProgressAt = 0;
     let commands = 0;
+    let lastCommand = Promise.resolve();
     let canWrite = false;
     let unsubscribe: (() => void) | null = null;
     let statsTimer: NodeJS.Timeout | null = null;
@@ -172,6 +180,8 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
       if (closed) return;
       closed = true;
       connections.delete(stop);
+      unwatch?.();
+      clearTimeout(expiry);
       clearTimeout(authTimer);
       socket.off('message', onMessage);
       socket.off('ping', send);
@@ -223,8 +233,25 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
     }
     connections.add(stop);
 
+    // No bearer token is retained. Enforce expiry both while idle and when
+    // an active producer runs before a delayed timer callback.
+    function grantActive(): boolean {
+      if (closed) return false;
+      if (authed && Date.now() >= authed.validUntil) {
+        shutdown(WS_CLOSE.unauthorized, 'access token expired');
+        return false;
+      }
+      return true;
+    }
+
+    function scheduleExpiry(): void {
+      if (!grantActive() || !authed) return;
+      expiry = setTimeout(scheduleExpiry, Math.min(2_147_483_647, authed.validUntil - Date.now()));
+      expiry.unref();
+    }
+
     function send(message: ServerMessage | Buffer): void {
-      if (closed) return;
+      if (!grantActive()) return;
       if (socket.readyState !== socket.OPEN) return shutdown();
       // Pending callbacks can temporarily outlive the socket's writable
       // buffer. Count their reservations, without charging a write twice.
@@ -269,7 +296,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
       if (authStarted || closed) return;
       authStarted = true; // Reserve this handshake before the first asynchronous check.
 
-      let context: AuthContext;
+      let context: SocketAuth;
       try {
         context = await fastify.verifySocketToken(token);
       } catch {
@@ -283,7 +310,9 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
         return;
       }
 
-      const access = await resolveAccess(serverId, context, log);
+      const accessChanged = () => shutdown(WS_CLOSE.accessChanged, 'console access changed');
+      unwatch = fastify.consoleGrants.watch(context.user.id, serverId, accessChanged);
+      const access = await resolveAccess(serverId, context.user.id, log);
       if (closed) return;
       if (!access) {
         shutdown(WS_CLOSE.gone, 'no such server');
@@ -305,6 +334,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
       }
       countSocket(context.user.id, 1);
       clearTimeout(authTimer);
+      scheduleExpiry();
 
       send({ type: 'ready', serverId, status: access.status, canWrite: access.canWrite });
 
@@ -329,17 +359,29 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
       await attachStream(serverId, hub, log, () => !closed);
       if (closed) return;
 
+      let checking = false;
       let polling = false;
       const pushStats = async (): Promise<void> => {
-        if (closed) return;
+        if (!grantActive()) return;
         if (writes > 0 && performance.now() - writeProgressAt >= WRITE_STALL_MS) return abort();
+        // A slow Docker stats call must not postpone the next access check.
+        if (checking) return;
+        checking = true;
+        let current: ConsoleAccess | null;
+        try {
+          current = await resolveAccess(serverId, context.user.id, log);
+        } catch {
+          return accessChanged();
+        } finally {
+          checking = false;
+        }
+        if (!grantActive()) return;
+        if (!current) return shutdown(WS_CLOSE.gone, 'no such server');
+        if (current.canWrite !== canWrite) return accessChanged();
         if (polling) return;
         polling = true;
         try {
-          const server = await prisma.server.findUnique({ where: { id: serverId } });
-          if (closed) return;
-          if (!server) return shutdown(WS_CLOSE.gone, 'no such server');
-          send({ type: 'stats', stats: await getServerStats(server) });
+          send({ type: 'stats', stats: await getServerStats(current.server) });
         } catch (error) {
           log.debug({ err: error, serverId }, 'console stats poll failed');
         } finally {
@@ -366,9 +408,20 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
         });
         return;
       }
+      // Reserve a bounded slot before any I/O. Resolve grants and dispatch in
+      // receive order, so concurrent database reads cannot reorder commands.
+      const previous = lastCommand;
+      const done = new Deferred<void>();
+      lastCommand = done.promise;
       commands += 1;
       try {
-        await sendCommand(serverId, command, authed.user.id);
+        await previous;
+        if (!grantActive()) return;
+        const current = await resolveAccess(serverId, authed.user.id, log);
+        if (!grantActive()) return;
+        if (!current) return shutdown(WS_CLOSE.gone, 'no such server');
+        if (!current.canWrite) return shutdown(WS_CLOSE.accessChanged, 'console access changed');
+        await sendCommand(serverId, command, authed.user.id, grantActive);
         await recordAudit({
           action: 'server.command',
           actorId: authed.user.id,
@@ -390,6 +443,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
         if (!platter) log.error({ err: error, serverId }, 'console command failed');
       } finally {
         commands -= 1;
+        done.resolve();
       }
     };
 

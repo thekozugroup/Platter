@@ -203,6 +203,22 @@ export function useConsole(serverId: string, enabled = true): UseConsoleResult {
         }
         setCanWrite(state === 'open' ? (detail?.canWrite ?? false) : false);
       },
+      onAccessChange: () => {
+        flush.cancel();
+        pendingRef.current = emptyBuffer();
+        latest.current = undefined;
+        clearedThrough.current = undefined;
+        streamId = undefined;
+        setHistoryGap(false);
+        setBuffer(emptyBuffer());
+        setLastExitCode(null);
+        setCanWrite(false);
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.servers.detail(serverId),
+          exact: true,
+        });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.servers.lists });
+      },
       onError: (message) => setNotice(message),
     });
 

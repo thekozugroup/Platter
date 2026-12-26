@@ -123,6 +123,7 @@ const userRoutes: FastifyPluginAsync = async (fastify) => {
       const { user: actor } = requireAuth(request);
       const updated = await updateUser(request.params.id, request.body, actor, {
         logger: request.log,
+        onAccessChange: (id) => app.consoleGrants.changed(id),
       });
 
       const fields = Object.keys(request.body);
@@ -168,6 +169,7 @@ const userRoutes: FastifyPluginAsync = async (fastify) => {
       const target = await getUser(request.params.id);
 
       await deleteUser(request.params.id, actor, { transferTo: request.query.transferTo ?? null });
+      app.consoleGrants.changed(target.id);
 
       await recordAuditFromRequest(request, {
         action: 'user.deleted',

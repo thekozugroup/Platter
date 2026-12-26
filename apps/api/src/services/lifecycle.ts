@@ -21,7 +21,7 @@ import { config } from '../config.js';
 import { prisma } from '../db.js';
 import { sleep } from '../lib/async.js';
 import { serverDataDir } from '../lib/paths.js';
-import { badRequest, conflict, invalidState, notFound } from '../lib/errors.js';
+import { badRequest, conflict, forbidden, invalidState, notFound } from '../lib/errors.js';
 import { DRIVER_LABELS, deriveStatus } from '../orchestration/driver.js';
 import type {
   ContainerSpec,
@@ -1407,6 +1407,7 @@ export async function sendCommand(
   serverId: string,
   command: string,
   actorId: string | null = null,
+  mayDispatch?: () => boolean,
 ): Promise<void> {
   const { server, driver } = await loadServer(serverId);
 
@@ -1427,6 +1428,8 @@ export async function sendCommand(
     throw invalidState(`${server.name} is ${STATUS_WORDS[status]}, so it cannot take a command.`);
   }
 
+  // An open socket can lose its grant during the server lookup.
+  if (mayDispatch && !mayDispatch()) throw forbidden('Console access changed.');
   await driver.writeStdin(serverId, trimmed);
   const who = await actorLabel(actorId);
   // Echoed so the console shows what was sent even though the game only echoes its reply.

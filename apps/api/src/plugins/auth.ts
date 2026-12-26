@@ -17,6 +17,7 @@ import {
 } from '@platter/shared';
 import { config, isProduction } from '../config.js';
 import { prisma } from '../db.js';
+import { ConsoleGrants } from '../lib/console-grants.js';
 import { forbidden, internal, notFound, tokenExpired, unauthenticated } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { constantTimeEqual, randomToken, sha256Hex } from '../lib/password.js';
@@ -63,7 +64,12 @@ export interface RotatedRefreshToken extends IssuedRefreshToken {
   user: AuthenticatedUser;
 }
 
+export interface SocketAuth extends AuthContext {
+  validUntil: number;
+}
+
 interface AccessTokenPayload {
+  exp?: number;
   sub: string;
   role: UserRole;
   /** Distinguishes access tokens from anything else we might ever sign with this key. */
@@ -110,7 +116,8 @@ declare module 'fastify' {
     revokeRefreshToken(token: string): Promise<void>;
     revokeAllRefreshTokens(userId: string): Promise<void>;
     /** Verifies an access token off the wire (the console socket's `auth` frame). */
-    verifySocketToken(token: string): Promise<AuthContext>;
+    verifySocketToken(token: string): Promise<SocketAuth>;
+    consoleGrants: ConsoleGrants;
   }
 }
 
@@ -206,7 +213,7 @@ function isExpiredJwtError(error: unknown): boolean {
   return code === 'FAST_JWT_EXPIRED' || code === 'FST_JWT_AUTHORIZATION_TOKEN_EXPIRED';
 }
 
-async function loadAuthUser(userId: string): Promise<AuthenticatedUser | null> {
+export async function loadAuthUser(userId: string): Promise<AuthenticatedUser | null> {
   const row = await prisma.user.findUnique({ where: { id: userId }, select: AUTH_USER_SELECT });
   return row ? toAuthenticatedUser(row) : null;
 }
@@ -327,6 +334,7 @@ const authPlugin: FastifyPluginAsync = async (app) => {
     sign: { expiresIn: config.accessTokenTtl },
   });
 
+  app.decorate('consoleGrants', new ConsoleGrants());
   app.decorateRequest('auth', null);
   app.decorateRequest('gameServer', null);
 
@@ -347,14 +355,16 @@ const authPlugin: FastifyPluginAsync = async (app) => {
     return payload;
   }
 
-  async function resolveJwt(token: string): Promise<AuthContext> {
+  async function resolveJwt(token: string): Promise<SocketAuth> {
     const payload = verifyAccessToken(token);
+    if (typeof payload.exp !== 'number' || !Number.isSafeInteger(payload.exp * 1000))
+      throw unauthenticated('That token is not valid.');
     const user = await loadAuthUser(payload.sub);
     // The token is signed and unexpired but the account is gone: treat it as no
     // credentials at all rather than as a server error.
     if (!user) throw unauthenticated('That token is not valid.');
     if (user.suspended) throw forbidden('This account is suspended.');
-    return { user, via: 'jwt', apiKeyId: null, scopes: null };
+    return { user, via: 'jwt', apiKeyId: null, scopes: null, validUntil: payload.exp * 1000 };
   }
 
   async function resolveApiKey(token: string): Promise<AuthContext> {
@@ -608,7 +618,7 @@ const authPlugin: FastifyPluginAsync = async (app) => {
     });
   });
 
-  app.decorate('verifySocketToken', async (token: string): Promise<AuthContext> => {
+  app.decorate('verifySocketToken', async (token: string): Promise<SocketAuth> => {
     return resolveJwt(token);
   });
 };
@@ -630,7 +640,7 @@ export function requireServer(request: FastifyRequest): ServerRecord {
  * Standalone form for callers that hold an instance but not a request — the console socket
  * verifies its `auth` frame outside any route's preHandler chain.
  */
-export function verifySocketToken(app: FastifyInstance, token: string): Promise<AuthContext> {
+export function verifySocketToken(app: FastifyInstance, token: string): Promise<SocketAuth> {
   return app.verifySocketToken(token);
 }
 

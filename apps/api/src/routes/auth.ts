@@ -509,6 +509,7 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
       // A password change is how someone reacts to a suspected compromise, so every other
       // session dies with it — including whatever the attacker was holding.
       await fastify.revokeAllRefreshTokens(user.id);
+      fastify.consoleGrants.changed(user.id);
       reply.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions(0));
 
       await recordAuditFromRequest(request, {

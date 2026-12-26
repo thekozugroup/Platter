@@ -27,6 +27,7 @@ export interface ConsoleSocketHandlers {
   onStats?: (stats: ServerStats) => void;
   onStateChange?: (state: ConnectionState, detail?: { canWrite: boolean }) => void;
   onError?: (message: string) => void;
+  onAccessChange?: () => void;
 }
 
 const AUTH_TIMEOUT_MS = 10_000;
@@ -41,7 +42,7 @@ export class ConsoleSocket {
   #state: ConnectionState = 'closed';
   #attempt = 0;
   #closedByUs = false;
-  /** One refresh-and-retry per socket, so a genuinely revoked key cannot loop. */
+  /** Allow one refresh between successful handshakes, including long-lived consoles. */
   #retriedAfterRefresh = false;
   #canWrite = false;
 
@@ -141,6 +142,11 @@ export class ConsoleSocket {
        * So the first refusal buys one refresh and one more attempt. A second refusal is
        * about access rather than freshness, and says so.
        */
+      if (event.code === WS_CLOSE.accessChanged) {
+        this.#handlers.onAccessChange?.();
+        this.#scheduleReconnect();
+        return;
+      }
       if (event.code === WS_CLOSE.unauthorized || event.code === WS_CLOSE.forbidden) {
         if (!this.#retriedAfterRefresh) {
           this.#retriedAfterRefresh = true;
@@ -148,6 +154,7 @@ export class ConsoleSocket {
           void api.ensureFreshToken().then((token) => {
             if (this.#closedByUs) return;
             if (token === null) {
+              this.#handlers.onAccessChange?.();
               this.#handlers.onError?.('You do not have access to this console.');
               this.#setState('closed');
               return;
@@ -156,6 +163,7 @@ export class ConsoleSocket {
           });
           return;
         }
+        this.#handlers.onAccessChange?.();
         this.#handlers.onError?.('You do not have access to this console.');
         this.#setState('closed');
         return;
@@ -168,6 +176,7 @@ export class ConsoleSocket {
        * is not connected", which invites a reload that will do the same thing again.
        */
       if (event.code === WS_CLOSE.gone) {
+        this.#handlers.onAccessChange?.();
         this.#handlers.onError?.('This server is no longer available on this account.');
         this.#setState('closed');
         return;
@@ -191,6 +200,7 @@ export class ConsoleSocket {
       case 'ready': {
         if (this.#authTimer) clearTimeout(this.#authTimer);
         this.#attempt = 0;
+        this.#retriedAfterRefresh = false;
         this.#canWrite = message.canWrite;
         this.#setState('open', { canWrite: message.canWrite });
         this.#handlers.onStatus?.(message.status, null);

@@ -1,6 +1,7 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { WS_CLOSE } from '@platter/shared';
 import { api } from '@/lib/api-client';
 import { createQueryClient } from '@/lib/query';
 import { useConsole } from '../use-console';
@@ -39,6 +40,7 @@ afterEach(() => {
   connections.length = 0;
   api.setAccessToken(null);
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -47,6 +49,47 @@ const line = (seq: number) => ({
   stream: 'stdout',
   content: 'line ' + seq,
   timestamp: '2026-09-01T12:00:00Z',
+});
+
+it.each([WS_CLOSE.gone, WS_CLOSE.accessChanged])(
+  'forgets queued and visible logs on access change %s',
+  (code) => {
+    const { result } = mount();
+    const current = connections[0]!;
+    act(() => {
+      current.frame({ type: 'ready', serverId: 'first', status: 'running', canWrite: true });
+      current.frame({ type: 'logs', streamId: 'first', lines: [line(1)] });
+    });
+    expect(result.current.lines).toEqual([line(1)]);
+    act(() => {
+      current.frame({ type: 'log', line: line(2) });
+      current.dispatchEvent(new CloseEvent('close', { code }));
+      vi.advanceTimersByTime(2000);
+    });
+    expect(result.current.lines).toEqual([]);
+    expect(result.current.received).toBe(0);
+    expect(result.current.canWrite).toBe(false);
+    expect(connections).toHaveLength(code === WS_CLOSE.gone ? 1 : 2);
+  },
+);
+it('can refresh in every new token lifetime but never spins after a failed retry', async () => {
+  const { result } = mount();
+  const refresh = vi.spyOn(api, 'ensureFreshToken').mockResolvedValue('new token');
+  for (let index = 0; index < 2; index++) {
+    const wire = connections[index]!;
+    await act(async () => {
+      wire.frame({ type: 'ready', serverId: 'first', status: 'running', canWrite: true });
+      wire.dispatchEvent(new CloseEvent('close', { code: WS_CLOSE.unauthorized }));
+      await Promise.resolve();
+    });
+    expect(connections).toHaveLength(index + 2);
+  }
+  act(() =>
+    connections[2]!.dispatchEvent(new CloseEvent('close', { code: WS_CLOSE.unauthorized })),
+  );
+  expect(refresh).toHaveBeenCalledTimes(2);
+  expect(result.current.connectionState).toBe('closed');
+  expect(connections).toHaveLength(3);
 });
 
 it('ignores late open, ready, messages and close events from a previous server', () => {

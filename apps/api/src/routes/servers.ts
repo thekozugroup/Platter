@@ -502,6 +502,7 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
         request.body,
         request.log,
       );
+      app.consoleGrants.changed(subuser.userId, server.id);
       await recordAuditFromRequest(request, {
         action: 'server.subuser_updated',
         targetType: 'server',
@@ -527,6 +528,7 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
     async (request) => {
       const server = requireCollaboratorAdmin(request);
       const removed = await removeSubuser(server, actor(request).id, request.params.subuserId);
+      app.consoleGrants.changed(removed.userId, server.id);
       await recordAuditFromRequest(request, {
         action: 'server.subuser_removed',
         targetType: 'server',

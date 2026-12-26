@@ -144,6 +144,125 @@ afterEach(async () => {
   resetLogHubs();
 });
 
+async function writer(label: string) {
+  const member = await createTestUser('member');
+  const row = await prisma.serverSubuser.create({
+    data: {
+      id: 'sub_live_' + label,
+      userId: member.id,
+      serverId,
+      permissions: JSON.stringify(['server.view', 'console.read', 'console.write']),
+    },
+  });
+  const connection = await viewer(member.accessToken);
+  await connection.ready();
+  return { member, row, ...connection };
+}
+
+function closeCode(socket: WebSocket) {
+  return new Promise<number>((resolve) =>
+    socket.addEventListener('close', (event) => resolve(event.code), { once: true }),
+  );
+}
+
+describe('live console permissions', () => {
+  it('unsubscribes the changed grant immediately, leaves other viewers alone and refreshes write access', async () => {
+    const owner = await viewer();
+    await owner.ready();
+    const { member, row, client, frames } = await writer('access');
+    const hub = getLogHub(serverId);
+    const closed = closeCode(client);
+    app.consoleGrants.changed(member.id, 'other');
+    app.consoleGrants.changed('another-user', serverId);
+    expect(hub.subscriberCount).toBe(2);
+    await prisma.serverSubuser.update({
+      where: { id: row.id },
+      data: { permissions: '["server.view","console.read"]' },
+    });
+    app.consoleGrants.changed(member.id, serverId);
+    expect(hub.subscriberCount).toBe(1);
+    hub.system('only active subscriptions');
+    expect(await closed).toBe(WS_CLOSE.accessChanged);
+    await wait(() => expect(JSON.stringify(owner.frames)).toContain('only active subscriptions'));
+    expect(JSON.stringify(frames)).not.toContain('only active subscriptions');
+    const reconnected = await viewer(member.accessToken);
+    await reconnected.ready();
+    expect(reconnected.frames[0]).toMatchObject({ type: 'ready', canWrite: false });
+    const changed = closeCode(reconnected.client);
+    app.consoleGrants.changed(member.id);
+    expect(await changed).toBe(WS_CLOSE.accessChanged);
+    expect(hub.subscriberCount).toBe(1);
+  });
+  it.each(['removed', 'read-only', 'suspended'])(
+    'rechecks a %s account before dispatch even if another panel made the change',
+    async (kind) => {
+      const { member, row, client } = await writer(kind);
+      const command = vi.spyOn(lifecycle, 'sendCommand');
+      const closed = closeCode(client);
+      if (kind === 'suspended')
+        await prisma.user.update({ where: { id: member.id }, data: { suspended: true } });
+      else if (kind === 'read-only')
+        await prisma.serverSubuser.update({
+          where: { id: row.id },
+          data: { permissions: '["server.view","console.read"]' },
+        });
+      else await prisma.serverSubuser.delete({ where: { id: row.id } });
+      client.send(JSON.stringify({ type: 'command', command: 'say no' }));
+      expect(await closed).toBe(kind === 'read-only' ? WS_CLOSE.accessChanged : WS_CLOSE.gone);
+      expect(command).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a demoted administrator still holding a valid JWT', async () => {
+    const admin = await createTestUser('admin');
+    const { client, ready } = await viewer(admin.accessToken);
+    await ready();
+    const closed = closeCode(client);
+    const command = vi.spyOn(lifecycle, 'sendCommand');
+    await prisma.user.update({ where: { id: admin.id }, data: { role: 'member' } });
+    client.send(JSON.stringify({ type: 'command', command: 'say hello' }));
+    expect(await closed).toBe(WS_CLOSE.gone);
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it('rechecks readers during a stalled stats request', async () => {
+    const hold = new Deferred<void>();
+    const original = servers.getServerStats;
+    const stats = vi.spyOn(servers, 'getServerStats').mockImplementation(async (s) => {
+      await hold.promise;
+      return original(s);
+    });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const { client, row } = await writer('stats-wait');
+      await wait(() => expect(stats).toHaveBeenCalledTimes(1));
+      const closed = closeCode(client);
+      await prisma.serverSubuser.delete({ where: { id: row.id } });
+      vi.advanceTimersByTime(6000);
+      expect(await closed).toBe(WS_CLOSE.gone);
+      expect(stats).toHaveBeenCalledTimes(1);
+    } finally {
+      hold.resolve();
+    }
+  });
+
+  it('expires an idle socket without retaining the raw token', async () => {
+    const verified = await app.verifySocketToken(token);
+    expect(verified.validUntil).toBeGreaterThan(Date.now());
+    expect(JSON.stringify(verified)).not.toContain(token);
+    const { client, ready } = await viewer();
+    const closed = closeCode(client);
+    const actual = app.verifySocketToken.bind(app);
+    vi.spyOn(app, 'verifySocketToken').mockImplementation(async (value) => ({
+      ...(await actual(value)),
+      validUntil: Date.now() + 700,
+    }));
+    await ready();
+    expect(await closed).toBe(WS_CLOSE.unauthorized);
+    expect(getLogHub(serverId).subscriberCount).toBe(0);
+  });
+});
+
 describe('console flow control', () => {
   it('identifies the sequence counter across backlogs, reconnects and panel restarts', async () => {
     const hub = getLogHub(serverId);
@@ -393,15 +512,43 @@ describe('console flow control', () => {
       throw new PlatterError('invalid_state', 'Stopped');
     });
     try {
-      const frame = Buffer.from('{"type":"command","command":"status"}');
-      for (let i = 0; i < 17; i++) connection.peer.emit('message', frame);
-      expect(command.mock.calls.length).toBe(16);
+      for (let i = 0; i < 17; i++)
+        connection.peer.emit(
+          'message',
+          Buffer.from(JSON.stringify({ type: 'command', command: 'status ' + i })),
+        );
+      await wait(() => expect(command).toHaveBeenCalledTimes(1));
       await wait(() =>
         expect(connection.frames.some((f) => f.type === 'error' && f.code === 'rate_limited')).toBe(
           true,
         ),
       );
       expect(connection.client.readyState).toBe(WebSocket.OPEN);
+      hold.resolve();
+      await wait(() => expect(command).toHaveBeenCalledTimes(16));
+      expect(command.mock.calls.map((call) => call[1])).toEqual(
+        Array.from({ length: 16 }, (_, i) => 'status ' + i),
+      );
+    } finally {
+      hold.resolve();
+    }
+  });
+
+  it('discards queued commands after revocation', async () => {
+    const { client, member, peer } = await writer('dropped');
+    const hold = new Deferred<void>();
+    const command = vi.spyOn(lifecycle, 'sendCommand').mockImplementation(() => hold.promise);
+    try {
+      const frame = Buffer.from('{"type":"command","command":"status"}');
+      for (let index = 0; index < 16; index++) peer.emit('message', frame);
+      await wait(() => expect(command).toHaveBeenCalledTimes(1));
+      const closed = closeCode(client);
+      app.consoleGrants.changed(member.id, serverId);
+      expect(command.mock.calls[0]?.[3]?.()).toBe(false);
+      hold.resolve();
+      expect(await closed).toBe(WS_CLOSE.accessChanged);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(command).toHaveBeenCalledTimes(1);
     } finally {
       hold.resolve();
     }

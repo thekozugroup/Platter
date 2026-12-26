@@ -77,6 +77,8 @@ export const WS_CLOSE = {
   forbidden: 4403,
   /** The server was deleted while the socket was open. */
   gone: 4404,
+  /** Discard displayed log data and reconnect with fresh server permissions. */
+  accessChanged: 4409,
   /** No `auth` frame arrived in time. */
   authTimeout: 4408,
   /** Too many sockets from this principal. */

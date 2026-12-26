@@ -193,6 +193,7 @@ export interface UpdateUserInput {
 
 export interface UpdateUserOptions {
   logger?: FastifyBaseLogger;
+  onAccessChange?: (id: string) => void;
 }
 
 /**
@@ -256,6 +257,9 @@ export async function updateUser(
     return { updated: updatedRow, wasSuspended: target.suspended };
   });
 
+  if (input.suspended !== undefined || input.role !== undefined || passwordHash !== undefined) {
+    options.onAccessChange?.(updated.id);
+  }
   // Side effects outside the transaction: neither needs the same atomicity guarantee, and
   // both do meaningful I/O of their own (hashing already happened; this is driver calls
   // and further writes) that has no business holding the transaction open.
