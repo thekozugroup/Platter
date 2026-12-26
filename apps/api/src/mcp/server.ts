@@ -116,13 +116,14 @@ function describeError(error: PlatterError): string {
 
 function toolResult(structured: Record<string, unknown>): CallToolResult {
   const text = JSON.stringify(structured);
+  const bytes = Buffer.byteLength(text);
   return {
     content: [
       {
         type: 'text',
         text:
-          text.length > MAX_TEXT_RESULT_BYTES
-            ? `[${text.length} bytes of JSON omitted from this text block; the full result is in structuredContent]`
+          bytes > MAX_TEXT_RESULT_BYTES
+            ? `[${bytes} bytes of JSON omitted from this text block; the full result is in structuredContent]`
             : text,
       },
     ],

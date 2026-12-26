@@ -532,10 +532,12 @@ the panel's own tar format and recorded SHA-256 digest.
 second line would be a second command that nothing authorised and nothing audited. Every command
 is written to the audit log with the caller's identity.
 
-**Regular expressions from callers.** `get_logs` and `search_logs` compile a caller-supplied
-pattern. It is length-capped at 200 characters and always runs over a corpus already bounded to
-500 lines, under a 250 ms wall-clock budget with a `filterGaveUp` flag in the response. A
-catastrophically backtracking pattern costs a slow response, not a wedged process.
+**MCP log filters.** `get_logs` and `search_logs` run caller-supplied JavaScript
+regular expressions in dedicated worker threads. Each panel process allows two
+at once and caps the pattern at 200 characters. Workers receive a bounded
+window of 500 lines and an empty environment. A five-second startup deadline
+and a separate 250 ms matching deadline keep a slow search off the API event
+loop. Results identify partial scans.
 
 **Backups.** The API checks the recorded SHA-256 before stopping the server.
 The Rust worker checks the archive again during restore and rejects unsupported

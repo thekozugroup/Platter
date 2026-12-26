@@ -382,19 +382,21 @@ read — the server is off, or the game has no way to report it. **Null is not z
 | **`get_metrics`**    | `serverId*`, `metric*`, `range`=`1h`, `resolution`                                                               | `server.view`  |
 | **`diagnose_crash`** | `serverId*`, `lines`=120                                                                                         | `console.read` |
 
-`get_logs` returns the tail, oldest line first, hard-capped at 500 lines _and_ 64 KB — whichever
-bites first wins, and the response says which via `capped` and a `note`. Individual lines are
-truncated at 2000 characters so one runaway line cannot swallow the budget. `filter` is a
-JavaScript regular expression applied _after_ reading, so it narrows the 500-line window rather
-than searching further back.
+`get_logs` returns up to 500 recent lines in chronological order. The server
+limits each line to 2,000 characters and applies an optional JavaScript
+`filter` expression to that window. Check `capped` and `note` for omissions.
 
-`search_logs` searches that same window and returns matches with their position and optional
-surrounding lines. `matched` is the true count even when the returned list was truncated. It
-**does not search an archive** — Platter keeps no log history beyond what the container runtime
-still holds.
+`search_logs` searches the same recent window. It returns the position of each
+match and optional surrounding lines. `scanned` counts lines examined and
+`matched` counts hits among those lines. Both tools limit the structured result
+to 64 KiB of UTF-8 JSON, including context and escaped characters. A single
+match with long neighbors can exceed that budget. If `truncated` is true,
+try fewer `contextLines` or narrow the pattern.
 
-Both compile a caller-supplied pattern under a 250 ms budget and report `filterGaveUp` /
-`searchGaveUp` rather than hanging.
+A dedicated worker compiles and tests each expression. Its 250 ms budget starts
+when the worker is ready. On timeout, check `filterGaveUp` or `searchGaveUp`
+before interpreting a partial result. A panel process can run two filters at
+once. Retry later on `rate_limited`. Reads without a filter skip this worker.
 
 `get_metrics` covers `cpu`, `memory`, `disk`, `networkRx`, `networkTx`, `players`, `tps`. The
 network metrics are cumulative counters, so differences between points are throughput. At most 240

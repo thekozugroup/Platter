@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import Docker from 'dockerode';
+import { filterLogs } from './dist/mcp/log-filter.js';
 import { DockerDriver } from './dist/orchestration/docker.js';
 import { serverDataDir } from './dist/lib/paths.js';
 
@@ -52,7 +53,11 @@ const spec = {
 async function expectLog(stream, content) {
   const signal = AbortSignal.timeout(10_000);
   for await (const line of driver.streamLogs(serverId, { signal })) {
-    if (line.stream === stream && line.content === content) return;
+    if (line.stream === stream && line.content === content) {
+      const filtered = await filterLogs([{ content: '' }, line], '\\S', true, signal);
+      assert.deepEqual(filtered, { indices: [1], scanned: 2, gaveUp: false });
+      return;
+    }
   }
   assert.fail();
 }

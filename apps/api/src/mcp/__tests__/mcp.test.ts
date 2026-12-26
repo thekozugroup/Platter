@@ -49,7 +49,7 @@ const { resolutionSchema } = await import('../../mods/resolve.js');
 const { serverDataDir } = await import('../../services/lifecycle.js');
 const { resolveApiKeyPrincipal } = await import('../auth.js');
 const { createMcpServer } = await import('../server.js');
-const { PLATTER_TOOLS, TOOL_NAMES } = await import('../tools.js');
+const { PLATTER_TOOLS, TOOL_NAMES, readRecentLines } = await import('../tools.js');
 
 const NODE_ID = 'nod_test';
 const OWNER_ID = 'usr_owner';
@@ -821,6 +821,174 @@ describe('resources', () => {
 });
 
 describe('bounded reads', () => {
+  it('reports exactly how many older Unicode log lines were dropped from the 64 KiB tail', async () => {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    const session = await connect(fullKey.token);
+    const logs = vi
+      .spyOn(await getDriver(NODE_ID), 'streamLogs')
+      .mockImplementation(async function* () {
+        for (let i = 0; i < 24; i++)
+          yield { timestamp: new Date(), stream: 'stdout', content: `${i} ${'界'.repeat(1995)}` };
+      });
+    try {
+      const tail = await call(session.client, 'get_logs', { serverId: SERVER_ID });
+      expect(tail.isError).toBe(false);
+      expect(Buffer.byteLength(tail.text)).toBeLessThanOrEqual(64 * 1024);
+      expect(JSON.parse(tail.text)).toEqual(tail.structured);
+      const kept = tail.structured['lines'] as { content: string }[];
+      expect(kept).toHaveLength(10);
+      expect(kept[0]?.content.startsWith('14 ')).toBe(true);
+      expect(kept[9]?.content.startsWith('23 ')).toBe(true);
+      expect(tail.structured).toMatchObject({
+        capped: true,
+        returned: 10,
+        note: expect.stringContaining('Dropped 14 older lines'),
+      });
+    } finally {
+      logs.mockRestore();
+      await session.close();
+    }
+  });
+
+  it('charges each neighboring line when short hits have long Unicode context', async () => {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    const session = await connect(fullKey.token);
+    const logs = vi
+      .spyOn(await getDriver(NODE_ID), 'streamLogs')
+      .mockImplementation(async function* () {
+        for (let i = 0; i < 21; i++)
+          yield {
+            timestamp: new Date(),
+            stream: 'stdout',
+            content: i % 7 === 3 ? 'WARN' : '界'.repeat(2000),
+          };
+      });
+    try {
+      const hits = await call(session.client, 'search_logs', {
+        serverId: SERVER_ID,
+        pattern: 'WARN',
+        contextLines: 3,
+      });
+      expect(Buffer.byteLength(JSON.stringify(hits.structured))).toBeLessThanOrEqual(64 * 1024);
+      expect(hits.structured).toMatchObject({
+        scanned: 21,
+        matched: 3,
+        truncated: true,
+        searchGaveUp: false,
+        matches: [{ index: 17 }],
+      });
+      const kept = hits.structured['matches'] as { context: unknown[] }[];
+      expect(kept[0]?.context).toHaveLength(7);
+    } finally {
+      logs.mockRestore();
+      await session.close();
+    }
+  });
+
+  it('reports a found hit even if its entire context cannot fit after JSON escaping', async () => {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    const session = await connect(fullKey.token);
+    const logs = vi
+      .spyOn(await getDriver(NODE_ID), 'streamLogs')
+      .mockImplementation(async function* () {
+        for (let i = 0; i < 7; i++)
+          yield {
+            timestamp: new Date(),
+            stream: 'stdout',
+            content: i === 3 ? 'WARN' : '\u001b'.repeat(2000),
+          };
+      });
+    try {
+      const args = { serverId: SERVER_ID, pattern: 'WARN' };
+      const hits = await call(session.client, 'search_logs', { ...args, contextLines: 3 });
+      expect(hits.structured).toMatchObject({
+        scanned: 7,
+        matched: 1,
+        truncated: true,
+        searchGaveUp: false,
+        matches: [],
+      });
+      const retry = await call(session.client, 'search_logs', args);
+      expect(retry.structured).toMatchObject({
+        matched: 1,
+        truncated: false,
+        matches: [{ index: 3, content: 'WARN' }],
+      });
+    } finally {
+      logs.mockRestore();
+      await session.close();
+    }
+  });
+
+  it('does not open a follow stream after cancellation during driver lookup', async () => {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    const driver = await getDriver(NODE_ID);
+    const server = await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } });
+    const logs = vi.spyOn(driver, 'streamLogs');
+    try {
+      const controller = new AbortController();
+      const result = readRecentLines(server, 5, controller.signal);
+      controller.abort();
+      expect(await result).toMatchObject({
+        lines: [],
+        unavailable: expect.stringContaining('cancelled'),
+      });
+      expect(logs).not.toHaveBeenCalled();
+    } finally {
+      logs.mockRestore();
+    }
+  });
+
+  it('filters stream text and returns JS search matches with their original context', async () => {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    const driver = await getDriver(NODE_ID);
+    const session = await connect(fullKey.token);
+    const logs = vi.spyOn(driver, 'streamLogs').mockImplementation(async function* () {
+      const timestamp = new Date();
+      yield { content: 'Ready', stream: 'stdout', timestamp };
+      yield { content: 'warn 12', stream: 'stderr', timestamp };
+      yield { content: 'WARN 20', stream: 'stdout', timestamp };
+    });
+    try {
+      const base = { serverId: SERVER_ID };
+      const tail = await call(session.client, 'get_logs', {
+        ...base,
+        stream: 'stdout',
+        filter: '^warn',
+      });
+      expect(tail.structured).toMatchObject({
+        filterGaveUp: false,
+        returned: 1,
+        lines: [{ content: 'WARN 20' }],
+      });
+      const hits = await call(session.client, 'search_logs', {
+        ...base,
+        pattern: '(?<=warn )\\d+',
+        maxMatches: 1,
+        contextLines: 1,
+      });
+      expect(hits.structured).toMatchObject({
+        scanned: 3,
+        matched: 2,
+        truncated: true,
+        searchGaveUp: false,
+        matches: [
+          {
+            index: 1,
+            content: 'warn 12',
+            context: [{ content: 'Ready' }, { content: 'warn 12' }, { content: 'WARN 20' }],
+          },
+        ],
+      });
+      const invalid = await call(session.client, 'search_logs', { ...base, pattern: '[' });
+      expect(invalid.isError).toBe(true);
+      expect(invalid.text).toContain('not a valid regular expression');
+    } finally {
+      logs.mockRestore();
+      await session.close();
+    }
+  });
+
   it('returns no lines and an explanation when the container does not exist', async () => {
     const session = await connect(fullKey.token);
     try {
@@ -828,6 +996,7 @@ describe('bounded reads', () => {
       expect(result.isError).toBe(false);
       expect(result.structured['lines']).toEqual([]);
       expect(String(result.structured['unavailable'])).toContain('no container');
+      expect(String(result.structured['note'])).toContain('incomplete');
     } finally {
       await session.close();
     }

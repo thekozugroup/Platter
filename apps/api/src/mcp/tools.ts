@@ -24,7 +24,7 @@ import {
   type MinecraftServerTypeInfo,
 } from '../blueprints/index.js';
 import { prisma } from '../db.js';
-import { badRequest, invalidState, notFound } from '../lib/errors.js';
+import { invalidState, notFound } from '../lib/errors.js';
 import { tryQueryBasic } from '../minecraft/query.js';
 import { modSourceSchema } from '../mods/registry.js';
 import type { DriverLogLine } from '../orchestration/driver.js';
@@ -70,6 +70,7 @@ import {
   grantedServerPermissions,
   type McpPrincipal,
 } from './auth.js';
+import { FILTER_PATTERN, LOG_LINES, filterLogs } from './log-filter.js';
 
 /**
  * Platter's tools, as an MCP client sees them.
@@ -106,7 +107,7 @@ import {
 /** Ceilings on everything that could otherwise grow with the size of the deployment. */
 const CAPS = {
   servers: 50,
-  logLines: 500,
+  logLines: LOG_LINES,
   logLinesDefault: 200,
   diagnoseLines: 120,
   searchMatches: 50,
@@ -124,7 +125,7 @@ const CAPS = {
   gameVersions: 12,
   categories: 10,
   /** A filter pattern is user input compiled into a RegExp; long ones are refused outright. */
-  filterPattern: 200,
+  filterPattern: FILTER_PATTERN,
   /**
    * Total console text in one response. The line count alone is not a bound: 500 lines at the
    * 2000-character ceiling is a megabyte, which would cost an agent more context than the
@@ -132,9 +133,6 @@ const CAPS = {
    */
   logBytes: 64 * 1024,
 } as const;
-
-/** The whole regex-filter pass over a bounded corpus, after which filtering gives up. */
-const FILTER_BUDGET_MS = 250;
 
 /** How long a log read is willing to sit on a follow stream waiting for the tail to arrive. */
 const LOG_READ_DEADLINE_MS = 2500;
@@ -303,6 +301,9 @@ export async function readRecentLines(
     };
   }
 
+  // Cancellation may have arrived while looking up the node.
+  if (signal.aborted) return { lines, timedOut, unavailable: 'Log reading was cancelled.' };
+
   const controller = new AbortController();
   const onCancel = (): void => {
     controller.abort();
@@ -346,7 +347,9 @@ export async function readRecentLines(
 }
 
 function describeFailure(error: unknown, fallback: string): string {
-  return error instanceof PlatterError ? error.message : fallback;
+  return error instanceof PlatterError
+    ? truncate(error.message, LIMITS.maxConsoleLineLength).text
+    : fallback;
 }
 
 export const logEntrySchema = z.object({
@@ -355,27 +358,31 @@ export const logEntrySchema = z.object({
   content: z.string(),
 });
 
-/**
- * Trims a list of log-bearing entries to a byte budget, keeping the **most recent**.
- *
- * The tail is the part that explains anything, so the drop happens at the front. The count of
- * dropped entries is returned rather than swallowed: a response that quietly lost its first
- * forty lines is worse than one that says it did.
+/** Reserve the compact JSON envelope, including its empty array and all metadata. */
+function listBudget(envelope: object): number {
+  return CAPS.logBytes - Buffer.byteLength(JSON.stringify(envelope));
+}
+
+/** Keep recent complete entries. Include JSON escaping, UTF-8 and array separators.
+ * A single match with context can be larger than the entire budget. Skip that
+ * candidate so smaller hits still have a chance to fit.
  */
 export function withinLogBudget<T extends { content: string }>(
   entries: readonly T[],
-  budget = CAPS.logBytes,
+  budget = CAPS.logBytes - 2,
 ): { kept: T[]; dropped: number } {
+  const kept: T[] = [];
   let used = 0;
-  let start = entries.length;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (entry === undefined) continue;
-    used += entry.content.length + 64; // + a rough allowance for the timestamp and stream tag
+    const size = Buffer.byteLength(JSON.stringify(entry));
+    if (size > budget) continue;
+    used += size + (kept.length ? 1 : 0);
     if (used > budget) break;
-    start = index;
+    kept.push(entry);
   }
-  return { kept: entries.slice(start), dropped: start };
+  return { kept: kept.reverse(), dropped: entries.length - kept.length };
 }
 
 export function toLogEntries(lines: readonly DriverLogLine[]): z.infer<typeof logEntrySchema>[] {
@@ -385,50 +392,6 @@ export function toLogEntries(lines: readonly DriverLogLine[]): z.infer<typeof lo
     // The console's own per-line ceiling: one runaway line must not swallow the whole budget.
     content: truncate(line.content, LIMITS.maxConsoleLineLength).text,
   }));
-}
-
-/**
- * Compiles a caller-supplied filter.
- *
- * The pattern is authored by the holder of an API key, which is the same trust level a
- * blueprint's own patterns carry (`services/servers.ts#compilePattern`). It is length-capped,
- * and every use of it runs against a corpus that is already bounded to `CAPS.logLines`, under
- * a wall-clock budget — so a catastrophically backtracking pattern costs a slow response
- * rather than a wedged process.
- */
-function compileFilter(pattern: string, caseSensitive: boolean): RegExp {
-  if (pattern.length > CAPS.filterPattern) {
-    throw badRequest(`Keep the pattern under ${CAPS.filterPattern} characters.`);
-  }
-  try {
-    return new RegExp(pattern, caseSensitive ? '' : 'i');
-  } catch (error) {
-    throw badRequest(
-      `That is not a valid regular expression: ${error instanceof Error ? error.message : 'unparsable'}`,
-    );
-  }
-}
-
-interface FilterOutcome<T> {
-  kept: T[];
-  /** True when the budget ran out and the tail of the corpus was never examined. */
-  gaveUp: boolean;
-}
-
-function filterWithBudget<T>(
-  items: readonly T[],
-  predicate: (item: T) => boolean,
-): FilterOutcome<T> {
-  const deadline = Date.now() + FILTER_BUDGET_MS;
-  const kept: T[] = [];
-  for (let index = 0; index < items.length; index += 1) {
-    // Checked every 25 items rather than every item: `Date.now()` is not free, and 25 lines
-    // of a bounded length cannot overrun the budget by anything a caller would notice.
-    if (index % 25 === 0 && Date.now() > deadline) return { kept, gaveUp: true };
-    const item = items[index];
-    if (item !== undefined && predicate(item)) kept.push(item);
-  }
-  return { kept, gaveUp: false };
 }
 
 /** Audit metadata every MCP-initiated write carries, so an entry is traceable to a key. */
@@ -1268,13 +1231,10 @@ const getLogsTool = defineTool({
 
     let filterGaveUp = false;
     if (args.filter !== undefined) {
-      const pattern = compileFilter(args.filter, args.caseSensitive);
-      const outcome = filterWithBudget(entries, (entry) => pattern.test(entry.content));
-      entries = outcome.kept;
+      const outcome = await filterLogs(entries, args.filter, args.caseSensitive, context.signal);
+      entries = outcome.indices.map((index) => entries[index]!);
       filterGaveUp = outcome.gaveUp;
     }
-
-    const budgeted = withinLogBudget(entries);
 
     const notes: string[] = [];
     if (args.lines > CAPS.logLines) notes.push(`Capped at ${CAPS.logLines} lines.`);
@@ -1283,23 +1243,38 @@ const getLogsTool = defineTool({
         'The console had fewer lines than requested, or was still quiet when the read ended.',
       );
     }
-    if (filterGaveUp) notes.push('The filter ran out of time; later lines were not examined.');
-    if (budgeted.dropped > 0) {
-      notes.push(
-        `${budgeted.dropped} older lines were dropped to stay within the ${CAPS.logBytes / 1024} KB response budget.`,
-      );
-    }
+    if (filterGaveUp) notes.push('The filter ran out of time. Later lines were not examined.');
+    if (read.unavailable !== null) notes.push('The log read was incomplete. See unavailable.');
+    const note = (dropped: number) =>
+      dropped > 0
+        ? [
+            ...notes,
+            `Dropped ${dropped} older ${dropped === 1 ? 'line' : 'lines'} to keep the response within ${CAPS.logBytes / 1024} KiB.`,
+          ].join(' ')
+        : notes.join(' ') || 'Complete for the window read.';
 
-    return {
+    const result = {
       serverId: server.id,
       status: presentStatus(server),
-      lines: budgeted.kept,
-      returned: budgeted.kept.length,
       requested: args.lines,
-      capped: args.lines > CAPS.logLines || budgeted.dropped > 0,
       filterGaveUp,
       unavailable: read.unavailable,
-      note: notes.length > 0 ? notes.join(' ') : 'Complete for the window read.',
+    };
+    // Reserve the longest possible note and counter before adding whole lines.
+    const budget = listBudget({
+      ...result,
+      lines: [],
+      returned: entries.length,
+      capped: false,
+      note: note(entries.length),
+    });
+    const { kept, dropped } = withinLogBudget(entries, budget);
+    return {
+      ...result,
+      lines: kept,
+      returned: kept.length,
+      capped: args.lines > CAPS.logLines || dropped > 0,
+      note: note(dropped),
     };
   },
 });
@@ -1315,7 +1290,8 @@ const searchLogsTool = defineTool({
     'regex metacharacters if you mean them literally. `window` is how many recent lines to scan. ' +
     `\`maxMatches\` caps the returned matches at ${CAPS.searchMatches}; \`contextLines\` adds up to ` +
     `${CAPS.contextLines} lines either side of each hit. \`matched\` is the true count within the ` +
-    'window even when the returned list was truncated.\n' +
+    'scanned lines even when the returned list was truncated. Check `searchGaveUp` for a partial scan. ' +
+    'The 64 KiB limit includes context. If `truncated` is true and no matches fit, retry with fewer context lines.\n' +
     'This does not search a log archive — Platter keeps no log history beyond what the container ' +
     'runtime still holds. Read-only.',
   input: z.object({
@@ -1358,44 +1334,31 @@ const searchLogsTool = defineTool({
       context.signal,
     );
     const entries = toLogEntries(read.lines);
-    const pattern = compileFilter(args.pattern, args.caseSensitive);
+    const outcome = await filterLogs(entries, args.pattern, args.caseSensitive, context.signal);
 
-    const indexed = entries.map((entry, index) => ({ entry, index }));
-    const outcome = filterWithBudget(indexed, (item) => pattern.test(item.entry.content));
-
-    // Context multiplies the payload by up to seven, so the byte budget is applied to the
-    // matches themselves — newest kept, oldest dropped — before the context is attached.
-    const budgeted = withinLogBudget(
-      outcome.kept
-        .slice(0, args.maxMatches)
-        .map((item) => ({ ...item, content: item.entry.content })),
-      Math.floor(CAPS.logBytes / (1 + 2 * args.contextLines)),
-    );
-
-    const matches = budgeted.kept.map((item) => ({
-      index: item.index,
-      timestamp: item.entry.timestamp,
-      stream: item.entry.stream,
-      content: item.entry.content,
+    const result = {
+      serverId: server.id,
+      pattern: args.pattern,
+      scanned: outcome.scanned,
+      matched: outcome.indices.length,
+      searchGaveUp: outcome.gaveUp,
+      unavailable: read.unavailable,
+    };
+    // Charge context at its actual size, including the matched line repeated inside it.
+    const candidates = outcome.indices.slice(0, args.maxMatches).map((index) => ({
+      index,
+      ...entries[index]!,
       context:
         args.contextLines === 0
           ? []
           : entries.slice(
-              Math.max(0, item.index - args.contextLines),
-              Math.min(entries.length, item.index + args.contextLines + 1),
+              Math.max(0, index - args.contextLines),
+              Math.min(entries.length, index + args.contextLines + 1),
             ),
     }));
-
-    return {
-      serverId: server.id,
-      pattern: args.pattern,
-      scanned: entries.length,
-      matched: outcome.kept.length,
-      truncated: outcome.kept.length > matches.length,
-      searchGaveUp: outcome.gaveUp,
-      matches,
-      unavailable: read.unavailable,
-    };
+    const budget = listBudget({ ...result, truncated: false, matches: [] });
+    const { kept: matches } = withinLogBudget(candidates, budget);
+    return { ...result, truncated: result.matched > matches.length, matches };
   },
 });
 
