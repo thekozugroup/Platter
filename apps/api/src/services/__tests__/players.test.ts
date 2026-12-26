@@ -2,12 +2,27 @@ import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Duplex } from 'node:stream';
 import { beforeAll, afterAll, beforeEach, afterEach, it, expect, vi } from 'vitest';
+import { SERVER_STATUSES } from '@platter/shared';
+import { listBlueprints } from '../blueprints.js';
 import { prisma } from '../../db.js';
 import { serverDataDir } from '../../lib/paths.js';
 import { getDriver } from '../../orchestration/registry.js';
 import { RCON_TYPE, RconPacketReader, closeRcon, encodeRconPacket } from '../../minecraft/rcon.js';
+import * as native from '../../lib/native.js';
+import * as rcon from '../../minecraft/rcon.js';
 import * as query from '../../minecraft/query.js';
-import { getBans, getPlayerRoster, getWhitelist, rconStatus, sendRconCommand } from '../players.js';
+import {
+  getBans,
+  getPlayerCount,
+  getPlayerRoster,
+  getServerHealth,
+  getWhitelist,
+  kickPlayer,
+  rconStatus,
+  sendRconCommand,
+  setOperator,
+  setWhitelistEnabled,
+} from '../players.js';
 
 const id = 'srv_roster';
 const root = serverDataDir(id);
@@ -260,3 +275,83 @@ it('matches the properties editor on literal, duplicate, escaped and continued s
   });
   await expect(getWhitelist(id)).resolves.toMatchObject({ enabled: null });
 });
+
+it('does not inherit Java roles or player settings from an unrelated game directory', async () => {
+  await prisma.server.update({ where: { id }, data: { blueprintKey: 'factorio' } });
+  await put('server.properties', 'white-list=true\nmax-players=38\n');
+  await put('ops.json', '[{"name":"Alice","level":3}]');
+  await put('whitelist.json', '[{"name":"Alice"}]');
+  await put('banned-players.json', '[{"name":"Alice","reason":"wrong game"}]');
+  const worker = vi.spyOn(native, 'runNative');
+  const roster = await getPlayerRoster(id);
+  expect(roster).toMatchObject({
+    source: 'logs',
+    unavailable: 'offline',
+    maxPlayers: null,
+    whitelistEnabled: null,
+    players: [
+      {
+        name: 'Alice',
+        op: false,
+        operatorLevel: null,
+        banned: false,
+        banReason: null,
+        whitelisted: false,
+      },
+    ],
+  });
+  expect(worker).not.toHaveBeenCalled();
+  await put('ops.json', 'invalid');
+  await expect(getPlayerRoster(id)).resolves.toEqual(roster);
+  expect(worker).not.toHaveBeenCalled();
+});
+
+const nonJava = listBlueprints()
+  .map(({ key }) => key)
+  .filter((key) => key !== 'minecraft-java');
+it.each([...nonJava, 'removed-game'])(
+  'keeps Java access lists and commands unavailable for %s without storage or network calls',
+  async (blueprintKey) => {
+    await bridgedGame();
+    const history = () => prisma.setting.findUniqueOrThrow({ where: { key: 'players.' + id } });
+    const before = await history();
+    const worker = vi.spyOn(native, 'runNative');
+    const udp = vi.spyOn(query, 'tryQueryFull').mockRejectedValue(new Error('Unexpected query'));
+    const remote = vi.spyOn(rcon, 'rconCommand').mockRejectedValue(new Error('Unexpected RCON'));
+    const unsupported = {
+      code: 'invalid_state',
+      details: { rcon: ['not_supported'] },
+      retryable: false,
+    };
+    for (const status of SERVER_STATUSES) {
+      await prisma.server.update({
+        where: { id },
+        data: { blueprintKey, status, suspended: status === 'suspended' },
+      });
+      expect(await getPlayerRoster(id), status).toMatchObject({
+        source: 'logs',
+        unavailable: status === 'running' ? 'not_supported' : 'offline',
+        maxPlayers: null,
+        whitelistEnabled: null,
+        players: [{ name: 'Alice', sessions: 2, op: false, banned: false, whitelisted: false }],
+      });
+      expect(await getPlayerCount(id)).toBeNull();
+      expect(await rconStatus(id)).toMatchObject({ available: false, reason: 'not_supported' });
+      expect(await getServerHealth(id)).toEqual({
+        tps: null,
+        mspt: null,
+        unavailable: 'unsupported',
+      });
+      await expect(getWhitelist(id)).rejects.toMatchObject(unsupported);
+      await expect(getBans(id)).rejects.toMatchObject(unsupported);
+      await expect(kickPlayer(id, 'Alice')).rejects.toMatchObject(unsupported);
+      await expect(setOperator(id, 'Alice', true)).rejects.toMatchObject(unsupported);
+      await expect(setWhitelistEnabled(id, true)).rejects.toMatchObject(unsupported);
+      await expect(sendRconCommand(id, 'list')).rejects.toMatchObject(unsupported);
+    }
+    expect(await history()).toEqual(before);
+    expect(worker).not.toHaveBeenCalled();
+    expect(udp).not.toHaveBeenCalled();
+    expect(remote).not.toHaveBeenCalled();
+  },
+);

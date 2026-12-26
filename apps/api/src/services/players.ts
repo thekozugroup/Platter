@@ -418,7 +418,7 @@ function hostFor(node: NodeRow, hostIp: string): string {
  * apply to all of them.
  */
 function supportsPlayerAdministration(blueprint: Blueprint | null): boolean {
-  return blueprint !== null && blueprint.features.rcon && blueprint.game === 'Minecraft';
+  return blueprint?.key === 'minecraft-java' && blueprint.features.rcon;
 }
 
 type RconResolution =
@@ -692,9 +692,20 @@ interface RosterFlags {
   bans: Map<string, RosterRow>;
 }
 
-async function readRosterFlags(serverId: string, projection: Projection) {
+async function readRosterFlags(context: ServerContext) {
+  // A file called whitelist.json in another game has no Java roster semantics.
+  if (!supportsPlayerAdministration(context.blueprint)) {
+    return {
+      properties: { status: 'missing' as const },
+      flags: {
+        ops: new Map<string, RosterRow>(),
+        whitelist: new Set<string>(),
+        bans: new Map<string, RosterRow>(),
+      },
+    };
+  }
   const files = await readRoster(
-    serverId,
+    context.server.id,
     'players',
     z.object({
       ops: rosterFile,
@@ -702,7 +713,7 @@ async function readRosterFlags(serverId: string, projection: Projection) {
       bans: rosterFile,
       properties: playerProperties,
     }),
-    projection,
+    settingsProjection(context),
   );
   const ops = rows(files.ops, 'ops.json');
   const whitelist = rows(files.whitelist, 'whitelist.json');
@@ -876,7 +887,7 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
   const roster = tracker?.roster ?? (await loadRoster(context.server));
   const now = Date.now();
 
-  const reading = readRosterFlags(serverId, settingsProjection(context));
+  const reading = readRosterFlags(context);
   context.properties = reading.then(({ properties }) => projected(serverId, properties));
   const [live, { flags }, properties] = await Promise.all([
     readOnline(context),
@@ -1051,6 +1062,19 @@ export async function setWhitelistEnabled(
   );
 }
 
+// Outside the RCON fallback catch: an unsupported game must never fall through
+// to reading Minecraft files, even while offline.
+async function loadAccessListContext(serverId: string) {
+  const context = await loadContext(serverId);
+  if (!supportsPlayerAdministration(context.blueprint)) {
+    throw rconError(
+      'not_supported',
+      'Player access lists are available only for Minecraft Java servers.',
+    );
+  }
+  return context;
+}
+
 export interface WhitelistView {
   enabled: boolean | null;
   names: string[];
@@ -1065,7 +1089,7 @@ export interface WhitelistView {
  * the same list the server will use on its next start.
  */
 export async function getWhitelist(serverId: string): Promise<WhitelistView> {
-  const context = await loadContext(serverId);
+  const context = await loadAccessListContext(serverId);
   context.properties = readProjected(serverId, settingsProjection(context));
   const properties = await context.properties.catch(() => null);
   const enabled = properties?.getBoolean('white-list') ?? null;
@@ -1089,8 +1113,8 @@ export interface BanView {
 }
 
 export async function getBans(serverId: string): Promise<BanView> {
+  const context = await loadAccessListContext(serverId);
   try {
-    const context = await loadContext(serverId);
     const [players, ips] = await Promise.all([
       runRcon(context, playerCommands.banlistPlayers()),
       runRcon(context, playerCommands.banlistIps()),
