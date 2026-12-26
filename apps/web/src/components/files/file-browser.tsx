@@ -1,10 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode, RefObject } from 'react';
+import { Fragment, memo, useId, useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { FileEntry } from '@platter/shared';
 import { LIMITS, formatBytes, formatCount, formatRelativeTime } from '@platter/shared';
 import { Archive } from 'pixelarticons/react/Archive.js';
 import { ArrowDown } from 'pixelarticons/react/ArrowDown.js';
 import { ArrowUp } from 'pixelarticons/react/ArrowUp.js';
+import { ChevronLeft } from 'pixelarticons/react/ChevronLeft.js';
+import { ChevronRight } from 'pixelarticons/react/ChevronRight.js';
+import { Search } from 'pixelarticons/react/Search.js';
+import { Check } from 'pixelarticons/react/Check.js';
+import { Copy } from 'pixelarticons/react/Copy.js';
 import { Close } from 'pixelarticons/react/Close.js';
 import { Download } from 'pixelarticons/react/Download.js';
 import { File as FileIcon } from 'pixelarticons/react/File.js';
@@ -36,9 +42,8 @@ import {
   BreadcrumbPage,
   BreadcrumbSeparator,
 } from '@/components/ui/breadcrumb';
-import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
-import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { Checkbox, checkboxVariants } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogBody,
@@ -50,7 +55,15 @@ import {
 import { Field, FieldError, FieldHelper, FieldLabel } from '@/components/ui/field';
 import { FileUpload, FileUploadDropzone, FileUploadTrigger } from '@/components/ui/file-upload';
 import { Input } from '@/components/ui/input';
-import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/menu';
+import {
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuSeparator,
+  MenuTrigger,
+  useMenu,
+} from '@/components/ui/menu';
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import { Progress } from '@/components/ui/progress';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
@@ -63,6 +76,9 @@ import {
 } from '@/components/ui/table';
 import { toast } from '@/components/ui/toast';
 import {
+  FILE_PAGE_SIZE,
+  useDebouncedValue,
+  useMediaQuery,
   useCompressPaths,
   useCopyPath,
   useCreateDirectory,
@@ -73,9 +89,9 @@ import {
   useRenamePath,
   useWriteFile,
 } from '@/hooks';
-import { api, errorMessage } from '@/lib/api-client.js';
+import { api, ApiError, errorMessage } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
-import { cn } from '@/lib/utils';
+import { cn, copyToClipboard } from '@/lib/utils';
 
 /**
  * The file manager for one server's data volume.
@@ -113,6 +129,7 @@ interface UploadTask {
   status: 'uploading' | 'done' | 'failed';
   error?: string;
   abort: () => void;
+  conflict?: { file: File; directory: string };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -170,10 +187,13 @@ interface UploadHandle {
   abort: () => void;
 }
 
+class UploadConflict extends Error {}
+
 function uploadFile(
   serverId: string,
   directory: string,
   file: File,
+  replace: boolean,
   onProgress: (loaded: number) => void,
 ): UploadHandle {
   const request = new XMLHttpRequest();
@@ -181,7 +201,13 @@ function uploadFile(
     const body = new FormData();
     body.append('file', file);
 
-    request.open('POST', api.url(`/servers/${serverId}/files/upload`, { path: directory }));
+    request.open(
+      'POST',
+      api.url(`/servers/${serverId}/files/upload`, {
+        path: directory,
+        createOnly: replace ? undefined : true,
+      }),
+    );
     request.withCredentials = true;
     const token = api.accessToken;
     if (token) request.setRequestHeader('authorization', `Bearer ${token}`);
@@ -196,6 +222,7 @@ function uploadFile(
         return;
       }
       // The API answers with its standard error envelope; surface its message, not the status.
+      let conflict = false;
       let message = `The server refused the upload (HTTP ${request.status}).`;
       try {
         const parsed: unknown = JSON.parse(request.responseText);
@@ -205,12 +232,18 @@ function uploadFile(
           'error' in parsed &&
           typeof (parsed as { error: { message?: unknown } }).error.message === 'string'
         ) {
-          message = (parsed as { error: { message: string } }).error.message;
+          const detail = (parsed as { error: { message: string; code?: string } }).error;
+          message = detail.message;
+          conflict = detail.code === 'already_exists';
         }
       } catch {
         // Not JSON — a proxy or gateway answered. The status-derived message stands.
       }
-      reject(new Error(message));
+      reject(
+        request.status === 409 && !replace && conflict
+          ? new UploadConflict(message)
+          : new Error(message),
+      );
     });
     request.addEventListener('error', () =>
       reject(new Error('The connection dropped before the upload finished.')),
@@ -244,91 +277,23 @@ export interface FileBrowserProps {
   className?: string;
 }
 
-export function FileBrowser({
-  serverId,
-  serverName,
-  path,
-  onNavigate,
-  onOpenFile,
-  canWrite,
-  canDelete,
-  readOnlyReason = null,
-  className,
-}: FileBrowserProps) {
+export function FileBrowser(props: FileBrowserProps) {
+  return <ServerFiles key={props.serverId} {...props} />;
+}
+
+// Uploads belong to the server. Their destinations stay fixed when the operator changes folders.
+function ServerFiles(props: FileBrowserProps) {
+  const { serverId, serverName, path, canWrite, onNavigate, className } = props;
   const queryClient = useQueryClient();
-  const listing = useFileList(serverId, path);
-
-  const [sort, setSort] = useState<{ key: SortKey; direction: SortDirection }>({
-    key: 'name',
-    direction: 'asc',
-  });
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [uploads, setUploads] = useState<UploadTask[]>([]);
-
-  const [renaming, setRenaming] = useState<FileEntry | null>(null);
-  const [creating, setCreating] = useState<'file' | 'folder' | null>(null);
-  const [deleting, setDeleting] = useState<FileEntry[] | null>(null);
-
-  const rename = useRenamePath(serverId);
-  const createDirectory = useCreateDirectory(serverId);
-  const writeFile = useWriteFile(serverId);
-  const deletePaths = useDeletePaths(serverId);
-  const compress = useCompressPaths(serverId);
-  const extract = useExtractArchive(serverId);
-  const copyPath = useCopyPath(serverId);
-  const downloadFile = useDownloadFile(serverId);
-
-  // A selection is a set of paths in *this* folder. Carrying it across a navigation would
-  // let a Delete press act on rows that are no longer on screen.
-  useEffect(() => setSelected(new Set()), [path]);
-
-  const entries = useMemo(() => {
-    const rows = [...(listing.data?.entries ?? [])];
-    const factor = sort.direction === 'asc' ? 1 : -1;
-    rows.sort((left, right) => {
-      // Folders first regardless of the sort — every file manager does this, and mixing
-      // them makes a large folder impossible to scan.
-      if (left.type !== right.type) {
-        if (left.type === 'directory') return -1;
-        if (right.type === 'directory') return 1;
-      }
-      if (sort.key === 'size') return (left.sizeBytes - right.sizeBytes) * factor;
-      if (sort.key === 'modified') {
-        return (
-          (new Date(left.modifiedAt).getTime() - new Date(right.modifiedAt).getTime()) * factor
-        );
-      }
-      return left.name.localeCompare(right.name, undefined, { numeric: true }) * factor;
-    });
-    return rows;
-  }, [listing.data, sort]);
-
-  const selectedEntries = useMemo(
-    () => entries.filter((entry) => selected.has(entry.path)),
-    [entries, selected],
-  );
-
-  const toggleSort = useCallback((key: SortKey) => {
-    setSort((previous) =>
-      previous.key === key
-        ? { key, direction: previous.direction === 'asc' ? 'desc' : 'asc' }
-        : { key, direction: key === 'name' ? 'asc' : 'desc' },
-    );
-  }, []);
-
-  const toggleSelection = useCallback((entryPath: string, checked: boolean) => {
-    setSelected((previous) => {
-      const next = new Set(previous);
-      if (checked) next.add(entryPath);
-      else next.delete(entryPath);
-      return next;
-    });
-  }, []);
+  const [replacing, setReplacing] = useState<UploadTask | null>(null);
 
   // -- uploads ---------------------------------------------------------------------------
 
   const queueRef = useRef<Array<() => void>>([]);
   const activeRef = useRef(0);
+  const changedFolders = useRef(new Set<string>());
+  const lastRefresh = useRef(0);
 
   const pump = useCallback(() => {
     while (activeRef.current < MAX_CONCURRENT_UPLOADS && queueRef.current.length > 0) {
@@ -340,22 +305,22 @@ export function FileBrowser({
   }, []);
 
   const startUploads = useCallback(
-    (files: File[]) => {
-      if (files.length === 0) return;
+    (files: File[], replace = false) => {
+      if (!canWrite || files.length === 0) return false;
       if (!api.accessToken) {
         toast.create({
           title: 'Upload not started',
           description: 'Your session is being refreshed. Try the upload again in a moment.',
           type: 'error',
         });
-        return;
+        return false;
       }
 
       for (const file of files) {
         const id = `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
         const run = () => {
-          const handle = uploadFile(serverId, path, file, (loaded) => {
+          const handle = uploadFile(serverId, path, file, replace, (loaded) => {
             setUploads((previous) =>
               previous.map((task) => (task.id === id ? { ...task, loaded } : task)),
             );
@@ -372,20 +337,41 @@ export function FileBrowser({
                   task.id === id ? { ...task, status: 'done', loaded: file.size } : task,
                 ),
               );
+              changedFolders.current.add(path);
               void queryClient.invalidateQueries({
-                queryKey: queryKeys.files.list(serverId, path),
+                queryKey: queryKeys.files.content(serverId, joinPath(path, file.name)),
               });
             })
             .catch((cause: unknown) => {
               setUploads((previous) =>
                 previous.map((task) =>
-                  task.id === id ? { ...task, status: 'failed', error: errorMessage(cause) } : task,
+                  task.id === id
+                    ? {
+                        ...task,
+                        status: 'failed',
+                        error: errorMessage(cause),
+                        ...(cause instanceof UploadConflict
+                          ? { conflict: { file, directory: path } }
+                          : {}),
+                      }
+                    : task,
                 ),
               );
             })
             .finally(() => {
               activeRef.current -= 1;
               pump();
+              // Uploading a region can finish many files per second. Refresh
+              // periodically during long transfers, and once as the queue drains.
+              if (activeRef.current === 0 || Date.now() - lastRefresh.current > 1500) {
+                for (const folder of changedFolders.current) {
+                  void queryClient.invalidateQueries({
+                    queryKey: queryKeys.files.list(serverId, folder),
+                  });
+                }
+                changedFolders.current.clear();
+                lastRefresh.current = Date.now();
+              }
             });
         };
 
@@ -397,248 +383,31 @@ export function FileBrowser({
             size: file.size,
             loaded: 0,
             status: 'uploading',
-            abort: () => undefined,
+            abort: () => {
+              queueRef.current = queueRef.current.filter((queued) => queued !== run);
+              setUploads((tasks) => tasks.filter((task) => task.id !== id));
+            },
           },
         ]);
         queueRef.current.push(run);
       }
       pump();
+      return true;
     },
-    [path, pump, queryClient, serverId],
+    [canWrite, path, pump, queryClient, serverId],
   );
 
+  const uploadStatus = useRef<HTMLHeadingElement>(null);
+  const replaceTrigger = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    setReplacing(null);
+  }, [path, canWrite]);
   const activeUploads = uploads.filter((task) => task.status === 'uploading');
 
-  // -- mutations with shared feedback ----------------------------------------------------
-
-  /**
-   * Runs a mutation and reports the outcome, both to the person and to the caller. The
-   * boolean matters: a dialog that closes on a failed rename throws away what was typed, and
-   * a selection cleared after a failed compress hides the rows the retry needs.
-   */
-  const runAction = useCallback(
-    async (label: string, action: () => Promise<unknown>, success: string): Promise<boolean> => {
-      try {
-        await action();
-        toast.create({ title: success, type: 'success' });
-        return true;
-      } catch (cause: unknown) {
-        toast.create({ title: label, description: errorMessage(cause), type: 'error' });
-        return false;
-      }
-    },
-    [],
-  );
-
-  // -- render ----------------------------------------------------------------------------
-
-  if (listing.isError) {
-    return (
-      <ErrorState
-        error={listing.error}
-        onRetry={() => void listing.refetch()}
-        title="Could not read the folder"
-        variant="inline"
-      />
-    );
-  }
-
-  const allSelected = entries.length > 0 && selected.size === entries.length;
-
+  const replacement = canWrite && replacing?.conflict?.directory === path ? replacing : null;
   return (
-    <div className={cn('flex flex-col gap-4', className)}>
+    <div className={cn('flex min-w-0 flex-col gap-4', className)}>
       <PathBreadcrumbs onNavigate={onNavigate} path={path} serverName={serverName} />
-
-      {/* ---- toolbar ---- */}
-      <FileUpload
-        allowDrop={canWrite}
-        className="gap-3"
-        maxFileSize={LIMITS.maxUploadBytes}
-        maxFiles={50}
-        onFileAccept={({ files }) => startUploads(files)}
-        onFileReject={({ files }) => {
-          for (const rejection of files) {
-            toast.create({
-              title: `${rejection.file.name} was not uploaded`,
-              description: rejection.errors.includes('FILE_TOO_LARGE')
-                ? `It is larger than the ${formatBytes(LIMITS.maxUploadBytes)} upload limit. Compress it first, or copy it onto the volume from the host.`
-                : 'That file is not accepted here.',
-              type: 'error',
-            });
-          }
-        }}
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            className={ACTION}
-            disabled={!canWrite}
-            onClick={() => setCreating('folder')}
-            variant="outline"
-            {...(canWrite || readOnlyReason !== 'permission'
-              ? {}
-              : { 'aria-describedby': 'files-readonly-hint' })}
-          >
-            <FolderPlus aria-hidden />
-            New folder
-          </Button>
-          <Button
-            className={ACTION}
-            disabled={!canWrite}
-            onClick={() => setCreating('file')}
-            variant="outline"
-            {...(canWrite || readOnlyReason !== 'permission'
-              ? {}
-              : { 'aria-describedby': 'files-readonly-hint' })}
-          >
-            <FileIcon aria-hidden />
-            New file
-          </Button>
-          <FileUploadTrigger asChild>
-            <Button className={ACTION} disabled={!canWrite} variant="outline">
-              <Upload aria-hidden />
-              Upload
-            </Button>
-          </FileUploadTrigger>
-
-          {!canWrite && readOnlyReason === 'permission' ? (
-            <p className="text-caption text-label-tertiary" id="files-readonly-hint">
-              Read-only access. Ask the owner for the files.write permission.
-            </p>
-          ) : null}
-        </div>
-
-        {/*
-          The whole listing is the drop target, with the click behaviour turned off — a
-          click anywhere in a file list opening an OS file picker would be unusable. The
-          Upload button above is the click path.
-        */}
-        <FileUploadDropzone
-          className={cn(
-            'block cursor-default rounded-md p-0 text-start',
-            /*
-              No resting border. The vendored dropzone draws a dashed one, which reads as an
-              upload widget — correct for a drop pad, wrong for a file listing that happens to
-              accept drops. The listing already sits in its own container, so a second dashed
-              outline around it is noise. `border-transparent` rather than `border-0` keeps the
-              box the same size, so nothing shifts when the drag state paints the border in.
-            */
-            'border-2 border-transparent border-solid',
-            'data-dragging:border-primary data-dragging:bg-accent-subtle',
-          )}
-          disableClick
-        >
-          {listing.isPending ? (
-            <ListingSkeleton />
-          ) : entries.length === 0 ? (
-            <EmptyState
-              description={
-                canWrite
-                  ? 'Drop files onto this panel to upload them, or make a folder to start organising. Everything here lives on the server’s data volume.'
-                  : 'This folder is empty.'
-              }
-              icon={<Folder />}
-              size="sm"
-              title={path === '' ? 'The volume is empty' : 'Nothing in this folder'}
-            />
-          ) : (
-            <>
-              {/* Desktop: a real table, sortable by column header. */}
-              <div className="hidden md:block">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="w-12 ps-3">
-                        <Checkbox
-                          aria-label={
-                            allSelected ? 'Clear the selection' : 'Select everything in this folder'
-                          }
-                          checked={allSelected ? true : selected.size > 0 ? 'indeterminate' : false}
-                          className="hit-target"
-                          onCheckedChange={({ checked }) =>
-                            setSelected(
-                              checked === true
-                                ? new Set(entries.map((row) => row.path))
-                                : new Set(),
-                            )
-                          }
-                        />
-                      </TableHead>
-                      <SortableHead
-                        current={sort}
-                        label="Name"
-                        onSort={toggleSort}
-                        sortKey="name"
-                      />
-                      <SortableHead
-                        className="w-32"
-                        current={sort}
-                        label="Size"
-                        onSort={toggleSort}
-                        sortKey="size"
-                      />
-                      <SortableHead
-                        className="w-44"
-                        current={sort}
-                        label="Modified"
-                        onSort={toggleSort}
-                        sortKey="modified"
-                      />
-                      <TableHead className="w-16 text-end">
-                        <span className="sr-only">Actions</span>
-                      </TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {entries.map((entry) => (
-                      <FileRow
-                        canDelete={canDelete}
-                        canWrite={canWrite}
-                        compress={compress}
-                        copyPath={copyPath}
-                        downloadFile={downloadFile}
-                        entry={entry}
-                        extract={extract}
-                        key={entry.path}
-                        onDelete={() => setDeleting([entry])}
-                        onNavigate={onNavigate}
-                        onOpenFile={onOpenFile}
-                        onRename={() => setRenaming(entry)}
-                        onToggle={toggleSelection}
-                        runAction={runAction}
-                        selected={selected.has(entry.path)}
-                      />
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-
-              {/* Phone: the same rows as cards. A five-column table at 360px is unreadable. */}
-              <ul className="divide-y divide-separator md:hidden">
-                {entries.map((entry) => (
-                  <FileCard
-                    canDelete={canDelete}
-                    canWrite={canWrite}
-                    compress={compress}
-                    copyPath={copyPath}
-                    downloadFile={downloadFile}
-                    entry={entry}
-                    extract={extract}
-                    key={entry.path}
-                    onDelete={() => setDeleting([entry])}
-                    onNavigate={onNavigate}
-                    onOpenFile={onOpenFile}
-                    onRename={() => setRenaming(entry)}
-                    onToggle={toggleSelection}
-                    runAction={runAction}
-                    selected={selected.has(entry.path)}
-                  />
-                ))}
-              </ul>
-            </>
-          )}
-        </FileUploadDropzone>
-      </FileUpload>
-
       {/* ---- upload queue ---- */}
       {uploads.length > 0 ? (
         <section
@@ -646,7 +415,11 @@ export function FileBrowser({
           className="flex flex-col gap-2 rounded-md border border-separator-strong p-3"
         >
           <div className="flex items-center justify-between gap-3">
-            <h3 className="font-sans text-subhead font-semibold text-label">
+            <h3
+              ref={uploadStatus}
+              tabIndex={-1}
+              className="font-sans text-subhead font-semibold text-label"
+            >
               {activeUploads.length > 0
                 ? `Uploading ${formatCount(activeUploads.length, 'file')}`
                 : 'Uploads'}
@@ -673,7 +446,7 @@ export function FileBrowser({
                     >
                       {task.name}
                     </span>
-                    <span className="tabular shrink-0 font-mono text-caption text-label-tertiary">
+                    <span className="tabular shrink-0 font-mono text-caption text-label-secondary">
                       {task.status === 'uploading'
                         ? `${formatBytes(task.loaded)} / ${formatBytes(task.size)}`
                         : task.status === 'done'
@@ -701,7 +474,24 @@ export function FileBrowser({
                     />
                   ) : null}
                   {task.status === 'failed' ? (
-                    <p className="text-caption text-danger">{task.error}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-subhead text-danger wrap-anywhere" role="alert">
+                        {task.error}
+                      </p>
+                      {canWrite && task.conflict?.directory === path ? (
+                        <Button
+                          variant="outline"
+                          className={ACTION}
+                          aria-label={`Replace file ${task.name}`}
+                          onClick={(event) => {
+                            replaceTrigger.current = event.currentTarget;
+                            setReplacing(task);
+                          }}
+                        >
+                          Replace file
+                        </Button>
+                      ) : null}
+                    </div>
                   ) : null}
                 </li>
               );
@@ -715,15 +505,488 @@ export function FileBrowser({
         </section>
       ) : null}
 
+      <FolderBrowser key={path} {...props} startUploads={startUploads} />
+      <FileReviewDialog
+        action="Replace file"
+        finalFocusEl={() =>
+          replaceTrigger.current?.isConnected ? replaceTrigger.current : uploadStatus.current
+        }
+        name={replacement?.name}
+        onClose={() => setReplacing(null)}
+        onConfirm={() => {
+          if (!replacement?.conflict) return;
+          if (!startUploads([replacement.conflict.file], true)) return;
+          setUploads((tasks) => tasks.filter((task) => task.id !== replacement.id));
+          setReplacing(null);
+        }}
+      />
+    </div>
+  );
+}
+
+// One instance per folder keeps search, page, selection and dialogs local to this path.
+const FolderBrowser = memo(function FolderBrowser({
+  serverId,
+  path,
+  onNavigate,
+  onOpenFile,
+  canWrite,
+  canDelete,
+  readOnlyReason,
+  startUploads,
+}: FileBrowserProps & { startUploads: (files: File[]) => void }) {
+  const wide = useMediaQuery('(min-width: 768px)');
+  const [sort, setSort] = useState<{ key: SortKey; direction: SortDirection }>({
+    key: 'name',
+    direction: 'asc',
+  });
+  const [page, setPage] = useState(1);
+  const [draft, setDraft] = useState('');
+  const search = draft.trim();
+  const debounced = useDebouncedValue(search, 300);
+  const waiting = search !== '' && search !== debounced;
+  const offset = (page - 1) * FILE_PAGE_SIZE;
+  const listing = useFileList(
+    serverId,
+    path,
+    {
+      offset,
+      sort: sort.key,
+      direction: sort.direction,
+      ...(search ? { search } : {}),
+    },
+    !waiting,
+  );
+  const searchBox = useRef<HTMLInputElement>(null);
+  const status = useRef<HTMLParagraphElement>(null);
+  const [selected, setSelected] = useState<ReadonlySet<FileEntry>>(new Set());
+  const [renaming, setRenaming] = useState<FileEntry | null>(null);
+  const [creating, setCreating] = useState<'file' | 'folder' | null>(null);
+  const [deleting, setDeleting] = useState<FileEntry[] | null>(null);
+  const extractTrigger = useRef<HTMLElement | null>(null);
+  const [subfolder, setSubfolder] = useState('');
+  const [extracting, setExtracting] = useState<FileEntry | null>(null);
+  const [createError, setCreateError] = useState('');
+
+  const rename = useRenamePath(serverId);
+  const createDirectory = useCreateDirectory(serverId);
+  const writeFile = useWriteFile(serverId);
+  const deletePaths = useDeletePaths(serverId);
+  const compress = useCompressPaths(serverId);
+  const extract = useExtractArchive(serverId);
+  const copyPath = useCopyPath(serverId);
+  const downloadFile = useDownloadFile(serverId);
+
+  // A cached page may predate a restore or permission change. Wait for the
+  // first response for this visit before offering actions on any of its names.
+  const data = listing.isSuccess && listing.isFetchedAfterMount && !waiting ? listing.data : null;
+  const total = data?.total ?? data?.entries.length ?? 0;
+  const pages = Math.max(1, Math.ceil(total / FILE_PAGE_SIZE));
+  const outOfRange = !!data && page > pages;
+  const busy = waiting || (!data && !listing.isError) || outOfRange;
+  // Old, unpaged responses are bounded here too. Never sort a volume in the browser.
+  const entries =
+    !data || outOfRange
+      ? []
+      : data.total === undefined
+        ? data.entries.slice(offset, offset + FILE_PAGE_SIZE)
+        : data.entries.slice(0, FILE_PAGE_SIZE);
+  // A refetch can remove a path or replace it with a different entry. Only act on
+  // snapshots still present in the visible response, never on a stale path alone.
+  const selectedEntries = entries.filter((entry) => selected.has(entry));
+  const allSelected = entries.length > 0 && selectedEntries.length === entries.length;
+  const visibleDelete =
+    canDelete && deleting?.every((entry) => entries.includes(entry)) ? deleting : null;
+  const visibleRename = canWrite && renaming && entries.includes(renaming) ? renaming : null;
+  const visibleExtract = canWrite && extracting && entries.includes(extracting) ? extracting : null;
+
+  function changePage(next: number, focus = true) {
+    setSelected(new Set());
+    setRenaming(null);
+    setDeleting(null);
+    setExtracting(null);
+    setPage(next);
+    if (focus) status.current?.focus();
+  }
+
+  useEffect(() => {
+    if (outOfRange && !listing.isFetching) changePage(pages);
+  }, [outOfRange, pages, listing.isFetching]);
+
+  function changeSearch(value: string) {
+    setDraft(value);
+    changePage(1, false);
+  }
+  function toggleSort(key: SortKey, direction?: SortDirection) {
+    setSort({
+      key,
+      direction:
+        direction ??
+        (sort.key === key
+          ? sort.direction === 'asc'
+            ? 'desc'
+            : 'asc'
+          : key === 'name'
+            ? 'asc'
+            : 'desc'),
+    });
+    changePage(1, wide);
+  }
+
+  const toggleSelection = useCallback((entry: FileEntry, checked: boolean) => {
+    setSelected((previous) => {
+      const next = new Set(previous);
+      if (checked) next.add(entry);
+      else next.delete(entry);
+      return next;
+    });
+  }, []);
+  function selectPage(checked: boolean) {
+    setSelected(checked ? new Set(entries) : new Set());
+  }
+
+  // -- mutations with shared feedback ----------------------------------------------------
+
+  /**
+   * Runs a mutation and reports the outcome, both to the person and to the caller. The
+   * boolean matters: a dialog that closes on a failed rename throws away what was typed, and
+   * a selection cleared after a failed compress hides the rows the retry needs.
+   */
+  const runAction = useCallback(
+    async (label: string, action: () => Promise<unknown>, success: string): Promise<boolean> => {
+      try {
+        await action();
+        toast.create({ title: success, type: 'success' });
+        return true;
+      } catch (cause: unknown) {
+        toast.create({ title: label, description: errorMessage(cause), type: 'error' });
+        return false;
+      }
+    },
+    [],
+  );
+
+  const destination = subfolder.trim();
+  const existing = entries.map((entry) => entry.name);
+  const destinationProblem =
+    visibleExtract && destination
+      ? nameProblem(
+          destination,
+          entries.filter((entry) => entry.type !== 'directory').map((entry) => entry.name),
+        )
+      : null;
+  const resetExtract = extract.reset;
+  const point = useRef<DOMRect | null>(null);
+  function reviewExtract(entry: FileEntry, trigger: HTMLElement | null) {
+    extractTrigger.current = trigger;
+    const basename = entry.name.replace(ARCHIVE_PATTERN, '').trim();
+    setSubfolder(nameProblem(basename) ? 'extracted' : basename);
+    resetExtract();
+    setExtracting(entry);
+  }
+  const Row = wide ? FileRow : FileCard;
+  const rows = entries.map((entry) => (
+    <Row
+      key={entry.path}
+      entry={entry}
+      selected={selected.has(entry)}
+      onNavigate={onNavigate}
+      onOpenFile={onOpenFile}
+      onToggle={toggleSelection}
+      point={point}
+    />
+  ));
+  const selectAllId = useId();
+  const selectAll = (
+    <>
+      <Checkbox
+        id={selectAllId}
+        aria-labelledby={selectAllId + '-label'}
+        checked={allSelected ? true : selectedEntries.length > 0 ? 'indeterminate' : false}
+        className="hit-target"
+        onCheckedChange={({ checked }) => selectPage(checked === true)}
+      />
+      <span id={selectAllId + '-label'} className="sr-only">
+        {allSelected ? 'Clear the selection' : 'Select all items on this page'}
+      </span>
+    </>
+  );
+
+  // -- render ----------------------------------------------------------------------------
+
+  return (
+    <>
+      {/* ---- toolbar ---- */}
+      <FileUpload
+        acceptedFiles={[]}
+        allowDrop={canWrite}
+        className="gap-3"
+        maxFileSize={LIMITS.maxUploadBytes}
+        maxFiles={50}
+        onFileAccept={({ files }) => startUploads(files)}
+        onFileReject={({ files }) => {
+          for (const rejection of files) {
+            toast.create({
+              title: `${rejection.file.name} was not uploaded`,
+              description: rejection.errors.includes('FILE_TOO_LARGE')
+                ? `It is larger than the ${formatBytes(LIMITS.maxUploadBytes)} upload limit. Compress it first, or copy it onto the volume from the host.`
+                : 'That file is not accepted here.',
+              type: 'error',
+            });
+          }
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              className={ACTION}
+              disabled={!canWrite}
+              onClick={() => {
+                setCreateError('');
+                setCreating('folder');
+              }}
+              variant="outline"
+              {...(canWrite || readOnlyReason !== 'permission'
+                ? {}
+                : { 'aria-describedby': 'files-readonly-hint' })}
+            >
+              <FolderPlus aria-hidden />
+              New folder
+            </Button>
+            <Button
+              className={ACTION}
+              disabled={!canWrite}
+              onClick={() => {
+                setCreateError('');
+                setCreating('file');
+              }}
+              variant="outline"
+              {...(canWrite || readOnlyReason !== 'permission'
+                ? {}
+                : { 'aria-describedby': 'files-readonly-hint' })}
+            >
+              <FileIcon aria-hidden />
+              New file
+            </Button>
+            <FileUploadTrigger asChild>
+              <Button className={ACTION} disabled={!canWrite} variant="outline">
+                <Upload aria-hidden />
+                Upload
+              </Button>
+            </FileUploadTrigger>
+
+            {!canWrite && readOnlyReason === 'permission' ? (
+              <p className="text-caption text-label-secondary" id="files-readonly-hint">
+                Read-only access. Ask the owner for the files.write permission.
+              </p>
+            ) : null}
+          </div>
+
+          <div className="flex min-w-0 max-w-md flex-1 basis-56 flex-wrap items-center gap-3">
+            <div className="relative min-w-0 flex-1 basis-56">
+              <Search
+                className="pointer-events-none absolute start-3 top-1/2 size-4 -translate-y-1/2 text-label-secondary"
+                aria-hidden
+              />
+              <Input
+                ref={searchBox}
+                className="h-11 ps-9 placeholder:text-label-secondary focus-visible:ring-ring/72"
+                aria-label="Search this folder"
+                type="search"
+                autoComplete="off"
+                maxLength={128}
+                placeholder="Search this folder"
+                value={draft}
+                onChange={(event) => changeSearch(event.target.value)}
+              />
+            </div>
+            {!wide ? (
+              <NativeSelect
+                aria-label="Sort files"
+                className="max-w-full [&>select]:h-11 [&>select:focus-visible]:ring-ring/72"
+                value={`${sort.key}-${sort.direction}`}
+                onChange={(event) => {
+                  const [key, dir] = event.target.value.split('-');
+                  toggleSort(key as SortKey, dir as SortDirection);
+                }}
+              >
+                <NativeSelectOption value="name-asc">Name A–Z</NativeSelectOption>
+                <NativeSelectOption value="name-desc">Name Z–A</NativeSelectOption>
+                <NativeSelectOption value="size-desc">Largest first</NativeSelectOption>
+                <NativeSelectOption value="size-asc">Smallest first</NativeSelectOption>
+                <NativeSelectOption value="modified-desc">Newest first</NativeSelectOption>
+                <NativeSelectOption value="modified-asc">Oldest first</NativeSelectOption>
+              </NativeSelect>
+            ) : null}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p
+            ref={status}
+            role="status"
+            tabIndex={-1}
+            className="scroll-mt-24 rounded-sm text-subhead text-label-secondary tabular focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
+            {busy
+              ? waiting
+                ? 'Searching this folder…'
+                : 'Reading the folder…'
+              : data && total > 0
+                ? `${(offset + 1).toLocaleString()}–${(offset + entries.length).toLocaleString()} of ${formatCount(total, search ? 'match' : 'item', search ? 'matches' : 'items')}`
+                : data
+                  ? search
+                    ? 'No matches'
+                    : '0 items'
+                  : ''}
+            {data?.unavailable ? ` · ${data.unavailable.toLocaleString()} unavailable` : ''}
+          </p>
+          {!busy && pages > 1 ? (
+            <FilePager page={page} pages={pages} onChange={changePage} />
+          ) : null}
+        </div>
+        {/*
+          The whole listing is the drop target, with the click behaviour turned off — a
+          click anywhere in a file list opening an OS file picker would be unusable. The
+          Upload button above is the click path.
+        */}
+        <FileUploadDropzone
+          className={cn(
+            'block cursor-default rounded-md p-0 text-start',
+            /*
+              No resting border. The vendored dropzone draws a dashed one, which reads as an
+              upload widget — correct for a drop pad, wrong for a file listing that happens to
+              accept drops. The listing already sits in its own container, so a second dashed
+              outline around it is noise. `border-transparent` rather than `border-0` keeps the
+              box the same size, so nothing shifts when the drag state paints the border in.
+            */
+            'border-2 border-transparent border-solid',
+            'data-dragging:border-primary data-dragging:bg-accent-subtle',
+          )}
+          disableClick
+          role="group"
+          aria-label="Folder contents"
+        >
+          {busy ? (
+            <ListingSkeleton />
+          ) : listing.isError ? (
+            <ErrorState
+              error={listing.error}
+              onRetry={() => void listing.refetch()}
+              title="Could not read the folder"
+              variant="inline"
+            />
+          ) : entries.length === 0 && search ? (
+            <EmptyState
+              title="Nothing matches this search"
+              description="Try another name or clear the search to see the whole folder."
+              size="sm"
+              action={{
+                label: 'Clear search',
+                onClick: () => {
+                  changeSearch('');
+                  searchBox.current?.focus();
+                },
+              }}
+            />
+          ) : entries.length === 0 && data?.unavailable ? (
+            <EmptyState
+              title="No readable items"
+              description="Some entries could not be read. Check the folder permissions or retry the listing."
+              size="sm"
+              action={{ label: 'Try again', onClick: () => void listing.refetch() }}
+            />
+          ) : entries.length === 0 ? (
+            <EmptyState
+              description={
+                canWrite
+                  ? 'Drop files onto this panel to upload them, or make a folder to start organising. Everything here lives on the server’s data volume.'
+                  : 'This folder is empty.'
+              }
+              icon={<Folder />}
+              size="sm"
+              title={path === '' ? 'The volume is empty' : 'Nothing in this folder'}
+            />
+          ) : (
+            <Menu
+              positioning={{ placement: 'bottom-end', getAnchorRect: () => point.current }}
+              onOpenChange={({ open }) => {
+                if (!open) point.current = null;
+              }}
+            >
+              {wide ? (
+                <Table aria-label="Files and folders" className="table-fixed">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-12 ps-3">{selectAll}</TableHead>
+                      <SortableHead
+                        current={sort}
+                        label="Name"
+                        onSort={toggleSort}
+                        sortKey="name"
+                      />
+                      <SortableHead
+                        className="w-32"
+                        current={sort}
+                        label="Size"
+                        onSort={toggleSort}
+                        sortKey="size"
+                      />
+                      <SortableHead
+                        className="w-44"
+                        current={sort}
+                        label="Modified"
+                        onSort={toggleSort}
+                        sortKey="modified"
+                      />
+                      <TableHead className="w-16 text-end">
+                        <span className="sr-only">Actions</span>
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>{rows}</TableBody>
+                </Table>
+              ) : (
+                <>
+                  <Button
+                    className="h-auto min-h-11 max-w-full px-2 text-subhead whitespace-normal"
+                    variant="ghost"
+                    onClick={() => selectPage(!allSelected)}
+                  >
+                    {allSelected ? 'Clear the selection' : 'Select all items on this page'}
+                  </Button>
+                  <ul className="divide-y divide-separator">{rows}</ul>
+                </>
+              )}
+              <RowActions
+                entries={entries}
+                canDelete={canDelete}
+                canWrite={canWrite}
+                compress={compress.mutateAsync}
+                copyPath={copyPath.mutateAsync}
+                downloadFile={downloadFile.mutateAsync}
+                onExtract={reviewExtract}
+                onRename={setRenaming}
+                onDelete={setDeleting}
+                onOpenFile={onOpenFile}
+                runAction={runAction}
+              />
+            </Menu>
+          )}
+        </FileUploadDropzone>
+        {!busy && pages > 1 && entries.length ? (
+          <FilePager bottom page={page} pages={pages} onChange={changePage} />
+        ) : null}
+      </FileUpload>
+
       {/* ---- selection action bar ---- */}
-      {selected.size > 0 ? (
+      {selectedEntries.length > 0 ? (
         <div
           className="sticky bottom-4 z-10 flex flex-wrap items-center gap-2 rounded-md border border-separator-strong bg-surface p-3 shadow-2"
           role="group"
           aria-label="Actions for the selected files"
         >
           <p className="me-auto text-subhead text-label">
-            {formatCount(selected.size, 'item')} selected
+            {formatCount(selectedEntries.length, 'item')} selected
           </p>
           <Button
             className={ACTION}
@@ -732,10 +995,10 @@ export function FileBrowser({
             onClick={() =>
               void runAction(
                 'Couldn’t create the archive',
-                () => compress.mutateAsync({ paths: [...selected] }),
+                () => compress.mutateAsync({ paths: selectedEntries.map((entry) => entry.path) }),
                 'Archive created in this folder',
               ).then((ok) => {
-                if (ok) setSelected(new Set());
+                if (ok) setSelected((current) => (current === selected ? new Set() : current));
               })
             }
             variant="outline"
@@ -756,7 +1019,7 @@ export function FileBrowser({
             Clear
           </Button>
           {!canDelete ? (
-            <p className="basis-full text-caption text-label-tertiary" id="files-nodelete-hint">
+            <p className="basis-full text-caption text-label-secondary" id="files-nodelete-hint">
               Deleting needs the files.delete permission.
             </p>
           ) : null}
@@ -765,14 +1028,14 @@ export function FileBrowser({
 
       {/* ---- dialogs ---- */}
       <RenameDialog
-        entry={renaming}
+        entry={visibleRename}
         isPending={rename.isPending}
         onClose={() => setRenaming(null)}
         onSubmit={(nextName) => {
-          if (!renaming) return;
+          if (!visibleRename || rename.isPending) return;
           void runAction(
             'Couldn’t rename it',
-            () => rename.mutateAsync({ from: renaming.path, to: joinPath(path, nextName) }),
+            () => rename.mutateAsync({ from: visibleRename.path, to: joinPath(path, nextName) }),
             `Renamed to ${nextName}`,
           ).then((ok) => {
             if (ok) setRenaming(null);
@@ -781,38 +1044,93 @@ export function FileBrowser({
       />
 
       <CreateDialog
-        existing={entries.map((entry) => entry.name)}
+        existing={existing}
         isPending={createDirectory.isPending || writeFile.isPending}
-        kind={creating}
+        kind={canWrite ? creating : null}
+        error={createError}
+        onEdit={() => setCreateError('')}
         onClose={() => setCreating(null)}
         onSubmit={(name) => {
+          if (!canWrite || !creating || createDirectory.isPending || writeFile.isPending) return;
           const target = joinPath(path, name);
-          if (creating === 'folder') {
-            void runAction(
-              'Could not create the folder',
-              () => createDirectory.mutateAsync(target),
-              `Created ${name}`,
-            ).then((ok) => {
-              if (ok) setCreating(null);
-            });
-            return;
-          }
-          void runAction(
-            'Couldn’t create the file',
-            () => writeFile.mutateAsync({ path: target, content: '' }),
-            `Created ${name}`,
-          ).then((ok) => {
-            if (ok) setCreating(null);
-          });
+          const request =
+            creating === 'folder'
+              ? createDirectory.mutateAsync(target)
+              : writeFile.mutateAsync({ path: target, content: '', createOnly: true });
+          void request.then(
+            () => {
+              toast.create({ title: `Created ${name}`, type: 'success' });
+              setCreating(null);
+            },
+            (cause: unknown) => setCreateError(errorMessage(cause)),
+          );
         }}
       />
 
+      <FileReviewDialog
+        action="Extract"
+        finalFocusEl={() =>
+          extractTrigger.current?.isConnected ? extractTrigger.current : status.current
+        }
+        name={visibleExtract?.name}
+        pending={extract.isPending}
+        disabled={Boolean(destinationProblem) || listing.isFetching}
+        onClose={() => setExtracting(null)}
+        onConfirm={() => {
+          if (!visibleExtract || destinationProblem || extract.isPending || listing.isFetching)
+            return;
+          extract.mutate(
+            {
+              path: visibleExtract.path,
+              destination: destination ? joinPath(path, destination) : path,
+            },
+            {
+              onSuccess: () => {
+                toast.create({
+                  title: destination
+                    ? `Extracted into ${destination}`
+                    : `Extracted ${visibleExtract.name} here`,
+                  type: 'success',
+                });
+                setExtracting(null);
+              },
+            },
+          );
+        }}
+      >
+        <Field invalid={Boolean(destinationProblem)}>
+          <FieldLabel>Subfolder (optional)</FieldLabel>
+          <Input
+            className="h-11 font-mono"
+            value={subfolder}
+            disabled={extract.isPending}
+            onChange={(event) => {
+              setSubfolder(event.target.value);
+              resetExtract();
+            }}
+          />
+          <FieldHelper>
+            Leave blank to extract here. An existing subfolder keeps its files.
+          </FieldHelper>
+          <FieldError>{destinationProblem}</FieldError>
+        </Field>
+        {extract.error ? (
+          <p role="alert" className="text-subhead text-danger wrap-anywhere">
+            {errorMessage(extract.error)}
+            {extract.error instanceof ApiError && extract.error.status === 409
+              ? ' Choose a new subfolder name and try again.'
+              : null}
+          </p>
+        ) : null}
+      </FileReviewDialog>
+
       <DeleteDialog
-        entries={deleting}
+        entries={visibleDelete}
         isPending={deletePaths.isPending}
         onClose={() => setDeleting(null)}
         onConfirm={() => {
-          const targets = deleting ?? [];
+          if (!visibleDelete?.length || deletePaths.isPending) return;
+          const targets = visibleDelete;
           void runAction(
             'Couldn’t delete that',
             () => deletePaths.mutateAsync(targets.map((entry) => entry.path)),
@@ -824,9 +1142,9 @@ export function FileBrowser({
           });
         }}
       />
-    </div>
+    </>
   );
-}
+});
 
 // ---------------------------------------------------------------------------------------
 // Breadcrumbs
@@ -853,7 +1171,7 @@ function PathBreadcrumbs({
 
   return (
     <Breadcrumb aria-label="Folder path" className="min-w-0 overflow-x-auto">
-      <BreadcrumbList className="flex-nowrap whitespace-nowrap">
+      <BreadcrumbList className="flex-wrap">
         <BreadcrumbItem>
           <Button
             className="h-11 rounded-sm px-2 text-subhead text-label-secondary hover:text-label"
@@ -873,7 +1191,7 @@ function PathBreadcrumbs({
                 <MenuTrigger asChild>
                   <Button
                     aria-label={`Show the ${hidden.length} folders in between`}
-                    className="hit-target h-11 rounded-sm px-2 text-label-tertiary"
+                    className="hit-target h-11 rounded-sm px-2 text-label-secondary"
                     variant="ghost"
                   >
                     …
@@ -901,22 +1219,24 @@ function PathBreadcrumbs({
           const target = segments.slice(0, absoluteIndex + 1).join('/');
           const last = absoluteIndex === segments.length - 1;
           return (
-            <BreadcrumbItem key={target}>
+            <Fragment key={target}>
               <BreadcrumbSeparator />
-              {last ? (
-                <BreadcrumbPage className="max-w-56 truncate px-2 text-subhead" title={segment}>
-                  {segment}
-                </BreadcrumbPage>
-              ) : (
-                <Button
-                  className="h-11 max-w-56 rounded-sm px-2 text-subhead text-label-secondary hover:text-label"
-                  onClick={() => onNavigate(target)}
-                  variant="ghost"
-                >
-                  <span className="truncate">{segment}</span>
-                </Button>
-              )}
-            </BreadcrumbItem>
+              <BreadcrumbItem>
+                {last ? (
+                  <BreadcrumbPage className="max-w-full truncate px-2 text-subhead" title={segment}>
+                    {segment}
+                  </BreadcrumbPage>
+                ) : (
+                  <Button
+                    className="h-11 max-w-full rounded-sm px-2 text-subhead text-label-secondary hover:text-label"
+                    onClick={() => onNavigate(target)}
+                    variant="ghost"
+                  >
+                    <span className="truncate">{segment}</span>
+                  </Button>
+                )}
+              </BreadcrumbItem>
+            </Fragment>
           );
         })}
       </BreadcrumbList>
@@ -961,30 +1281,89 @@ function SortableHead({
   );
 }
 
+// Keep the tri-state header on Ark. The binary rows use native checkboxes
+// with the same Shark styling, avoiding 100 state machines per folder page.
+function SelectFile({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="hit-target inline-flex size-4 shrink-0 cursor-pointer">
+      <input
+        type="checkbox"
+        checked={checked}
+        className="peer sr-only"
+        aria-label={label}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span
+        aria-hidden
+        data-checked={checked ? '' : undefined}
+        className={cn(
+          checkboxVariants(),
+          'pointer-events-none text-primary-foreground peer-checked:border-primary peer-checked:bg-primary peer-focus-visible:ring-[3px] peer-focus-visible:ring-ring/72 peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-background',
+        )}
+      >
+        {checked ? <Check className="size-3.5" /> : null}
+      </span>
+    </label>
+  );
+}
+
 interface RowProps {
   entry: FileEntry;
   selected: boolean;
-  canWrite: boolean;
-  canDelete: boolean;
-  onToggle: (path: string, checked: boolean) => void;
+  onToggle: (entry: FileEntry, checked: boolean) => void;
   onNavigate: (path: string) => void;
   onOpenFile: (entry: FileEntry) => void;
-  onRename: () => void;
-  onDelete: () => void;
-  runAction: (label: string, action: () => Promise<unknown>, success: string) => Promise<boolean>;
-  downloadFile: ReturnType<typeof useDownloadFile>;
-  compress: ReturnType<typeof useCompressPaths>;
-  extract: ReturnType<typeof useExtractArchive>;
-  copyPath: ReturnType<typeof useCopyPath>;
+  point: RefObject<DOMRect | null>;
 }
 
-/**
- * The per-row menu, used identically by the table row and the phone card and mirrored into a
- * right-click menu. It is a real button and not only a context menu, because a context menu
- * has no keyboard or touch equivalent.
- */
-function RowActions({
+// Ark supports a single menu with many triggers. Paths, unlike row indexes, stay
+// associated with the same file if a refresh reorders a page.
+function ActionTrigger({
   entry,
+  button,
+}: {
+  entry: FileEntry;
+  button?: RefObject<HTMLButtonElement | null>;
+}) {
+  return (
+    <MenuTrigger
+      value={encodeURIComponent(entry.path)}
+      ref={button}
+      aria-label={`Actions for ${entry.name}`}
+      className={cn(
+        buttonVariants({ variant: 'ghost', size: 'icon-lg' }),
+        'size-11 text-label-secondary hover:text-label',
+      )}
+    >
+      <MoreVertical aria-hidden className="size-4" />
+    </MenuTrigger>
+  );
+}
+
+interface RowActionsProps {
+  entries: FileEntry[];
+  canWrite: boolean;
+  canDelete: boolean;
+  onOpenFile: (entry: FileEntry) => void;
+  onRename: (entry: FileEntry) => void;
+  onDelete: (entries: FileEntry[]) => void;
+  runAction: (label: string, action: () => Promise<unknown>, success: string) => Promise<boolean>;
+  downloadFile: ReturnType<typeof useDownloadFile>['mutateAsync'];
+  compress: ReturnType<typeof useCompressPaths>['mutateAsync'];
+  onExtract: (entry: FileEntry, trigger: HTMLElement | null) => void;
+  copyPath: ReturnType<typeof useCopyPath>['mutateAsync'];
+}
+
+function RowActions({
+  entries,
   canWrite,
   canDelete,
   onOpenFile,
@@ -993,16 +1372,39 @@ function RowActions({
   runAction,
   downloadFile,
   compress,
-  extract,
+  onExtract,
   copyPath,
-  asContextMenu = false,
-}: Omit<RowProps, 'selected' | 'onToggle' | 'onNavigate'> & { asContextMenu?: boolean }) {
+}: RowActionsProps) {
+  const menu = useMenu();
+  const value = menu.triggerValue;
+  if (!value) return null;
+  const entry = entries.find((item) => encodeURIComponent(item.path) === value);
+  if (!entry) return null;
+  const triggerId = menu.getTriggerProps({ value }).id;
+  const trigger = () => (triggerId ? document.getElementById(triggerId) : null);
+  const copyName = async () => {
+    const ok = await copyToClipboard(entry.name);
+    toast.create(
+      ok
+        ? { title: 'Name copied', type: 'success' }
+        : {
+            title: 'Could not copy the name',
+            description: entry.name,
+            type: 'error',
+          },
+    );
+    // The clipboard fallback removes its temporary textbox. Only restore
+    // focus if the user hasn't already moved to another control.
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) trigger()?.focus();
+    });
+  };
   const editable = isEditable(entry);
-  const archive = ARCHIVE_PATTERN.test(entry.name);
+  const archive = entry.type === 'file' && ARCHIVE_PATTERN.test(entry.name);
   const isDirectory = entry.type === 'directory';
 
-  const items = (
-    <>
+  return (
+    <MenuContent className="w-64 max-w-[calc(100vw-2rem)] [&_[role=menuitem]]:min-h-11">
       {editable ? (
         <MenuItem onClick={() => onOpenFile(entry)} value="edit">
           <Notes aria-hidden />
@@ -1016,7 +1418,7 @@ function RowActions({
           if (isDirectory) return;
           void runAction(
             'Couldn’t download it',
-            () => downloadFile.mutateAsync(entry.path),
+            () => downloadFile(entry.path),
             `Downloading ${entry.name}`,
           );
         }}
@@ -1026,17 +1428,24 @@ function RowActions({
         {isDirectory ? 'Download (compress it first)' : 'Download'}
       </MenuItem>
 
-      <MenuItem disabled={!canWrite} onClick={onRename} value="rename">
+      <MenuItem
+        disabled={!canWrite}
+        onClick={() => {
+          if (canWrite) onRename(entry);
+        }}
+        value="rename"
+      >
         Rename
       </MenuItem>
 
       <MenuItem
         disabled={!canWrite}
         onClick={() =>
+          canWrite &&
           void runAction(
             'Couldn’t duplicate it',
             () =>
-              copyPath.mutateAsync({
+              copyPath({
                 from: entry.path,
                 to: joinPath(parentOf(entry.path), duplicateName(entry.name)),
               }),
@@ -1053,9 +1462,10 @@ function RowActions({
       <MenuItem
         disabled={!canWrite}
         onClick={() =>
+          canWrite &&
           void runAction(
             'Couldn’t create the archive',
-            () => compress.mutateAsync({ paths: [entry.path] }),
+            () => compress({ paths: [entry.path] }),
             `Compressed ${entry.name}`,
           )
         }
@@ -1068,44 +1478,41 @@ function RowActions({
       <MenuItem
         disabled={!canWrite || !archive}
         onClick={() => {
-          if (!archive) return;
-          void runAction(
-            'Couldn’t extract it',
-            () => extract.mutateAsync({ path: entry.path, destination: parentOf(entry.path) }),
-            `Extracted ${entry.name} here`,
-          );
+          if (!canWrite || !archive) return;
+          onExtract(entry, trigger());
         }}
         value="extract"
       >
-        {archive ? 'Extract here' : 'Extract (not an archive)'}
+        {archive ? 'Extract…' : 'Extract (not an archive)'}
       </MenuItem>
 
       <MenuSeparator />
 
-      <MenuItem disabled={!canDelete} onClick={onDelete} value="delete" variant="destructive">
+      <MenuItem
+        disabled={!canDelete}
+        onClick={() => {
+          if (canDelete) onDelete([entry]);
+        }}
+        value="delete"
+        variant="destructive"
+      >
         Delete
       </MenuItem>
-    </>
-  );
-
-  if (asContextMenu) {
-    return <ContextMenuContent className="w-56">{items}</ContextMenuContent>;
-  }
-
-  return (
-    <Menu>
-      <MenuTrigger asChild>
-        <Button
-          aria-label={`Actions for ${entry.name}`}
-          className="hit-target size-11 text-label-tertiary hover:text-label"
-          size="icon-lg"
-          variant="ghost"
-        >
-          <MoreVertical aria-hidden />
-        </Button>
-      </MenuTrigger>
-      <MenuContent className="w-56">{items}</MenuContent>
-    </Menu>
+      <MenuSeparator />
+      <MenuItem
+        value="copy-name"
+        className="flex-col items-start gap-1"
+        onClick={() => void copyName()}
+      >
+        <span className="flex items-center gap-2">
+          <Copy aria-hidden className="size-4" />
+          Copy name
+        </span>
+        <span className="max-w-full select-text font-mono text-caption text-label-secondary wrap-anywhere whitespace-pre-wrap">
+          {entry.name}
+        </span>
+      </MenuItem>
+    </MenuContent>
   );
 }
 
@@ -1129,7 +1536,7 @@ function OpenControl({
         aria-hidden
         className={cn(
           'size-4 shrink-0',
-          entry.type === 'directory' ? 'text-label' : 'text-label-tertiary',
+          entry.type === 'directory' ? 'text-label' : 'text-label-secondary',
         )}
       />
       <span className="truncate">{entry.name}</span>
@@ -1153,7 +1560,7 @@ function OpenControl({
   return (
     <Button
       className={cn(
-        'h-11 min-w-0 justify-start gap-2 rounded-sm px-2 text-subhead font-normal text-label',
+        'h-11 min-w-0 max-w-full justify-start gap-2 rounded-sm px-2 text-subhead font-normal text-label',
         className,
       )}
       onClick={() => (entry.type === 'directory' ? onNavigate(entry.path) : onOpenFile(entry))}
@@ -1165,52 +1572,53 @@ function OpenControl({
   );
 }
 
-function FileRow(props: RowProps) {
+const FileRow = memo(function FileRow(props: RowProps) {
   const { entry, selected, onToggle, onNavigate, onOpenFile } = props;
 
+  const trigger = useRef<HTMLButtonElement>(null);
   return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>
-        <TableRow data-state={selected ? 'selected' : undefined}>
-          <TableCell className="ps-3">
-            <Checkbox
-              aria-label={`Select ${entry.name}`}
-              checked={selected}
-              className="hit-target"
-              onCheckedChange={({ checked }) => onToggle(entry.path, checked === true)}
-            />
-          </TableCell>
-          <TableCell className="max-w-0">
-            <OpenControl entry={entry} onNavigate={onNavigate} onOpenFile={onOpenFile} />
-          </TableCell>
-          <TableCell className="tabular font-mono text-caption text-label-tertiary">
-            {entry.type === 'directory' ? '—' : formatBytes(entry.sizeBytes)}
-          </TableCell>
-          <TableCell className="text-caption text-label-tertiary">
-            <time dateTime={entry.modifiedAt} title={new Date(entry.modifiedAt).toLocaleString()}>
-              {formatRelativeTime(entry.modifiedAt)}
-            </time>
-          </TableCell>
-          <TableCell className="text-end">
-            <RowActions {...props} />
-          </TableCell>
-        </TableRow>
-      </ContextMenuTrigger>
-      <RowActions {...props} asContextMenu />
-    </ContextMenu>
+    <TableRow
+      data-state={selected ? 'selected' : undefined}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        props.point.current = new DOMRect(event.clientX, event.clientY, 0, 0);
+        trigger.current?.click();
+      }}
+    >
+      <TableCell className="ps-3">
+        <SelectFile
+          label={`Select ${entry.name}`}
+          checked={selected}
+          onChange={(checked) => onToggle(entry, checked)}
+        />
+      </TableCell>
+      <TableCell className="min-w-0">
+        <OpenControl entry={entry} onNavigate={onNavigate} onOpenFile={onOpenFile} />
+      </TableCell>
+      <TableCell className="tabular font-mono text-caption text-label-secondary">
+        {entry.type === 'directory' ? '—' : formatBytes(entry.sizeBytes)}
+      </TableCell>
+      <TableCell className="text-caption text-label-secondary">
+        <time dateTime={entry.modifiedAt} title={new Date(entry.modifiedAt).toLocaleString()}>
+          {formatRelativeTime(entry.modifiedAt)}
+        </time>
+      </TableCell>
+      <TableCell className="text-end">
+        <ActionTrigger entry={entry} button={trigger} />
+      </TableCell>
+    </TableRow>
   );
-}
+});
 
-function FileCard(props: RowProps) {
+const FileCard = memo(function FileCard(props: RowProps) {
   const { entry, selected, onToggle, onNavigate, onOpenFile } = props;
 
   return (
     <li className="flex items-center gap-2 px-2 py-1">
-      <Checkbox
-        aria-label={`Select ${entry.name}`}
+      <SelectFile
+        label={`Select ${entry.name}`}
         checked={selected}
-        className="hit-target ms-1"
-        onCheckedChange={({ checked }) => onToggle(entry.path, checked === true)}
+        onChange={(checked) => onToggle(entry, checked)}
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <OpenControl
@@ -1219,7 +1627,7 @@ function FileCard(props: RowProps) {
           onNavigate={onNavigate}
           onOpenFile={onOpenFile}
         />
-        <p className="tabular ps-2 font-mono text-caption text-label-tertiary">
+        <p className="tabular ps-2 font-mono text-caption text-label-secondary">
           {entry.type === 'directory' ? 'Folder' : formatBytes(entry.sizeBytes)}
           {' · '}
           <time dateTime={entry.modifiedAt} title={new Date(entry.modifiedAt).toLocaleString()}>
@@ -1227,10 +1635,10 @@ function FileCard(props: RowProps) {
           </time>
         </p>
       </div>
-      <RowActions {...props} />
+      <ActionTrigger entry={entry} />
     </li>
   );
-}
+});
 
 function ListingSkeleton() {
   return (
@@ -1238,9 +1646,6 @@ function ListingSkeleton() {
       {[0, 1, 2, 3, 4, 5].map((index) => (
         <Skeleton className="h-11 rounded-sm" key={index} />
       ))}
-      <span className="sr-only" role="status">
-        Reading the folder.
-      </span>
     </div>
   );
 }
@@ -1254,7 +1659,8 @@ function nameProblem(name: string, existing: readonly string[] = []): string | n
   const trimmed = name.trim();
   if (trimmed.length === 0) return 'Give it a name.';
   if (trimmed === '.' || trimmed === '..') return 'That name is reserved by the filesystem.';
-  if (trimmed.includes('/')) return 'A name cannot contain a slash. Use New folder to nest it.';
+  if (trimmed.includes('/') || trimmed.includes('\\'))
+    return 'A name cannot contain a slash. Use New folder to nest it.';
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001F\u007F]/.test(trimmed)) return 'A name cannot contain control characters.';
   if (existing.includes(trimmed)) return 'Something here already has that name.';
@@ -1329,12 +1735,16 @@ function RenameDialog({
 function CreateDialog({
   kind,
   existing,
+  error,
+  onEdit,
   isPending,
   onClose,
   onSubmit,
 }: {
   kind: 'file' | 'folder' | null;
   existing: readonly string[];
+  error: string;
+  onEdit: () => void;
   isPending: boolean;
   onClose: () => void;
   onSubmit: (name: string) => void;
@@ -1362,12 +1772,15 @@ function CreateDialog({
               if (!problem) onSubmit(name.trim());
             }}
           >
-            <Field invalid={Boolean(problem)}>
+            <Field invalid={Boolean(problem || error)}>
               <FieldLabel>Name</FieldLabel>
               <Input
                 autoFocus
                 className="h-11 font-mono"
-                onChange={(event) => setName(event.target.value)}
+                onChange={(event) => {
+                  onEdit();
+                  setName(event.target.value);
+                }}
                 placeholder={isFolder ? 'plugins' : 'server.properties'}
                 value={name}
               />
@@ -1376,7 +1789,7 @@ function CreateDialog({
                   ? 'Created in the current folder.'
                   : 'Created empty in the current folder.'}
               </FieldHelper>
-              <FieldError>{problem}</FieldError>
+              <FieldError>{problem || error}</FieldError>
             </Field>
           </form>
         </DialogBody>
@@ -1444,7 +1857,7 @@ function DeleteDialog({
             </ul>
           ) : null}
           {bytes > 0 ? (
-            <p className="tabular font-mono text-caption text-label-tertiary">
+            <p className="tabular font-mono text-caption text-label-secondary">
               {formatBytes(bytes)} freed.
             </p>
           ) : null}
@@ -1458,6 +1871,142 @@ function DeleteDialog({
             variant="destructive"
           >
             {single ? `Delete ${single.type === 'directory' ? 'folder' : 'file'}` : 'Delete them'}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+// Constant-size controls even when a region folder spans thousands of pages.
+function FilePager({
+  page,
+  pages,
+  onChange,
+  bottom = false,
+}: {
+  page: number;
+  pages: number;
+  onChange: (page: number) => void;
+  bottom?: boolean;
+}) {
+  return (
+    <nav
+      aria-label={bottom ? 'File pages below results' : 'File pages above results'}
+      className="flex min-w-0 flex-wrap items-center gap-1"
+    >
+      <Button
+        variant="ghost"
+        size="icon-lg"
+        className="size-11"
+        disabled={page <= 1}
+        aria-label="Previous page"
+        onClick={() => onChange(page - 1)}
+      >
+        <ChevronLeft aria-hidden />
+      </Button>
+      <form
+        className="flex min-w-0 flex-wrap items-center gap-2 text-subhead text-label-secondary"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const value = Number(new FormData(event.currentTarget).get('page'));
+          if (Number.isInteger(value) && value >= 1 && value <= pages) onChange(value);
+        }}
+      >
+        <label className="inline-flex items-center gap-2">
+          Page
+          <Input
+            key={page}
+            type="number"
+            name="page"
+            inputMode="numeric"
+            required
+            min={1}
+            max={pages}
+            defaultValue={page}
+            className="h-11 w-20 tabular focus-visible:ring-ring/72"
+          />
+        </label>
+        <span className="tabular">of {pages.toLocaleString()}</span>
+        <Button type="submit" variant="ghost" className="h-11 min-w-11 px-2 text-subhead">
+          Go
+        </Button>
+      </form>
+      <Button
+        variant="ghost"
+        size="icon-lg"
+        className="size-11"
+        disabled={page >= pages}
+        aria-label="Next page"
+        onClick={() => onChange(page + 1)}
+      >
+        <ChevronRight aria-hidden />
+      </Button>
+    </nav>
+  );
+}
+
+function FileReviewDialog({
+  action,
+  name,
+  pending = false,
+  disabled = false,
+  children,
+  finalFocusEl,
+  onClose,
+  onConfirm,
+}: {
+  action: 'Replace file' | 'Extract';
+  name?: string | undefined;
+  pending?: boolean;
+  disabled?: boolean;
+  children?: ReactNode;
+  finalFocusEl: () => HTMLElement | null;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const cancel = useRef<HTMLButtonElement>(null);
+  const replace = action === 'Replace file';
+  return (
+    <AlertDialog
+      open={name !== undefined}
+      initialFocusEl={() => cancel.current}
+      finalFocusEl={finalFocusEl}
+      onOpenChange={({ open }) => {
+        if (!open && !pending) onClose();
+      }}
+    >
+      <AlertDialogContent size="sm">
+        <AlertDialogHeader>
+          <AlertDialogTitle className="font-sans text-title-3 font-semibold wrap-anywhere">
+            {replace ? 'Replace the existing file?' : 'Extract this archive?'}
+          </AlertDialogTitle>
+        </AlertDialogHeader>
+        <AlertDialogBody
+          className="flex flex-col gap-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+          tabIndex={0}
+          role="region"
+          aria-label={replace ? 'Replacement details' : 'Extraction details'}
+        >
+          <AlertDialogDescription className="wrap-anywhere text-label-secondary">
+            {replace
+              ? `Uploading ${name} again will replace the file with that name in this folder. Back up anything you need to keep.`
+              : `Extracting ${name} stops if a file would be overwritten.`}
+          </AlertDialogDescription>
+          {children}
+        </AlertDialogBody>
+        <AlertDialogFooter className="flex-wrap">
+          <AlertDialogCancel autoFocus ref={cancel} className={ACTION} disabled={pending}>
+            Cancel
+          </AlertDialogCancel>
+          <AlertDialogAction
+            className={ACTION}
+            disabled={pending || disabled}
+            isLoading={pending}
+            onClick={onConfirm}
+            variant={replace ? 'destructive' : 'default'}
+          >
+            {action}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

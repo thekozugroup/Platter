@@ -9,9 +9,8 @@ import { queryKeys } from '@/lib/query.js';
  *
  * Paths are plain strings throughout — the API's `serverPathSchema` normalises and
  * traversal-checks them server-side, so the client's only job is to send what the user
- * navigated to. Every mutation invalidates the *directory listing(s)* it could have
- * changed rather than the whole file tree, since a server's data volume can be large and a
- * full-tree refetch on every write would make the editor feel like it is fighting itself.
+ * navigated to. A single-file edit invalidates the enclosing directory. Operations on a
+ * subtree also invalidate cached descendants. Only active views refetch.
  */
 
 /** No leading slash, no trailing slash, `''` is the volume root — matches `serverPathSchema`. */
@@ -30,10 +29,33 @@ function invalidateDirs(
   }
 }
 
-export function useFileList(serverId: string, path: string): UseQueryResult<ListFilesResponse> {
+export const FILE_PAGE_SIZE = 100;
+
+export interface FileListOptions {
+  offset: number;
+  sort: 'name' | 'size' | 'modified';
+  direction: 'asc' | 'desc';
+  search?: string;
+}
+
+/** The directory key stays a prefix so writes invalidate every page and sort in this folder. */
+export function useFileList(
+  serverId: string,
+  path: string,
+  options: FileListOptions = { offset: 0, sort: 'name', direction: 'asc' },
+  enabled = true,
+): UseQueryResult<ListFilesResponse> {
+  const page = { ...options, limit: FILE_PAGE_SIZE };
   return useQuery({
-    queryKey: queryKeys.files.list(serverId, path),
-    queryFn: () => api.get<ListFilesResponse>(`/servers/${serverId}/files`, { query: { path } }),
+    queryKey: [...queryKeys.files.list(serverId, path), page],
+    queryFn: ({ signal }) =>
+      api.get<ListFilesResponse>(`/servers/${serverId}/files`, {
+        query: { path, ...page },
+        signal,
+      }),
+    enabled,
+    staleTime: 0,
+    gcTime: 60_000,
   });
 }
 
@@ -52,8 +74,8 @@ export function useFileContent(
 ): UseQueryResult<ReadFileResponse> {
   return useQuery({
     queryKey: queryKeys.files.content(serverId, path),
-    queryFn: () =>
-      api.get<ReadFileResponse>(`/servers/${serverId}/files/content`, { query: { path } }),
+    queryFn: ({ signal }) =>
+      api.get<ReadFileResponse>(`/servers/${serverId}/files/content`, { query: { path }, signal }),
     enabled: options.enabled ?? true,
   });
 }
@@ -61,6 +83,7 @@ export function useFileContent(
 export interface WriteFileInput {
   path: string;
   content: string;
+  createOnly?: boolean;
 }
 
 /** Not optimistic: a save that silently "succeeded" and then bounced would cost real work. */
@@ -69,8 +92,8 @@ export function useWriteFile(
 ): UseMutationResult<FileEntry, Error, WriteFileInput> {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ path, content }: WriteFileInput) =>
-      api.put<FileEntry>(`/servers/${serverId}/files/content`, { path, content }),
+    mutationFn: (input: WriteFileInput) =>
+      api.put<FileEntry>(`/servers/${serverId}/files/content`, input),
     onSuccess: (_entry, { path, content }) => {
       queryClient.setQueryData<ReadFileResponse>(
         queryKeys.files.content(serverId, path),
@@ -102,48 +125,17 @@ export interface RenamePathInput {
   to: string;
 }
 
-interface RenameContext {
-  previous: ListFilesResponse | undefined;
-  dir: string;
-}
-
-/** Optimistic when the rename stays inside one folder — the common case, and the one
- *  where the rollback is exactly "put the old name back". A cross-folder move just
- *  invalidates both ends; guessing at a partial move is more confusing than a brief wait. */
+// A rename may move the entry to another page, out of a search or across folders.
+// Re-read the server's ordering instead of rewriting one cached page in place.
 export function useRenamePath(
   serverId: string,
-): UseMutationResult<FileEntry, Error, RenamePathInput, RenameContext> {
+): UseMutationResult<FileEntry, Error, RenamePathInput> {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ from, to }: RenamePathInput) =>
       api.post<FileEntry>(`/servers/${serverId}/files/rename`, { from, to }),
-    onMutate: async ({ from, to }) => {
-      const fromDir = parentOf(from);
-      const toDir = parentOf(to);
-      if (fromDir !== toDir) return { previous: undefined, dir: fromDir };
-
-      await queryClient.cancelQueries({ queryKey: queryKeys.files.list(serverId, fromDir) });
-      const previous = queryClient.getQueryData<ListFilesResponse>(
-        queryKeys.files.list(serverId, fromDir),
-      );
-      if (previous) {
-        const toName = to.slice(to.lastIndexOf('/') + 1);
-        queryClient.setQueryData<ListFilesResponse>(queryKeys.files.list(serverId, fromDir), {
-          ...previous,
-          entries: previous.entries.map((entry) =>
-            entry.path === from ? { ...entry, name: toName, path: to } : entry,
-          ),
-        });
-      }
-      return { previous, dir: fromDir };
-    },
-    onError: (_error, _input, context) => {
-      if (context?.previous) {
-        queryClient.setQueryData(queryKeys.files.list(serverId, context.dir), context.previous);
-      }
-    },
-    onSettled: (_entry, _error, { from, to }) =>
-      invalidateDirs(queryClient, serverId, [parentOf(from), parentOf(to)]),
+    onSettled: () =>
+      void queryClient.invalidateQueries({ queryKey: queryKeys.files.all(serverId) }),
   });
 }
 
@@ -174,7 +166,9 @@ export function useDeletePaths(
   return useMutation({
     mutationFn: (paths: string[]) =>
       api.post<DeletePathsResult>(`/servers/${serverId}/files/delete`, { paths }),
-    onSuccess: (result) => invalidateDirs(queryClient, serverId, result.deleted.map(parentOf)),
+    // A folder deletion also affects cached descendants and file editors.
+    onSettled: () =>
+      void queryClient.invalidateQueries({ queryKey: queryKeys.files.all(serverId) }),
   });
 }
 
@@ -209,8 +203,8 @@ export function useExtractArchive(
         path,
         destination: destination ?? '',
       }),
-    onSuccess: (_entry, { destination, path }) =>
-      invalidateDirs(queryClient, serverId, [destination ?? parentOf(path)]),
+    onSettled: () =>
+      void queryClient.invalidateQueries({ queryKey: queryKeys.files.all(serverId) }),
   });
 }
 

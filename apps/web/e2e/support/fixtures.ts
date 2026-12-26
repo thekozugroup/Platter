@@ -164,10 +164,10 @@ export class PlatterApi {
     return ((await response.json()) as { id: string }).id;
   }
 
-  async writeNote(serverId: string, content: string) {
+  async writeNote(serverId: string, content: string, path = 'travel-notes.txt') {
     const response = await this.http.put(`/api/v1/servers/${serverId}/files/content`, {
       headers: this.headers,
-      data: { path: 'travel-notes.txt', content },
+      data: { path, content },
     });
     expect(response.ok(), 'write a small world note').toBe(true);
   }

@@ -134,6 +134,7 @@ export function useRestoreBackup(
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.backups.all(serverId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.files.all(serverId) });
     },
   });
 }
