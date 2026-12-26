@@ -539,6 +539,14 @@ after opening the file. Logout invalidates that user's pending grants on
 the process. Transfers that already started can finish. Do not log request
 bodies on the proxy. API keys retain the existing scoped GET endpoints.
 
+**Server deletion.** Platter checks the data and backup directories before
+removing their contents. Rust opens directory components without following
+symlinks. It refuses linked server roots, nested filesystems and trees
+deeper than 128 levels. Within a tree, it
+can unlink a symlink itself without opening the target. Linux also checks
+mount boundaries to catch same-device bind mounts. A failed cleanup can
+leave a partial tree. See [retrying deletion](DEPLOYMENT.md#if-server-deletion-stops-partway-through).
+
 **Archive imports.** The Files tab accepts tar, gzip-compressed tar and
 unencrypted single-disk ZIP files. ZIP imports support stored or deflated
 members with UTF-8 paths. The Rust worker checks record boundaries, expanded

@@ -34,6 +34,9 @@ change behaviour — the entry will say so.
 
 ### Changed
 
+- Server deletion now checks both storage directories before removing
+  files. If cleanup fails, fix the storage issue and retry deletion. A
+  separate copy is still essential for any world you want to keep.
 - The live console processes fragmented Docker logs incrementally. It limits
   pending writes per connection and batches screen updates during bursts.
 - MCP log searches run regular expressions in isolated workers with a time

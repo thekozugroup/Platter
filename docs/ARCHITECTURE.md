@@ -121,8 +121,10 @@ file fails the view so stale privileges are never inferred from an empty list.
 ### Publication and recovery
 
 - Backups stream regular files and directories into a compressed tar archive.
-  Platter records SHA-256 over the archive bytes. A running game can still
-  change files outside the panel. Stop it for a consistent backup.
+  Platter records SHA-256 over the archive bytes. The worker hands the API
+  an identity for the synced stage. After checking the game process, the API
+  asks Rust to promote that exact file or discard it. A running game can
+  still change files between reads. Stop it for a consistent backup.
 - A manual verification shares an archive worker slot with backups and
   restores. It reads the archive without opening the live directory. Only
   one check per server can run at once. The API rechecks the backup record
@@ -138,6 +140,11 @@ file fails the view so stale privileges are never inferred from an empty list.
 - Manual extraction rejects links and existing destination files. A new folder
   can be published with a single rename. An existing directory may require
   several moves. A crash can interrupt that merge.
+- Server deletion takes the lifecycle lock and snapshot guard. The database
+  transition to `deleting` requires no pending backups, active backups or
+  restores. New claims check the same state. Rust checks both storage trees
+  before removing either. Platter retains the database row and port bindings
+  until storage cleanup succeeds, so a failed delete can be retried.
 - Shutdown drains active jobs within the service's grace period. Startup
   reports interrupted jobs and retained recovery directories. Inspect both the
   current world and retained files before cleaning up or starting the server.

@@ -450,6 +450,23 @@ files from the current world. Select full replacement only when you want to disc
 files absent from the backup. Ensure enough free space for staging and keep a copy
 of the existing world. The server stays stopped for inspection.
 
+### If server deletion stops partway through
+
+Deleting a server removes its files and **all its panel backups**, including
+locked copies. Keep an independent copy of any world you need. Wait for
+backup and restore jobs to finish before deleting.
+
+If a server remains in `deleting`, check the API error and logs. Verify both
+storage roots, file permissions and nested mounts before retrying. On Linux
+the worker needs `openat2` with `RESOLVE_NO_XDEV` or mount IDs from `statx`.
+A policy blocking both prevents the worker from checking mount boundaries.
+Review the policy on the host. Avoid mounting other filesystems inside game
+or backup directories.
+
+A failed deletion can already have removed files. The panel keeps the server
+record and allocated ports so you can fix the cause and retry deletion.
+Recovery of lost files requires a separate copy.
+
 ## Upgrades and migrations
 
 Back up the complete installation first. Keep the previous image or the exact source
