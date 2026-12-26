@@ -205,7 +205,7 @@ struct Project {
 pub struct Pack {
     pub id: String,
     pub slug: String,
-    title: String,
+    pub title: String,
     description: String,
     icon_url: Option<String>,
     downloads: u64,

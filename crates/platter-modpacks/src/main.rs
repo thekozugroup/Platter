@@ -6,6 +6,9 @@
 //! (a link's exact ID or unique number). Its match is always first in the
 //! returned list of at most 200 eligible versions. currentVersion identifies
 //! the installed line independently and never selects a substitute on error.
+//! Updates evaluates 1..=24 independent checks against one public project.
+//! Each carries only the current version, game version and loader. Output
+//! positions correspond to the request order; the API owns server identity.
 //! Only detail may opt into includeReleaseNotes. Its releaseNotes array is
 //! aligned by ID with versions. Render as plain text, never HTML or Markdown.
 //! Pin requires an exact ID. Only legacy creation may opt into release numbers
@@ -35,6 +38,7 @@ enum Operation {
     Detail,
     Pin,
     ModVersions,
+    Updates,
 }
 
 // Keep upstream responses as slices. In particular, huge changelogs and dependency
@@ -51,6 +55,8 @@ struct Request<'a> {
     project: Option<&'a RawValue>,
     #[serde(borrow)]
     versions: Option<&'a RawValue>,
+    #[serde(borrow)]
+    checks: Option<catalog::List<&'a RawValue, 24>>,
     project_ref: Option<String>,
     game_version: Option<String>,
     loader: Option<String>,
@@ -162,7 +168,13 @@ fn run(input: impl Read) -> Result<Vec<u8>> {
     if bytes.len() as u64 > MAX_INPUT && !matches!(request.op, Operation::ModVersions) {
         return Err(Error::UPSTREAM);
     }
-    if (request.filter.is_some() && !matches!(request.op, Operation::ModVersions))
+    let updates = matches!(request.op, Operation::Updates);
+    if updates != request.checks.is_some()
+        || (updates
+            && (request.current_version.is_some()
+                || request.game_version.is_some()
+                || request.loader.is_some()))
+        || (request.filter.is_some() && !matches!(request.op, Operation::ModVersions))
         || ((request.requested_version.is_some() || request.include_release_notes)
             && !matches!(request.op, Operation::Detail))
         || ((request.legacy || request.version_id.is_some())
@@ -178,7 +190,7 @@ fn run(input: impl Read) -> Result<Vec<u8>> {
             }
             success(catalog::search(request.response.ok_or(Error::UPSTREAM)?)?)
         }
-        Operation::Detail | Operation::Pin => {
+        Operation::Detail | Operation::Pin | Operation::Updates => {
             if request.response.is_some() || request.project.is_none() || request.versions.is_none()
             {
                 return Err(Error::UPSTREAM);

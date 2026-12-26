@@ -4,6 +4,8 @@ use crate::catalog::{self, Channel, Pack, Version, Versions};
 use crate::{Error, Operation, Request, Result, notes, success};
 use serde::Serialize;
 
+mod updates;
+
 const NOT_FOUND: Error = Error::new(
     "not_found",
     "No matching installable Modrinth version was found.",
@@ -23,12 +25,9 @@ struct Filter<'a> {
 }
 
 impl<'a> Filter<'a> {
-    fn new(request: &'a Request) -> Result<Self> {
-        let game = request
-            .game_version
-            .as_deref()
-            .filter(|g| !matches!(*g, "" | "LATEST" | "SNAPSHOT"));
-        let loader = request.loader.as_deref().filter(|l| !l.is_empty());
+    fn new(game: Option<&'a str>, loader: Option<&'a str>) -> Result<Self> {
+        let game = game.filter(|g| !matches!(*g, "" | "LATEST" | "SNAPSHOT"));
+        let loader = loader.filter(|l| !l.is_empty());
         if game.is_some_and(|g| !catalog::valid_game(g))
             || loader.is_some_and(|l| !catalog::valid_loader(l))
         {
@@ -98,6 +97,19 @@ struct Detail<'a> {
     release_notes: Option<Vec<notes::Note<'a>>>,
 }
 
+// Catalog ordering covers the entire history, newest first. Both the
+// version selector and the grouped checks must compare publication times,
+// even for a beta pin or two releases with the same timestamp.
+fn recommendation<'a>(
+    mut compatible: impl Iterator<Item = &'a Version>,
+    current: Option<&Version>,
+) -> (Option<&'a Version>, Option<&'a Version>) {
+    let stable = compatible.find(|v| v.version_type == Channel::Release);
+    let update =
+        stable.filter(|v| current.is_some_and(|pin| v.date_published > pin.date_published));
+    (stable, update)
+}
+
 fn detail(
     project: &Pack,
     versions: &Versions,
@@ -110,12 +122,7 @@ fn detail(
         return Err(INCOMPATIBLE);
     }
     let compatible = versions.eligible.iter().filter(|v| matches(v));
-    let stable = compatible
-        .clone()
-        .find(|candidate| candidate.version_type == Channel::Release);
-    let update = stable.filter(|candidate| {
-        current.is_some_and(|installed| candidate.date_published > installed.date_published)
-    });
+    let (stable, update) = recommendation(compatible.clone(), current);
     let mut choices: Vec<_> = requested
         .into_iter()
         .chain(
@@ -200,7 +207,7 @@ fn pin(project: &Pack, versions: &Versions, filter: &Filter, request: &Request) 
 }
 
 pub fn resolve(request: Request) -> Result<Vec<u8>> {
-    let filter = Filter::new(&request)?;
+    let filter = Filter::new(request.game_version.as_deref(), request.loader.as_deref())?;
     let project = catalog::project(
         request.project,
         request.project_ref.as_deref().ok_or(Error::INVALID)?,
@@ -230,6 +237,9 @@ pub fn resolve(request: Request) -> Result<Vec<u8>> {
                 current,
                 requested,
             )
+        }
+        Operation::Updates => {
+            updates::run(&project, &versions, request.checks.ok_or(Error::INVALID)?.0)
         }
         Operation::Search | Operation::ModVersions => Err(Error::INVALID),
     }

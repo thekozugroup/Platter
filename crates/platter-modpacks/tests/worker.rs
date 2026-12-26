@@ -899,3 +899,159 @@ fn interval_includes_undisplayed_rows_and_too_large_notes_do_not_break_selection
     assert_eq!(result["releaseNotes"][1]["intervening"], 1);
     assert_eq!(result["update"]["id"], "Future12");
 }
+
+#[test]
+fn updates_resolve_each_pin_independently_even_when_legacy_or_stale() {
+    let mut r = request("updates");
+    r["versions"][0]["changelog"] = json!("No changelog or file info belongs in a summary");
+    r["checks"] = json!([
+        {"currentVersion":"Older123","gameVersion":"1.21.1","loader":"fabric"},
+        {"currentVersion":null},{"currentVersion":"Gone0123"},
+        {"currentVersion":"1.0","loader":"forge"},
+        {"currentVersion":"Newer123"},
+        {"currentVersion":"1.0","gameVersion":"LATEST"},
+        {"currentVersion":"Older123","gameVersion":"1.21.2"},
+        {"currentVersion":"Older123","loader":"unknown"},
+        {},{"currentVersion":""},{"currentVersion":"x".repeat(10000)},
+        {"currentVersion":"Older123"},
+    ]);
+    let old = json!({"id":"Older123","versionNumber":"1.0"});
+    let new = json!({"id":"Newer123","versionNumber":"1.1"});
+    let upgrade = json!({"status":"ok","current":old,"update":new});
+    let unknown = json!({"status":"unknown","current":null,"update":null});
+    let incompatible = json!({"status":"incompatible","current":old,"update":null});
+    assert_eq!(
+        data(&r),
+        json!({
+            "project":{"id":"Pack1234","title":"Sky Isles"},
+            "results":[upgrade,unknown,unknown,incompatible,
+               {"status":"ok","current":new,"update":null},upgrade,incompatible,incompatible,
+               unknown,unknown,unknown,upgrade]
+        })
+    );
+}
+
+#[test]
+fn updates_never_substitute_labels_or_stale_files_for_release_ids() {
+    let mut r = request("updates");
+    let mut hidden = version("Hidden12", "1.0", "2025-01-01T00:00:00Z");
+    hidden["status"] = json!("unlisted");
+    let mut bad = version("Broken12", "1.5", "2025-01-15T00:00:00Z");
+    bad["files"][0]["url"] =
+        json!("https://cdn.modrinth.com/data/Pack1234/versions/Newer123/Sky%20Isles.mrpack");
+    let decoy = version("Decoy123", "Missed12", "2024-01-01T00:00:00Z");
+    r["versions"]
+        .as_array_mut()
+        .unwrap()
+        .extend([hidden, bad, decoy]);
+    r["checks"] = json!([{"currentVersion":"Missed12"},{"currentVersion":"1.0"},
+        {"currentVersion":"Hidden12"},{"currentVersion":"Broken12"},{"currentVersion":"Older123"}]);
+    let reply = data(&r);
+    for i in 0..4 {
+        assert_eq!(
+            reply["results"][i],
+            json!({"status":"unknown","current":null,"update":null})
+        );
+    }
+    assert_eq!(reply["results"][4]["update"]["id"], "Newer123");
+}
+
+#[test]
+fn updates_keep_single_detail_parity_past_the_selector_cap() {
+    let mut r = request("updates");
+    let mut checks = Vec::new();
+    for i in 0..222 {
+        let mut v = version(
+            &format!("P{i:07}"),
+            &format!("2.{i}"),
+            "2025-02-01T00:00:00Z",
+        );
+        v["version_type"] = json!("beta");
+        r["versions"].as_array_mut().unwrap().push(v);
+    }
+    for (id, game, loader) in [
+        ("Another1", "1.21.1", "forge"),
+        ("Another2", "1.20.1", "fabric"),
+        ("Another3", "1.21.1", "forge"),
+    ] {
+        let mut v = version(id, id, "2025-03-01T12:00:00Z");
+        v["game_versions"] = json!([game]);
+        v["loaders"] = json!([loader]);
+        r["versions"].as_array_mut().unwrap().push(v);
+    }
+    for current in [
+        "Older123", "Newer123", "P0000022", "Another1", "Another2", "Another3",
+    ] {
+        checks.push(json!({"currentVersion":current}));
+    }
+    r["checks"] = json!(checks);
+    let batch = data(&r);
+    r.as_object_mut().unwrap().remove("checks");
+    r["op"] = json!("detail");
+    for (i, check) in checks.iter().enumerate() {
+        r["currentVersion"] = check["currentVersion"].clone();
+        let detail = data(&r);
+        let summary = &batch["results"][i];
+        assert_eq!(summary["status"], "ok");
+        for key in ["current", "update"] {
+            assert_eq!(summary[key].is_null(), detail[key].is_null());
+            for field in ["id", "versionNumber"] {
+                assert_eq!(summary[key][field], detail[key][field]);
+            }
+        }
+    }
+    assert_eq!(batch["results"][0]["update"]["id"], "Newer123");
+    assert!(batch["results"][2]["update"].is_null());
+    assert!(batch["results"][5]["update"].is_null());
+}
+
+#[test]
+fn updates_bound_both_frames_and_reject_mixed_controls() {
+    let mut r = request("updates");
+    fails(&r, "bad_request");
+    for bad in [
+        json!([]),
+        json!(null),
+        json!([null]),
+        json!([["Older123", null, null]]),
+        json!([{"currentVersion":4}]),
+        json!([{"serverId":"not a worker field"}]),
+        json!(vec![json!({}); 25]),
+    ] {
+        r["checks"] = bad;
+        fails(&r, "bad_request");
+    }
+    for (key, value) in [
+        ("loader", json!("forge")),
+        ("currentVersion", json!("Older123")),
+        ("includeReleaseNotes", json!(true)),
+        ("requestedVersion", json!("Newer123")),
+        ("legacy", json!(true)),
+        ("filter", json!({})),
+        ("versionId", json!("Older123")),
+    ] {
+        let mut malformed = request("updates");
+        malformed["checks"] = json!([{}]);
+        malformed[key] = value;
+        fails(&malformed, "bad_request");
+    }
+    r["checks"] = json!([{"currentVersion":"Older123"}]);
+    let duplicate = r.to_string().replace(
+        "\"currentVersion\":",
+        "\"currentVersion\":null,\"currentVersion\":",
+    );
+    assert_eq!(raw(duplicate.as_bytes())["code"], "bad_request");
+    r["op"] = json!("detail");
+    fails(&r, "bad_request");
+    r["op"] = json!("updates");
+    r["versions"][1]["project_id"] = json!("Other123");
+    fails(&r, "conflict");
+    r["versions"][1]["project_id"] = json!("Pack1234");
+    r["checks"] = json!(vec![json!({"currentVersion":"Older123"}); 24]);
+    r["versions"][0]["version_number"] = json!("\"".repeat(256));
+    r["versions"][1]["version_number"] = json!("\\".repeat(256));
+    let reply = data(&r);
+    assert_eq!(reply["results"].as_array().unwrap().len(), 24);
+    assert_eq!(reply["results"][23]["update"]["id"], "Newer123");
+    assert!(reply.to_string().len() < 64 * 1024);
+}
