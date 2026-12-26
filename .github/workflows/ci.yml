@@ -6,15 +6,14 @@ on:
   pull_request:
   workflow_dispatch:
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
 jobs:
   verify:
+    concurrency:
+      group: ci-verify-${{ github.ref }}
+      cancel-in-progress: true
     name: Typecheck, lint, test
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -66,6 +65,11 @@ jobs:
         run: pnpm build
 
   rust-macos:
+    # A queued macOS run can wait longer than a whole Linux build. Keep
+    # its place while coalescing subsequent pushes into one pending run.
+    concurrency:
+      group: ci-rust-macos-${{ github.ref }}
+      cancel-in-progress: false
     name: Rust workers on macOS (1.88)
     runs-on: macos-15
     timeout-minutes: 12
@@ -94,6 +98,9 @@ jobs:
           cargo +1.88.0 test --locked -p platter-storage --test packjars -- --ignored --exact refuse_mounted_server
 
   e2e:
+    concurrency:
+      group: ci-e2e-${{ github.ref }}
+      cancel-in-progress: true
     name: End-to-end
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -118,6 +125,9 @@ jobs:
         run: pnpm test:e2e
 
   docker:
+    concurrency:
+      group: ci-docker-${{ github.ref }}
+      cancel-in-progress: true
     name: Docker image
     runs-on: ubuntu-latest
     timeout-minutes: 25
