@@ -1,4 +1,7 @@
-use super::{CHANGED, DIRECTORY, DUPLICATE, LIMIT, MAX_DEPTH, MAX_PATH, REGULAR, Stage, UNSAFE};
+use super::{
+    CHANGED, DIRECTORY, DUPLICATE, LIMIT, MAX_DEPTH, MAX_PATH, REGULAR, Stage, UNSAFE, backup,
+    caller_connected,
+};
 use crate::{Result, Stats};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode};
 use std::ffi::OsStr;
@@ -7,23 +10,46 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+pub enum Task<'a> {
+    Usage,
+    // Require a stable view for the pre-exchange validation pass.
+    Validate,
+    // Used only after exchange, on the discarded tree.
+    PrepareCleanup,
+    Merge(&'a mut Stage),
+    Backup(&'a mut backup::Writer),
+}
+
 // Bounded depth-first traversal. Do not queue a path for every child in a
 // large directory. Usage counts apparent regular-file bytes like the old
-// local driver. Links are ignored while measuring and refused during merge.
-pub fn visit(root: &File, stage: Option<&mut Stage>) -> Result<Stats> {
+// local driver. Never follow links, including links to other directories.
+pub fn visit(root: &File, mut task: Task<'_>) -> Result<Stats> {
     let mut stats = Stats::default();
-    walk(root, Path::new(""), 0, &mut stats, stage)?;
+    walk(
+        Dir::read_from(root)?,
+        Path::new(""),
+        0,
+        &mut stats,
+        &mut task,
+    )?;
     Ok(stats)
 }
 
 fn walk(
-    dir: &File,
+    mut entries: Dir,
     relative: &Path,
     depth: usize,
     stats: &mut Stats,
-    mut stage: Option<&mut Stage>,
+    task: &mut Task<'_>,
 ) -> Result<()> {
-    let device = dir.metadata()?.dev();
+    // Consume each child descriptor in Dir instead of duplicating it. This
+    // keeps a 128-level walk below the usual macOS 256-descriptor soft limit.
+    let dir = entries.fd()?;
+    let directory = fs::fstat(dir)?;
+    #[cfg(target_os = "macos")]
+    let device = directory.st_dev as u64;
+    #[cfg(target_os = "linux")]
+    let device = directory.st_dev;
     // A bind mount can share the parent device. Never recurse into such a
     // tree when copying or deleting the displaced world after exchange.
     #[cfg(target_os = "linux")]
@@ -34,21 +60,43 @@ fn walk(
     {
         return Err(UNSAFE);
     }
-    for entry in Dir::read_from(dir)? {
+    if matches!(task, Task::PrepareCleanup) && directory.st_mode & 0o700 != 0o700 {
+        // Only modify verified directory descriptors. A displaced tree can
+        // still contain symlinks and hard links to objects outside the world.
+        fs::fchmod(dir, Mode::RWXU)?;
+    }
+    while let Some(entry) = entries.read() {
+        let dir = entries.fd()?;
         let entry = entry?;
         let name = entry.file_name();
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
         let child = relative.join(OsStr::from_bytes(name.to_bytes()));
+        if !matches!(task, Task::PrepareCleanup) && stats.entries % 4096 == 0 {
+            caller_connected()?;
+        }
+        if let Task::Backup(writer) = task
+            && writer.ignore.matches(&child)
+        {
+            // Excluded paths still count against the scan budget. Never
+            // stat or open them, even when the excluded entry is a link.
+            stats.add(0, u64::MAX)?;
+            continue;
+        }
         if depth >= MAX_DEPTH || child.as_os_str().len() > MAX_PATH {
             return Err(LIMIT);
         }
-        let info = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let Some(info) = task.observed(fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW))? else {
+            // A rotated log may disappear between readdir and stat. Count
+            // the scanned name against the work limit, with no file bytes.
+            stats.add(0, u64::MAX)?;
+            continue;
+        };
         #[cfg(target_os = "macos")]
-        let (dev, mode) = (info.st_dev as u64, u32::from(info.st_mode));
+        let dev = info.st_dev as u64;
         #[cfg(target_os = "linux")]
-        let (dev, mode) = (info.st_dev, info.st_mode);
+        let dev = info.st_dev;
         if dev != device {
             return Err(UNSAFE);
         }
@@ -61,25 +109,39 @@ fn walk(
         stats.add(size, (1 << 53) - 1)?;
         match kind {
             FileType::Directory => {
-                let subdir = File::from(fs::openat(dir, name, DIRECTORY, Mode::empty())?);
-                if let Some(stage) = stage.as_deref_mut() {
-                    stage.directory(&child, mode, true)?;
-                }
-                walk(&subdir, &child, depth + 1, stats, stage.as_deref_mut())?;
-            }
-            FileType::RegularFile => {
-                let Some(stage) = stage.as_deref_mut() else {
+                let Some(fd) = task.observed(fs::openat(dir, name, DIRECTORY, Mode::empty()))?
+                else {
                     continue;
                 };
-                if info.st_nlink > 1 {
-                    return Err(UNSAFE);
+                let subdir = File::from(fd);
+                let actual = subdir.metadata()?;
+                if actual.dev() != device || actual.ino() != info.st_ino {
+                    return Err(CHANGED);
                 }
-                let target = stage.path().join(&child);
-                if target.try_exists()? {
-                    if !target.is_file() {
-                        return Err(DUPLICATE);
+                match task {
+                    Task::Merge(stage) => {
+                        stage.directory(&child, actual.mode(), Some(actual.modified()?), true)?
                     }
+                    Task::Backup(writer) => writer.directory(&child, &actual)?,
+                    Task::Usage | Task::Validate | Task::PrepareCleanup => {}
+                }
+                walk(Dir::new(subdir)?, &child, depth + 1, stats, task)?;
+            }
+            FileType::RegularFile => {
+                if matches!(task, Task::Usage | Task::Validate | Task::PrepareCleanup) {
                     continue;
+                }
+                if info.st_nlink != 1 {
+                    return Err(task.link_error());
+                }
+                if let Task::Merge(stage) = task {
+                    let target = stage.path().join(&child);
+                    if target.try_exists()? {
+                        if !target.is_file() {
+                            return Err(DUPLICATE);
+                        }
+                        continue;
+                    }
                 }
                 let file = File::from(fs::openat(dir, name, REGULAR, Mode::empty())?);
                 let actual = file.metadata()?;
@@ -87,14 +149,57 @@ fn walk(
                     || actual.dev() != device
                     || actual.ino() != info.st_ino
                     || actual.len() != size
+                    || actual.nlink() != 1
                 {
                     return Err(CHANGED);
                 }
-                stage.file(&child, size, mode, Some(actual.modified()?), file)?;
+                match task {
+                    Task::Merge(stage) => {
+                        stage.file(&child, size, actual.mode(), Some(actual.modified()?), file)?
+                    }
+                    Task::Backup(writer) => writer.file(&child, &actual, file)?,
+                    Task::Usage | Task::Validate | Task::PrepareCleanup => {}
+                }
             }
-            _ if stage.is_some() => return Err(UNSAFE),
+            _ if !matches!(task, Task::Usage | Task::Validate | Task::PrepareCleanup) => {
+                return Err(task.link_error());
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+impl Task<'_> {
+    fn observed<T>(&self, result: rustix::io::Result<T>) -> Result<Option<T>> {
+        match result {
+            Err(rustix::io::Errno::NOENT) if matches!(self, Self::Usage) => Ok(None),
+            other => Ok(Some(other?)),
+        }
+    }
+
+    fn link_error(&self) -> crate::Error {
+        if matches!(self, Self::Backup(_)) {
+            backup::LINK
+        } else {
+            UNSAFE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::io::Errno;
+
+    #[test]
+    fn only_usage_skips_a_disappearing_child_and_only_for_not_found() {
+        let missing = || fs::statat(fs::CWD, "", AtFlags::SYMLINK_NOFOLLOW);
+        assert!(matches!(Task::Usage.observed(missing()), Ok(None)));
+        assert!(Task::Validate.observed(missing()).is_err());
+        assert!(Task::PrepareCleanup.observed(missing()).is_err());
+        for error in [Errno::ACCESS, Errno::LOOP, Errno::NOTDIR] {
+            assert!(Task::Usage.observed::<()>(Err(error)).is_err());
+        }
+    }
 }

@@ -1,4 +1,4 @@
-//! Platter writes portable node-tar archives of "." in one gzip member. Only
+//! Read portable node-tar and native backups in one gzip member. Only
 //! accept the regular file, directory and path metadata subset needed here.
 //! No archive field is ever passed to a generic unpack operation.
 use super::{CORRUPT, LIMIT, MAX_DEPTH, MAX_ENTRIES, MAX_PATH, Stage, UNSAFE};
@@ -27,7 +27,7 @@ impl<R: Read> Read for Hashed<R> {
 
 // Normalize leading "./" from node-tar before duplicate detection, but never
 // collapse a ".." traversal or accept Windows drive paths on a Linux host.
-fn relative(bytes: &[u8]) -> Result<PathBuf> {
+pub(super) fn relative(bytes: &[u8]) -> Result<PathBuf> {
     if bytes.is_empty() || bytes.len() > MAX_PATH || bytes.iter().any(|b| matches!(*b, 0 | b'\\')) {
         return Err(UNSAFE);
     }
@@ -93,7 +93,7 @@ pub fn extract(file: File, checksum: &str, stage: &mut Stage) -> Result<()> {
     if !info.is_file() {
         return Err(UNSAFE);
     }
-    if info.len() > stage.max_bytes + 256 * 1024 * 1024 {
+    if info.len() > super::compressed_limit(stage.max_bytes) {
         return Err(LIMIT);
     }
     let compressed = Hashed {
@@ -104,14 +104,18 @@ pub fn extract(file: File, checksum: &str, stage: &mut Stage) -> Result<()> {
     let mut tar = Archive::new(decoder);
     let mut pending = None;
     let mut found_member = false;
+    // Valid DEFLATE streams can expand by about 1032x on repeated data.
     let mut expansion = info
         .len()
-        .saturating_mul(1000)
+        .saturating_mul(1100)
         .saturating_add(16 * 1024 * 1024);
 
     // Raw iteration leaves the PAX and GNU long-name headers visible so a
     // declared metadata size can be checked before allocating its buffer.
     for (index, item) in tar.entries().map_err(|_| CORRUPT)?.raw(true).enumerate() {
+        if index % 4096 == 0 {
+            super::caller_connected()?;
+        }
         let mut item = item.map_err(|_| CORRUPT)?;
         let size = item.size();
         if index as u64 >= MAX_ENTRIES || size > expansion {
@@ -146,14 +150,14 @@ pub fn extract(file: File, checksum: &str, stage: &mut Stage) -> Result<()> {
             None => relative(&item.path_bytes())?,
         };
         let mode = item.header().mode().map_err(|_| CORRUPT)?;
+        let modified = item
+            .header()
+            .mtime()
+            .ok()
+            .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
         match kind {
-            EntryType::Directory if size == 0 => stage.directory(&path, mode, false)?,
+            EntryType::Directory if size == 0 => stage.directory(&path, mode, modified, false)?,
             EntryType::Regular if !path.as_os_str().is_empty() => {
-                let modified = item
-                    .header()
-                    .mtime()
-                    .ok()
-                    .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
                 stage.file(&path, size, mode, modified, item)?
             }
             _ => return Err(CORRUPT),

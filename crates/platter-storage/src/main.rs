@@ -3,8 +3,21 @@
 //! server's lifecycle lock with the game stopped throughout a restore.
 //!
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
+//!   {"op":"recovery","root":"/data/servers"}
+//!   {"op":"backup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz.part",
+//!    "ignore":["*.log","cache/**"],"maxBytes":2147483648}
 //!   {"op":"restore","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
 //!    "checksum":"<lowercase SHA-256>","truncate":false,"maxBytes":2147483648}
+//!
+//! Backup requires a private existing destination directory outside the
+//! server tree. Only a complete archive is published, without overwriting.
+//! On success the API promotes the .part file. maxBytes limits uncompressed
+//! file bytes. Backup returns compressed bytes and an additional checksum
+//! field (lowercase SHA-256). All operations count entries excluding root.
+//! Recovery checks only the trusted servers parent at API startup. It counts
+//! retained restore directories without reading or changing their contents.
+//! Log data.warning for an admin on recovery or when a committed restore
+//! could not confirm the exchange was durable or clean up the old world.
 //!
 //! stdout: {"ok":true,"data":{"bytes":123,"entries":2}} or
 //! {"ok":false,"code":"conflict","message":"..."}. No paths or file contents
@@ -23,6 +36,17 @@ enum Request {
     Usage {
         root: PathBuf,
     },
+    Recovery {
+        root: PathBuf,
+    },
+    Backup {
+        root: PathBuf,
+        archive: PathBuf,
+        #[serde(default)]
+        ignore: Vec<String>,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u64,
+    },
     Restore {
         root: PathBuf,
         archive: PathBuf,
@@ -37,6 +61,10 @@ enum Request {
 struct Stats {
     bytes: u64,
     entries: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checksum: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -64,13 +92,15 @@ impl Error {
 }
 
 fn run() -> Result<Stats> {
+    // Include room for 50 patterns of 200 JSON-escaped UTF-16 code units.
+    const MAX_INPUT: usize = 96 * 1024;
     let mut bytes = Vec::new();
     io::stdin()
         .lock()
-        .take(16385)
+        .take(MAX_INPUT as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::REQUEST)?;
-    if bytes.len() > 16384 {
+    if bytes.len() > MAX_INPUT {
         return Err(Error::REQUEST);
     }
     let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::REQUEST)?;

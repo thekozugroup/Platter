@@ -2,7 +2,10 @@
 //! below a server root and every piece of archive metadata are untrusted.
 //! Never write into the live tree, even during a non-truncating restore.
 mod archive;
+mod backup;
+mod ignore;
 mod stage;
+mod sync;
 mod walk;
 
 use crate::{Error, Request, Result, Stats};
@@ -31,7 +34,7 @@ const REGULAR: OFlags = OFlags::RDONLY
 
 const LIMIT: Error = Error::new(
     "insufficient_resources",
-    "The restore exceeds the disk allocation or the storage worker's safety limits.",
+    "The operation exceeds the disk allocation or the storage worker's safety limits.",
 );
 const CORRUPT: Error = Error::new(
     "bad_request",
@@ -43,7 +46,7 @@ const UNSAFE: Error = Error::new(
 );
 const CHANGED: Error = Error::new(
     "conflict",
-    "The server directory changed during the restore.",
+    "The server directory changed during the storage operation.",
 );
 const DUPLICATE: Error = Error::new("conflict", "Two entries conflict at the same restore path.");
 
@@ -68,6 +71,14 @@ impl From<Errno> for Error {
 }
 
 impl Stats {
+    // Keep very small allocations from admitting a million empty files.
+    fn account(&mut self, size: u64, max_bytes: u64) -> Result<()> {
+        if self.entries >= 4096 + max_bytes / 4096 {
+            return Err(LIMIT);
+        }
+        self.add(size, max_bytes)
+    }
+
     fn add(&mut self, size: u64, limit: u64) -> Result<()> {
         if self.entries == MAX_ENTRIES || size > limit - self.bytes {
             return Err(LIMIT);
@@ -81,6 +92,10 @@ impl Stats {
 // Open each component independently. O_NOFOLLOW on the last path component
 // alone would still allow a link anywhere in the parent chain.
 fn open_absolute(path: &Path, flags: OFlags) -> Result<File> {
+    open_if_present(path, flags)?.ok_or_else(|| Errno::NOENT.into())
+}
+
+fn open_if_present(path: &Path, flags: OFlags) -> Result<Option<File>> {
     if !path.is_absolute() || path.file_name().is_none() || path.as_os_str().len() > MAX_PATH {
         return Err(Error::REQUEST);
     }
@@ -106,14 +121,47 @@ fn open_absolute(path: &Path, flags: OFlags) -> Result<File> {
         } else {
             DIRECTORY
         };
-        fd = fs::openat(&fd, name, mode, Mode::empty())?;
+        fd = match fs::openat(&fd, name, mode, Mode::empty()) {
+            Err(Errno::NOENT) => return Ok(None),
+            result => result?,
+        };
     }
-    Ok(fd.into())
+    Ok(Some(fd.into()))
+}
+
+// Allow tar headers and DEFLATE overhead on incompressible worlds.
+fn compressed_limit(max_bytes: u64) -> u64 {
+    max_bytes + max_bytes / 100 + 256 * 1024 * 1024
+}
+
+fn caller_connected() -> Result<()> {
+    let stdout = io::stdout();
+    let mut fds = [PollFd::new(&stdout, PollFlags::OUT)];
+    poll(&mut fds, Some(&Timespec::default()))?;
+    if fds[0]
+        .revents()
+        .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+    {
+        return Err(Error::new(
+            "service_unavailable",
+            "The storage caller disconnected.",
+        ));
+    }
+    Ok(())
 }
 
 pub fn run(request: Request) -> Result<Stats> {
     match request {
-        Request::Usage { root } => walk::visit(&open_absolute(&root, DIRECTORY)?, None),
+        Request::Usage { root } => {
+            walk::visit(&open_absolute(&root, DIRECTORY)?, walk::Task::Usage)
+        }
+        Request::Recovery { root } => stage::recovery(&root),
+        Request::Backup {
+            root,
+            archive,
+            ignore,
+            max_bytes,
+        } => backup::create(&root, &archive, ignore, max_bytes),
         Request::Restore {
             root,
             archive,
@@ -135,40 +183,34 @@ pub fn run(request: Request) -> Result<Stats> {
             let mut stage = Stage::new(parent, max_bytes)?;
             archive::extract(file, &checksum, &mut stage)?;
             // Validate even a tree being discarded before recursive cleanup.
-            walk::visit(&live, (!truncate).then_some(&mut stage))?;
-            stage.finish(original.mode())?;
+            walk::visit(
+                &live,
+                if truncate {
+                    walk::Task::Validate
+                } else {
+                    walk::Task::Merge(&mut stage)
+                },
+            )?;
+            stage.commit(original.mode(), &live, |staged| {
+                // If the API died during a long restore, discard staging before
+                // publishing. The caller still must wait for exit on cancellation.
+                caller_connected()?;
 
-            // If the API died during a long restore, discard staging before
-            // publishing. The caller still must wait for exit on cancellation.
-            let stdout = io::stdout();
-            let mut fds = [PollFd::new(&stdout, PollFlags::OUT)];
-            poll(&mut fds, Some(&Timespec::default()))?;
-            if fds[0]
-                .revents()
-                .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
-            {
-                return Err(Error::new(
-                    "service_unavailable",
-                    "The restore caller disconnected.",
-                ));
-            }
-
-            // The only live mutation. Both paths are siblings. Failing closed on
-            // unsupported filesystems avoids a crash window between two renames.
-            let current = std::fs::symlink_metadata(&root)?;
-            if current.ino() != original.ino() || current.dev() != original.dev() {
-                return Err(CHANGED);
-            }
-            fs::renameat_with(fs::CWD, stage.path(), fs::CWD, &root, RenameFlags::EXCHANGE)
-                .map_err(|err| match err {
-                    Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::XDEV => {
-                        Error::UNSUPPORTED
-                    }
-                    _ => err.into(),
-                })?;
-            // TempDir now points to the displaced world. Cleanup is best effort
-            // after commit: a cleanup failure must not report a failed restore.
-            Ok(stage.stats)
+                // The only live mutation. Both paths are siblings. Failing closed on
+                // unsupported filesystems avoids a crash window between two renames.
+                let current = std::fs::symlink_metadata(&root)?;
+                if current.ino() != original.ino() || current.dev() != original.dev() {
+                    return Err(CHANGED);
+                }
+                fs::renameat_with(fs::CWD, staged, fs::CWD, &root, RenameFlags::EXCHANGE).map_err(
+                    |err| match err {
+                        Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::XDEV => {
+                            Error::UNSUPPORTED
+                        }
+                        _ => err.into(),
+                    },
+                )
+            })
         }
     }
 }
