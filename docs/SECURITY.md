@@ -539,11 +539,17 @@ window of 500 lines and an empty environment. A five-second startup deadline
 and a separate 250 ms matching deadline keep a slow search off the API event
 loop. Results identify partial scans.
 
-**Backups.** The API checks the recorded SHA-256 before stopping the server.
-The Rust worker checks the archive again during restore and rejects unsupported
-entries, links, unsafe paths and incomplete data. The staged tree is exchanged
-with the server directory on a supported local filesystem. A checksum detects
-damage. An attacker who can replace the archive and the database can replace
+**Backups.** Anyone with `backups.read` can check a completed archive while
+the game runs. Rust checks the recorded SHA-256 and size, rejects unsupported
+entries, links, unsafe paths and incomplete data, and enforces the expanded
+size limit. The result describes that read. Platter repeats the check before
+stopping a running game for restore, then verifies the archive again as it
+stages the files. The worker exchanges the staged tree with the server
+directory on a supported local filesystem. For rotation and deletion, it
+opens each directory without following links and removes only a regular,
+single-link archive inside the opened backup directory.
+
+A checksum detects damage. An attacker who can replace the archive and the database can replace
 the recorded checksum too. Maintain an independent, access-controlled copy.
 If an interruption leaves a `.platter-restore-*` directory, inspect both trees
 before removing anything. A game running during backup may change several

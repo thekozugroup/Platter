@@ -129,6 +129,8 @@ another version. The server can keep running throughout.
 2. In **Backups**, match the archive name, date and **Configured at backup**
    IDs. These are the settings at backup time. If the server had not started
    since a previous pin, its files could still belong to an older release.
+   Open **More actions** and select **Verify archive**. If the check fails,
+   keep the original files and try another copy.
 3. Select **Restore** and choose how to handle files added after the backup.
    The default merge keeps those files. It can leave two versions of a mod
    together. For an exact rollback, select **Replace all server files**, then

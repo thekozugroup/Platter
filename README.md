@@ -74,14 +74,14 @@ then rerun the original command from the updated checkout.
 
 ### Server operations
 
-| Task                | In Platter                                                                                                       |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Run games           | Allocate ports and memory, watch startup in the live console, and schedule power actions.                        |
-| Manage files        | Browse large folders, upload a world before first boot, edit configuration and extract ZIP or tar archives.      |
-| Protect worlds      | Schedule backups, lock copies you want to keep, and restore into a staged directory before replacing live files. |
-| Monitor a host      | Inspect CPU, memory, disk and network history. Check node capacity before adding another server.                 |
-| Share access        | Grant permissions per server and review actions in the audit log.                                                |
-| Connect other tools | Use the REST API at `/api/v1`, interactive documentation at `/docs` or a [scoped MCP client](docs/MCP.md).       |
+| Task                | In Platter                                                                                                    |
+| ------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Run games           | Allocate ports and memory, watch startup in the live console, and schedule power actions.                     |
+| Manage files        | Browse large folders, upload a world before first boot, edit configuration and extract ZIP or tar archives.   |
+| Protect worlds      | Schedule and lock backups, verify an archive while the game runs, and stage a restore before replacing files. |
+| Monitor a host      | Inspect CPU, memory, disk and network history. Check node capacity before adding another server.              |
+| Share access        | Grant permissions per server and review actions in the audit log.                                             |
+| Connect other tools | Use the REST API at `/api/v1`, interactive documentation at `/docs` or a [scoped MCP client](docs/MCP.md).    |
 
 The [blueprint catalog](apps/api/src/blueprints) also includes **Valheim,
 Terraria, Factorio, Palworld, Rust, Satisfactory, Enshrouded, Project Zomboid,

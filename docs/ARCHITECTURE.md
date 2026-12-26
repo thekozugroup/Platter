@@ -110,8 +110,14 @@ file fails the view so stale privileges are never inferred from an empty list.
 - Backups stream regular files and directories into a compressed tar archive.
   Platter records SHA-256 over the archive bytes. A running game can still
   change files outside the panel. Stop it for a consistent backup.
-- A restore checks the recorded digest before stopping a live game. The worker
-  checks the archive again as it stages files beside the server directory.
+- A manual verification shares an archive worker slot with backups and
+  restores. It reads the archive without opening the live directory. Only
+  one check per server can run at once. The API rechecks the backup record
+  and disk limit before returning the result. A disconnect or shutdown
+  cancels a manual check, including one waiting for a slot.
+- A restore checks the recorded digest, archive structure and expanded size
+  before stopping a live game. The worker checks the archive again as it
+  stages files beside the server directory.
   It publishes a completed tree with a same-filesystem exchange on supported
   systems. A failed preflight leaves the original tree in place. On confirmed
   publication, Platter records the archive's last restore time. An older

@@ -18,6 +18,10 @@ change behaviour — the entry will say so.
   without touching live server files.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
+- Choose **Verify archive** in Backups to check a copy without stopping
+  the game. The result includes the check time, entry count and expanded
+  size. Restores also check the archive against the server's disk limit
+  before stopping a running game.
 - Prepare files before a server's first start. Search and page large directories,
   confirm upload replacements and extract ZIP or tar archives into a new directory.
   If a file changes during editing, the browser keeps your draft so you can
@@ -28,6 +32,8 @@ change behaviour — the entry will say so.
 
 - The live console processes fragmented Docker logs incrementally. It limits
   pending writes per connection and batches screen updates during bursts.
+- MCP log searches run regular expressions in isolated workers with a time
+  limit. Large results report when a scan or response was cut short.
 - Rust workers handle pack metadata, file transfers, disk usage, backups and
   staged restores. A source build now needs Rust 1.88 or newer and Node.js
   22.13 or newer. The Docker build includes both toolchains.

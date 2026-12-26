@@ -424,8 +424,28 @@ made that archive.
    until you have verified the worlds in game. If a stopped container still points to
    a previous bind mount, resolve the binding before starting it.
 
-A server-level restore stages the replacement next to the live world, verifies the
-archive and swaps directories only after validation. The default merges unrelated
+### Check a server backup
+
+In **Backups**, open **More actions** on a completed archive and select
+**Verify archive**. This reads the full archive. It can take a while on a
+large world. You can cancel the check or leave the page. The game keeps
+running and Platter leaves the files alone.
+
+A successful check shows the time, number of entries and expanded size on
+the current page. It checks the saved SHA-256, recorded size when available,
+archive structure and the server's current disk limit. Free space, conflicts
+during a merge and the game's ability to load the world still need separate
+checks. Test a restore on an isolated copy before relying on it.
+
+For an API check, send an empty object to
+`POST /api/v1/servers/:serverId/backups/:id/verify` with `backups.read`
+on that server. The response includes `verifiedAt`, `entries` and expanded
+`bytes`. Platter allows one active check per server. Requests to this route
+are limited to six per minute.
+
+A server-level restore repeats the checks before stopping a running game.
+It stages the replacement next to the live world, verifies the archive again
+and swaps directories only after validation. The default merges unrelated
 files from the current world. Select full replacement only when you want to discard
 files absent from the backup. Ensure enough free space for staging and keep a copy
 of the existing world. The server stays stopped for inspection.
@@ -965,12 +985,12 @@ p.user.update({ where: { email: 'them@example.com' },
 
 ### `That backup archive failed its checksum check and will not be restored.`
 
-The archive on disk does not match the SHA-256 recorded when it was written. Platter refuses
-rather than extracting a corrupt world over a working one. The archive is damaged — bad disk,
-interrupted copy, edited file. Use an older backup.
+The archive on disk differs from the SHA-256 recorded when Platter wrote it.
+Keep the original and check for an interrupted copy or disk errors. Use a
+different backup that passes verification.
 
-You will also see `That backup has no recorded checksum and cannot be safely restored.` for a row
-whose backup never completed.
+An older backup may have no recorded checksum. Platter cannot verify or
+restore that archive through the panel. Preserve it for separate inspection.
 
 ### Mod install fails with `did not publish a checksum`
 
