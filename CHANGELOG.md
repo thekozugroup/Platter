@@ -95,6 +95,12 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Check [Factorio saves](docs/DEPLOYMENT.md#factorio-saves) before
+  startup. An uploaded world takes precedence over automatic generation.
+  Move interrupted `.tmp.zip` files aside before restarting.
+- Warn in the editor when the blueprint will replace a file on startup.
+  Simultaneous saves of one revision report a conflict to the other editors.
+- Discard queued commands when a private RCON connection stops responding.
 - Recheck account access and grants after Modrinth downloads and storage
   checks. A collaborator who loses access during a lookup can no longer
   save a new pin or receive a private file report.

@@ -96,7 +96,7 @@ export function powerBlockedReason(
     return 'This server is being deleted. Its container and volume are being removed.';
   }
   if (status === 'provisioning') {
-    return 'Platter is still creating the container. Power actions become available once it exists.';
+    return 'The server has not been installed yet. There is no running process.';
   }
 
   switch (action) {

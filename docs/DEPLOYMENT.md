@@ -908,6 +908,35 @@ status query for supported query ports. Other UDP ports return `null`.
 
 ## Game container settings
 
+### Factorio saves
+
+1. Stop the server and make a backup. For a new server, turn off
+   **Start after creating** if you plan to upload a world.
+2. Open **Files**. If `saves` is missing, use **New folder** to create it.
+   Open `saves` and check the folder path above the file list. Upload a
+   nonempty save such as `Blue circuits.zip` there. Leave it zipped.
+3. In **Settings**, turn on **Load the most recent save** or turn it off
+   and enter `Blue circuits` under **Save name**. Match the capitalization
+   and leave out `.zip`. Turn off **Generate a save if none exists** when
+   you want a missing world to stop startup.
+4. Start the game and confirm the map in the console before players join.
+   Set server options in **Settings**. Platter writes
+   `config/server-settings.json` and `config/rconpw` on every start.
+
+Platter inspects the save directory before replacing the container. It
+allows generation only if the directory is empty or absent and generation
+is enabled. This avoids a new `_autosave1.zip` taking precedence over your
+upload. The check reads directory metadata and cannot verify the contents
+of the world. Avoid changing files from the host during startup.
+
+If a save ends in `.tmp.zip`, the
+[game image](https://github.com/factoriotools/factorio-docker/blob/a2ea39d069563c3c61c837889e7e569fb95486ef/docker/files/docker-entrypoint.sh#L37-L41)
+can delete it at startup. Platter stops before that happens. Keep an
+untouched copy outside `saves/` and test recovery separately. Move nested
+folders, links, empty archives and incomplete uploads out of `saves/`.
+Use lowercase `.zip` and keep at most 16,384 entries. Recheck the save
+selection before restarting.
+
 ### Valheim schedules
 
 In **Settings**, use five cron fields for **Update check schedule** or

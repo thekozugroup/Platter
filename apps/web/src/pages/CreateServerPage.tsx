@@ -39,6 +39,7 @@ import {
   type VariableValues,
 } from '@/components/servers/variable-fields';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Field, FieldDescription, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import {
@@ -136,6 +137,7 @@ export function CreateServerPage() {
   const [nameTouched, setNameTouched] = useState(false);
   const [limits, setLimits] = useState<ResourceValue | null>(null);
   const [variables, setVariables] = useState<VariableValues>({});
+  const [startRequested, setStartRequested] = useState(true);
   const [apiErrors, setApiErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -162,6 +164,7 @@ export function CreateServerPage() {
     if (!blueprint) return;
     setPack(null);
     setPackJava(undefined);
+    setStartRequested(true);
     setVariables(defaultVariableValues(blueprint.variables));
     setLimits(defaultResources(blueprint, capacity));
     setApiErrors({});
@@ -246,7 +249,15 @@ export function CreateServerPage() {
       ...(fixedJava ? ['JAVA_VERSION'] : []),
     ];
   }, [showTypeStep, choosingPack, fixedJava]);
-  const promoteKeys = showTypeStep ? (PROMOTED_BY_TYPE[selectedType] ?? []) : [];
+  // A new volume has no saves. Keep any explicit decision to defer if generation is re-enabled.
+  const factorio = blueprintKey === 'factorio';
+  const needsSave = factorio && variables.GENERATE_NEW_SAVE === 'false';
+  const startOnCreate = startRequested && !needsSave;
+  const promoteKeys = factorio
+    ? ['GENERATE_NEW_SAVE']
+    : showTypeStep
+      ? (PROMOTED_BY_TYPE[selectedType] ?? [])
+      : [];
 
   const bounds = useMemo(
     () => (blueprint ? resourceBounds(blueprint, capacity) : null),
@@ -390,6 +401,7 @@ export function CreateServerPage() {
       blueprintKey: string;
       limits: ResourceValue;
       variables: VariableValues;
+      startOnCreate: boolean;
     }) =>
       api.post<Server>('/servers', {
         name: input.name,
@@ -398,26 +410,28 @@ export function CreateServerPage() {
         limits: input.limits,
         variables: input.variables,
         ports: {},
-        autoStart: true,
+        autoStart: input.startOnCreate,
         autoRestart: true,
-        startOnCreate: true,
+        startOnCreate: input.startOnCreate,
       }),
-    onSuccess: (created) => {
+    onSuccess: (created, input) => {
       // Seed the cache so the server's own screen has its record before its first fetch, and
       // the sidebar shows the new row immediately.
       queryClient.setQueryData(queryKeys.servers.detail(created.id), created);
       void queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
 
       toast.create({
-        title: `${created.name} is being created`,
-        description:
-          'Pulling the container image and running the install. Progress appears in the console.',
+        title: input.startOnCreate
+          ? `${created.name} is being created`
+          : `${created.name} is ready for files`,
+        description: input.startOnCreate
+          ? 'Pulling the container image and running the install. Progress appears in the console.'
+          : input.blueprintKey === 'factorio' && input.variables.GENERATE_NEW_SAVE === 'false'
+            ? 'Upload your zipped world to saves/ before choosing Start.'
+            : 'Upload your files, then choose Start to install and run the server.',
         type: 'info',
       });
-
-      // Straight to the server: the console streams the install line by line, which is the
-      // only honest picture of what is happening for the next few minutes.
-      void navigate(`/servers/${created.id}`);
+      void navigate(`/servers/${created.id}${input.startOnCreate ? '' : '/files'}`);
     },
     onError: (error: unknown) => {
       const fields = error instanceof ApiError ? error.fieldErrors : {};
@@ -456,6 +470,7 @@ export function CreateServerPage() {
       description: description.trim(),
       blueprintKey,
       limits: clampResources(limits, bounds),
+      startOnCreate,
       variables:
         choosingPack && pack?.target.version
           ? {
@@ -707,9 +722,56 @@ export function CreateServerPage() {
               </div>
             ) : null}
 
+            {isLastStep && blueprint ? (
+              <div className="flex max-w-prose flex-col gap-1 text-subhead wrap-anywhere">
+                <div className="flex items-center gap-3">
+                  <Checkbox
+                    id="start-on-create"
+                    className="hit-target"
+                    checked={startOnCreate}
+                    disabled={needsSave || create.isPending}
+                    aria-describedby="start-on-create-hint"
+                    onCheckedChange={({ checked }) => setStartRequested(checked === true)}
+                  />
+                  <label
+                    htmlFor="start-on-create"
+                    className="flex min-h-11 items-center font-medium text-label"
+                  >
+                    Start after creating
+                  </label>
+                </div>
+                <p id="start-on-create-hint" role="status" className="text-label-secondary">
+                  {startOnCreate ? (
+                    <>
+                      Install and start now. The console opens automatically. Turn this off to
+                      upload files first.
+                    </>
+                  ) : (
+                    <>
+                      {needsSave ? 'Turn on save generation to start now. ' : null}
+                      {factorio ? (
+                        <>
+                          {needsSave ? 'In Files, create ' : 'To use an existing save, create '}
+                          <code>saves/</code> and upload{' '}
+                          {variables.LOAD_LATEST_SAVE === 'false' ? (
+                            <bdi>{variables.SAVE_NAME}.zip</bdi>
+                          ) : (
+                            'your world as a .zip'
+                          )}{' '}
+                          there. Leave it zipped, then choose Start.{' '}
+                        </>
+                      ) : (
+                        'The Files tab opens first. Upload your files, then choose Start. '
+                      )}
+                      Start with Platter will be off in Settings.
+                    </>
+                  )}
+                </p>
+              </div>
+            ) : null}
             <div className="flex flex-wrap items-center gap-3">
               <Button
-                className="h-11 rounded-button px-5 text-subhead font-medium"
+                className="h-auto min-h-11 max-w-full rounded-button px-5 py-2 text-subhead font-medium whitespace-normal wrap-anywhere"
                 disabled={stepIndex === 0}
                 onClick={() => setStepIndex((current) => Math.max(0, current - 1))}
                 size="lg"
@@ -721,7 +783,7 @@ export function CreateServerPage() {
               {isLastStep ? (
                 <Button
                   {...(submitBlocker ? { 'aria-describedby': 'create-blocker' } : {})}
-                  className="h-11 rounded-button px-5 text-subhead font-medium"
+                  className="h-auto min-h-11 max-w-full rounded-button px-5 py-2 text-subhead font-medium whitespace-normal wrap-anywhere"
                   disabled={Boolean(submitBlocker) || !blueprint || !limits || create.isPending}
                   isLoading={create.isPending}
                   size="lg"
@@ -732,7 +794,7 @@ export function CreateServerPage() {
               ) : (
                 <Button
                   {...(currentBlocker ? { 'aria-describedby': 'create-blocker' } : {})}
-                  className="h-11 rounded-button px-5 text-subhead font-medium"
+                  className="h-auto min-h-11 max-w-full rounded-button px-5 py-2 text-subhead font-medium whitespace-normal wrap-anywhere"
                   disabled={Boolean(currentBlocker)}
                   onClick={() => setStepIndex((current) => Math.min(steps.length - 1, current + 1))}
                   size="lg"
@@ -747,13 +809,6 @@ export function CreateServerPage() {
                 </span>
               ) : null}
             </div>
-
-            {isLastStep && !submitBlocker ? (
-              <p className="max-w-prose text-caption text-label-tertiary">
-                Creating the server pulls the container image and runs the install, which can take a
-                few minutes on the first run. The console opens automatically.
-              </p>
-            ) : null}
           </div>
         </form>
       </PageBody>

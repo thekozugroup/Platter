@@ -44,7 +44,7 @@ const SERVER_STATUS_TONES: Record<ServerStatus, StatusTone> = {
 
 /** One-line explanation of what the server is actually doing, for tooltips and captions. */
 export const SERVER_STATUS_HINTS: Record<ServerStatus, string> = {
-  provisioning: 'Creating the container and its volume.',
+  provisioning: 'Installation is pending. Start installs and launches the server.',
   installing: "Running the blueprint's install script.",
   install_failed: 'The install script failed before the server started.',
   offline: 'The container exists but is not running.',

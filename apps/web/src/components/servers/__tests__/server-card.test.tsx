@@ -211,7 +211,7 @@ function json(body: unknown, status = 200): Response {
 }
 
 /** The whole API surface these three screens touch, answered from the fixtures above. */
-function mockApi(server: ServerSummary) {
+function mockApi(server: ServerSummary, extra?: Blueprint) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL) => {
@@ -219,8 +219,10 @@ function mockApi(server: ServerSummary) {
       if (url.includes('/auth/refresh')) {
         return json({ user: SESSION, accessToken: 'access-token', expiresIn: 900 });
       }
+      if (extra && url.includes('/blueprints/' + extra.key)) return json(extra);
       if (url.includes('/blueprints/minecraft-java')) return json(MINECRAFT_FULL);
-      if (url.includes('/blueprints')) return json({ data: [MINECRAFT] });
+      if (url.includes('/blueprints'))
+        return json({ data: extra ? [MINECRAFT, extra] : [MINECRAFT] });
       if (url.includes('/modpacks/modrinth'))
         return json({ hits: [], limit: 6, total: 0, offset: 0 });
       if (url.includes('/nodes')) return json({ data: [NODE] });
@@ -374,6 +376,8 @@ describe('ServerCard', () => {
 describe('powerBlockedReason', () => {
   it('allows exactly what the shared table allows', () => {
     expect(powerBlockedReason('offline', 'start')).toBeNull();
+    expect(powerBlockedReason('provisioning', 'start')).toBeNull();
+    expect(powerBlockedReason('provisioning', 'restart')).toMatch(/not been installed yet/);
     expect(powerBlockedReason('running', 'stop')).toBeNull();
     expect(powerBlockedReason('running', 'restart')).toBeNull();
     expect(powerBlockedReason('installing', 'kill')).toBeNull();
@@ -665,6 +669,105 @@ describe('VariableFields', () => {
 });
 
 describe('CreateServerPage', () => {
+  const start = () => screen.getByRole('checkbox', { name: 'Start after creating' });
+  const next = async (user: ReturnType<typeof userEvent.setup>) => {
+    const button = screen.getByRole('button', { name: 'Next' });
+    await waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
+  };
+  it.each([true, false])(
+    'sends the reviewed startup choice for Paper and keeps Minecraft consent required (%s)',
+    async (immediate) => {
+      const user = userEvent.setup();
+      mockApi(serverFixture());
+      renderScreen(<CreateServerPage />);
+      await user.click(await screen.findByRole('radio', { name: /Minecraft/ }));
+      await next(user);
+      await next(user);
+      await next(user);
+      expect(start()).toBeChecked();
+      if (!immediate) {
+        start().focus();
+        await user.keyboard(' ');
+        expect(start()).toHaveAccessibleDescription(
+          /Files tab opens first.*Start with Platter will be off/,
+        );
+        await user.click(screen.getByRole('button', { name: 'Back' }));
+        await next(user);
+        expect(start()).not.toBeChecked();
+      }
+      const create = screen.getByRole('button', { name: 'Create server' });
+      expect(create).toBeDisabled();
+      await user.click(screen.getByRole('checkbox', { name: 'I accept the Minecraft EULA' }));
+      const post = vi.spyOn(api, 'post').mockResolvedValue(serverFixture());
+      await user.click(create);
+      await waitFor(() =>
+        expect(post).toHaveBeenCalledWith(
+          '/servers',
+          expect.objectContaining({
+            autoStart: immediate,
+            startOnCreate: immediate,
+            autoRestart: true,
+            variables: expect.objectContaining({ TYPE: 'PAPER', EULA: 'true' }),
+          }),
+        ),
+      );
+      expect(post).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('requires deferred start only when Factorio needs an uploaded save and retains a deliberate deferral', async () => {
+    const user = userEvent.setup();
+    mockApi(serverFixture(), {
+      ...MINECRAFT_FULL,
+      key: 'factorio',
+      game: 'Factorio',
+      name: 'Factorio',
+      summary: 'Assembly lines',
+      variables: [
+        {
+          ...MINECRAFT_FULL.variables[0]!,
+          key: 'GENERATE_NEW_SAVE',
+          label: 'Generate a save if none exists',
+          required: false,
+          default: true,
+          advanced: true,
+        },
+      ],
+    });
+    renderScreen(<CreateServerPage />);
+    await user.click(await screen.findByRole('radio', { name: /Factorio/ }));
+    await next(user);
+    await next(user);
+    expect(start()).toBeChecked();
+    const generate = screen.getByLabelText('Generate a save if none exists');
+    await user.click(generate);
+    expect(start()).not.toBeChecked();
+    expect(start()).toBeDisabled();
+    expect(start()).toHaveAccessibleDescription(/saves.*Leave it zipped/);
+    await user.click(generate);
+    expect(start()).toBeChecked();
+    await user.click(start());
+    await user.click(generate);
+    await user.click(generate);
+    expect(start()).not.toBeChecked();
+    expect(start()).toBeEnabled();
+    await user.click(generate);
+    const post = vi.spyOn(api, 'post').mockResolvedValue(serverFixture());
+    await user.click(screen.getByRole('button', { name: 'Create server' }));
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        '/servers',
+        expect.objectContaining({
+          autoStart: false,
+          startOnCreate: false,
+          autoRestart: true,
+          variables: { GENERATE_NEW_SAVE: 'false' },
+        }),
+      ),
+    );
+  });
+
   it('requires a pack even after accepting the EULA, then clears that requirement for Paper', async () => {
     const user = userEvent.setup();
     mockApi(serverFixture());
@@ -679,6 +782,9 @@ describe('CreateServerPage', () => {
     expect(await screen.findByRole('searchbox', { name: 'Search Modrinth packs' })).toBeVisible();
     await user.click(screen.getByRole('checkbox', { name: /Minecraft EULA/i }));
     const create = screen.getByRole('button', { name: 'Create server' });
+    expect(create).toBeDisabled();
+    expect(create).toHaveAccessibleDescription(/Choose a Modrinth pack/);
+    await user.click(start());
     expect(create).toBeDisabled();
     expect(create).toHaveAccessibleDescription(/Choose a Modrinth pack/);
     await go('Back');
