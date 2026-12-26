@@ -10,6 +10,8 @@
 //!   {"op":"rename","root":"/data/servers/srv_abc","from":"a","to":"b"}
 //!   {"op":"copy","root":"/data/servers/srv_abc","from":"a","to":"b","maxBytes":2147483648}
 //!   {"op":"delete","root":"/data/servers/srv_abc","paths":["a","b"]}
+//!   {"op":"copyjar","root":"/data/servers/srv_abc","journal":".platter-jar-X1y2Z3",
+//!    "path":"mods/a.jar","restore":false,"expected":{"sizeBytes":123,"sha512":"<hex>"}}
 //!   {"op":"removejar","root":"/data/servers/srv_abc","path":"mods/a.jar",
 //!    "expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}
 //!   {"op":"checkpackjars","root":"/data/servers/srv_abc","entries":[
@@ -67,6 +69,12 @@
 //! mandatory for replacement and forbidden for createOnly. Verified writes
 //! additionally return both computed digests. Removejar returns {removed,
 //! warning?} and never removes a directory or follows a link.
+//! Copyjar moves no bytes through stdin/stdout. The trusted API creates a
+//! private journal beside the server. Only an initially absent live source
+//! returns {copied:false}. Success returns {copied:true,sizeBytes,warning?}.
+//! Restore reverses the copy and requires an empty
+//! slot unless previous identifies the current live JAR. Both operations
+//! enforce the same checks and 256 MiB ceiling as a managed JAR upload.
 //! Checkpackjars checks 1..2048 required direct mods/*.jar entries,
 //! at most 256 MiB each, 4 GiB total. The ordered results contain no paths
 //! or hashes. Incomplete checks leave unverifiable items unchecked.
@@ -179,6 +187,8 @@ enum Request {
         root: PathBuf,
         entries: Vec<storage::jar::Entry>,
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Copyjar(storage::jar::CopyOptions),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Removejar {
         root: PathBuf,
@@ -304,6 +314,8 @@ enum Output {
     Edited(storage::list::Edited),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Deleted(storage::edit::Deleted),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Copied(storage::jar::Copied),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Removed(storage::jar::Removed),
     #[cfg(any(target_os = "linux", target_os = "macos"))]

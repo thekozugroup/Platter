@@ -29,6 +29,7 @@ process.env['DATABASE_URL'] = `file:${path.join(workdir, 'unused.db')}`;
 process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
 
 const streams = await import('../../lib/file-stream.js');
+const native = await import('../../lib/native.js');
 const {
   installModFile,
   installAndRecord,
@@ -332,6 +333,107 @@ describe('verified native JAR installation', () => {
     }
   });
 
+  it('never turns a deletion during download into permission to create a replacement', async () => {
+    const initial = request('srv_jar_deleted');
+    const { root, jar, backupNames } = await fixture(initial.serverId);
+    const record = vi.fn(async () => oldJar());
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(
+        installAndRecord(
+          {
+            ...initial,
+            previous: oldJar(),
+            fetch: async () => {
+              await rm(jar);
+              return okResponse();
+            },
+          },
+          record,
+        ),
+      ).rejects.toMatchObject({
+        code: 'conflict',
+        retryable: false,
+        message: expect.stringContaining('.platter-jar-'),
+      });
+      expect(record).not.toHaveBeenCalled();
+      await expect(stat(jar)).rejects.toMatchObject({ code: 'ENOENT' });
+      const names = await backupNames();
+      expect(names).toHaveLength(1);
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining(names[0]!));
+      expect(JSON.stringify(warning.mock.calls)).not.toContain('https://');
+      const backup = path.join(path.dirname(root), names[0]!);
+      expect(await readFile(path.join(backup, 'mods', base.filename), 'utf8')).toBe('old');
+      await rm(backup, { recursive: true });
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('cleans up after a refused download when a legacy size-zero record still verifies', async () => {
+    const initial = request('srv_jar_intact');
+    const { jar, backupNames } = await fixture(initial.serverId);
+    const record = vi.fn(async () => oldJar());
+    await expect(
+      installAndRecord(
+        {
+          ...initial,
+          previous: { ...oldJar(), sizeBytes: 0 },
+          fetch: async () => new Response(null, { status: 503 }),
+        },
+        record,
+      ),
+    ).rejects.toMatchObject({ code: 'service_unavailable', retryable: true });
+    expect(record).not.toHaveBeenCalled();
+    expect(await readFile(jar, 'utf8')).toBe('old');
+    expect(await backupNames()).toEqual([]);
+  });
+
+  it('does not undo an external deletion during compensation', async () => {
+    const initial = request('srv_jar_removed_rollback');
+    const { root, jar, backupNames } = await fixture(initial.serverId);
+    await expect(
+      installAndRecord({ ...initial, previous: oldJar() }, async () => {
+        await rm(jar);
+        throw Error('cannot record');
+      }),
+    ).rejects.toThrow(/\.platter-jar-.*\/mods\/example-1.0.0.jar/);
+    await expect(stat(jar)).rejects.toMatchObject({ code: 'ENOENT' });
+    const names = await backupNames();
+    expect(names).toHaveLength(1);
+    const directory = path.join(path.dirname(root), names[0]!);
+    expect(await readFile(path.join(directory, 'mods', base.filename), 'utf8')).toBe('old');
+    await rm(directory, { recursive: true });
+  });
+
+  it.each([
+    { copied: 'yes' },
+    { copied: true },
+    { copied: true, sizeBytes: 1 },
+    { copied: true, sizeBytes: 3, unexpected: 42 },
+    { copied: false, warning: 'bad' },
+    { copied: false },
+  ])('rejects a malformed or inconsistent recovery response %j', async (data) => {
+    const spy = vi
+      .spyOn(native, 'runNative')
+      .mockImplementationOnce(async (_worker, _input, schema) =>
+        native.nativeResult(JSON.stringify({ ok: true, data }), schema),
+      );
+    try {
+      await expect(
+        streams.copyNativeJar({
+          root: serverDataDir('srv_jar_response'),
+          journal: '.platter-jar-abc123',
+          path: 'mods/test.jar',
+          restore: true,
+          expected: { sizeBytes: 3, sha1: null, sha512: oldJar().sha512 },
+        }),
+      ).rejects.toMatchObject({ code: 'service_unavailable' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('retains the verified old copy if a conflicting edit prevents compensation', async () => {
     const initial = request('srv_jar_recovery');
     const { root, jar, backupNames } = await fixture(initial.serverId);
@@ -394,18 +496,44 @@ describe('recovery across JAR and manifest writes', () => {
     expect(await readModManifest(id)).toEqual([]);
   });
 
+  it('keeps the verified backup if an external edit prevents removal', async () => {
+    const id = 'srv_jar_changed_during_removal';
+    const { root, jar, backupNames } = await fixture(id);
+    const record = oldJar();
+    await recordInstalledMod(id, record);
+    const copy = streams.copyNativeJar;
+    const spy = vi.spyOn(streams, 'copyNativeJar').mockImplementationOnce(async (job) => {
+      const result = await copy(job);
+      await writeFile(jar, 'external');
+      return result;
+    });
+    try {
+      await expect(uninstallAndForget(id, record)).rejects.toMatchObject({
+        code: 'conflict',
+        message: expect.stringContaining('.platter-jar-'),
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await readFile(jar, 'utf8')).toBe('external');
+    expect(await readModManifest(id)).toEqual([record]);
+    const names = await backupNames();
+    expect(names).toHaveLength(1);
+    const directory = path.join(path.dirname(root), names[0]!);
+    expect(await readFile(path.join(directory, 'mods', base.filename), 'utf8')).toBe('old');
+    await rm(directory, { recursive: true });
+  });
+
   it('treats an unconfirmed private backup as a retryable failure before publication', async () => {
     const id = 'srv_jar_backup_ack';
     const { jar, backupNames } = await fixture(id);
     const record = oldJar();
     await recordInstalledMod(id, record);
-    const write = streams.writeNativeFile;
-    const spy = vi
-      .spyOn(streams, 'writeNativeFile')
-      .mockImplementationOnce(async (dest, ...args) => {
-        await write(dest, ...args);
-        throw new streams.UnconfirmedWrite(dest.path);
-      });
+    const copy = streams.copyNativeJar;
+    const spy = vi.spyOn(streams, 'copyNativeJar').mockImplementationOnce(async (job) => {
+      await copy(job);
+      throw native.nativeUnavailable();
+    });
     try {
       await expect(uninstallAndForget(id, record)).rejects.toMatchObject({
         code: 'service_unavailable',

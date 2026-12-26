@@ -470,7 +470,12 @@ has a single owner. Take a backup first.
 A JAR and its manifest are separate files. On a confirmed manifest failure,
 Platter tries to undo the JAR change without replacing newer edits. If it
 cannot confirm which write succeeded, it keeps the recovery files and
-reports the problem. A sudden shutdown can also leave temporary directories.
+reports the problem. If an update or removal fails after Platter has copied
+the previous JAR, it keeps that verified copy whenever it can no longer verify
+the live file. Platter leaves concurrent edits intact. Before retrying, check
+the folder named in the API warning. Each saved JAR may use up to 256 MiB
+outside the game folder.
+A sudden shutdown can also leave temporary directories.
 
 1. Keep the affected game stopped. Save an independent copy of the game files,
    the manifest and any retained directories in the parent `servers` folder.

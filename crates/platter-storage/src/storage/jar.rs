@@ -2,14 +2,14 @@
 //! in the API. A write verifies every supplied digest, including SHA-1 for
 //! providers which publish only that legacy checksum. The same checks protect
 //! a tracked file from replacement or removal after an operator changes it.
-use super::{CHANGED, browser, caller_connected, stream};
+use super::{CHANGED, browser, caller_connected, observation, storage_id, stream};
 use crate::{Error, Result};
 use rustix::fs::{self, AtFlags, RenameFlags, Stat};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha512};
 use std::fs::{File, Permissions};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -160,8 +160,17 @@ impl Hashes {
 
 // Hash through a pinned descriptor and recheck its metadata. The caller also
 // checks that the displaced file is this inode, not a racing replacement.
-pub(super) fn verify_file(mut file: File, expected: &Fingerprint) -> Result<Stat> {
-    let initial = fs::fstat(&file)?;
+pub(super) fn verify_file(file: File, expected: &Fingerprint) -> Result<Stat> {
+    transfer(&file, expected, io::sink()).map(|(stat, _)| stat)
+}
+
+// The digest and the staged bytes always see the same bounded chunks.
+fn transfer(
+    mut file: &File,
+    expected: &Fingerprint,
+    mut target: impl Write,
+) -> Result<(Stat, Verified)> {
+    let initial = fs::fstat(file)?;
     let size = initial.st_size as u64;
     if size > MAX_BYTES || size == 0 || expected.size_bytes != 0 && expected.size_bytes != size {
         return Err(CHANGED_FILE);
@@ -176,14 +185,131 @@ pub(super) fn verify_file(mut file: File, expected: &Fingerprint) -> Result<Stat
         let len = buffer.len().min(remaining as usize);
         file.read_exact(&mut buffer[..len])
             .map_err(|_| CHANGED_FILE)?;
+        target.write_all(&buffer[..len])?;
         hashes.update(&buffer[..len]);
         remaining -= len as u64;
     }
-    hashes.finish(expected, size).map_err(|_| CHANGED_FILE)?;
+    let verified = hashes.finish(expected, size).map_err(|_| CHANGED_FILE)?;
     if !stream::unchanged(&initial, &fs::fstat(file)?) {
         return Err(CHANGED_FILE);
     }
-    Ok(initial)
+    Ok((initial, verified))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CopyOptions {
+    root: PathBuf,
+    journal: String,
+    path: PathBuf,
+    restore: bool,
+    expected: Fingerprint,
+    previous: Option<Fingerprint>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Copied {
+    copied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+}
+
+pub(super) struct Snapshot {
+    base: PathBuf,
+    file: File,
+    stamp: Stat,
+    pub(super) private_destination: bool,
+}
+
+impl Snapshot {
+    pub(super) fn stage(&self, target: &mut File, expected: &Fingerprint) -> Result<Verified> {
+        let (stamp, verified) = transfer(&self.file, expected, target)?;
+        if !stream::unchanged(&self.stamp, &stamp) {
+            return Err(CHANGED_FILE);
+        }
+        Ok(verified)
+    }
+
+    // The open descriptor alone would keep a deleted or replaced file alive.
+    pub(super) fn recheck(&self, path: &Path) -> Result<()> {
+        let current = observation::server_dir(&self.base).map_err(|_| CHANGED_FILE)?;
+        let (file, _) = browser::source(&current.file, path).map_err(|_| CHANGED_FILE)?;
+        if !stream::unchanged(&self.stamp, &fs::fstat(file)?) {
+            return Err(CHANGED_FILE);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn copy(options: CopyOptions) -> Result<Copied> {
+    let CopyOptions {
+        root,
+        journal,
+        path,
+        restore,
+        expected,
+        previous,
+    } = options;
+    validate(&path)?;
+    // The API chooses the live root and creates a sibling using mkdtemp.
+    // No caller-provided second absolute path or alternative relative name.
+    if !root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| storage_id(s, "srv_"))
+        || !journal
+            .strip_prefix(".platter-jar-")
+            .is_some_and(|id| id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        || !restore && previous.is_some()
+    {
+        return Err(Error::REQUEST);
+    }
+    let private = root.parent().ok_or(Error::REQUEST)?.join(journal);
+    let (from, to) = if restore {
+        (private, root)
+    } else {
+        (root, private)
+    };
+    let source = observation::server_dir(&from)?;
+    observation::server_dir(&to)?;
+    let (parent, name) = browser::split(&path)?;
+    // An existing legacy record may have no trustworthy hash. Its missing
+    // file can still be forgotten, but no observed entry may disappear
+    // between the first stat and the copy and be treated as a repair.
+    let stamp = match observation::folder(&source.file, parent.to_str().ok_or(INVALID)?)? {
+        Some(folder) => folder.stat(name.to_str().ok_or(INVALID)?)?,
+        None => None,
+    };
+    let Some(stamp) = stamp else {
+        if restore {
+            return Err(CHANGED_FILE);
+        }
+        return Ok(Copied {
+            copied: false,
+            size_bytes: None,
+            warning: None,
+        });
+    };
+    expected.check().map_err(|_| CHANGED_FILE)?;
+    let (file, meta) = browser::source(&source.file, &path).map_err(|_| CHANGED_FILE)?;
+    if !meta.is_file() || !stream::unchanged(&stamp, &fs::fstat(&file)?) {
+        return Err(CHANGED_FILE);
+    }
+    let snapshot = Snapshot {
+        base: from,
+        file,
+        stamp,
+        private_destination: !restore,
+    };
+    let warning = stream::copy_jar(to, path, Install { expected, previous }, &snapshot)?;
+    Ok(Copied {
+        copied: true,
+        size_bytes: Some(stamp.st_size as u64),
+        warning,
+    })
 }
 
 #[derive(Deserialize)]
@@ -324,4 +450,32 @@ pub(super) fn remove(root: &Path, path: &Path, expected: Fingerprint) -> Result<
         removed: true,
         warning,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_recheck_the_source_name_even_when_replaced_with_identical_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("srv_snapshot");
+        std::fs::create_dir_all(base.join("mods")).unwrap();
+        let path = Path::new("mods/name.jar");
+        let live = base.join(path);
+        std::fs::write(&live, b"old").unwrap();
+        let file = File::open(&live).unwrap();
+        let stamp = fs::fstat(&file).unwrap();
+        let snapshot = Snapshot {
+            base,
+            file,
+            stamp,
+            private_destination: true,
+        };
+        assert!(snapshot.recheck(path).is_ok());
+        std::fs::remove_file(&live).unwrap();
+        assert!(snapshot.recheck(path).is_err());
+        std::fs::write(&live, b"old").unwrap();
+        assert!(snapshot.recheck(path).is_err());
+    }
 }

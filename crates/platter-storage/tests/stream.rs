@@ -773,3 +773,134 @@ fn invalid_editor_reads_never_emit_a_json_string() {
         assert!(wire.is_empty());
     }
 }
+
+#[test]
+fn jar_replacement_cannot_recreate_a_vanished_file() {
+    let f = Files::new();
+    let name = "mods/example.jar";
+    fs::create_dir(f.root.join("mods")).unwrap();
+    let mut request = jar(&f, name, b"new");
+    request["createOnly"] = json!(false);
+    request["jar"]["previous"] = fingerprint(b"old");
+    assert_eq!(write(request, b"new")["code"], "conflict");
+    assert!(!f.root.join(name).exists());
+    f.clean();
+}
+
+#[test]
+fn copyjar_snapshots_and_restores_only_the_expected_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("srv_jartest");
+    let journal = tmp.path().join(".platter-jar-a1b2c3");
+    let name = "mods/example.jar";
+    let source = root.join(name);
+    let saved = journal.join(name);
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&journal).unwrap();
+    let mut request = json!({"op":"copyjar","root":root,"journal":".platter-jar-a1b2c3","path":name,"restore":false,"expected":fingerprint(b"old")});
+    let copy = |req: &Value| finish(begin(req.clone()), &[]).0;
+    assert_eq!(copy(&request), json!({"ok":true,"data":{"copied":false}}));
+    fs::create_dir(root.join("mods")).unwrap();
+    fs::write(&source, b"old").unwrap();
+    assert_eq!(
+        copy(&request),
+        json!({"ok":true,"data":{"copied":true,"sizeBytes":3}})
+    );
+    assert_eq!(fs::read(&saved).unwrap(), b"old");
+    assert_eq!(copy(&request)["code"], "already_exists");
+    fs::write(&source, b"new").unwrap();
+    request["restore"] = json!(true);
+    assert_eq!(copy(&request)["code"], "already_exists");
+    request["previous"] = fingerprint(b"bad");
+    assert_eq!(copy(&request)["code"], "conflict");
+    assert_eq!(fs::read(&source).unwrap(), b"new");
+    request["previous"] = fingerprint(b"new");
+    assert_eq!(copy(&request)["data"]["copied"], true);
+    assert_eq!(fs::read(&source).unwrap(), b"old");
+    fs::remove_file(&source).unwrap();
+    assert_eq!(copy(&request)["code"], "conflict");
+    assert!(!source.exists());
+    request["previous"] = Value::Null;
+    assert_eq!(copy(&request)["data"]["copied"], true);
+    assert_eq!(fs::read(&source).unwrap(), b"old");
+    assert_eq!(fs::read(&saved).unwrap(), b"old");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn copyjar_refuses_unverified_files_unsafe_names_and_crossing_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("srv_jar");
+    let journal = tmp.path().join(".platter-jar-123abc");
+    let name = "plugins/Library.JAR";
+    let live = root.join(name);
+    let snapshot = journal.join(name);
+    fs::create_dir_all(root.join("plugins")).unwrap();
+    fs::create_dir(&journal).unwrap();
+    fs::write(&live, b"old").unwrap();
+    let request = json!({"op":"copyjar","root":root,"journal":".platter-jar-123abc","path":name,"restore":false,"expected":fingerprint(b"old")});
+    let copy = |req: &Value| finish(begin(req.clone()), &[]).0;
+    for (field, value) in [
+        ("path", json!("../plugins/Library.JAR")),
+        ("path", json!("mods/sub/file.jar")),
+        ("path", json!("mods/.private.jar")),
+        ("journal", json!("../../srv_other")),
+        ("journal", json!(".platter-jar-12/abc")),
+        ("journal", json!("srv_jar")),
+        ("root", json!(journal)),
+        ("unknown", json!(true)),
+        ("previous", fingerprint(b"old")),
+        ("expected", fingerprint(b"bad")),
+        ("expected", json!({"sizeBytes":3,"sha1":null,"sha512":null})),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = value;
+        assert_eq!(copy(&invalid)["ok"], false, "{field}");
+        assert!(!snapshot.parent().unwrap().exists());
+    }
+    let sibling = tmp.path().join("outside");
+    fs::create_dir(&sibling).unwrap();
+    symlink(&sibling, journal.join("plugins")).unwrap();
+    assert_eq!(copy(&request)["ok"], false);
+    assert_eq!(fs::read_dir(&sibling).unwrap().count(), 0);
+    fs::remove_file(journal.join("plugins")).unwrap();
+    let other = sibling.join("other");
+    fs::hard_link(&live, &other).unwrap();
+    assert_eq!(copy(&request)["ok"], false);
+    fs::remove_file(&live).unwrap();
+    symlink(&other, &live).unwrap();
+    assert_eq!(copy(&request)["ok"], false);
+    fs::remove_file(&live).unwrap();
+    let mut unknown = request.clone();
+    unknown["expected"]["sizeBytes"] = json!(0);
+    unknown["expected"]["sha512"] = Value::Null;
+    File::create(&live)
+        .unwrap()
+        .set_len(256 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(copy(&unknown)["code"], "conflict");
+    assert!(!snapshot.exists());
+    fs::write(&live, b"old").unwrap();
+    assert_eq!(copy(&unknown)["data"]["sizeBytes"], 3);
+    assert_eq!(fs::read(&other).unwrap(), b"old");
+}
+
+#[test]
+fn copyjar_disconnect_cannot_authorize_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("srv_disconnect");
+    let journal = tmp.path().join(".platter-jar-abc123");
+    let name = "mods/item.jar";
+    fs::create_dir_all(root.join("mods")).unwrap();
+    fs::create_dir(&journal).unwrap();
+    fs::write(root.join(name), b"old").unwrap();
+    let mut child = begin(
+        json!({"op":"copyjar","root":root,"journal":".platter-jar-abc123","path":name,"restore":false,"expected":fingerprint(b"old")}),
+    );
+    drop(child.stdout.take());
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert!(!journal.join(name).exists());
+    assert_eq!(fs::read(root.join(name)).unwrap(), b"old");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}

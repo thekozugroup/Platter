@@ -318,7 +318,34 @@ fn lock_publication(dir: &File) -> Result<()> {
     }
 }
 
-pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
+enum Source<'a> {
+    Upload(&'a mut dyn Read),
+    Snapshot(&'a jar::Snapshot),
+}
+
+pub(crate) fn write(opts: WriteOptions, mut input: impl Read) -> Result<Written> {
+    publish(opts, Source::Upload(&mut input))
+}
+
+pub(super) fn copy_jar(
+    root: PathBuf,
+    path: PathBuf,
+    jar: jar::Install,
+    source: &jar::Snapshot,
+) -> Result<Option<&'static str>> {
+    let opts = WriteOptions {
+        root,
+        path,
+        max_bytes: jar::MAX_BYTES,
+        create_only: jar.previous.is_none(),
+        blueprint: false,
+        jar: Some(jar),
+        if_sha256: None,
+    };
+    publish(opts, Source::Snapshot(source)).map(|result| result.warning)
+}
+
+fn publish(opts: WriteOptions, mut source: Source<'_>) -> Result<Written> {
     if !(1..=UPLOAD).contains(&opts.max_bytes) {
         return Err(Error::REQUEST);
     }
@@ -329,10 +356,14 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
     }
     let (parent, name) = browser::split(&opts.path)?;
     let root = browser::server(&opts.root)?;
+    // A failed digest must not leave even an empty folder behind. Only
+    // the private journal may acquire a new directory during a JAR copy.
+    let create_parent =
+        opts.blueprint || matches!(&source,Source::Snapshot(s) if s.private_destination);
     let original = match browser::folder(&root, parent) {
         Ok(dir) => Some(dir),
         Err(e) if cap.is_some() && e.code == "not_found" => return Err(STALE),
-        Err(e) if opts.blueprint && e.code == "not_found" => None,
+        Err(e) if create_parent && e.code == "not_found" => None,
         Err(e) => return Err(e),
     };
     let previous = match &original {
@@ -343,6 +374,11 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
         && previous.as_ref().is_none_or(|old| old.st_size as u64 > max)
     {
         return Err(STALE);
+    }
+    // A missing file at the initial backup is a repair (createOnly).
+    // A later disappearance must not turn a replacement into a create.
+    if previous.is_none() && opts.jar.as_ref().is_some_and(|j| j.previous.is_some()) {
+        return Err(CHANGED);
     }
     let limit = opts.max_bytes.min(cap.unwrap_or(UPLOAD));
     // The game cannot inspect, rename or replace a partially written file.
@@ -357,7 +393,13 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
         .write(true)
         .mode(0o600)
         .open(&path)?;
-    let verified = receive(input, &mut file, limit, opts.jar.as_ref())?;
+    let verified = match &mut source {
+        Source::Upload(input) => receive(input, &mut file, limit, opts.jar.as_ref())?,
+        Source::Snapshot(snapshot) => Some(snapshot.stage(
+            &mut file,
+            &opts.jar.as_ref().ok_or(Error::REQUEST)?.expected,
+        )?),
+    };
     if let (Some(old), Some(expected)) = (
         &previous,
         opts.jar
@@ -400,7 +442,7 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
     if let (Some(old), Some(expected)) = (&previous, &opts.if_sha256) {
         verify_revision(&current, &opts.path, old, expected)?;
     }
-    let dir = browser::open_folder(&current, parent, opts.blueprint && original.is_none())?;
+    let dir = browser::open_folder(&current, parent, create_parent && original.is_none())?;
     if let Some(before) = &original {
         same_folder(before, &dir)?;
     }
@@ -409,6 +451,9 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
         lock_publication(&dir)?;
     }
     caller_connected()?;
+    if let Source::Snapshot(snapshot) = source {
+        snapshot.recheck(&opts.path)?;
+    }
     match (previous, existing(&dir, name, &opts)?) {
         (None, None) => {
             if let Err(error) = browser::publish(&path, &dir, name, EXISTS) {

@@ -5,7 +5,13 @@ import { Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
 import { PlatterError } from '@platter/shared';
 import { z } from 'zod';
-import { readNativeFile, UnconfirmedWrite, writeNativeFile } from '../lib/file-stream.js';
+import {
+  copyNativeJar,
+  readNativeFile,
+  UnconfirmedWrite,
+  verifyNativeJars,
+  writeNativeFile,
+} from '../lib/file-stream.js';
 import { runNative } from '../lib/native.js';
 import { invalidateDiskUsage } from '../lib/storage.js';
 import { workerPool } from '../lib/worker-pool.js';
@@ -611,66 +617,53 @@ export function forgetInstalledMod(
   });
 }
 
-/**
- * A same-name update would otherwise replace the only old copy before a
- * manifest write could fail. Keep one verified copy outside the game. Never
- * hold an open download through the network request or the manifest read.
- */
+// The only caller of restore is rollback after a manifest failure. Never
+// replace an external edit or infer that a lost acknowledgement means failure.
 async function copyTrackedJar(
-  from: string,
-  to: string,
+  root: string,
+  directory: string,
   old: InstalledMod,
   mode: 'backup' | 'restore' | DownloadedMod,
-): Promise<boolean> {
-  const replace = typeof mode === 'object' ? mode : undefined;
+): Promise<number | null> {
   const relative = old.target + '/' + safeModFilename(old.filename);
-  let source;
   try {
-    source = await readNativeFile(from, relative, null, undefined, 'internal');
+    const result = await copyNativeJar({
+      root,
+      journal: path.basename(directory),
+      path: relative,
+      restore: mode !== 'backup',
+      expected: fingerprint(old),
+      previous: typeof mode === 'object' ? fingerprint(mode) : undefined,
+    });
+    if (!result.copied) return null;
+    if (result.warning) throw new UnconfirmedWrite(relative);
+    return result.sizeBytes;
   } catch (error) {
-    if (mode === 'backup' && error instanceof PlatterError && error.code === 'not_found')
-      return false;
-    throw error;
-  }
-  try {
-    // A missing old file is safe to forget. Never replace or remove an
-    // existing file whose legacy record lacks a usable checksum.
-    if (!validFingerprint(old))
-      throw new PlatterError('conflict', 'Check the size and checksums in .platter/mods.json.');
-    if (source.sizeBytes > MAX_MOD_FILE_BYTES)
-      throw new PlatterError('conflict', relative + ' exceeds the size of an installed JAR.');
-    if (mode === 'backup') {
-      await mkdir(path.join(to, old.target));
-      await syncDirectory(to);
-    }
-    const result = await writeNativeFile(
-      {
-        root: to,
-        path: relative,
-        createOnly: !replace,
-        jar: { expected: fingerprint(old), previous: replace && fingerprint(replace) },
-      },
-      source.stream,
-    );
-    if (result.warning) {
-      console.warn(result.warning);
-      throw new Error(result.warning);
-    }
-    return true;
-  } catch (error) {
-    // This worker wrote only to the new private journal. Even if its
-    // acknowledgement was lost, no live file has changed at this point.
-    if (mode === 'backup' && error instanceof UnconfirmedWrite)
+    // An uncertain backup affected only the new private journal.
+    if (mode === 'backup' && error instanceof PlatterError && error.code === 'service_unavailable')
       throw new PlatterError(
         'service_unavailable',
-        'Could not confirm the backup of ' + relative + '. The original is unchanged. Try again.',
+        'Could not confirm the backup of ' + relative + '. Check the file and try again.',
         { retryable: true, cause: error },
       );
     if (error instanceof PlatterError) throw fileError(relative, error);
     throw error;
-  } finally {
-    source.stream.destroy();
   }
+}
+
+// Only on failure. A live copy that still verifies needs no private duplicate.
+// A missing, altered or unreadable file requires operator review. Never replay.
+async function stillInstalled(
+  root: string,
+  old: InstalledMod,
+  sizeBytes: number,
+): Promise<boolean> {
+  const entry = {
+    path: old.target + '/' + old.filename,
+    expected: { ...fingerprint(old), sizeBytes },
+  };
+  const check = await verifyNativeJars(root, [entry]).catch(() => null);
+  return check?.verified === true;
 }
 
 const installations = workerPool(4, 12, 'Too many mods are being installed. Try again shortly.');
@@ -729,6 +722,11 @@ async function withJournal<T>(
   } catch (error) {
     if (!(error instanceof UnconfirmedWrite) && !keep) throw error;
     keep = true;
+    console.warn(
+      'Mod recovery required. Check ' +
+        path.basename(directory) +
+        ' in the servers directory and the mod manifest before starting the game.',
+    );
     const reason =
       error instanceof PlatterError ? error.message : 'The mod change was interrupted.';
     throw new PlatterError(
@@ -801,12 +799,24 @@ export function installAndRecord(
           // Verify any prior JAR before publishing a differently named update.
           // Retain the copy until obsolete-file cleanup has also finished.
           const saved = before && (await copyTrackedJar(root, directory, before, 'backup'));
-          const replacing = saved && previous;
-          const file = await installModFile({ ...request, previous: replacing || undefined });
+          const replacing = saved ? previous : undefined;
+          let file: DownloadedMod;
+          try {
+            file = await installModFile({ ...request, previous: replacing });
+          } catch (error) {
+            if (
+              before &&
+              saved &&
+              !(error instanceof UnconfirmedWrite) &&
+              !(await stillInstalled(root, before, saved))
+            )
+              retain();
+            throw error;
+          }
           const result = await withRollback(
             () => record(file),
             async () => {
-              if (replacing) await copyTrackedJar(directory, root, replacing, file);
+              if (replacing) await copyTrackedJar(root, directory, replacing, file);
               else await removeModFile(serverId, target, file.filename, file);
             },
             retain,
@@ -852,14 +862,14 @@ export function uninstallAndForget(
       try {
         await removeModFile(serverId, mod.target, mod.filename, mod);
       } catch (error) {
-        if (!(error instanceof PlatterError) || error.code === 'service_unavailable') retain();
+        if (!(await stillInstalled(root, mod, saved))) retain();
         throw error;
       }
       const relative = mod.target + '/' + mod.filename;
       return withRollback(
         forget,
         async () => {
-          await copyTrackedJar(directory, root, mod, 'restore');
+          await copyTrackedJar(root, directory, mod, 'restore');
         },
         retain,
         relative,

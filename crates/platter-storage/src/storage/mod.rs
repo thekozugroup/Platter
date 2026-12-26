@@ -219,6 +219,7 @@ pub fn run(request: Request) -> Result<Output> {
         Request::Verifyjar { root, entries } => {
             return jar::verify(&root, &entries).map(Output::Verification);
         }
+        Request::Copyjar(options) => return jar::copy(options).map(Output::Copied),
         Request::Removejar {
             root,
             path,

@@ -3,14 +3,13 @@ import { PassThrough, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { LIMITS, PlatterError } from '@platter/shared';
 import { z } from 'zod';
-import { nativeExecutable, nativeResult, nativeUnavailable } from './native.js';
+import { nativeExecutable, nativeResult, nativeUnavailable, runNative } from './native.js';
 import { workerPool } from './worker-pool.js';
 
 // Keep interactive transfers separate from backups and the small writes needed
 // to start a game. Slow clients must never consume all of those slots.
 const reads = workerPool(8, 32, 'Too many file downloads are pending.');
-// JAR rollback and manifest reads cannot wait behind a browser holding an
-// upload or download open. Neither pool is exposed to interactive transfers.
+// Keep manifests and launch settings independent of interactive transfers.
 const internalReads = workerPool(4, 16, 'Too many server files are being checked.');
 const jars = workerPool(4, 12, 'Too many mods are being saved.');
 const uploads = workerPool(4, 12, 'Too many uploads are pending.');
@@ -221,6 +220,67 @@ interface JarFingerprint {
   sizeBytes: number;
   sha512: string | null;
   sha1: string | null;
+}
+
+const checks = workerPool(2, 8, 'Too many JAR checks are pending. Try again shortly.');
+const resultSchema = z.discriminatedUnion('verified', [
+  z.object({ verified: z.literal(true) }).strict(),
+  z.object({ verified: z.literal(false), index: z.number().int().nonnegative() }).strict(),
+]);
+
+export function verifyNativeJars(
+  root: string,
+  files: readonly { path: string; expected: JarFingerprint }[],
+  signal?: AbortSignal,
+) {
+  return checks(
+    () =>
+      runNative(
+        'platter-storage',
+        [JSON.stringify({ op: 'verifyjar', root, entries: files })],
+        resultSchema,
+        { timeoutMs: 120_000, signal },
+      ),
+    signal,
+  );
+}
+
+const copiedSchema = z.discriminatedUnion('copied', [
+  z.strictObject({ copied: z.literal(false) }),
+  z.strictObject({
+    copied: z.literal(true),
+    sizeBytes: z
+      .number()
+      .int()
+      .positive()
+      .max(256 * 1024 * 1024),
+    warning: z.string().min(1).max(512).optional(),
+  }),
+]);
+
+// Use one JAR slot, without tying up an internal reader or sending the
+// previous artifact through the API as a download and re-upload.
+export async function copyNativeJar(job: {
+  root: string;
+  journal: string;
+  path: string;
+  restore: boolean;
+  expected: JarFingerprint;
+  previous?: JarFingerprint;
+}) {
+  const result = await jars(() =>
+    runNative('platter-storage', [JSON.stringify({ op: 'copyjar', ...job })], copiedSchema, {
+      timeoutMs: COMMIT_MS,
+      maxBuffer: MAX_HEADER,
+    }),
+  );
+  if (
+    result.copied
+      ? job.expected.sizeBytes !== 0 && result.sizeBytes !== job.expected.sizeBytes
+      : job.restore
+  )
+    throw nativeUnavailable();
+  return result;
 }
 
 interface Destination {

@@ -1,16 +1,8 @@
 import { PlatterError } from '@platter/shared';
-import { z } from 'zod';
-import { runNative } from '../lib/native.js';
+import { verifyNativeJars } from '../lib/file-stream.js';
 import { serverDataDir } from '../lib/paths.js';
-import { workerPool } from '../lib/worker-pool.js';
 import { MAX_MOD_FILE_BYTES, safeModFilename } from './install.js';
 import { installedModSchema, modKey, type InstalledMod } from './resolve.js';
-
-const checks = workerPool(2, 8, 'Too many JAR checks are pending. Try again shortly.');
-const resultSchema = z.discriminatedUnion('verified', [
-  z.object({ verified: z.literal(true) }).strict(),
-  z.object({ verified: z.literal(false), index: z.number().int().nonnegative() }).strict(),
-]);
 
 /** A matching version ID does not establish that the JAR still exists.
  * The caller checks the plan against the current manifest under the server
@@ -54,16 +46,7 @@ export async function verifyInstalledJars(
     return { path, expected: { sizeBytes, sha512, sha1 } };
   });
 
-  const result = await checks(
-    () =>
-      runNative(
-        'platter-storage',
-        [JSON.stringify({ op: 'verifyjar', root: serverDataDir(serverId), entries: files })],
-        resultSchema,
-        { timeoutMs: 120_000, signal },
-      ),
-    signal,
-  );
+  const result = await verifyNativeJars(serverDataDir(serverId), files, signal);
   if (!result.verified) {
     const path = files[result.index]?.path ?? 'An installed JAR';
     throw new PlatterError(
