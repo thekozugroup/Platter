@@ -208,13 +208,19 @@ export class PlatterApi {
     return ((await response.json()) as { content: string }).content;
   }
 
-  /** Stand in for a mod that arrived with the newer pack. Never launch a real game. */
-  async addUpgradeFile(serverId: string) {
+  /** Two text fixtures for the original index. No game or JAR ever runs. */
+  async stageModSamples(serverId: string) {
     const folder = await this.http.post(`/api/v1/servers/${serverId}/files/directories`, {
       headers: this.headers,
       data: { path: 'mods' },
     });
     expect(folder.status()).toBe(201);
+    await this.writeNote(serverId, 'bridges', 'mods/rope-bridges.jar');
+    // Same length as the release ID in the stub. Only a digest check detects it.
+    await this.writeNote(serverId, 'modified', 'mods/climbing-tools.jar');
+  }
+
+  async addUpgradeFile(serverId: string) {
     await this.writeNote(serverId, 'New version only', 'mods/new-version.jar');
   }
 

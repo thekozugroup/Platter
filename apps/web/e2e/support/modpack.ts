@@ -119,6 +119,32 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await fits(picker);
     await activate(button('Hide comparison'));
 
+    await platter.stageModSamples(id);
+    const checkMods = button('Check server mods');
+    await fits(checkMods);
+    const reportRequest = page.waitForResponse((response) =>
+      response.url().endsWith('/modpack/check-files'),
+    );
+    await activate(checkMods);
+    const fileReport = await reportRequest;
+    expect(fileReport.status()).toBe(200);
+    expect(await fileReport.json()).toMatchObject({
+      versionId: 'Trail100',
+      expected: 3,
+      matched: 1,
+      hashedBytes: 15,
+      missing: { count: 1, paths: ['mods/old-villages.jar'] },
+      changed: { count: 1, paths: ['mods/climbing-tools.jar'] },
+      excluded: { optional: 1, clientOnly: 1 },
+    });
+    await expect(picker).toContainText('1 of 3 eligible JARs matched');
+    await activate(picker.getByText('Missing from disk (1)', { exact: true }));
+    await expect(
+      picker.getByText('mods/old-villages.jar', { exact: true }).filter({ visible: true }),
+    ).toHaveCount(1);
+    await fits(picker);
+    expect((await platter.server(id)).status).toBe('running');
+
     await activate(power('Stop'));
     await expect(review).toBeEnabled({ timeout: 90_000 });
     await platter.writeNote(id, 'Before the upgrade');
@@ -230,6 +256,7 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await expect(dialog).toBeHidden();
     expect(await platter.readNote(id)).toBe('Before the upgrade');
     await platter.expectUpgradeFile(id, false);
+    expect(await platter.readNote(id, 'mods/climbing-tools.jar')).toBe('modified');
     const restored = await platter.server(id);
     expect(restored.status).toBe('offline');
     expect(restored.variables).toEqual(beforeRestore);

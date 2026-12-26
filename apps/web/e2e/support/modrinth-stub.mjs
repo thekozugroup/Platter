@@ -61,8 +61,8 @@ function packArchive(id, loader, minecraft) {
     downloads: ['https://example.invalid/alpine'],
   });
   const files = [
-    entry('mods/rope-bridges.jar', 875000, 'bridges'),
-    entry('mods/climbing-tools.jar', 340000, id),
+    entry('mods/rope-bridges.jar', 'bridges'.length, 'bridges'),
+    entry('mods/climbing-tools.jar', id.length, id),
     entry('mods/waypoints.jar', 480000, 'map', 'optional'),
     entry('mods/summit-shaders.jar', 510000, id, 'unsupported'),
     original
