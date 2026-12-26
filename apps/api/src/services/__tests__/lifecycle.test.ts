@@ -1401,7 +1401,14 @@ describe('Modrinth pack lifecycle', () => {
     const driver = await driverFor();
     const state = await driver.inspect(id);
     vi.spyOn(driver, 'inspect').mockImplementationOnce(async () => {
-      await updateServer(before, { variables: { MOTD: 'Concurrent edit' } }, [], app.log);
+      // Simulate a writer outside the lifecycle lock. Local PATCH now
+      // refuses a settings change while staging holds this lock.
+      await prisma.server.update({
+        where: { id },
+        data: {
+          variables: JSON.stringify({ ...JSON.parse(before.variables), MOTD: 'Concurrent edit' }),
+        },
+      });
       return state;
     });
     await expect(stageModrinthPack(before, next, app.log, packActor)).rejects.toMatchObject({

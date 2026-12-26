@@ -75,6 +75,89 @@ function setup(permissions: string[], role = 'member', rows: unknown[] = []) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('Settings access', () => {
+  it('sends just the changed slider, even if another limit exceeds the fallback range', async () => {
+    const user = userEvent.setup();
+    const limits = scope.server.limits;
+    const blueprint = scope.blueprint;
+    const patch = vi.spyOn(api, 'patch').mockResolvedValue(scope.server);
+    scope.server.limits = { ...limits, diskMb: 512_000 };
+    scope.blueprint = {
+      name: 'Test',
+      minMemoryMb: 1024,
+      recommendedMemoryMb: 4096,
+      minDiskMb: 4096,
+      variables: [],
+    };
+    try {
+      setup(['server.view', 'server.update']);
+      const memory = await screen.findByRole('slider', { name: 'Memory' }, { timeout: 5000 });
+      act(() => memory.focus());
+      await user.keyboard('{ArrowRight}');
+      await user.click(screen.getByRole('button', { name: 'Save limits' }));
+      await waitFor(() =>
+        expect(patch).toHaveBeenCalledWith('/servers/srv_1', { limits: { memoryMb: 4352 } }),
+      );
+    } finally {
+      scope.server.limits = limits;
+      scope.blueprint = blueprint;
+    }
+  });
+
+  it('does not submit a masked password on unrelated edits, and sends an intentional clear', async () => {
+    const user = userEvent.setup();
+    const original = { ...scope.server };
+    const blueprint = scope.blueprint;
+    const patch = vi.spyOn(api, 'patch').mockResolvedValue(scope.server);
+    scope.server.variables = { ...original.variables, PASSWORD: '[redacted]' };
+    scope.server.redactedVariables = ['PASSWORD'];
+    scope.blueprint = {
+      name: 'Test',
+      minMemoryMb: 1024,
+      recommendedMemoryMb: 4096,
+      minDiskMb: 4096,
+      variables: [
+        {
+          key: 'MOTD',
+          label: 'Welcome message',
+          type: 'string',
+          default: '',
+          options: [],
+          pattern: null,
+          max: null,
+        },
+        {
+          key: 'PASSWORD',
+          label: 'Game password',
+          type: 'password',
+          default: '',
+          options: [],
+          pattern: null,
+          max: 128,
+        },
+      ],
+    };
+    try {
+      const edit = ['server.view', 'server.update'];
+      const { update } = setup(edit);
+      await user.type(screen.getByRole('textbox', { name: /Welcome message/ }), '!');
+      await user.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() =>
+        expect(patch).toHaveBeenCalledWith('/servers/srv_1', { variables: { MOTD: 'Hello!' } }),
+      );
+      scope.server.variables = { ...scope.server.variables, MOTD: 'Hello!' };
+      update(edit);
+      const password = screen.getByLabelText('Game password');
+      await user.clear(password);
+      await user.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() =>
+        expect(patch).toHaveBeenLastCalledWith('/servers/srv_1', { variables: { PASSWORD: '' } }),
+      );
+    } finally {
+      Object.assign(scope.server, original);
+      scope.blueprint = blueprint;
+    }
+  });
+
   it('shows read-only values without offering edits or requesting the collaborator list', () => {
     const { handlers } = setup(['server.view', 'settings.read', 'settings.write']);
     const current = screen.getByRole('region', { name: 'Current settings' });

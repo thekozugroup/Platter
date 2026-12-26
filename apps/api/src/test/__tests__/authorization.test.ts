@@ -1,6 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Deferred, withTimeout } from '../../lib/async.js';
+import { withServerLock } from '../../services/lifecycle.js';
+import * as servers from '../../services/servers.js';
 import * as scheduler from '../../services/scheduler.js';
 import * as storage from '../../lib/storage.js';
 import { API_PREFIX, SERVER_PERMISSIONS, PlatterError, type Backup } from '@platter/shared';
@@ -468,6 +470,136 @@ describe('secret blueprint variables', () => {
 
     const row = await prisma.server.findUnique({ where: { id: serverId } });
     expect(JSON.parse(row?.variables ?? '{}').RCON_PASSWORD).toBe('a-new-password');
+  });
+});
+
+describe('settings writes after the authorization snapshot', () => {
+  function beforeSave(change: () => Promise<unknown>) {
+    const update = servers.updateServer;
+    return vi.spyOn(servers, 'updateServer').mockImplementationOnce(async (...args) => {
+      await change();
+      return update(...args);
+    });
+  }
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('keeps cleared credentials absent after a stale placeholder, without reserving ordinary text', async () => {
+    const owner = await createTestUser();
+    const id = await createServer(owner);
+    const edit = (variables: Record<string, string>) =>
+      app.inject({
+        method: 'PATCH',
+        url: `${BASE}/servers/${id}`,
+        headers: authHeaders(owner),
+        payload: { variables },
+      });
+    expect((await edit({ RCON_PASSWORD: '' })).statusCode).toBe(200);
+    const result = await edit({ RCON_PASSWORD: '[redacted]', MOTD: '[redacted]' });
+    expect(result.statusCode).toBe(200);
+    const row = await prisma.server.findUniqueOrThrow({ where: { id } });
+    expect(JSON.parse(row.variables)).not.toHaveProperty('RCON_PASSWORD');
+    expect(JSON.parse(row.variables).MOTD).toBe('[redacted]');
+  });
+
+  it('keeps newer omitted limits, rejects competing edits and preserves unrelated changes', async () => {
+    const owner = await createTestUser();
+    const id = await createServer(owner);
+    const edit = (payload: object) =>
+      app.inject({
+        method: 'PATCH',
+        url: `${BASE}/servers/${id}`,
+        headers: authHeaders(owner),
+        payload,
+      });
+    beforeSave(() =>
+      prisma.server.update({ where: { id }, data: { cpuCores: 3, swapMb: 123, ioWeight: 231 } }),
+    );
+    const changed = await edit({ limits: { memoryMb: 3072 } });
+    expect(changed.statusCode).toBe(200);
+    expect(changed.json().limits).toMatchObject({
+      memoryMb: 3072,
+      cpuCores: 3,
+      swapMb: 123,
+      ioWeight: 231,
+    });
+    beforeSave(() => prisma.server.update({ where: { id }, data: { ioWeight: 610 } }));
+    expect(
+      (await edit({ limits: { ioWeight: 720 }, description: 'must not land' })).statusCode,
+    ).toBe(409);
+    beforeSave(() => prisma.server.update({ where: { id }, data: { name: 'New name' } }));
+    expect((await edit({ name: 'Stale edit' })).statusCode).toBe(409);
+    const saved = await prisma.server.findUniqueOrThrow({ where: { id } });
+    expect(saved).toMatchObject({ ioWeight: 610, name: 'New name' });
+    expect(saved.description).not.toBe('must not land');
+  });
+
+  it.each(['grant', 'session', 'scope', 'key'] as const)(
+    'refuses a stale %s before changing settings',
+    async (kind) => {
+      const owner = await createTestUser();
+      const id = await createServer(owner);
+      const user = await createTestUser('member');
+      await prisma.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: id,
+          userId: user.id,
+          permissions: JSON.stringify(['server.update']),
+        },
+      });
+      const headers =
+        kind === 'key' || kind === 'scope'
+          ? apiKeyHeaders(await issueKey(user.id, ['server.update']))
+          : authHeaders(user);
+      beforeSave(async () => {
+        if (kind === 'grant')
+          return prisma.serverSubuser.updateMany({
+            where: { userId: user.id },
+            data: { permissions: '["server.view"]' },
+          });
+        if (kind === 'session')
+          return prisma.session.updateMany({
+            where: { userId: user.id },
+            data: { revokedAt: new Date() },
+          });
+        if (kind === 'scope')
+          return prisma.apiKey.updateMany({
+            where: { userId: user.id },
+            data: { scopes: '["server.view"]' },
+          });
+        return prisma.apiKey.deleteMany({ where: { userId: user.id } });
+      });
+      const result = await app.inject({
+        method: 'PATCH',
+        url: `${BASE}/servers/${id}`,
+        headers,
+        payload: { variables: { OPS: 'Unexpected' } },
+      });
+      expect([401, 403]).toContain(result.statusCode);
+      const row = await prisma.server.findUniqueOrThrow({ where: { id } });
+      expect(JSON.parse(row.variables)).not.toHaveProperty('OPS');
+    },
+  );
+
+  it('refuses a launch edit while the lifecycle has captured settings, still allowing a rename', async () => {
+    const owner = await createTestUser();
+    const id = await createServer(owner);
+    const edit = (payload: object) =>
+      app.inject({
+        method: 'PATCH',
+        url: `${BASE}/servers/${id}`,
+        headers: authHeaders(owner),
+        payload,
+      });
+    await withServerLock(id, async () => {
+      expect((await edit({ variables: { RCON_PASSWORD: 'replacement' } })).statusCode).toBe(409);
+      expect((await edit({ limits: { memoryMb: 4096 } })).statusCode).toBe(409);
+      expect((await edit({ name: 'Still allowed' })).statusCode).toBe(200);
+    });
+    const row = await prisma.server.findUniqueOrThrow({ where: { id } });
+    expect(row).toMatchObject({ name: 'Still allowed', memoryMb: 2048 });
+    expect(JSON.parse(row.variables).RCON_PASSWORD).toBe('SUPERSECRET-RCON');
   });
 });
 

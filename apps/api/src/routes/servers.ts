@@ -264,12 +264,8 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
     },
     async (request) => {
       const server = requireServer(request);
-      const updated = await updateServer(
-        server,
-        request.body,
-        await callerPermissions(request, server),
-        request.log,
-      );
+      if (!request.auth) throw unauthenticated();
+      const updated = await updateServer(server, request.body, request.auth, request.log);
       await recordAuditFromRequest(request, {
         action: 'server.updated',
         targetType: 'server',

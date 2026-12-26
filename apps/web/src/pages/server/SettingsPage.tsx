@@ -21,8 +21,6 @@ import { PACK_KEYS } from '@/components/servers/minecraft-type-picker';
 import { PageBody } from '@/components/layout/page-header';
 import {
   ResourceFields,
-  clampResources,
-  resourceBounds,
   type ResourceCapacity,
   type ResourceValue,
 } from '@/components/servers/resource-fields';
@@ -444,7 +442,6 @@ function LimitsCard() {
     });
   }, [server.limits.memoryMb, server.limits.diskMb, server.limits.cpuCores]);
 
-  const bounds = blueprint ? resourceBounds(blueprint, capacity) : null;
   const heapError =
     server.blueprintKey === 'minecraft-java'
       ? minecraftHeapProblem(server.variables.MEMORY, value.memoryMb, {
@@ -452,12 +449,15 @@ function LimitsCard() {
           memoryMb: server.limits.memoryMb,
         })
       : null;
-  const dirty =
-    value.memoryMb !== server.limits.memoryMb ||
-    value.diskMb !== server.limits.diskMb ||
-    value.cpuCores !== server.limits.cpuCores;
+  // Do not resubmit another operator's older settings or clamp a saved
+  // limit to this viewer's fallback slider range when a different slider moves.
+  const limits: Partial<ResourceValue> = {};
+  for (const key of ['memoryMb', 'diskMb', 'cpuCores'] as const) {
+    if (value[key] !== server.limits[key]) limits[key] = value[key];
+  }
+  const dirty = Object.keys(limits).length > 0;
 
-  if (!blueprint || !bounds) {
+  if (!blueprint) {
     return (
       <Card>
         <CardHeader>
@@ -500,7 +500,7 @@ function LimitsCard() {
               ? minecraftHeapWarning(server.variables.MEMORY, value.memoryMb)
               : undefined
           }
-          onChange={(next) => setValue(clampResources(next, bounds))}
+          onChange={setValue}
           value={value}
         />
 
@@ -519,7 +519,7 @@ function LimitsCard() {
             isLoading={update.isPending}
             onClick={() =>
               update.mutate(
-                { limits: value },
+                { limits },
                 {
                   onSuccess: () =>
                     toast.create({

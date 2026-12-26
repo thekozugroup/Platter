@@ -59,12 +59,20 @@ import {
 } from './allocations.js';
 import { assertConsoleInput, getBlueprint } from './blueprints.js';
 import { liveDiskUsage } from './disk-usage.js';
-import { installServer, withServerLock, withStoppedServer } from './lifecycle.js';
+import {
+  installServer,
+  withIdleServerLock,
+  withServerLock,
+  withStoppedServer,
+} from './lifecycle.js';
 import { resolveConnectStrings } from './network.js';
 import { detectModpack, type ModpackRef } from './modpacks.js';
 import { getPlayerCount } from './players.js';
 import {
   activeFamily,
+  liveActor,
+  assertScope,
+  type AuthContext,
   type AuthenticatedUser,
   type BrowserAuth,
   type ServerRecord,
@@ -1125,32 +1133,25 @@ export async function createServer(
  */
 function withoutEchoedSecrets(
   submitted: Record<string, string>,
-  stored: Record<string, string>,
   blueprint: Blueprint,
 ): Record<string, string> {
   const secrets = isSecretKeyFor(blueprint);
   const kept: Record<string, string> = {};
   for (const [key, value] of Object.entries(submitted)) {
-    // A stale list placeholder must also stay inert after a different editor
-    // clears the list. Explicit empty strings still clear a populated list.
-    if (
-      value === REDACTED_VALUE &&
-      (PLAYER_LIST_KEYS.has(key) || (secrets(key) && (stored[key] ?? '').length > 0))
-    )
-      continue;
+    // An echoed placeholder is never a replacement credential or player name,
+    // even if another operator has since cleared that field.
+    if (value === REDACTED_VALUE && (PLAYER_LIST_KEYS.has(key) || secrets(key))) continue;
     kept[key] = value;
   }
   return kept;
 }
 
-export async function updateServer(
+function settingsPatch(
   server: ServerRecord,
   input: UpdateServerRequest,
-  permissions: Iterable<ServerPermission>,
+  blueprint: Blueprint | null,
   log: FastifyBaseLogger,
-): Promise<Server> {
-  const blueprint = await findBlueprint(server.blueprintKey, log);
-
+) {
   const data: Prisma.ServerUpdateInput = {};
   if (input.name !== undefined) data.name = input.name;
   if (input.description !== undefined) data.description = input.description;
@@ -1170,11 +1171,9 @@ export async function updateServer(
       if (problem) throw validationFailed({ 'limits.memoryMb': [problem] });
     }
     if (blueprint) assertMeetsBlueprintMinimums(blueprint, limits);
-    data.memoryMb = limits.memoryMb;
-    data.diskMb = limits.diskMb;
-    data.cpuCores = limits.cpuCores;
-    data.swapMb = limits.swapMb;
-    data.ioWeight = limits.ioWeight;
+    for (const key of LIMIT_FIELDS) {
+      if (input.limits?.[key] !== undefined) data[key] = limits[key];
+    }
   }
 
   if (input.variables) {
@@ -1183,7 +1182,7 @@ export async function updateServer(
     }
     // Merged with what is stored: a form that only submits the fields it rendered must
     // not silently clear the variables it did not.
-    const merged = { ...stored, ...withoutEchoedSecrets(input.variables, stored, blueprint) };
+    const merged = { ...stored, ...withoutEchoedSecrets(input.variables, blueprint) };
     if (blueprint.key === 'minecraft-java') {
       // Older rows can use the image's case-insensitive spelling. A runtime-only
       // repair must pass blueprint validation without changing the pack or pin.
@@ -1226,44 +1225,69 @@ export async function updateServer(
     data.variables = JSON.stringify(values);
   }
 
-  const save = (db: Prisma.TransactionClient = prisma) =>
-    db.server
-      .update({
-        // A PATCH that started before a pack update must never put the old version back.
-        where: {
-          id: server.id,
-          ...(input.variables || checksHeap ? { variables: server.variables } : {}),
-          // A concurrent heap edit and a limit reduction must not both pass
-          // against the previous settings and leave a non-starting container.
-          ...(input.limits || checksHeap ? { memoryMb: server.memoryMb } : {}),
-          ...(input.limits && { diskMb: server.diskMb, nodeId: server.nodeId }),
-        },
+  return { data, limits };
+}
+
+const LIMIT_FIELDS = ['memoryMb', 'diskMb', 'cpuCores', 'swapMb', 'ioWeight'] as const;
+
+function assertEditCurrent(seen: ServerRecord, row: ServerRecord, input: UpdateServerRequest) {
+  // Reject overlapping edits, including the Java heap and its container memory
+  // budget. Unrelated fields are merged from the transaction's current row.
+  const heap = row.blueprintKey === 'minecraft-java' && (input.variables || input.limits);
+  const labels = ['name', 'description', 'autoStart', 'autoRestart'] as const;
+  if (
+    seen.blueprintKey !== row.blueprintKey ||
+    (input.limits && seen.nodeId !== row.nodeId) ||
+    ((input.variables || heap) && seen.variables !== row.variables) ||
+    (heap && seen.memoryMb !== row.memoryMb) ||
+    labels.some((key) => input[key] !== undefined && seen[key] !== row[key]) ||
+    LIMIT_FIELDS.some((key) => input.limits?.[key] !== undefined && seen[key] !== row[key])
+  )
+    throw conflict('The server settings changed. Refresh before saving again.');
+}
+
+export async function updateServer(
+  server: ServerRecord,
+  input: UpdateServerRequest,
+  authority: AuthContext | Iterable<ServerPermission>,
+  log: FastifyBaseLogger,
+): Promise<Server> {
+  const blueprint = await findBlueprint(server.blueprintKey, log);
+  const save = () =>
+    writeTransaction(async (tx) => {
+      const current = await tx.server.findUnique({ where: { id: server.id } });
+      if (!current) throw notFound('server');
+      let permissions: Iterable<ServerPermission>;
+      // REST supplies the original credential. A scope or collaborator grant
+      // may have disappeared while this request waited for the database.
+      if ('via' in authority) {
+        const live = await liveActor(tx, authority);
+        assertScope(live, 'server.update');
+        const held = await serverPermissionsFor(current, live.user, log, tx);
+        if (!held?.has('server.update'))
+          throw forbidden('You do not have permission to do that on this server.');
+        const scopes = live.scopes;
+        permissions = scopes ? [...held].filter((key) => scopes.has(key)) : held;
+      } else {
+        permissions = authority;
+      }
+      assertEditCurrent(server, current, input);
+      const { data, limits } = settingsPatch(current, input, blueprint, log);
+      if (limits && (limits.memoryMb > current.memoryMb || limits.diskMb > current.diskMb)) {
+        await checkReservation(tx, current.nodeId, limits, current);
+      }
+      const updated = await tx.server.update({
+        where: { id: current.id },
         data,
         include: { allocations: true },
-      })
-      .catch((error: unknown) => {
-        if (
-          (input.variables || input.limits) &&
-          isPrismaKnownError(error) &&
-          error.code === 'P2025'
-        ) {
-          throw conflict('The server settings changed. Refresh before saving again.');
-        }
-        throw error;
       });
-  // A restore's byte budget must stay valid until the tree is published.
-  const updated = await (limits
-    ? withDataEdit(server.id, () => {
-        if (limits.memoryMb <= server.memoryMb && limits.diskMb <= server.diskMb) return save();
-        // A missing blueprint prevents minimum checks, never the node reservation.
-        return writeTransaction(async (tx) => {
-          await checkReservation(tx, server.nodeId, limits, server);
-          return save(tx);
-        });
-      })
+      return { updated, permissions };
+    });
+  // A launch must not capture part of an edit. A restore's byte budget must
+  // stay valid through publication. Label and policy changes need neither lock.
+  const { updated, permissions } = await (input.variables || input.limits
+    ? withIdleServerLock(server.id, () => (input.limits ? withDataEdit(server.id, save) : save()))
     : save());
-  // New limits and variables reach the container when it is next created; the lifecycle
-  // service recreates from the row on start, so nothing is applied behind the operator.
   return toServerDto(updated, blueprint, await connectStringFor(updated), permissions, log);
 }
 
