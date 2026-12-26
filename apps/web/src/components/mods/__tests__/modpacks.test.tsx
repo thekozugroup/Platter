@@ -274,6 +274,80 @@ describe('Modrinth file comparison', () => {
     unchanged: 1,
   };
 
+  it('separates bundled overrides from indexed files and keeps names as inert text', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={server} />);
+    post.mockResolvedValueOnce({
+      ...report,
+      loaderVersions: { current: '0.16.0', target: '0.17.2' },
+      overrides: {
+        current: { count: 2, bytes: 600 },
+        target: { count: 3, bytes: 800 },
+        removed: { count: 0, paths: [] },
+        added: { count: 1, paths: ['config/trails.toml'] },
+        changed: { count: 1, paths: ['config/<script>.txt'] },
+        unchanged: 1,
+      },
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+    const bundle = await screen.findByRole('region', { name: 'Bundled server overrides' });
+    expect(bundle).toHaveTextContent(/2 files .*3 files .*1 unchanged/);
+    expect(screen.getByText('0.16.0')).toBeVisible();
+    expect(screen.getByText('0.17.2')).toBeVisible();
+    await user.click(screen.getByText('Changed overrides (1)'));
+    expect(screen.getByText('config/<script>.txt')).toBeVisible();
+    expect(bundle.querySelector('script')).toBeNull();
+    expect(screen.queryByText('Removed overrides (0)')).toBeNull();
+    expect(screen.getByText('Removed (20)')).toBeVisible();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes an unavailable override report from two verified empty sets', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={server} />);
+    post.mockResolvedValueOnce({
+      ...report,
+      loaderVersions: { current: null, target: '0.17.2' },
+      overrides: null,
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+    expect(await screen.findByText(/Bundled server overrides could not be compared/)).toBeVisible();
+    expect(screen.getByText('version unavailable')).toBeVisible();
+    expect(screen.getByText('Fabric loader version comparison unavailable.')).toBeVisible();
+    expect(screen.queryByText(/loader changes from/)).toBeNull();
+    expect(screen.queryByText(/Neither release includes/)).toBeNull();
+    expect(screen.getByText('Removed (20)')).toBeVisible();
+  });
+
+  it('keeps a loader and override-only change in the collapsed summary', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={server} />);
+    const empty = { count: 0, paths: [] };
+    post.mockResolvedValueOnce({
+      ...report,
+      changed: empty,
+      removed: empty,
+      added: empty,
+      unchanged: 1,
+      loaderVersions: { current: '0.16.0', target: '0.17.2' },
+      overrides: {
+        current: { count: 1, bytes: 10 },
+        target: { count: 1, bytes: 10 },
+        removed: empty,
+        added: empty,
+        changed: { count: 1, paths: ['config/difficulty.toml'] },
+        unchanged: 0,
+      },
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+    await user.click(await screen.findByRole('button', { name: 'Hide comparison' }));
+    const summary = screen.getByRole('button', { name: 'Show comparison' });
+    expect(summary).toHaveAccessibleDescription(/0 removed · 0 changed · 0 added/);
+    expect(summary).toHaveAccessibleDescription(/Bundled overrides · 1 changed/);
+    expect(summary).toHaveAccessibleDescription(/Fabric loader changes from 0.16.0 to 0.17.2/);
+    expect(screen.queryByRole('region', { name: 'Bundled server overrides' })).toBeNull();
+  });
+
   it('compares on request before stopping a running server and never stages a change', async () => {
     const { user, post } = renderWithApi(<PackUpdates server={{ ...server, status: 'running' }} />);
     post.mockResolvedValueOnce(report);

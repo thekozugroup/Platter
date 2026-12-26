@@ -130,12 +130,36 @@ const fileChanges = z.object({
   count: fileCount,
   paths: z.array(z.string().min(1).max(1024)).max(30),
 });
-export const modpackComparisonSchema = z.object({
-  current: serverIndex,
-  target: serverIndex,
+const changes = {
   added: fileChanges,
   removed: fileChanges,
   changed: fileChanges,
   unchanged: fileCount,
+};
+const bundledFiles = z.object({
+  count: fileCount,
+  bytes: z.number().int().nonnegative().max(MAX_PACK_COMPARISON_BYTES),
+});
+const loaderVersion = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9_.+-]+$/)
+  .nullable();
+export const modpackComparisonSchema = z.object({
+  current: serverIndex,
+  target: serverIndex,
+  ...changes,
+  // Earlier workers returned only the index. A null override report is
+  // unavailable, which is distinct from a complete report with no changes.
+  loaderVersions: z.object({ current: loaderVersion, target: loaderVersion }).optional(),
+  overrides: z
+    .object({
+      current: bundledFiles,
+      target: bundledFiles,
+      ...changes,
+    })
+    .nullable()
+    .optional(),
 });
 export type ModpackComparison = z.infer<typeof modpackComparisonSchema>;

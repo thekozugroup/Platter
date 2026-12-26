@@ -90,8 +90,16 @@ to `platter-modpacks compare` with backpressure. This command receives only
 `TMPDIR` in its environment. The worker verifies the archive digest before
 reading the index. It keeps one anonymous temporary file at a time. Limits per
 archive are 256 MiB on disk, 4 MiB for the expanded index, 8,192 index records
-and 4,096 server files. The API caps the report at 512 KiB. A disconnect or
-the three-minute deadline cancels both the fetch and worker.
+and 4,096 indexed server files. The API caps the report at 512 KiB. A
+disconnect or the three-minute deadline cancels the transfer and worker.
+
+The [override reader](../crates/platter-modpacks/src/compare/overrides.rs)
+streams up to 4,096 bundled files, 4 MiB of path data and 256 MiB of expanded
+content per archive within an eight-second budget. It counts both copies of
+a shadowed file toward those limits. The report compares the effective files
+after `server-overrides/` takes precedence over `overrides/`. If either scan is
+incomplete, `overrides` is null. The index remains available. A final settings
+check rejects comparisons that raced a new pin.
 
 The [storage queue](../apps/api/src/lib/storage.ts) gives archive jobs,
 directory pages and disk walks separate concurrency limits. Two workers can

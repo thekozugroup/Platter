@@ -4,9 +4,10 @@ use super::{INVALID_INDEX, Metadata};
 use crate::{Error, Result};
 use flate2::{Decompress, FlushDecompress, Status};
 use platter_zip::Directory;
-use rawzip::CompressionMethod;
+use rawzip::{CompressionMethod, Crc32, FileReader, ZipEntry};
 use sha2::{Digest, Sha512};
-use std::io::{Read, Seek, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::time::Instant;
 
 const INDEX: &[u8] = b"modrinth.index.json";
 const MAX_ENTRIES: u64 = 16_384;
@@ -20,7 +21,7 @@ const TEMP_SPACE: Error = Error::new(
     "Temporary storage is unavailable for this modpack comparison.",
 );
 
-pub(super) fn read_index(input: &mut impl Read, meta: &Metadata) -> Result<Vec<u8>> {
+pub(super) fn receive(input: &mut impl Read, meta: &Metadata) -> Result<Directory> {
     let mut file = tempfile::tempfile().map_err(|_| TEMP_SPACE)?;
     let mut hash = Sha512::new();
     let mut buffer = vec![0; 64 * 1024];
@@ -38,9 +39,11 @@ pub(super) fn read_index(input: &mut impl Read, meta: &Metadata) -> Result<Vec<u
     }
 
     file.rewind().map_err(|_| TEMP_SPACE)?;
-    buffer.resize(rawzip::RECOMMENDED_BUFFER_SIZE, 0);
-    let zip = Directory::open(file, meta.size, MAX_ENTRIES, meta.size, || true)
-        .map_err(|_| INVALID_INDEX)?;
+    Directory::open(file, meta.size, MAX_ENTRIES, meta.size, || true).map_err(|_| INVALID_INDEX)
+}
+
+pub(super) fn read_index(zip: &Directory) -> Result<Vec<u8>> {
+    let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
     let mut selected = None;
     let mut entries = zip.entries(&mut buffer);
     let mut local = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
@@ -48,7 +51,7 @@ pub(super) fn read_index(input: &mut impl Read, meta: &Metadata) -> Result<Vec<u
         if entry.file_path().as_bytes() != INDEX {
             continue;
         }
-        // Verify just the unique root index. No override data is decoded.
+        // The root index must be unique, regular and bounded.
         if selected.is_some()
             || !matches!(entry.mode().value() & 0o170000, 0 | 0o100000)
             || !(1..=MAX_INDEX).contains(&entry.uncompressed_size_hint())
@@ -57,38 +60,84 @@ pub(super) fn read_index(input: &mut impl Read, meta: &Metadata) -> Result<Vec<u
             return Err(INVALID_INDEX);
         }
         let member = zip.member(&entry, &mut local).map_err(|_| INVALID_INDEX)?;
-        selected = Some((
-            member,
-            entry.compression_method(),
-            entry.compressed_size_hint(),
-        ));
+        selected = Some((member, entry.compression_method()));
     }
 
-    let (entry, method, length) = selected.ok_or(INVALID_INDEX)?;
-    let mut reader = entry.reader();
-    let expected = reader.claim_verifier();
-    let mut data = vec![0; length as usize];
-    reader.read_exact(&mut data).map_err(|_| INVALID_INDEX)?;
-    let index = match method {
-        CompressionMethod::STORE => data,
-        CompressionMethod::DEFLATE => {
-            // The extra byte lets a valid stream terminate even when the
-            // declared output fills the entire allowed buffer.
-            let mut plain = vec![0; expected.uncompressed_size as usize + 1];
-            let mut decoder = Decompress::new(false);
-            let status = decoder
-                .decompress(&data, &mut plain, FlushDecompress::Finish)
-                .map_err(|_| INVALID_INDEX)?;
-            if status != Status::StreamEnd || decoder.total_in() != length {
-                return Err(INVALID_INDEX);
-            }
-            plain.truncate(decoder.total_out() as usize);
-            plain
-        }
-        _ => return Err(INVALID_INDEX),
-    };
-    if index.len() as u64 != expected.uncompressed_size || rawzip::crc32(&index) != expected.crc {
-        return Err(INVALID_INDEX);
-    }
+    let (entry, method) = selected.ok_or(INVALID_INDEX)?;
+    let mut index = Vec::with_capacity(entry.reader().claim_verifier().uncompressed_size as usize);
+    Decoder::new()
+        .visit(&entry, method, None, |part| index.extend_from_slice(part))
+        .ok_or(INVALID_INDEX)?;
     Ok(index)
+}
+
+/// One bounded buffer for either index bytes or a digest, with strict
+/// stream termination and no allocation proportional to an override.
+pub(super) struct Decoder {
+    deflate: Decompress,
+    block: Vec<u8>,
+}
+
+impl Decoder {
+    pub(super) fn new() -> Self {
+        Self {
+            deflate: Decompress::new(false),
+            block: vec![0; 64 * 1024],
+        }
+    }
+
+    /// The caller bounds the declared decoded size before visiting. Reject
+    /// any excess immediately, even if the compressed stream has more data.
+    pub(super) fn visit(
+        &mut self,
+        member: &ZipEntry<'_, FileReader>,
+        method: CompressionMethod,
+        deadline: Option<Instant>,
+        mut consume: impl FnMut(&[u8]),
+    ) -> Option<()> {
+        let raw = member.reader();
+        let expected = raw.claim_verifier();
+        let (start, end) = member.compressed_data_range();
+        let mut input = BufReader::new(raw);
+        let mut remaining = expected.uncompressed_size;
+        let mut crc = Crc32::new();
+        self.deflate.reset(false);
+        loop {
+            // Check progress even on compressed blocks with no output.
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return None;
+            }
+            let chunk = input.fill_buf().ok()?;
+            let (plain, used, done) = match method {
+                CompressionMethod::STORE => (chunk, chunk.len(), chunk.is_empty()),
+                CompressionMethod::DEFLATE => {
+                    let decoder = &mut self.deflate;
+                    let before = decoder.total_in();
+                    let written = decoder.total_out();
+                    // Allow one extra byte to detect excess, including on empty files.
+                    let limit = self.block.len().min(remaining as usize + 1);
+                    let status = decoder
+                        .decompress(chunk, &mut self.block[..limit], FlushDecompress::None)
+                        .ok()?;
+                    let done = status == Status::StreamEnd;
+                    if done && decoder.total_in() != end.checked_sub(start)? {
+                        return None;
+                    }
+                    let bytes = &self.block[..(decoder.total_out() - written) as usize];
+                    (bytes, (decoder.total_in() - before) as usize, done)
+                }
+                _ => return None,
+            };
+            remaining = remaining.checked_sub(plain.len() as u64)?;
+            crc.update(plain);
+            consume(plain);
+            if done {
+                return (remaining == 0 && crc.checksum() == expected.crc).then_some(());
+            }
+            if used == 0 && plain.is_empty() {
+                return None;
+            }
+            input.consume(used);
+        }
+    }
 }

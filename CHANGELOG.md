@@ -13,9 +13,9 @@ change behaviour — the entry will say so.
 
 - Search Modrinth for Minecraft Java modpacks, paste an exact version link,
   review compatible releases and stage a pin while the server is stopped.
-  Check for updates across a page of servers and compare indexed files before
-  stopping a game. The comparison reports added, removed and changed paths
-  without touching live server files.
+  Check for updates across a page of servers. Compare indexed files, loader
+  versions and bundled server overrides while the game is running. Platter
+  discards a comparison if the configured pin changes during the transfer.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
 - Choose **Verify archive** in Backups to check a copy without stopping

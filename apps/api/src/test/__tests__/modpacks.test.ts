@@ -674,20 +674,20 @@ describe('Modrinth version staging', () => {
   });
 });
 
-// A minimal stored ZIP with one JSON entry. The native reader checks both
+// A minimal stored ZIP with an index and optional bundled files. The native reader checks both
 // headers, CRC and SHA-512. No binary fixture or dependency files are needed.
-function indexArchive(files: unknown[]) {
+function indexArchive(files: unknown[], extras: [string, Uint8Array][] = [], loader = '0.16.0') {
   const bytes = Buffer.from(
     JSON.stringify({
       formatVersion: 1,
       game: 'minecraft',
       name: 'Sky Isles',
       versionId: 'test',
-      dependencies: { minecraft: '1.21.1', 'fabric-loader': '0.16.0' },
+      dependencies: { minecraft: '1.21.1', 'fabric-loader': loader },
       files,
     }),
   );
-  return storedZip('modrinth.index.json', bytes);
+  return storedZip('modrinth.index.json', bytes, extras);
 }
 
 describe('Modrinth file comparison', () => {
@@ -766,6 +766,15 @@ describe('Modrinth file comparison', () => {
       removed: { count: 1, paths: ['gone'] },
       changed: { count: 1, paths: ['settings'] },
       unchanged: 1,
+      loaderVersions: { current: '0.16.0', target: '0.16.0' },
+      overrides: {
+        current: { count: 0, bytes: 0 },
+        target: { count: 0, bytes: 0 },
+        added: { count: 0, paths: [] },
+        removed: { count: 0, paths: [] },
+        changed: { count: 0, paths: [] },
+        unchanged: 0,
+      },
     });
     expect(requests.map((url) => url.pathname).sort()).toEqual([
       '/v2/project/Pack1234',
@@ -958,6 +967,70 @@ describe('Modrinth file comparison', () => {
     expect(downloads).toHaveLength(8);
   });
 
+  it('compares effective server overrides and loader versions without exposing private file contents', async () => {
+    const { id } = await configured();
+    const first = indexArchive(
+      [shared],
+      [
+        ['overrides/config/difficulty.txt', Buffer.from('easy')],
+        ['server-overrides/before.txt', Buffer.from('A')],
+        ['client-overrides/private-client-key.txt', Buffer.from('hidden')],
+        ['overrides/fixed.txt', Buffer.from('keep')],
+      ],
+    );
+    const second = indexArchive(
+      [shared],
+      [
+        ['server-overrides/config/difficulty.txt', Buffer.from('hard')],
+        ['overrides/config/difficulty.txt', Buffer.from('easy')],
+        ['overrides/fixed.txt', Buffer.from('keep')],
+        ['server-overrides/after.txt', Buffer.from('BC')],
+      ],
+      '0.17.1',
+    );
+    rows = [published(old, first), published(next, second)];
+    fetchFile = (body) => file(body === current ? first : second);
+    const result = await compare(id, { currentSize: first.length, targetSize: second.length });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.json()).toMatchObject({
+      loaderVersions: { current: '0.16.0', target: '0.17.1' },
+      unchanged: 1,
+      overrides: {
+        current: { count: 3, bytes: 9 },
+        target: { count: 3, bytes: 10 },
+        removed: { count: 1, paths: ['before.txt'] },
+        changed: { count: 1, paths: ['config/difficulty.txt'] },
+        added: { count: 1, paths: ['after.txt'] },
+        unchanged: 1,
+      },
+    });
+    expect(result.body).not.toMatch(/private-client-key|hidden|easy|hard|keep/);
+    expect(downloads).toHaveLength(2);
+  });
+
+  it('keeps the index and loader comparison when an override path is ambiguous', async () => {
+    const { id } = await configured();
+    const ambiguous = indexArchive(
+      [shared],
+      [
+        ['overrides/config/do-not-return.txt', Buffer.from('private-one')],
+        ['overrides/config/do-not-return.txt', Buffer.from('private-two')],
+      ],
+      '0.17.2',
+    );
+    rows = [published(old, current), published(next, ambiguous)];
+    fetchFile = (body) => file(body === current ? current : ambiguous);
+    const result = await compare(id, { targetSize: ambiguous.length });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.json()).toMatchObject({
+      loaderVersions: { current: '0.16.0', target: '0.17.2' },
+      unchanged: 1,
+      removed: { count: 2 },
+      overrides: null,
+    });
+    expect(result.body).not.toMatch(/do-not-return|private-one|private-two/);
+  });
+
   it('allows one comparison per server, streams archives in order and releases failed jobs', async () => {
     const { id } = await configured();
     const held = new Deferred<void>();
@@ -984,5 +1057,27 @@ describe('Modrinth file comparison', () => {
     expect(downloads).toHaveLength(1);
     fetchFile = file;
     expect((await compare(id)).statusCode).toBe(200);
+  });
+
+  it('discards a comparison if another operator repins during the second download', async () => {
+    const { id } = await configured();
+    const resume = new Deferred<void>();
+    fetchFile = async (bytes) => {
+      if (bytes === proposed) await resume.promise;
+      return file(bytes);
+    };
+    const pending = compare(id);
+    try {
+      await vi.waitFor(() => expect(downloads).toHaveLength(2), { timeout: 5000 });
+      const changed = await pin(id);
+      expect(changed.statusCode, changed.body).toBe(200);
+    } finally {
+      resume.resolve();
+    }
+    const response = await pending;
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error.message).toMatch(/settings changed/i);
+    expect(response.body).not.toMatch(/loaderVersions|overrides|"gone"/);
+    expect((await check(id)).json().current.id).toBe(next.id);
   });
 });

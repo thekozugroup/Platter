@@ -80,7 +80,10 @@ async function* request({ current, target }: Pair, signal: AbortSignal) {
     loader,
     gameVersion,
   });
-  yield Buffer.from(JSON.stringify({ current: header(current), target: header(target) }) + '\n');
+  yield Buffer.from(
+    JSON.stringify({ current: header(current), target: header(target), includeOverrides: true }) +
+      '\n',
+  );
   yield* download(current, signal);
   yield* download(target, signal);
 }

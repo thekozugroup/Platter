@@ -6,6 +6,7 @@ import {
   type CompareModpackRequest,
   type ModpackComparison,
 } from '@platter/shared';
+import { packLoaderName } from './pack-version';
 import { PageAction } from '@/components/layout/page-header';
 import { usePackComparison } from '@/hooks/use-modpacks';
 import { ApiError, errorMessage } from '@/lib/api-client';
@@ -40,10 +41,25 @@ function FileGroup({ label, group }: { label: string; group: ModpackComparison['
   );
 }
 
-function FileTotals({ label, index }: { label: string; index: ModpackComparison['current'] }) {
+function FileTotals({
+  label,
+  index,
+  loader,
+  version,
+}: {
+  label: string;
+  index: ModpackComparison['current'];
+  loader: string;
+  version: string | null | undefined;
+}) {
   return (
     <div>
       <dt className="font-medium text-label">{label}</dt>
+      {version !== undefined ? (
+        <dd>
+          {packLoaderName(loader)} <bdi>{version ?? 'version unavailable'}</bdi>
+        </dd>
+      ) : null}
       <dd className="tabular-nums">
         {index.required.toLocaleString()} required · {index.optional.toLocaleString()} optional ·{' '}
         {formatBytes(index.bytes)}
@@ -52,12 +68,99 @@ function FileTotals({ label, index }: { label: string; index: ModpackComparison[
   );
 }
 
-function Changes({ data }: { data: ModpackComparison }) {
+function ComparisonSummary({ data, loader }: { data: ModpackComparison; loader: string }) {
+  const { overrides, loaderVersions } = data;
+  // Keep changes outside the index visible even with the report collapsed.
+  const counts = overrides
+    ? [
+        overrides.removed.count && `${overrides.removed.count} removed`,
+        overrides.changed.count && `${overrides.changed.count} changed`,
+        overrides.added.count && `${overrides.added.count} added`,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+  const bundled = !overrides
+    ? 'comparison unavailable'
+    : counts || (overrides.unchanged ? 'no changes' : 'none');
+  return (
+    <>
+      <span className="block">
+        <span className="font-medium text-label">Pack index</span>
+        {' · '}
+        <span>{`${data.removed.count} removed · ${data.changed.count} changed · ${data.added.count} added · ${data.unchanged} unchanged`}</span>
+      </span>
+      <span className="block">
+        <span className="font-medium text-label">Bundled overrides</span>
+        {' · '}
+        {bundled}
+      </span>
+      {loaderVersions && (!loaderVersions.current || !loaderVersions.target) ? (
+        <span className="block">
+          {packLoaderName(loader)} loader version comparison unavailable.
+        </span>
+      ) : loaderVersions && loaderVersions.current !== loaderVersions.target ? (
+        <span className="block">
+          {packLoaderName(loader)} loader changes from {loaderVersions.current} to{' '}
+          {loaderVersions.target}.
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+function OverrideChanges({ bundle }: { bundle: ModpackComparison['overrides'] }) {
+  if (!bundle)
+    return (
+      <p className="text-label">
+        Bundled server overrides could not be compared. Check the release notes for configuration
+        changes.
+      </p>
+    );
+  if (bundle.current.count === 0 && bundle.target.count === 0) {
+    return <p>Neither release includes bundled server overrides.</p>;
+  }
+  const total = (files: typeof bundle.current) =>
+    `${files.count.toLocaleString()} ${files.count === 1 ? 'file' : 'files'} (${formatBytes(files.bytes)})`;
+  return (
+    <section className="flex min-w-0 flex-col gap-2" aria-label="Bundled server overrides">
+      <h4 className="font-sans text-subhead font-semibold text-label">Bundled server overrides</h4>
+      <p className="tabular-nums">
+        {total(bundle.current)} <span aria-hidden>→</span>
+        <span className="sr-only">to</span> {total(bundle.target)} ·{' '}
+        {bundle.unchanged.toLocaleString()} unchanged
+      </p>
+      {bundle.removed.count || bundle.changed.count || bundle.added.count ? (
+        <div className="border-b border-separator">
+          <FileGroup label="Removed overrides" group={bundle.removed} />
+          <FileGroup label="Changed overrides" group={bundle.changed} />
+          <FileGroup label="Added overrides" group={bundle.added} />
+        </div>
+      ) : null}
+      <p className="max-w-prose">
+        These files ship inside the pack. A server override takes priority over a shared file at the
+        same path.
+      </p>
+    </section>
+  );
+}
+
+function Changes({ data, loader }: { data: ModpackComparison; loader: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <dl className="grid min-w-0 gap-3 sm:grid-cols-2">
-        <FileTotals label="Configured release" index={data.current} />
-        <FileTotals label="Target release" index={data.target} />
+        <FileTotals
+          label="Configured release"
+          index={data.current}
+          loader={loader}
+          version={data.loaderVersions?.current}
+        />
+        <FileTotals
+          label="Target release"
+          index={data.target}
+          loader={loader}
+          version={data.loaderVersions?.target}
+        />
       </dl>
       <div className="border-b border-separator">
         <FileGroup label="Removed" group={data.removed} />
@@ -65,9 +168,11 @@ function Changes({ data }: { data: ModpackComparison }) {
         <FileGroup label="Added" group={data.added} />
       </div>
       <p className="max-w-prose">
-        This compares server files listed in each pack index, including optional files. Renamed
-        files appear as removed and added. Bundled overrides and local files are excluded.
+        These counts include optional server files from each index. Renamed files appear as removed
+        and added.
       </p>
+      <OverrideChanges bundle={data.overrides} />
+      <p className="max-w-prose">Client-only files and files on this server are excluded.</p>
     </div>
   );
 }
@@ -153,16 +258,18 @@ export function PackComparison({
           </p>
         ) : null}
         <p role="status" aria-atomic="true" id={description} className="min-w-0">
-          {isFetching
-            ? 'Downloading and verifying both pack archives…'
-            : data
-              ? `${data.removed.count} removed · ${data.changed.count} changed · ${data.added.count} added · ${data.unchanged} unchanged`
-              : `${cancelled ? 'Comparison cancelled. ' : ''}Downloads ${formatBytes(input.currentSize + input.targetSize)} to the panel host. Server files stay untouched.`}
+          {isFetching ? (
+            'Downloading and verifying both pack archives…'
+          ) : data ? (
+            <ComparisonSummary data={data} loader={input.loader} />
+          ) : (
+            `${cancelled ? 'Comparison cancelled. ' : ''}Downloads ${formatBytes(input.currentSize + input.targetSize)} to the panel host. Server files stay untouched.`
+          )}
         </p>
       </div>
       {data ? (
         <div id={report} hidden={!expanded}>
-          <Changes data={data} />
+          <Changes data={data} loader={input.loader} />
         </div>
       ) : null}
     </div>

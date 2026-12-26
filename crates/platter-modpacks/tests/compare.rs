@@ -12,7 +12,11 @@ fn archive(entries: &[(&str, &[u8])], compress: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut archive = ZipArchiveWriter::new(&mut bytes);
     for (name, content) in entries {
-        let mut builder = archive.new_file(name);
+        if name.ends_with('/') {
+            archive.new_dir(name).create().unwrap();
+            continue;
+        }
+        let mut builder = archive.new_file(rawzip::path::EntryPath::verbatim(name.as_bytes()));
         if compress {
             builder = builder.compression_method(CompressionMethod::DEFLATE);
         }
@@ -150,6 +154,11 @@ fn requires_exact_loader_and_game_metadata() {
         meta["current"]["loader"] = json!(loader);
         meta["target"]["loader"] = json!(loader);
         assert_eq!(invoke(&meta.to_string(), &pack, &pack)["ok"], true);
+        meta["includeOverrides"] = json!(true);
+        assert_eq!(
+            invoke(&meta.to_string(), &pack, &pack)["data"]["loaderVersions"],
+            json!({"current":"1.0","target":"1.0"})
+        );
         meta["target"]["gameVersion"] = json!("1.20.1");
         rejected(invoke(&meta.to_string(), &pack, &pack));
     }
@@ -377,4 +386,244 @@ fn caps_rows_and_samples_in_path_order_before_emitting() {
     let mut huge = row("big");
     huge["fileSize"] = json!((1_u64 << 53) - 1);
     rejected(compare(&current, &pack(&index(json!([huge, row("more")])))));
+}
+
+fn extended(current: &[u8], target: &[u8]) -> Value {
+    let mut meta = header(current, target);
+    meta["includeOverrides"] = json!(true);
+    invoke(&meta.to_string(), current, target)
+}
+
+#[test]
+fn effective_server_files_are_separate_from_indexed_files() {
+    let first = index(json!([row("config/same")]));
+    let mut last = first.clone();
+    last["dependencies"]["fabric-loader"] = json!("0.17.0+test");
+    let current = archive(
+        &[
+            (INDEX, first.to_string().as_bytes()),
+            ("overrides/", b""),
+            ("overrides/config/", b""),
+            ("overrides/config/same", b"not effective"),
+            ("server-overrides/config/same", b"same"),
+            ("overrides/scripts/tool", b"abcd"),
+            ("overrides/old", b"gone"),
+            ("client-overrides/client", b"skip me"),
+        ],
+        false,
+    );
+    let target = archive(
+        &[
+            ("server-overrides/config/same", b"same"),
+            ("overrides/config/same", b"masked"),
+            ("server-overrides/scripts/tool", b"abce"),
+            ("server-overrides/runtime/新", b"new"),
+            ("overrides/empty", b""),
+            (INDEX, last.to_string().as_bytes()),
+        ],
+        true,
+    );
+    let legacy = compare(&current, &target);
+    let mut expected = legacy.clone();
+    expected["data"]["loaderVersions"] = json!({"current":"0.16.4","target":"0.17.0+test"});
+    expected["data"]["overrides"] = json!({
+        "current":{"count":3,"bytes":12}, "target":{"count":4,"bytes":11},
+        "added":{"count":2,"paths":["empty","runtime/新"]},
+        "removed":{"count":1,"paths":["old"]},
+        "changed":{"count":1,"paths":["scripts/tool"]},
+        "unchanged":1
+    });
+    assert_eq!(legacy["data"]["unchanged"], 1);
+    assert!(legacy["data"].get("overrides").is_none());
+    assert_eq!(extended(&current, &target), expected);
+
+    let mut meta = header(&current, &target);
+    meta["includeOverrides"] = json!(false);
+    assert_eq!(invoke(&meta.to_string(), &current, &target), legacy);
+    meta["includeOverrides"] = json!("true");
+    assert_eq!(
+        invoke(&meta.to_string(), &current, &target)["code"],
+        "bad_request"
+    );
+}
+
+#[test]
+fn distinguishes_known_empty_from_unknown_and_keeps_loader_binding() {
+    let mut doc = index(json!([]));
+    let empty = archive(
+        &[
+            (INDEX, doc.to_string().as_bytes()),
+            ("client-overrides/config/client", b"ignored"),
+            ("server-overrides/empty/", b""),
+            ("elsewhere/overrides/a", b"ignored"),
+        ],
+        true,
+    );
+    for value in ["latest", "https://example.invalid/1.0", &"4".repeat(129)] {
+        doc["dependencies"]["fabric-loader"] = json!(value);
+        let other = archive(&[(INDEX, doc.to_string().as_bytes())], false);
+        let result = extended(&empty, &other);
+        assert_eq!(
+            result["data"]["loaderVersions"],
+            json!({"current":"0.16.4","target":null})
+        );
+        let overrides = &result["data"]["overrides"];
+        assert_eq!(overrides["current"], json!({"count":0,"bytes":0}));
+        assert_eq!(overrides["current"], overrides["target"]);
+        assert_eq!(overrides["changed"]["count"], 0);
+    }
+    for bad in [
+        json!("1.0\n"),
+        json!(null),
+        json!(" "),
+        json!({"unexpected":"1.0"}),
+    ] {
+        doc["dependencies"]["fabric-loader"] = bad;
+        rejected(extended(&empty, &pack(&doc)));
+    }
+    let mut meta = header(&empty, &empty);
+    meta["includeOverrides"] = json!(true);
+    meta["target"]["sha512"] = json!("a".repeat(128));
+    rejected(invoke(&meta.to_string(), &empty, &empty));
+}
+
+fn unavailable(zip: &[u8]) {
+    let good = pack(&index(json!([row("indexed")])));
+    let result = extended(&good, zip);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["data"]["unchanged"], 1);
+    assert_eq!(result["data"]["loaderVersions"]["target"], "0.16.4");
+    assert_eq!(result["data"].get("overrides"), Some(&Value::Null));
+}
+
+#[test]
+fn one_unsafe_or_ambiguous_override_invalidates_only_the_optional_result() {
+    let doc = index(json!([row("indexed")])).to_string();
+    let index = (INDEX, doc.as_bytes());
+    for path in [
+        "/abs",
+        "C:/x",
+        "a//b",
+        "a/.",
+        "a/..",
+        "a/../b",
+        "a\\b",
+        "b\nx",
+        "a\u{202e}xyz",
+        " x",
+        &"字".repeat(513),
+        "indexed/child",
+    ] {
+        unavailable(&archive(
+            &[index, (&format!("server-overrides/{path}"), b"x")],
+            false,
+        ));
+    }
+    for pair in [
+        ["overrides/a", "overrides/a"],
+        ["server-overrides/a", "server-overrides/a"],
+        ["overrides/a/b", "server-overrides/a"],
+        ["overrides/a", "overrides/a/"],
+        ["server-overrides/a/b/", "overrides/a"],
+    ] {
+        unavailable(&archive(&[index, (pair[0], b"x"), (pair[1], b"y")], false));
+    }
+}
+
+#[test]
+fn checks_override_streams_and_zip_metadata_even_if_archive_digest_matches() {
+    let doc = index(json!([row("indexed")])).to_string();
+    let zip = archive(
+        &[
+            (INDEX, doc.as_bytes()),
+            ("overrides/example", b"private bytes"),
+        ],
+        true,
+    );
+    let offset = |sig: &[u8]| zip.windows(sig.len()).rposition(|w| w == sig).unwrap();
+    let cd = offset(b"PK\x01\x02");
+    let descriptor = offset(b"PK\x07\x08");
+    let local = offset(b"PK\x03\x04");
+    let mut link = zip.clone();
+    link[cd + 38..cd + 42].copy_from_slice(&(0o120777_u32 << 16).to_le_bytes());
+    unavailable(&link);
+    for at in [cd + 8, cd + 10, descriptor + 4, local + 30] {
+        let mut bad = zip.clone();
+        bad[at] ^= 1;
+        unavailable(&bad);
+    }
+    let mut bad_crc = zip.clone();
+    bad_crc[cd + 16] ^= 1;
+    bad_crc[descriptor + 4] ^= 1;
+    unavailable(&bad_crc);
+    for size in [1_u32, 14, 256 * 1024 * 1024 + 1] {
+        let mut claim = zip.clone();
+        claim[cd + 24..cd + 28].copy_from_slice(&size.to_le_bytes());
+        claim[descriptor + 12..descriptor + 16].copy_from_slice(&size.to_le_bytes());
+        unavailable(&claim);
+    }
+}
+
+#[test]
+fn bounds_override_work_before_precedence_and_samples_after_sorting() {
+    let doc = index(json!([row("indexed")])).to_string();
+    let mut entries = vec![(INDEX, doc.as_bytes())];
+    let empty = archive(&entries, false);
+    let names = (0..4096)
+        .rev()
+        .map(|n| format!("overrides/world/{n:04}"))
+        .collect::<Vec<_>>();
+    entries.extend(names.iter().map(|s| (s.as_str(), b"x".as_slice())));
+    let full = archive(&entries, false);
+    let result = extended(&empty, &full);
+    let diff = &result["data"]["overrides"];
+    assert_eq!(diff["target"], json!({"count":4096,"bytes":4096}));
+    assert_eq!(diff["added"]["count"], 4096);
+    let paths = diff["added"]["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 30);
+    assert_eq!(paths[0], "world/0000");
+    assert_eq!(paths[29], "world/0029");
+    // Even a replacement of an existing file counts toward raw work.
+    entries.push(("server-overrides/world/0000", b"x"));
+    unavailable(&archive(&entries, false));
+}
+
+#[test]
+fn hashes_complete_streams_and_rejects_trailing_deflate_bytes() {
+    let doc = index(json!([row("indexed")])).to_string();
+    let make = |bytes: &[u8], compress| {
+        archive(
+            &[(INDEX, doc.as_bytes()), ("overrides/data", bytes)],
+            compress,
+        )
+    };
+    let mut bytes = (0u32..40000).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let stored = make(&bytes, false);
+    let mut compressed = make(&bytes, true);
+    assert_eq!(
+        extended(&stored, &compressed)["data"]["overrides"]["unchanged"],
+        1
+    );
+    *bytes.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        extended(&stored, &make(&bytes, true))["data"]["overrides"]["changed"]["count"],
+        1
+    );
+
+    // Make the descriptor, central directory and offsets agree with one
+    // extra compressed byte. Only checking decoded length and CRC misses it.
+    let offset = compressed.len() - 6;
+    let central = u32::from_le_bytes(compressed[offset..offset + 4].try_into().unwrap()) as usize;
+    let member = compressed
+        .windows(4)
+        .rposition(|w| w == b"PK\x01\x02")
+        .unwrap();
+    let descriptor = central - 16;
+    assert_eq!(&compressed[descriptor..descriptor + 4], b"PK\x07\x08");
+    for at in [descriptor + 8, member + 20, offset] {
+        let before = u32::from_le_bytes(compressed[at..at + 4].try_into().unwrap());
+        compressed[at..at + 4].copy_from_slice(&(before + 1).to_le_bytes());
+    }
+    compressed.insert(descriptor, 0x55);
+    unavailable(&compressed);
 }

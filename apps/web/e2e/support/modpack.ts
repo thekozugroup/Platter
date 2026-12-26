@@ -109,6 +109,11 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await activate(picker.getByText('Removed (1)', { exact: true }));
     await expect(picker.getByText('mods/old-villages.jar')).toBeVisible();
     await expect(picker).not.toContainText('summit-shaders');
+    await expect(picker.getByText('Fabric 0.16.0', { exact: true })).toBeVisible();
+    await expect(picker.getByText('Fabric 0.17.2', { exact: true })).toBeVisible();
+    await activate(picker.getByText('Changed overrides (1)', { exact: true }));
+    await expect(picker.getByText('config/trails.toml')).toBeVisible();
+    await expect(picker).not.toContainText('graphics.ini');
     await expect(review).toBeDisabled();
     expect((await platter.server(id)).variables.MODRINTH_VERSION).toBe('Trail100');
     await fits(picker);

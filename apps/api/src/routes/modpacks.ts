@@ -136,7 +136,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireServerAccess('server.update'),
       schema: {
         tags: ['mods'],
-        summary: 'Compare indexed server files in two verified Modrinth releases',
+        summary: 'Compare pack indexes, bundled server overrides and loader versions',
         params: serverParams,
         body: compareModpackRequestSchema,
         response: { 200: modpackComparisonSchema },

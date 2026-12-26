@@ -50,7 +50,7 @@ const pack = {
 
 const archives = new Map();
 
-// Only the indexes are needed. The panel never requests their dependencies.
+// The panel compares indexes and bundled files without requesting dependencies.
 function packArchive(id, loader, minecraft) {
   const original = id === 'Trail100';
   const entry = (path, size, seed, server = 'required') => ({
@@ -74,10 +74,18 @@ function packArchive(id, loader, minecraft) {
     game: 'minecraft',
     name: pack.title,
     versionId: id,
-    dependencies: { minecraft, [loader === 'fabric' ? 'fabric-loader' : loader]: '1.0.0' },
+    dependencies: {
+      minecraft,
+      [loader === 'fabric' ? 'fabric-loader' : loader]: original ? '0.16.0' : '0.17.2',
+    },
     files,
   };
-  return storedZip('modrinth.index.json', Buffer.from(JSON.stringify(index)));
+  return storedZip('modrinth.index.json', Buffer.from(JSON.stringify(index)), [
+    ['overrides/config/trails.toml', Buffer.from('trails = 1')],
+    ['server-overrides/config/trails.toml', Buffer.from(original ? 'trails = 2' : 'trails = 3')],
+    ['client-overrides/graphics.ini', Buffer.from(id)],
+    ['overrides/config/huts.json', Buffer.from('{}')],
+  ]);
 }
 
 function packBuild(id, number, day, loader, channel = 'release', games = ['26.1.1']) {

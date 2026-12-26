@@ -1,8 +1,12 @@
 //! platter-modpacks compare reads one JSON header line (≤4 KiB including
 //! newline), then exactly current.size and target.size bytes, then EOF.
-//! It compares declared server files only. Overrides, client-only files,
-//! dependency URLs and metadata outside the index are never returned.
+//! By default only declared server files are compared. A caller may set
+//! includeOverrides=true for loader versions and a separate comparison
+//! of embedded server files. A null comparison means unavailable, while
+//! zero counts mean both trees were checked. No payloads or download links
+//! are returned and no archive member is extracted.
 mod archive;
+mod overrides;
 
 use crate::catalog::{List, MAX_SAFE_INTEGER, valid_digest, valid_game, valid_loader};
 use crate::{Error, Result, success, upstream};
@@ -29,6 +33,8 @@ fn object<'de, T: DeserializeOwned, D: Deserializer<'de>>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
+    #[serde(default, rename = "includeOverrides")]
+    include_overrides: bool,
     #[serde(deserialize_with = "object")]
     current: Metadata,
     #[serde(deserialize_with = "object")]
@@ -75,22 +81,31 @@ struct Dependencies {
 }
 
 impl Dependencies {
-    fn matches(self, meta: &Metadata) -> bool {
+    fn loader_version(self, meta: &Metadata) -> Result<Option<String>> {
         let loaders = [
             ("fabric", self.fabric_loader),
             ("quilt", self.quilt_loader),
             ("forge", self.forge),
             ("neoforge", self.neoforge),
         ];
-        self.minecraft == meta.game_version
-            && loaders.into_iter().all(|(loader, version)| match version {
-                Some(v) => {
-                    loader == meta.loader
-                        && !v.trim().is_empty()
-                        && !v.chars().any(char::is_control)
-                }
-                None => loader != meta.loader,
-            })
+        let mut declared = loaders.into_iter().filter_map(|(name, v)| Some((name, v?)));
+        let (name, version) = declared.next().ok_or(INVALID_INDEX)?;
+        if self.minecraft != meta.game_version
+            || name != meta.loader
+            || declared.next().is_some()
+            || version.trim().is_empty()
+            || version.chars().any(char::is_control)
+        {
+            return Err(INVALID_INDEX);
+        }
+        // Preserve the existing binding check even for labels that cannot
+        // be safely displayed as versions, e.g. a URL supplied in the index.
+        let display = version.len() <= 128
+            && version.bytes().any(|c| c.is_ascii_digit())
+            && version
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.+-".contains(&c));
+        Ok(display.then_some(version))
     }
 }
 
@@ -176,16 +191,25 @@ struct Summary {
 
 type Files = BTreeMap<String, File>;
 
-fn files(input: &mut impl Read, meta: &Metadata) -> Result<(Summary, Files)> {
-    let bytes = archive::read_index(input, meta)?;
+struct Pack {
+    summary: Summary,
+    files: Files,
+    loader_version: Option<String>,
+    overrides: Option<overrides::Tree>,
+}
+
+fn files(input: &mut impl Read, meta: &Metadata, include_overrides: bool) -> Result<Pack> {
+    let zip = archive::receive(input, meta)?;
+    let bytes = archive::read_index(&zip)?;
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(INVALID_INDEX);
     }
     let index: Index = serde_json::from_slice(&bytes).map_err(|_| INVALID_INDEX)?;
-    if index.format_version != 1 || index.game != "minecraft" || !index.dependencies.matches(meta) {
+    if index.format_version != 1 || index.game != "minecraft" {
         return Err(INVALID_INDEX);
     }
 
+    let loader_version = index.dependencies.loader_version(meta)?;
     let mut summary = Summary::default();
     let mut files = Files::new();
     for row in index.files.0 {
@@ -219,7 +243,18 @@ fn files(input: &mut impl Read, meta: &Metadata) -> Result<(Summary, Files)> {
         }
     }
     files.retain(|_, file| file.env.server != Side::Unsupported);
-    Ok((summary, files))
+    drop(bytes);
+    let overrides = if include_overrides {
+        overrides::read(&zip, &files)
+    } else {
+        None
+    };
+    Ok(Pack {
+        summary,
+        files,
+        loader_version,
+        overrides,
+    })
 }
 
 #[derive(Default, Serialize)]
@@ -238,13 +273,65 @@ impl<'a> Changes<'a> {
 }
 
 #[derive(Serialize)]
-struct Comparison<'a> {
-    current: Summary,
-    target: Summary,
+struct Comparison<'a, T> {
+    current: T,
+    target: T,
     added: Changes<'a>,
     removed: Changes<'a>,
     changed: Changes<'a>,
     unchanged: usize,
+}
+
+fn compare<'a, F, T>(
+    before: &'a BTreeMap<String, F>,
+    after: &'a BTreeMap<String, F>,
+    current: T,
+    target: T,
+    differs: impl Fn(&F, &F) -> Result<bool>,
+) -> Result<Comparison<'a, T>> {
+    let mut added = Changes::default();
+    let mut changed = Changes::default();
+    let mut removed = Changes::default();
+    let mut unchanged = 0;
+    for (path, old) in before {
+        let Some(new) = after.get(path) else {
+            removed.push(path);
+            continue;
+        };
+        if differs(old, new)? {
+            changed.push(path);
+        } else {
+            unchanged += 1;
+        }
+    }
+    for path in after.keys() {
+        if !before.contains_key(path) {
+            added.push(path);
+        }
+    }
+    Ok(Comparison {
+        current,
+        target,
+        added,
+        removed,
+        changed,
+        unchanged,
+    })
+}
+
+#[derive(Serialize)]
+struct LoaderVersions {
+    current: Option<String>,
+    target: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Report<'a> {
+    #[serde(flatten)]
+    index: Comparison<'a, Summary>,
+    loader_versions: LoaderVersions,
+    overrides: Option<Comparison<'a, overrides::Totals>>,
 }
 
 pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
@@ -261,40 +348,42 @@ pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
     if !header.current.valid() || !header.target.valid() {
         return Err(Error::INVALID);
     }
-    let (current, before) = files(&mut input, &header.current)?;
-    let (target, after) = files(&mut input, &header.target)?;
+    let before = files(&mut input, &header.current, header.include_overrides)?;
+    // A comparison needs both trees. Skip extra work if one was unavailable.
+    let after = files(&mut input, &header.target, before.overrides.is_some())?;
     if !input.fill_buf().map_err(|_| Error::INVALID)?.is_empty() {
         return Err(Error::INVALID);
     }
-    let mut added = Changes::default();
-    let mut changed = Changes::default();
-    let mut removed = Changes::default();
-    let mut unchanged = 0;
-    for (path, old) in &before {
-        let Some(new) = after.get(path) else {
-            removed.push(path);
-            continue;
-        };
-        if old.file_size != new.file_size
-            || old.env.server != new.env.server
-            || old.hashes.changed(&new.hashes)?
-        {
-            changed.push(path);
-        } else {
-            unchanged += 1;
-        }
+    let index = compare(
+        &before.files,
+        &after.files,
+        before.summary,
+        after.summary,
+        |old, new| {
+            Ok(old.file_size != new.file_size
+                || old.env.server != new.env.server
+                || old.hashes.changed(&new.hashes)?)
+        },
+    )?;
+    if !header.include_overrides {
+        return success(index);
     }
-    for path in after.keys() {
-        if !before.contains_key(path) {
-            added.push(path);
-        }
-    }
-    success(Comparison {
-        current,
-        target,
-        added,
-        removed,
-        changed,
-        unchanged,
+    let overrides = match (&before.overrides, &after.overrides) {
+        (Some(current), Some(target)) => Some(compare(
+            current,
+            target,
+            overrides::totals(current),
+            overrides::totals(target),
+            |a, b| Ok(a != b),
+        )?),
+        _ => None,
+    };
+    success(Report {
+        index,
+        loader_versions: LoaderVersions {
+            current: before.loader_version,
+            target: after.loader_version,
+        },
+        overrides,
     })
 }

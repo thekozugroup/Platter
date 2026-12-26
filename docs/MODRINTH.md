@@ -119,18 +119,29 @@ Choose a target version and check the download size beside **Compare pack
 files**. Only that button starts the transfer. The panel downloads the two
 published `.mrpack` archives, verifies their sizes and SHA-512 digests, and
 reads each `modrinth.index.json`. You can cancel the transfer or switch to
-another version. The server can keep running throughout.
+another version. The game can keep running throughout. If someone changes
+the pin during the transfer, refresh and compare the new pair.
 
-- Expand **Removed**, **Changed** or **Added** for up to 30 paths per group.
-  Counts cover every indexed server file. Renaming a file counts as a removal
-  and an addition. A change in content, size or whether the server needs the
-  file counts as a change at the same path.
-- The totals include optional server files. The panel skips client-only files,
-  bundled overrides and local files. It does not download individual mods or
-  inspect the world. Check the author's migration notes before removing a mod.
-- This needs two exact release IDs and an archive of at most 256 MiB per
-  release. For larger packs, check the release notes on Modrinth. If the
-  configured version or access changed, check for updates again.
+**Pack index** covers required and optional server files. Expand **Removed**,
+**Changed** or **Added** for the first 30 paths in each group. A renamed file
+counts as one removal and one addition. A change in content, size or required
+status counts as a change at that path. Compare the loader versions as well.
+Two releases can share a Minecraft version and still require different builds
+of Fabric, Forge, NeoForge or Quilt.
+
+**Bundled server overrides** covers files inside the two archives, such as
+configuration and scripts. When `overrides/` and `server-overrides/` provide
+the same path, the server copy wins. Platter compares the resulting contents
+and reports them separately from indexed files. The summary keeps override
+and loader changes visible when you collapse the list.
+
+- The comparison skips client-only files. It never downloads individual mods,
+  reads the live world or predicts which local changes an installer will keep.
+- Each download needs an exact release ID and a published size of at most
+  256 MiB. For larger packs, use the author's release notes.
+- If the panel cannot check every bundled override safely within its limits,
+  it still shows the index and marks the override comparison unavailable.
+  Check the release notes and back up important settings before proceeding.
 
 ## Recover from a broken update
 
@@ -191,7 +202,7 @@ All paths below are under `/api/v1`. The interactive API reference is served at
 | GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version.         |
 | GET    | `/servers/:serverId/modpack/update`                        | Get the pack name, configured version and suggested release for a list. |
 | GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.               |
-| POST   | `/servers/:serverId/modpack/compare`                       | Compare the file indexes without changing the server.                   |
+| POST   | `/servers/:serverId/modpack/compare`                       | Compare indexes, loader versions and bundled server overrides.          |
 | POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                           |
 
 Comparing and staging require a signed-in user session with `server.view`,

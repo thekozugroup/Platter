@@ -60,7 +60,7 @@ then rerun the original command from the updated checkout.
 - **Modrinth packs for Java.** Search by name or paste a pack or version link.
   Select a specific release, then check for updates that keep the same Minecraft
   version and loader. Check the packs on a page of servers together and compare
-  file changes while players are still online.
+  mod lists, loader versions and bundled server settings while players are online.
 - **Review before changing a world.** Stop the server, take a backup from the
   review, pin the new version and start when your players are ready.
 - **Individual mods and plugins.** Browse compatible files and verify downloads

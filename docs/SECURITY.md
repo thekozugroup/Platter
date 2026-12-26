@@ -458,8 +458,11 @@ for the difference between a file restore and a version change.
 comparison. The panel checks both exact release IDs and published sizes. It
 restricts each archive to the matching project and version on
 `cdn.modrinth.com`, refuses redirects and verifies SHA-512 before parsing the
-index. It never follows download URLs from inside a pack. The report covers
-indexed server files only. A matching digest confirms the registry's bytes.
+index. It never follows download URLs from inside a pack. For bundled server
+overrides the Rust worker checks ZIP headers, sizes and integrity while
+streaming file contents into SHA-256. It returns paths and change counts.
+It never extracts those files to the game directory. A matching archive
+digest confirms the registry's bytes.
 Only run packs from authors you trust.
 
 ### The human approval gate

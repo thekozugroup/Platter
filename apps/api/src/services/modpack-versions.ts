@@ -62,13 +62,7 @@ function configuredPack(server: ServerRecord, log: FastifyBaseLogger) {
   return { pack: selection(variables), expected: variables['MODRINTH_VERSION'] || null };
 }
 
-export async function checkPackUpdate(
-  server: ServerRecord,
-  log: FastifyBaseLogger,
-  signal: AbortSignal,
-) {
-  const { pack } = configuredPack(server, log);
-  const summary = await packSummary(server.id, pack, signal);
+async function assertPackUnchanged(server: ServerRecord, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   // A pin can change during an upstream read. Check the authorized row
   // again before reporting the previously saved release as current.
@@ -77,6 +71,16 @@ export async function checkPackUpdate(
     select: { id: true },
   });
   if (!matches) throw conflict('The server settings changed. Check for pack updates again.');
+}
+
+export async function checkPackUpdate(
+  server: ServerRecord,
+  log: FastifyBaseLogger,
+  signal: AbortSignal,
+) {
+  const { pack } = configuredPack(server, log);
+  const summary = await packSummary(server.id, pack, signal);
+  await assertPackUnchanged(server, signal);
   return summary;
 }
 
@@ -103,7 +107,9 @@ export async function comparePackVersions(
   if (input.expectedVersion !== expected || pack.currentVersion !== expected)
     throw conflict('The configured pack changed. Check for updates again.');
   if (input.versionId === expected) throw conflict('Select a different release to compare.');
-  return compareIndexedFiles(server.id, pack, input, signal);
+  const report = await compareIndexedFiles(server.id, pack, input, signal);
+  await assertPackUnchanged(server, signal);
+  return report;
 }
 
 export async function changePackVersion(
