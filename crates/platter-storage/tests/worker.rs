@@ -1056,3 +1056,177 @@ fn browser_restores_read_only_subtree_permissions_as_an_unprivileged_owner() {
     assert_eq!(fs::read(restored.join("level.dat")).unwrap(), b"old");
     f.no_staging();
 }
+
+#[test]
+fn mkdir_rename_and_copy_report_metadata_and_never_replace_an_existing_name() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let mkdir = |path: &str| run(json!({"op":"mkdir","root":root,"path":path}));
+    assert_eq!(mkdir("missing/sub")["code"], "not_found");
+    let directory = mkdir("plugins");
+    assert_eq!(directory["data"]["type"], "directory");
+    assert_eq!(directory["data"]["text"], false);
+    assert_eq!(mkdir("plugins")["code"], "already_exists");
+    let rename = |from: &str, to: &str| run(json!({"op":"rename","root":root,"from":from,"to":to}));
+    let copy = |from: &str, to: &str| {
+        run(json!({"op":"copy","root":root,"from":from,"to":to,"maxBytes":4}))
+    };
+    symlink("missing", root.join("broken")).unwrap();
+    for name in ["plugins", "world/level.dat", "extra", "broken"] {
+        assert_eq!(rename("extra", name)["code"], "already_exists");
+        assert_eq!(copy("extra", name)["code"], "already_exists");
+        assert_eq!(fs::read(root.join("extra")).unwrap(), b"keep");
+    }
+    assert_eq!(rename("world", "world/inner")["code"], "bad_request");
+    assert_eq!(copy("world", "world/inner")["code"], "bad_request");
+    assert_eq!(rename("missing", "new")["code"], "not_found");
+    assert_eq!(copy("extra", "missing/new")["code"], "not_found");
+    assert!(
+        fs::symlink_metadata(root.join("broken"))
+            .unwrap()
+            .is_symlink()
+    );
+    let result = copy("extra", "plugins/config.ini");
+    assert_eq!(result["data"]["type"], "file", "{result}");
+    assert_eq!(result["data"]["sizeBytes"], 4);
+    assert_eq!(result["data"]["text"], true);
+    assert!(result["data"]["modifiedMs"].is_i64());
+    let moved = rename("plugins/config.ini", "world/🌍");
+    assert_eq!(moved["data"], result["data"]);
+    assert_eq!(fs::read(root.join("world/🌍")).unwrap(), b"keep");
+    assert!(!root.join("plugins/config.ini").exists());
+    f.no_staging();
+}
+
+#[test]
+fn copy_nested_readonly_tree_preserves_modes_and_times_under_the_combined_cap() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let root = &f.root;
+    fs::create_dir_all(root.join("world/nested/empty")).unwrap();
+    fs::create_dir(root.join("parent")).unwrap();
+    let file = root.join("world/nested/bin");
+    fs::write(&file, b"h\0i").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o6751)).unwrap();
+    fs::set_permissions(root.join("world"), fs::Permissions::from_mode(0o555)).unwrap();
+    let copy = |limit: u64| {
+        run(json!({"op":"copy","root":root,"from":"world","to":"parent/new","maxBytes":limit}))
+    };
+    for (limit, code) in [
+        (0, "bad_request"),
+        (5, "insufficient_resources"),
+        (u64::MAX, "bad_request"),
+    ] {
+        assert_eq!(copy(limit)["code"], code);
+        assert!(!root.join("parent/new").exists());
+        f.no_staging();
+    }
+    let result = copy(6);
+    assert_eq!(result["data"]["type"], "directory", "{result}");
+    assert_eq!(result["data"]["mode"], "0555");
+    assert_eq!(
+        root.join("parent/new").metadata().unwrap().mode() & 0o777,
+        0o555
+    );
+    let cloned = root.join("parent/new/nested/bin");
+    assert_eq!(fs::read(&cloned).unwrap(), b"h\0i");
+    assert!(root.join("parent/new/nested/empty").is_dir());
+    assert_eq!(cloned.metadata().unwrap().mode() & 0o7777, 0o751);
+    assert_eq!(
+        cloned.metadata().unwrap().modified().unwrap(),
+        file.metadata().unwrap().modified().unwrap()
+    );
+    for path in ["world", "parent/new"] {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    f.no_staging();
+}
+
+#[test]
+fn copy_rejects_unsupported_children_and_link_parents_cannot_redirect_mutations() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let f = Fixture::new();
+    let root = &f.root;
+    let other = f.tmp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("file"), "keep outside").unwrap();
+    symlink(&other, root.join("link")).unwrap();
+    symlink(root.join("world"), root.join("alias")).unwrap();
+    for parent in ["link", "alias"] {
+        let target = format!("{parent}/new");
+        for request in [
+            json!({"op":"mkdir","root":root,"path":target}),
+            json!({"op":"rename","root":root,"from":"extra","to":target}),
+            json!({"op":"copy","root":root,"from":"extra","to":target,"maxBytes":1024}),
+            json!({"op":"copy","root":root,"from":parent,"to":"new","maxBytes":1024}),
+        ] {
+            assert_eq!(f.expect_failure(request)["code"], "bad_request");
+        }
+    }
+    for kind in ["fifo", "hard", "symlink"] {
+        let file = root.join("world/unsupported");
+        match kind {
+            "fifo" => mkfifoat(CWD, &file, Mode::RWXU).unwrap(),
+            "hard" => fs::hard_link(other.join("file"), &file).unwrap(),
+            _ => symlink(&other, &file).unwrap(),
+        }
+        for source in ["world", "world/unsupported"] {
+            let request = json!({"op":"copy","root":root,"from":source,"to":"new","maxBytes":1024});
+            assert_eq!(f.expect_failure(request)["code"], "bad_request");
+            assert!(!root.join("new").exists());
+        }
+        fs::remove_file(file).unwrap();
+    }
+    assert!(!root.join("world/new").exists());
+    assert!(!other.join("new").exists());
+    assert_eq!(fs::read(other.join("file")).unwrap(), b"keep outside");
+}
+
+#[test]
+fn delete_validates_the_whole_batch_before_removing_anything_and_unlinks_only_links() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let other = f.tmp.path().join("outside");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("important"), "safe").unwrap();
+    symlink(&other, root.join("link")).unwrap();
+    symlink(&other, root.join("world/link")).unwrap();
+    for unsafe_name in [
+        "",
+        "..",
+        "other/../file",
+        "/absolute",
+        "link/important",
+        "./relative",
+    ] {
+        let request = json!({"op":"delete","root":root,"paths":["extra","world",unsafe_name]});
+        assert_eq!(f.expect_failure(request)["code"], "bad_request");
+    }
+    let renamed = run(json!({"op":"rename","root":root,"from":"link","to":"moved"}));
+    assert_eq!(renamed["data"]["type"], "symlink");
+    assert_eq!(renamed["data"]["text"], false);
+    assert_eq!(fs::read_link(root.join("moved")).unwrap(), other);
+    let request = json!({"op":"delete","root":root,"paths":["missing/file","world","moved","world/level.dat","extra","extra"]});
+    let result = run(request.clone());
+    assert_eq!(
+        result,
+        json!({"ok":true,"data":{"deleted":["world","moved","extra"]}})
+    );
+    assert_eq!(run(request)["data"]["deleted"], json!([]));
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    assert_eq!(fs::read(other.join("important")).unwrap(), b"safe");
+}
+
+#[test]
+fn delete_honours_the_maximum_batch_and_escaped_control_budget() {
+    let f = Fixture::new();
+    let many = vec!["x".repeat(210); 500];
+    let remove = |paths: Vec<String>| run(json!({"op":"delete","root":f.root,"paths":paths}));
+    let mut overflow = many.clone();
+    overflow.push("world".to_owned());
+    assert_eq!(remove(overflow)["code"], "bad_request");
+    assert_eq!(remove(vec![])["code"], "bad_request");
+    let result = remove(many);
+    assert_eq!(result["data"]["deleted"], json!([]), "{result}");
+    assert!(f.root.join("world/level.dat").is_file());
+}

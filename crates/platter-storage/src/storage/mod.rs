@@ -4,6 +4,7 @@
 mod archive;
 mod backup;
 mod browser;
+pub(crate) mod edit;
 mod ignore;
 pub(crate) mod list;
 mod stage;
@@ -156,6 +157,17 @@ fn caller_connected() -> Result<()> {
 pub fn run(request: Request) -> Result<Output> {
     match request {
         Request::List(options) => return list::read(options).map(Output::List),
+        Request::Mkdir { root, path } => return edit::mkdir(&root, &path).map(Output::Edited),
+        Request::Rename { root, from, to } => {
+            return edit::rename(&root, &from, &to).map(Output::Edited);
+        }
+        Request::Copy {
+            root,
+            from,
+            to,
+            max_bytes,
+        } => return edit::copy(&root, &from, &to, max_bytes).map(Output::Edited),
+        Request::Delete { root, paths } => return edit::delete(&root, paths).map(Output::Deleted),
         Request::Write(_) => return Err(Error::REQUEST), // Missing frame separator.
         Request::Read {
             root,

@@ -5,6 +5,10 @@
 //!   {"op":"read","root":"/data/servers/srv_abc","path":"latest.log","maxBytes":8388608}
 //!   {"op":"write","root":"/data/servers/srv_abc","path":"server.properties",
 //!    "maxBytes":2147483648,"createOnly":false,"blueprint":true}
+//!   {"op":"mkdir","root":"/data/servers/srv_abc","path":"plugins"}
+//!   {"op":"rename","root":"/data/servers/srv_abc","from":"a","to":"b"}
+//!   {"op":"copy","root":"/data/servers/srv_abc","from":"a","to":"b","maxBytes":2147483648}
+//!   {"op":"delete","root":"/data/servers/srv_abc","paths":["a","b"]}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
 //!   {"op":"list","root":"/data/servers/srv_abc","directory":"world","search":"",
 //!    "sort":"name","direction":"asc","offset":0,"limit":100,
@@ -26,6 +30,13 @@
 //! a big-endian u32 length and 1..=1048576 bytes. Only a zero length followed
 //! by EOF commits. Never send that marker on abort or a truncated multipart
 //! upload. Only blueprint writes may create missing parent directories.
+//!
+//! Mkdir, rename and copy require a new destination and return its metadata
+//! {type,sizeBytes,mode,modifiedMs,text,warning?}. Copy rejects links. Rename
+//! and delete act on a final link itself, never a linked parent. Delete
+//! preflights all paths and returns {deleted,warning?}, skipping missing names.
+//! A recursive delete is not atomic. A concurrent change or interruption
+//! during its second pass may leave part of the requested tree in place.
 //!
 //! List accepts a normalized relative directory ("" for root), limits 1–200,
 //! and the legacy first page of 4096. It returns {total,unavailable,entries}
@@ -75,6 +86,26 @@ enum Request {
         #[serde(rename = "maxBytes", deserialize_with = "Option::deserialize")]
         max_bytes: Option<u64>,
     },
+    Mkdir {
+        root: PathBuf,
+        path: PathBuf,
+    },
+    Rename {
+        root: PathBuf,
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Copy {
+        root: PathBuf,
+        from: PathBuf,
+        to: PathBuf,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u64,
+    },
+    Delete {
+        root: PathBuf,
+        paths: Vec<PathBuf>,
+    },
     Compress {
         root: PathBuf,
         paths: Vec<PathBuf>,
@@ -123,6 +154,10 @@ enum Output {
     Read(storage::stream::Download),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Written(storage::stream::Written),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Edited(storage::list::Edited),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Deleted(storage::edit::Deleted),
 }
 
 #[derive(Default, Serialize)]
@@ -160,7 +195,7 @@ impl Error {
 }
 
 fn run() -> Result<Output> {
-    // Compress accepts 500 paths of 1024 possibly JSON-escaped UTF-16 units.
+    // Compress and delete accept 500 paths of 1024 possibly JSON-escaped UTF-16 units.
     const MAX_INPUT: usize = 3 * 1024 * 1024;
     let mut bytes = Vec::new();
     let mut input = io::stdin().lock().take(MAX_INPUT as u64 + 1);
@@ -180,7 +215,9 @@ fn run() -> Result<Output> {
         return Err(Error::REQUEST);
     }
     let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::REQUEST)?;
-    if bytes.len() > 96 * 1024 && !matches!(request, Request::Compress { .. }) {
+    if bytes.len() > 96 * 1024
+        && !matches!(request, Request::Compress { .. } | Request::Delete { .. })
+    {
         return Err(Error::REQUEST);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]

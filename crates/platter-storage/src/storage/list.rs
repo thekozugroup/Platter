@@ -224,6 +224,40 @@ impl Candidate {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Edited {
+    r#type: Kind,
+    size_bytes: u64,
+    pub(super) mode: String,
+    modified_ms: i64,
+    text: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) warning: Option<&'static str>,
+}
+
+// Single-entry mutations use the same type, timestamps and verified text
+// detection as listings. The API adds the new name and extension rules.
+pub(super) fn describe(folder: &File, name: &std::ffi::OsStr, info: Stat) -> Result<Edited> {
+    let parent = fs::fstat(folder)?;
+    let row = Candidate::new(
+        name.to_str().ok_or(Error::REQUEST)?,
+        String::new(),
+        info,
+        &parent,
+    )
+    .ok_or(super::UNSAFE)?;
+    let text = row.kind == Kind::File && row.sniff(folder, &parent)?.ok_or(super::CHANGED)?;
+    Ok(Edited {
+        r#type: row.kind,
+        size_bytes: row.size,
+        mode: format!("{:04o}", row.mode),
+        modified_ms: row.modified,
+        text,
+        warning: None,
+    })
+}
+
 pub(super) fn is_text(file: &File) -> Result<bool> {
     let mut prefix = [0; 512];
     let count = file.read_at(&mut prefix, 0)?;

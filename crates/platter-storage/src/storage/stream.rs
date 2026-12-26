@@ -15,7 +15,8 @@ use std::time::UNIX_EPOCH;
 const PREVIEW: u64 = 8 * 1024 * 1024;
 const UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FRAME: usize = 1024 * 1024;
-const EXISTS: Error = Error::new("already_exists", "That file or folder already exists.");
+pub(super) const EXISTS: Error =
+    Error::new("already_exists", "That file or folder already exists.");
 const UNSAFE_TARGET: Error = Error::new("conflict", "Choose a regular file without links.");
 const INCOMPLETE: Error = Error::new("bad_request", "The upload was interrupted or malformed.");
 const TOO_LARGE: Error = Error::new(

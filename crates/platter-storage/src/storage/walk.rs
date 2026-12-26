@@ -17,6 +17,8 @@ pub enum Task<'a> {
     // Used only after exchange, on the discarded tree.
     PrepareCleanup,
     Merge(&'a mut Stage),
+    Copy(&'a mut Stage),
+    Delete { apply: bool },
     Backup(&'a mut backup::Writer),
 }
 
@@ -29,14 +31,28 @@ pub fn visit(root: &File, task: Task<'_>) -> Result<Stats> {
 
 pub(super) fn visit_from(root: &File, base: &Path, mut task: Task<'_>) -> Result<Stats> {
     let mut stats = Stats::default();
+    scan(root, base, &mut stats, &mut task)?;
+    Ok(stats)
+}
+
+pub(super) fn scan(root: &File, base: &Path, stats: &mut Stats, task: &mut Task<'_>) -> Result<()> {
     walk(
         Dir::read_from(root)?,
         base,
         base.components().count(),
-        &mut stats,
-        &mut task,
+        stats,
+        task,
+    )
+}
+
+pub(super) fn writable(dir: impl std::os::fd::AsFd) -> Result<()> {
+    fs::accessat(
+        dir,
+        ".",
+        fs::Access::WRITE_OK | fs::Access::EXEC_OK,
+        AtFlags::empty(),
     )?;
-    Ok(stats)
+    Ok(())
 }
 
 fn walk(
@@ -68,6 +84,9 @@ fn walk(
         // Only modify verified directory descriptors. A displaced tree can
         // still contain symlinks and hard links to objects outside the world.
         fs::fchmod(dir, Mode::RWXU)?;
+    }
+    if matches!(task, Task::Delete { apply: false }) {
+        writable(dir)?;
     }
     while let Some(entry) = entries.read() {
         let dir = entries.fd()?;
@@ -111,6 +130,14 @@ fn walk(
             0
         };
         stats.add(size, (1 << 53) - 1)?;
+        if let Task::Delete { apply } = task
+            && kind != FileType::Directory
+        {
+            if *apply {
+                fs::unlinkat(dir, name, AtFlags::empty())?;
+            }
+            continue;
+        }
         match kind {
             FileType::Directory => {
                 let Some(fd) = task.observed(fs::openat(dir, name, DIRECTORY, Mode::empty()))?
@@ -126,10 +153,20 @@ fn walk(
                     Task::Merge(stage) => {
                         stage.directory(&child, actual.mode(), Some(actual.modified()?), true)?
                     }
+                    Task::Copy(stage) => {
+                        stage.directory(&child, actual.mode(), Some(actual.modified()?), false)?
+                    }
                     Task::Backup(writer) => writer.directory(&child, &actual)?,
-                    Task::Usage | Task::Validate | Task::PrepareCleanup => {}
+                    Task::Usage | Task::Validate | Task::PrepareCleanup | Task::Delete { .. } => {}
                 }
                 walk(Dir::new(subdir)?, &child, depth + 1, stats, task)?;
+                if matches!(task, Task::Delete { apply: true }) {
+                    let current = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    if current.st_ino != info.st_ino || current.st_dev != info.st_dev {
+                        return Err(CHANGED);
+                    }
+                    fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+                }
             }
             FileType::RegularFile => {
                 if matches!(task, Task::Usage | Task::Validate | Task::PrepareCleanup) {
@@ -147,7 +184,12 @@ fn walk(
                         continue;
                     }
                 }
-                let file = File::from(fs::openat(dir, name, REGULAR, Mode::empty())?);
+                let file = File::from(fs::openat(
+                    dir,
+                    name,
+                    REGULAR | rustix::fs::OFlags::NOCTTY,
+                    Mode::empty(),
+                )?);
                 let actual = file.metadata()?;
                 if !actual.is_file()
                     || actual.dev() != device
@@ -159,17 +201,28 @@ fn walk(
                     return Err(CHANGED);
                 }
                 match task {
+                    Task::Copy(stage) => super::edit::copy_file(stage, &child, &file, &actual)?,
                     Task::Merge(stage) => {
                         stage.file(&child, size, actual.mode(), Some(actual.modified()?), file)?
                     }
                     Task::Backup(writer) => writer.file(&child, &actual, file)?,
-                    Task::Usage | Task::Validate | Task::PrepareCleanup => {}
+                    Task::Usage | Task::Validate | Task::PrepareCleanup | Task::Delete { .. } => {}
                 }
             }
             _ if !matches!(task, Task::Usage | Task::Validate | Task::PrepareCleanup) => {
                 return Err(task.link_error());
             }
             _ => {}
+        }
+    }
+    if matches!(task, Task::Copy(_)) {
+        let after = fs::fstat(entries.fd()?)?;
+        if directory.st_mtime != after.st_mtime
+            || directory.st_mtime_nsec != after.st_mtime_nsec
+            || directory.st_ctime != after.st_ctime
+            || directory.st_ctime_nsec != after.st_ctime_nsec
+        {
+            return Err(CHANGED);
         }
     }
     Ok(())

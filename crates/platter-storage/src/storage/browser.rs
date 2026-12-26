@@ -54,7 +54,7 @@ pub(super) fn server(root: &Path) -> Result<File> {
         .ok_or(MISSING)
 }
 
-fn file_error(error: Errno) -> Error {
+pub(super) fn file_error(error: Errno) -> Error {
     match error {
         Errno::NOENT => MISSING,
         Errno::NOTDIR | Errno::LOOP | Errno::NAMETOOLONG => INVALID,
