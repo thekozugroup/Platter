@@ -8,7 +8,9 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --locked --release --workspace
+    cargo build --locked --release --workspace \
+ && cargo rustc --locked --release -p platter-net -- -C target-feature=+crt-static \
+ && target/release/platter-image target/release/platter-net target/release
 
 # ---------------------------------------------------------------------------
 # Base — pnpm via corepack, pinned to the version in package.json
@@ -140,6 +142,7 @@ COPY --from=build /app/apps/web/dist /web
 # ---------------------------------------------------------------------------
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production \
+    PLATTER_CONTAINER_NETWORK=bridge \
     PORT=8080 \
     HOST=0.0.0.0 \
     DATA_DIR=/data \
@@ -171,6 +174,8 @@ COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --from=runtime-deps / ./
 COPY --from=assets / ./
 COPY --from=native --chmod=755 /src/target/release/platter-modpacks /src/target/release/platter-storage ./target/release/
+# A standalone relay keeps each private connection small even on Docker VFS.
+COPY --from=native --chmod=444 /src/target/release/platter-net.tar /src/target/release/platter-net.json ./target/release/
 VOLUME ["/data"]
 
 USER platter

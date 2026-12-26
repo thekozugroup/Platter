@@ -7,12 +7,20 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::Duration;
 
 const READY: &[u8] = b"PLATTER-RCON/1\n";
 const IDLE: Duration = Duration::from_secs(60);
 const BUFFER: usize = 16 * 1024;
+// A 1 MiB application reply still fits if every payload byte carries its
+// own 14-byte frame and the sentinel comes separately. Count *all* wire
+// bytes, even unsolicited packets that the caller might otherwise ignore.
+const MAX_REPLY: usize = 16 * 1024 * 1024;
 
 enum Event {
     Submitted,
@@ -22,9 +30,11 @@ enum Event {
 fn forward(
     mut source: impl Read,
     mut sink: impl Write,
+    submitted: &AtomicBool,
     activity: Option<&SyncSender<Event>>,
 ) -> io::Result<()> {
     let mut bytes = [0; BUFFER];
+    let mut remaining = 0;
     loop {
         let n = match source.read(&mut bytes) {
             Ok(0) => return Ok(()),
@@ -32,6 +42,16 @@ fn forward(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        if activity.is_some() {
+            // Set before writing so even a synchronous reply has a budget.
+            // This bit conveys no other data. Grants never accumulate.
+            submitted.store(true, Ordering::Relaxed);
+        } else {
+            if submitted.swap(false, Ordering::Relaxed) {
+                remaining = MAX_REPLY;
+            }
+            remaining = remaining.checked_sub(n).ok_or(io::ErrorKind::InvalidData)?;
+        }
         sink.write_all(&bytes[..n])?;
         sink.flush()?;
         if let Some(events) = activity {
@@ -60,9 +80,11 @@ fn relay() -> io::Result<()> {
     let writer = socket.try_clone()?;
     let (tx, rx) = mpsc::sync_channel(1);
     let input = tx.clone();
+    let submitted = Arc::new(AtomicBool::new(false));
+    let request = Arc::clone(&submitted);
 
     thread::Builder::new().spawn(move || {
-        let result = forward(io::stdin().lock(), writer, Some(&input));
+        let result = forward(io::stdin().lock(), writer, &request, Some(&input));
         let _ = input.send(Event::Closed(result));
     })?;
     thread::Builder::new().spawn(move || {
@@ -70,7 +92,7 @@ fn relay() -> io::Result<()> {
         let result = output
             .write_all(READY)
             .and_then(|_| output.flush())
-            .and_then(|_| forward(socket, output, None));
+            .and_then(|_| forward(socket, output, &submitted, None));
         let _ = tx.send(Event::Closed(result));
     })?;
 
@@ -122,7 +144,13 @@ mod tests {
             output: Vec::new(),
         };
         let (tx, rx) = mpsc::sync_channel(1);
-        forward(bytes.as_slice(), &mut target, Some(&tx)).unwrap();
+        forward(
+            bytes.as_slice(),
+            &mut target,
+            &AtomicBool::new(false),
+            Some(&tx),
+        )
+        .unwrap();
         assert_eq!(target.output, bytes);
         assert!(matches!(rx.try_recv(), Ok(Event::Submitted)));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
@@ -133,7 +161,13 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut reader = Cursor::new(vec![42; BUFFER * 64]);
         let mut full = [0; 1];
-        let err = forward(&mut reader, full.as_mut_slice(), Some(&tx)).unwrap_err();
+        let err = forward(
+            &mut reader,
+            full.as_mut_slice(),
+            &AtomicBool::new(false),
+            Some(&tx),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
         assert_eq!(reader.position(), BUFFER as u64);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
@@ -143,11 +177,30 @@ mod tests {
     fn only_caller_activity_can_renew_the_lease() {
         let (tx, rx) = mpsc::sync_channel(1);
         let bytes = vec![255; BUFFER * 3];
-        forward(bytes.as_slice(), io::sink(), None).unwrap();
+        forward(bytes.as_slice(), io::sink(), &AtomicBool::new(true), None).unwrap();
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         tx.send(Event::Submitted).unwrap();
         let err = supervise(rx, Duration::ZERO).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn only_new_requests_can_renew_a_bounded_wire_budget() {
+        let grant = AtomicBool::new(false);
+        let answer = |n: usize| forward(io::repeat(0).take(n as u64), io::sink(), &grant, None);
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let submit = || forward(&b"request"[..], io::sink(), &grant, Some(&tx));
+        assert_eq!(answer(1).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        submit().unwrap();
+        answer(15 * 1024 * 1024 + 14).unwrap();
+        submit().unwrap();
+        answer(MAX_REPLY).unwrap();
+        submit().unwrap();
+        submit().unwrap();
+        assert_eq!(
+            answer(MAX_REPLY + 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
