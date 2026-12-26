@@ -69,6 +69,9 @@ const BOOT_TIMEOUT_MS = 5 * 60_000;
 /** Crash-loop cutoff: this many crashes inside the window stops the automatic restarts. */
 const CRASH_LIMIT = 3;
 const CRASH_WINDOW_MS = 60_000;
+// A large pack can spend longer than the ordinary crash window booting.
+// Forgive memory kills only after three full windows observed running.
+const OOM_RECOVERY_MS = CRASH_LIMIT * CRASH_WINDOW_MS;
 const RESTART_BASE_MS = 5_000;
 const RESTART_MAX_MS = 60_000;
 
@@ -121,6 +124,8 @@ const runWatchers = new Map<string, { cleanup: () => void; ready: () => Promise<
 interface CrashRecord {
   /** Crash times inside the rolling window, oldest first. */
   crashes: number[];
+  oomKills: number;
+  runningSince: number | null;
   attempts: number;
   /** When the next automatic restart becomes due; null when none is pending. */
   nextAttemptAt: number | null;
@@ -1483,6 +1488,8 @@ function crashRecordFor(serverId: string, now: number): CrashRecord {
   }
   const record: CrashRecord = {
     crashes: [],
+    oomKills: 0,
+    runningSince: null,
     attempts: 0,
     nextAttemptAt: null,
     cutoff: false,
@@ -1502,6 +1509,7 @@ function pruneCrashRecords(now: number): void {
     const idle =
       record.nextAttemptAt === null &&
       !record.cutoff &&
+      record.oomKills === 0 &&
       record.crashes.every((at) => now - at >= CRASH_WINDOW_MS);
     if (idle) crashRecords.delete(serverId);
   }
@@ -1519,31 +1527,40 @@ function pruneCrashRecords(now: number): void {
 
 async function recordCrash(server: ServerRow, state: ContainerState, now: number): Promise<void> {
   const record = crashRecordFor(server.id, now);
-  record.crashes = record.crashes.filter((at) => now - at < CRASH_WINDOW_MS);
-  record.crashes.push(now);
-
   await setStatus(server.id, 'crashed', {
     exitCode: state.exitCode,
     crashedAt: new Date(now),
     startedAt: null,
     message: state.oomKilled
-      ? `${server.name} ran out of memory and was killed. Give it more memory before starting it again.`
+      ? `${server.name} ran out of memory and was killed. Check available host memory and the server limit, or reduce the game's memory use.`
       : `${server.name} exited unexpectedly (exit code ${state.exitCode ?? 'unknown'}).`,
   });
+
+  // A failed status write can cause the same exit to be inspected again.
+  record.crashes = record.crashes.filter((at) => now - at < CRASH_WINDOW_MS);
+  record.crashes.push(now);
+  record.runningSince = null;
+  // Docker can also report exit 137 for an ordinary SIGKILL. Count only
+  // consecutive memory kills confirmed by inspection.
+  record.oomKills = server.autoRestart && state.oomKilled ? record.oomKills + 1 : 0;
 
   if (!server.autoRestart) {
     record.nextAttemptAt = null;
     return;
   }
 
-  if (record.crashes.length >= CRASH_LIMIT) {
+  if (record.crashes.length >= CRASH_LIMIT || record.oomKills >= CRASH_LIMIT) {
     // The cutoff. A server that dies immediately on every boot — a corrupt world, a bad
     // mod, a memory limit it cannot start under — is not going to be fixed by a fourth
     // attempt, and a restart loop hides the original error behind its own noise.
     record.cutoff = true;
     record.nextAttemptAt = null;
+    const reason =
+      record.oomKills >= CRASH_LIMIT
+        ? `${server.name} ran out of memory ${record.oomKills} times without a stable run.`
+        : `${server.name} has crashed ${record.crashes.length} times in under a minute.`;
     getLogHub(server.id).system(
-      `${server.name} has crashed ${record.crashes.length} times in under a minute. Automatic restarts are off until you start it yourself.`,
+      `${reason} Automatic restarts are off until you start it yourself.`,
     );
     return;
   }
@@ -1592,7 +1609,17 @@ async function checkLiveness(server: ServerRow, now: number): Promise<void> {
       if (watcher) await watcher.ready();
       else await promote(fresh.id, 'ready');
     }
-    if (state.running || state.restarting) return;
+    if (state.running || state.restarting) {
+      const record = crashRecords.get(fresh.id);
+      if (record && record.oomKills > 0) {
+        if (fresh.status !== 'running' || state.restarting) record.runningSince = null;
+        else {
+          record.runningSince ??= now;
+          if (now - record.runningSince >= OOM_RECOVERY_MS) record.oomKills = 0;
+        }
+      }
+      return;
+    }
 
     // A stop or a restart already asked for this exit; it is not a crash.
     const expected = fresh.status === 'stopping' || fresh.status === 'restarting';

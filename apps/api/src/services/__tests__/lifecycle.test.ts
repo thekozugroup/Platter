@@ -412,6 +412,40 @@ describe('Modrinth pack lifecycle', () => {
 
   afterAll(() => app.close());
 
+  it('pauses on the third confirmed OOM during slow pack boots and permits a manual start', async () => {
+    const { id } = await create();
+    const driver = await driverFor();
+    await lifecycle.startServer(id);
+    let now = Date.now();
+    for (let run = 1; run <= 3; run += 1) {
+      expect(await statusOf(id)).toBe('starting');
+      // The mock clock never declares readiness. Wall time alone must
+      // not turn a slow download into a successful recovery.
+      await lifecycle.superviseOnce(now + 10_000);
+      await lifecycle.superviseOnce(now + 300_000);
+      driver.crash(id, { exitCode: 137, oom: true, message: 'Killed' });
+      await lifecycle.superviseOnce(now + 310_000);
+      expect(await statusOf(id)).toBe('crashed');
+      now += 340_000;
+      await lifecycle.superviseOnce(now);
+    }
+    await lifecycle.superviseOnce(now + 600_000);
+    expect(await statusOf(id)).toBe('crashed');
+    const lines = getLogHub(id)
+      .backlog()
+      .map((line) => line.content)
+      .join('\n');
+    expect(lines).toContain('available host memory');
+    expect(lines).toContain('ran out of memory 3 times');
+    expect(lines).toContain('Automatic restarts are off');
+    await lifecycle.startServer(id, OWNER_ID);
+    expect(await statusOf(id)).toBe('starting');
+    driver.crash(id, { exitCode: 137, oom: true, message: 'Killed' });
+    await lifecycle.superviseOnce(now + 610_000);
+    await lifecycle.superviseOnce(now + 615_000);
+    expect(await statusOf(id)).toBe('starting');
+  });
+
   it('keeps waiting for a slow pack past five minutes and accepts a late ready line', async () => {
     const { id } = await create();
     await lifecycle.installServer(id);
@@ -1201,6 +1235,61 @@ describe('crash supervision', () => {
     expect(await statusOf()).toBe('crashed');
 
     await lifecycle.superviseOnce(now + 10_000);
+    expect(await statusOf()).toBe('running');
+  });
+
+  it('leaves isolated exit 137 crashes on the ordinary policy without an OOM flag', async () => {
+    const driver = await driverFor();
+    let now = Date.now();
+    for (let run = 0; run < 3; run += 1) {
+      driver.crash(SERVER_ID, { exitCode: 137 });
+      await lifecycle.superviseOnce(now);
+      await lifecycle.superviseOnce(now + 30_000);
+      expect(await statusOf()).toBe('running');
+      now += 90_000;
+      await lifecycle.superviseOnce(now);
+    }
+    expect(
+      getLogHub(SERVER_ID)
+        .backlog()
+        .some((line) => line.content.includes('out of memory')),
+    ).toBe(false);
+  });
+
+  it('counts one OOM when the same exit must be inspected after a failed status write', async () => {
+    const driver = await driverFor();
+    const now = Date.now();
+    driver.crash(SERVER_ID, { oom: true, exitCode: 137 });
+    const update = vi
+      .spyOn(prisma.server, 'updateMany')
+      .mockRejectedValueOnce(new Error('status write interrupted'))
+      .mockRejectedValueOnce(new Error('status write interrupted'));
+    try {
+      await lifecycle.superviseOnce(now);
+      await lifecycle.superviseOnce(now + 1000);
+    } finally {
+      update.mockRestore();
+    }
+    await lifecycle.superviseOnce(now + 2000);
+    expect(await statusOf()).toBe('crashed');
+    await lifecycle.superviseOnce(now + 7000);
+    expect(await statusOf()).toBe('running');
+  });
+
+  it('forgives prior OOM kills after a stable run and resets the delay', async () => {
+    const driver = await driverFor();
+    const now = Date.now();
+    for (const offset of [0, 80_000]) {
+      driver.crash(SERVER_ID, { oom: true, exitCode: 137 });
+      await lifecycle.superviseOnce(now + offset);
+      await lifecycle.superviseOnce(now + offset + 10_000);
+      expect(await statusOf()).toBe('running');
+    }
+    await lifecycle.superviseOnce(now + 100_000);
+    await lifecycle.superviseOnce(now + 280_000);
+    driver.crash(SERVER_ID, { oom: true, exitCode: 137 });
+    await lifecycle.superviseOnce(now + 290_000);
+    await lifecycle.superviseOnce(now + 295_000);
     expect(await statusOf()).toBe('running');
   });
 
