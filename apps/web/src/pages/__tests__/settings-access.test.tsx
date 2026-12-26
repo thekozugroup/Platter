@@ -2,7 +2,7 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
-import { afterEach, describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { RUN_SUBUSER_PERMISSIONS, SERVER_PERMISSIONS } from '@platter/shared';
 import { SettingsPage } from '@/pages/server/SettingsPage';
 import { AdvancedModeProvider } from '@/lib/advanced-mode';
@@ -10,7 +10,7 @@ import { createQueryClient } from '@/lib/query';
 import { api, ApiError } from '@/lib/api-client';
 import { queryKeys } from '@/lib/query';
 
-const { scope, auth } = vi.hoisted(() => ({
+const { scope: template, auth } = vi.hoisted(() => ({
   auth: { user: { id: 'member' }, isAdmin: false },
   scope: {
     server: {
@@ -44,6 +44,12 @@ const { scope, auth } = vi.hoisted(() => ({
     } as unknown,
   },
 }));
+// A timed-out interaction may finish after teardown. Restore the fixture
+// before each test, independent of when the last interaction settled.
+let scope: typeof template;
+beforeEach(() => {
+  scope = structuredClone(template);
+});
 vi.mock('@/pages/server/ServerLayout', () => ({ useServerScope: () => scope }));
 vi.mock('@/lib/auth', () => ({ useAuth: () => auth }));
 vi.mock('@/components/ui/toast', () => ({ toast: { create: vi.fn() } }));
@@ -79,7 +85,6 @@ describe('Settings access', () => {
   it('keeps a draft through status-only refetches and requires explicit discard after a conflicting save', async () => {
     const user = userEvent.setup();
     const original = { ...scope.server };
-    const blueprint = scope.blueprint;
     scope.blueprint = {
       name: 'Test',
       minMemoryMb: 1024,
@@ -93,47 +98,42 @@ describe('Settings access', () => {
         new ApiError({ code: 'conflict', status: 409, message: 'Refresh before saving again.' }),
       );
     const permissions = ['server.view', 'server.update'];
-    try {
-      const { update } = setup(permissions);
-      const name = screen.getByRole('textbox', { name: 'Name' });
-      const description = screen.getByRole('textbox', { name: 'Description' });
-      const save = screen.getByRole('button', { name: 'Save changes' });
-      await user.type(name, ' East');
-      await user.type(description, '!');
-      scope.server.status = 'running';
-      update(permissions);
-      expect(name).toHaveValue('Juniper East');
-      await user.click(save);
-      await waitFor(() =>
-        expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
-          expectedSettingsRevision: original.settingsRevision,
-          name: 'Juniper East',
-          description: 'Weekly build!',
-        }),
-      );
-      expect(name).toHaveValue('Juniper East');
-      scope.server.settingsRevision = 'B'.repeat(43);
-      scope.server.name = 'Juniper West';
-      update(permissions);
-      expect(screen.getByText(/settings changed while you were editing/i)).toBeVisible();
-      expect(name).toHaveValue('Juniper East');
-      expect(save).toBeDisabled();
-      await user.click(save);
-      expect(patch).toHaveBeenCalledOnce();
-      await user.click(screen.getByRole('button', { name: /Discard draft/ }));
-      expect(screen.getByRole('heading', { name: 'Name and description' })).toHaveFocus();
-      expect(name).toHaveValue('Juniper West');
-      expect(description).toHaveValue('Weekly build');
-    } finally {
-      Object.assign(scope.server, original);
-      scope.blueprint = blueprint;
-    }
+    const { update } = setup(permissions);
+    const name = screen.getByRole('textbox', { name: 'Name' });
+    const description = screen.getByRole('textbox', { name: 'Description' });
+    const save = screen.getByRole('button', { name: 'Save changes' });
+    await user.click(name);
+    await user.paste(' East');
+    await user.type(description, '!');
+    scope.server.status = 'running';
+    update(permissions);
+    expect(name).toHaveValue('Juniper East');
+    await user.click(save);
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
+        expectedSettingsRevision: original.settingsRevision,
+        name: 'Juniper East',
+        description: 'Weekly build!',
+      }),
+    );
+    expect(name).toHaveValue('Juniper East');
+    scope.server.settingsRevision = 'B'.repeat(43);
+    scope.server.name = 'Juniper West';
+    update(permissions);
+    expect(screen.getByText(/settings changed while you were editing/i)).toBeVisible();
+    expect(name).toHaveValue('Juniper East');
+    expect(save).toBeDisabled();
+    await user.click(save);
+    expect(patch).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole('button', { name: /Discard draft/ }));
+    expect(screen.getByRole('heading', { name: 'Name and description' })).toHaveFocus();
+    expect(name).toHaveValue('Juniper West');
+    expect(description).toHaveValue('Weekly build');
   });
 
   it('blocks settings without a revision and forgets private drafts when edit access is lost', async () => {
     const user = userEvent.setup();
     const original = { ...scope.server };
-    const blueprint = scope.blueprint;
     scope.blueprint = {
       name: 'Test',
       minMemoryMb: 1024,
@@ -155,34 +155,28 @@ describe('Settings access', () => {
     scope.server.settingsRevision = undefined;
     scope.server.variables = { ...original.variables, PASSWORD: '[redacted]' };
     scope.server.redactedVariables = ['PASSWORD'];
-    try {
-      const { update } = setup(permissions);
-      expect(screen.getByText(/Refresh to edit settings/)).toBeVisible();
-      expect(screen.queryByRole('button', { name: 'Save settings' })).toBeNull();
-      scope.server.settingsRevision = original.settingsRevision;
-      update(permissions);
-      const password = () => screen.getByLabelText('Game password');
-      await user.clear(password());
-      await user.type(password(), 'draft value');
-      scope.server.settingsRevision = 'C'.repeat(43);
-      update(permissions);
-      expect(password()).toHaveValue('draft value');
-      expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
-      update(['server.view']);
-      expect(screen.queryByLabelText('Game password')).toBeNull();
-      update(permissions);
-      expect(password()).toHaveValue('[redacted]');
-      expect(screen.queryByRole('button', { name: /Discard draft/ })).toBeNull();
-    } finally {
-      Object.assign(scope.server, original);
-      scope.blueprint = blueprint;
-    }
+    const { update } = setup(permissions);
+    expect(screen.getByText(/Refresh to edit settings/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Save settings' })).toBeNull();
+    scope.server.settingsRevision = original.settingsRevision;
+    update(permissions);
+    const password = () => screen.getByLabelText('Game password');
+    await user.clear(password());
+    await user.type(password(), 'draft value');
+    scope.server.settingsRevision = 'C'.repeat(43);
+    update(permissions);
+    expect(password()).toHaveValue('draft value');
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+    update(['server.view']);
+    expect(screen.queryByLabelText('Game password')).toBeNull();
+    update(permissions);
+    expect(password()).toHaveValue('[redacted]');
+    expect(screen.queryByRole('button', { name: /Discard draft/ })).toBeNull();
   });
 
   it('applies a startup change without silently rebasing a draft in another card', async () => {
     const user = userEvent.setup();
     const original = { ...scope.server };
-    const blueprint = scope.blueprint;
     scope.blueprint = {
       name: 'Test',
       minMemoryMb: 1024,
@@ -194,32 +188,26 @@ describe('Settings access', () => {
     const patch = vi
       .spyOn(api, 'patch')
       .mockResolvedValue({ ...scope.server, autoStart: false, settingsRevision: 'D'.repeat(43) });
-    try {
-      const { update } = setup(permissions);
-      await user.type(screen.getByRole('textbox', { name: 'Name' }), ' East');
-      await user.click(screen.getByRole('checkbox', { name: 'Start with Platter' }));
-      await waitFor(() =>
-        expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
-          expectedSettingsRevision: original.settingsRevision,
-          autoStart: false,
-        }),
-      );
-      scope.server.settingsRevision = 'D'.repeat(43);
-      scope.server.autoStart = false;
-      update(permissions);
-      expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('Juniper East');
-      expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
-      expect(patch).toHaveBeenCalledOnce();
-    } finally {
-      Object.assign(scope.server, original);
-      scope.blueprint = blueprint;
-    }
+    const { update } = setup(permissions);
+    await user.type(screen.getByRole('textbox', { name: 'Name' }), ' East');
+    await user.click(screen.getByRole('checkbox', { name: 'Start with Platter' }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
+        expectedSettingsRevision: original.settingsRevision,
+        autoStart: false,
+      }),
+    );
+    scope.server.settingsRevision = 'D'.repeat(43);
+    scope.server.autoStart = false;
+    update(permissions);
+    expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('Juniper East');
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(patch).toHaveBeenCalledOnce();
   });
 
   it('sends just the changed slider, even if another limit exceeds the fallback range', async () => {
     const user = userEvent.setup();
     const limits = scope.server.limits;
-    const blueprint = scope.blueprint;
     const patch = vi.spyOn(api, 'patch').mockResolvedValue(scope.server);
     scope.server.limits = { ...limits, diskMb: 512_000 };
     scope.blueprint = {
@@ -229,28 +217,22 @@ describe('Settings access', () => {
       minDiskMb: 4096,
       variables: [],
     };
-    try {
-      setup(['server.view', 'server.update']);
-      const memory = await screen.findByRole('slider', { name: 'Memory' }, { timeout: 5000 });
-      act(() => memory.focus());
-      await user.keyboard('{ArrowRight}');
-      await user.click(screen.getByRole('button', { name: 'Save limits' }));
-      await waitFor(() =>
-        expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
-          expectedSettingsRevision: scope.server.settingsRevision,
-          limits: { memoryMb: 4352 },
-        }),
-      );
-    } finally {
-      scope.server.limits = limits;
-      scope.blueprint = blueprint;
-    }
+    setup(['server.view', 'server.update']);
+    const memory = await screen.findByRole('slider', { name: 'Memory' }, { timeout: 5000 });
+    act(() => memory.focus());
+    await user.keyboard('{ArrowRight}');
+    await user.click(screen.getByRole('button', { name: 'Save limits' }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
+        expectedSettingsRevision: scope.server.settingsRevision,
+        limits: { memoryMb: 4352 },
+      }),
+    );
   });
 
   it('does not submit a masked password on unrelated edits, and sends an intentional clear', async () => {
     const user = userEvent.setup();
     const original = { ...scope.server };
-    const blueprint = scope.blueprint;
     const patch = vi.spyOn(api, 'patch').mockResolvedValue(scope.server);
     scope.server.variables = { ...original.variables, PASSWORD: '[redacted]' };
     scope.server.redactedVariables = ['PASSWORD'];
@@ -280,32 +262,27 @@ describe('Settings access', () => {
         },
       ],
     };
-    try {
-      const edit = ['server.view', 'server.update'];
-      const { update } = setup(edit);
-      await user.type(screen.getByRole('textbox', { name: /Welcome message/ }), '!');
-      await user.click(screen.getByRole('button', { name: 'Save settings' }));
-      await waitFor(() =>
-        expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
-          expectedSettingsRevision: scope.server.settingsRevision,
-          variables: { MOTD: 'Hello!' },
-        }),
-      );
-      scope.server.variables = { ...scope.server.variables, MOTD: 'Hello!' };
-      update(edit);
-      const password = screen.getByLabelText('Game password');
-      await user.clear(password);
-      await user.click(screen.getByRole('button', { name: 'Save settings' }));
-      await waitFor(() =>
-        expect(patch).toHaveBeenLastCalledWith('/servers/srv_1', {
-          expectedSettingsRevision: scope.server.settingsRevision,
-          variables: { PASSWORD: '' },
-        }),
-      );
-    } finally {
-      Object.assign(scope.server, original);
-      scope.blueprint = blueprint;
-    }
+    const edit = ['server.view', 'server.update'];
+    const { update } = setup(edit);
+    await user.type(screen.getByRole('textbox', { name: /Welcome message/ }), '!');
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
+        expectedSettingsRevision: scope.server.settingsRevision,
+        variables: { MOTD: 'Hello!' },
+      }),
+    );
+    scope.server.variables = { ...scope.server.variables, MOTD: 'Hello!' };
+    update(edit);
+    const password = screen.getByLabelText('Game password');
+    await user.clear(password);
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenLastCalledWith('/servers/srv_1', {
+        expectedSettingsRevision: scope.server.settingsRevision,
+        variables: { PASSWORD: '' },
+      }),
+    );
   });
 
   it('shows read-only values without offering edits or requesting the collaborator list', () => {
@@ -321,7 +298,6 @@ describe('Settings access', () => {
   it('never edits or echoes a masked player access list, and permits explicit changes once visible', async () => {
     const user = userEvent.setup();
     const original = { ...scope.server };
-    const blueprint = scope.blueprint;
     const patch = vi.spyOn(api, 'patch').mockResolvedValue(scope.server);
     const variable = (key: string, label: string) => ({
       key,
@@ -339,66 +315,56 @@ describe('Settings access', () => {
       variables: [variable('MOTD', 'Welcome message'), variable('OPS', 'Operators')],
     };
     const edit = ['server.view', 'server.update'];
-    try {
-      const redacted = { ...original.variables, OPS: '[redacted]' };
-      scope.server.variables = redacted;
-      scope.server.redactedVariables = ['OPS'];
-      const { update } = setup(edit);
-      const operators = () => screen.queryByRole('textbox', { name: /Operators/ });
-      expect(operators()).toBeNull();
-      await user.type(screen.getByRole('textbox', { name: /Welcome message/ }), '!');
-      await user.click(screen.getByRole('button', { name: 'Save settings' }));
-      await waitFor(() =>
-        expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
-          expectedSettingsRevision: scope.server.settingsRevision,
-          variables: { MOTD: 'Hello!' },
-        }),
-      );
-      scope.server.redactedVariables = [];
-      const current = { ...original.variables, OPS: 'Ada' };
-      scope.server.variables = current;
-      update(edit);
-      expect(operators()).toHaveValue('Ada');
-      await user.type(screen.getByRole('textbox', { name: /Operators/ }), ',Bea');
-      scope.server.redactedVariables = ['OPS'];
-      scope.server.variables = redacted;
-      update(['server.view']);
-      expect(screen.getByRole('region', { name: 'Current settings' })).not.toHaveTextContent(
-        /Ada|Bea|redacted/,
-      );
-      scope.server.redactedVariables = [];
-      const changed = { ...original.variables, OPS: 'Cam' };
-      scope.server.variables = changed;
-      update(edit);
-      expect(operators()).toHaveValue('Cam');
-      await user.clear(screen.getByRole('textbox', { name: /Operators/ }));
-      await user.click(screen.getByRole('button', { name: 'Save settings' }));
-      await waitFor(() =>
-        expect(patch).toHaveBeenLastCalledWith('/servers/srv_1', {
-          expectedSettingsRevision: scope.server.settingsRevision,
-          variables: { OPS: '' },
-        }),
-      );
-      expect(patch).toHaveBeenCalledTimes(2);
-    } finally {
-      scope.blueprint = blueprint;
-      Object.assign(scope.server, original);
-    }
+    const redacted = { ...original.variables, OPS: '[redacted]' };
+    scope.server.variables = redacted;
+    scope.server.redactedVariables = ['OPS'];
+    const { update } = setup(edit);
+    const operators = () => screen.queryByRole('textbox', { name: /Operators/ });
+    expect(operators()).toBeNull();
+    await user.type(screen.getByRole('textbox', { name: /Welcome message/ }), '!');
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith('/servers/srv_1', {
+        expectedSettingsRevision: scope.server.settingsRevision,
+        variables: { MOTD: 'Hello!' },
+      }),
+    );
+    scope.server.redactedVariables = [];
+    const current = { ...original.variables, OPS: 'Ada' };
+    scope.server.variables = current;
+    update(edit);
+    expect(operators()).toHaveValue('Ada');
+    await user.type(screen.getByRole('textbox', { name: /Operators/ }), ',Bea');
+    scope.server.redactedVariables = ['OPS'];
+    scope.server.variables = redacted;
+    update(['server.view']);
+    expect(screen.getByRole('region', { name: 'Current settings' })).not.toHaveTextContent(
+      /Ada|Bea|redacted/,
+    );
+    scope.server.redactedVariables = [];
+    const changed = { ...original.variables, OPS: 'Cam' };
+    scope.server.variables = changed;
+    update(edit);
+    expect(operators()).toHaveValue('Cam');
+    await user.clear(screen.getByRole('textbox', { name: /Operators/ }));
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenLastCalledWith('/servers/srv_1', {
+        expectedSettingsRevision: scope.server.settingsRevision,
+        variables: { OPS: '' },
+      }),
+    );
+    expect(patch).toHaveBeenCalledTimes(2);
   });
   it('gives Edit access to settings and reinstall without granting membership management or deletion', () => {
-    const original = scope.blueprint;
     scope.blueprint = undefined;
-    try {
-      const { handlers } = setup(['server.view', 'server.update']);
-      expect(screen.getByText('Name and description')).toBeVisible();
-      expect(screen.getByText('Starting and restarting')).toBeVisible();
-      expect(screen.getByRole('button', { name: 'Reinstall Juniper' })).toBeVisible();
-      expect(screen.queryByText('People')).toBeNull();
-      expect(screen.queryByText('Delete this server')).toBeNull();
-      expect(handlers).not.toHaveBeenCalled();
-    } finally {
-      scope.blueprint = original;
-    }
+    const { handlers } = setup(['server.view', 'server.update']);
+    expect(screen.getByText('Name and description')).toBeVisible();
+    expect(screen.getByText('Starting and restarting')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Reinstall Juniper' })).toBeVisible();
+    expect(screen.queryByText('People')).toBeNull();
+    expect(screen.queryByText('Delete this server')).toBeNull();
+    expect(handlers).not.toHaveBeenCalled();
   });
   it.each(['owner', 'admin'])('loads the access list for a server %s', async (role) => {
     const { handlers } = setup(['server.view'], role);
