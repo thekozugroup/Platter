@@ -632,6 +632,15 @@ file itself can contain secrets. Treat file access, backup downloads and
 restore permissions accordingly. RCON sends credentials in plaintext.
 Keep its port on a trusted local interface.
 
+The [Compose RCON helper](DEPLOYMENT.md#private-rcon-in-docker) runs as
+`1001:1001` with a read-only filesystem, no Linux capabilities, no mounts
+and Docker logging disabled. The password travels over the attached stream.
+The helper shares the game's network namespace, so trust the game image
+and anyone who controls its processes. The panel checks the helper archive's
+size and SHA-256 against metadata shipped in the same panel build, and asks
+Docker for an exact image ID. This relies on your trust in the panel image
+and the Docker daemon.
+
 **Body limits.** 2 MiB for JSON. File uploads bypass it and stream through multipart with a 2 GiB
 per-file ceiling.
 

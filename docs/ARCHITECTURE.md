@@ -53,9 +53,12 @@ capacity check in their write transaction, excluding the server's old limits.
 
 ## 2. Rust workers
 
-The [Cargo workspace](../Cargo.toml) builds two standalone executables with
-Rust 2024. Both inherit `unsafe_code = "forbid"`. Dependencies and the game
-images have their own safety properties. The browser and API are TypeScript.
+The [Cargo workspace](../Cargo.toml) uses Rust 2024. Its crates inherit
+`unsafe_code = "forbid"`. Dependencies and the game images have their own
+safety properties. The browser and API are TypeScript.
+
+Two workers accept individual jobs from the API. The [private RCON
+helper](#console-delivery) streams bytes in a separate container.
 
 | Executable                                     | Responsibility                                                                                                                   |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -244,6 +247,21 @@ command deadline includes time in the queue, connection setup and waiting
 for a reply. A command can expire before transmission. If the connection
 fails after transmission, Platter reports an uncertain outcome and leaves
 any decision to repeat the command to the operator.
+
+On a Compose bridge, connecting to `127.0.0.1` would reach the panel. For a
+local Minecraft Java server the [Docker driver](../apps/api/src/orchestration/rcon-relay.ts)
+instead attaches to [platter-net](../crates/platter-net) in the game
+container's network namespace. It verifies the panel and the running game,
+opens the stream and checks that the game's identity and process still match
+before sending credentials. The helper connects only to `127.0.0.1:25575`.
+The API handles authentication and command framing on that stream.
+
+At most four helpers can launch at once. Pooled connections reuse the same
+helper until the endpoint changes, the stream fails or it sits idle. The
+helper exits after 60 seconds without traffic and limits incoming game
+traffic to 16 MiB between writes. A separate timer releases stalled Docker
+streams. [platter-image](../crates/platter-image) packages the static worker
+at build time. The panel can load the pinned archive offline.
 
 ### Retry advice
 

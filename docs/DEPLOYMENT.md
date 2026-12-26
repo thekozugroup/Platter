@@ -806,6 +806,29 @@ binding. If another allocation occupies that private port, choose a free
 number in **Network** and start again. A running container keeps its old
 bindings until it is recreated.
 
+### Private RCON in Docker
+
+For Minecraft Java on a local Docker socket, the Compose panel can run
+player actions and supported agent commands without exposing RCON. Keep
+the panel's default Docker hostname and the game's internal RCON port at
+`25575`. You can change the **host** port in **Network**. A host-installed
+panel and remote nodes continue to use the host binding.
+
+The first connection may load a small untagged image from the panel's
+build. Each active connection uses a temporary helper in the game
+container's network namespace. A helper has no game directory, Docker
+socket or published port. It exits after a minute of inactivity. Docker
+can prune the unused image. Platter will load it again when needed.
+
+If private RCON is unavailable, check that the current game container was
+started through Platter, that RCON is enabled, and that the panel and game
+use the same local daemon. A socket proxy must allow image inspection,
+`POST /images/load` when the helper is absent, and container inspection,
+creation, attach, start and removal. Review [Docker socket
+access](SECURITY.md#the-docker-socket-is-root) before changing a proxy.
+**Leave the RCON port private** even if a command fails. Check its effect in
+the game before repeating it after a lost reply.
+
 ### Satisfactory ports
 
 For Satisfactory, players need **two port numbers and three bindings**.

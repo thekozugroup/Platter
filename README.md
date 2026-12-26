@@ -99,6 +99,8 @@ architecture support before starting it.
 | ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | [`crates/platter-modpacks`](crates/platter-modpacks) | Rust validation, selection and file comparison for Modrinth releases                      |
 | [`crates/platter-storage`](crates/platter-storage)   | Rust file transfers, disk scans, streamed archives and atomic restores                    |
+| [`crates/platter-net`](crates/platter-net)           | Rust stream for private Minecraft RCON in Docker                                          |
+| [`crates/platter-image`](crates/platter-image)       | Packages the network helper during the Docker build                                       |
 | [`crates/platter-zip`](crates/platter-zip)           | ZIP validation shared by the two Rust workers                                             |
 | [`apps/api`](apps/api)                               | Fastify, Docker orchestration, scheduling, access control, Prisma and SQLite              |
 | [`apps/web`](apps/web)                               | React dashboard, server console and browser tests                                         |

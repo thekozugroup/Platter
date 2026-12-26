@@ -21,6 +21,9 @@ change behaviour — the entry will say so.
 
 ### Added
 
+- Use Minecraft Java player actions from the Compose panel with
+  [private RCON](docs/DEPLOYMENT.md#private-rcon-in-docker). A small Rust
+  helper connects inside the local game container's network namespace.
 - Search Modrinth for Minecraft Java modpacks, paste an exact version link,
   review compatible releases and stage a pin while the server is stopped.
   Check for updates across a page of servers. Compare indexed files, loader

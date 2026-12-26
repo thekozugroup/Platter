@@ -6,6 +6,7 @@ import { dirname } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import Docker from 'dockerode';
 import { filterLogs } from './dist/mcp/log-filter.js';
+import { RconConnection } from './dist/minecraft/rcon.js';
 import { DockerDriver } from './dist/orchestration/docker.js';
 import { serverBackupDir, serverDataDir } from './dist/lib/paths.js';
 import {
@@ -183,4 +184,119 @@ for (let attempt = 0; attempt < 2; attempt++) {
   await removeServerStorage(dirname(root), dirname(backupRoot), serverId);
   await assert.rejects(access(root), { code: 'ENOENT' });
   await assert.rejects(access(backupRoot), { code: 'ENOENT' });
+}
+
+process.stdout.write('Checking private Minecraft commands without publishing an admin port\n');
+// This synthetic peer has only loopback. It accepts one fixed CI marker,
+// splits a reply across packets and acknowledges the client's sentinel.
+// No game, real credentials, host mounts or published ports are involved.
+const peer = `
+  require('node:net').createServer(socket => {
+    let authenticated = false;
+    let input = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      input = Buffer.concat([input, chunk]);
+      while (input.length >= 4) {
+        const size = input.readInt32LE(0);
+        if (size < 10 || size > 1024) process.exit(2);
+        if (input.length < size + 4) return;
+        const id = input.readInt32LE(4);
+        const type = input.readInt32LE(8);
+        const body = input.toString('utf8', 12, size + 2);
+        input = input.subarray(size + 4);
+        const send = (kind, text) => {
+          const packet = Buffer.alloc(14 + Buffer.byteLength(text));
+          packet.writeInt32LE(packet.length - 4);
+          packet.writeInt32LE(id, 4);
+          packet.writeInt32LE(kind, 8);
+          packet.write(text, 12);
+          socket.write(packet);
+        };
+        if (type === 3 && body === 'ci-only') {
+          authenticated = true;
+          send(2, '');
+        } else if (!authenticated) process.exit(3);
+        else if (type === 2 && body === 'ping') send(0, 'pong');
+        else if (type === 2 && body === 'split') {
+          send(0, 'x'.repeat(4096));
+          send(0, '☀');
+        } else if (type === 100) send(0, '');
+        else process.exit(4);
+      }
+    });
+  }).listen(25575, '127.0.0.1', () => console.log('peer ready'));
+`;
+const ids = JSON.parse(await readFile('/app/target/release/platter-net.json', 'utf8'));
+const target = await docker.createContainer({
+  Image: spec.image,
+  Entrypoint: ['node'],
+  Cmd: ['-e', peer],
+  User: '1001:1001',
+  Healthcheck: { Test: ['NONE'] },
+  Labels: {
+    'sh.platter.smoke': fixture,
+    'platter.managed': 'true',
+    'platter.node.id': nodeId,
+    'platter.server.id': serverId,
+    'platter.blueprint.key': 'minecraft-java',
+  },
+  HostConfig: {
+    NetworkMode: 'none',
+    ReadonlyRootfs: true,
+    CapDrop: ['ALL'],
+    SecurityOpt: ['no-new-privileges'],
+    Tmpfs: { '/data': 'nosuid,nodev,noexec,size=1m' },
+    Memory: 128 * 1024 * 1024,
+    PidsLimit: 64,
+    LogConfig: {
+      Type: 'json-file',
+      Config: { 'max-size': '1m', 'max-file': '1' },
+    },
+  },
+});
+async function helpers() {
+  const relays = await docker.listContainers({
+    all: true,
+    filters: { label: ['sh.platter.rcon-relay'] },
+  });
+  return relays.filter((row) => row.HostConfig.NetworkMode === 'container:' + target.id);
+}
+let connections = 0;
+const client = new RconConnection({
+  host: '127.0.0.1',
+  port: 25575,
+  password: 'ci-only',
+  relay: {
+    containerId: target.id,
+    open(signal) {
+      connections++;
+      return driver.openRcon(serverId, target.id, signal);
+    },
+  },
+});
+try {
+  await target.start();
+  await expectLog('stdout', 'peer ready');
+  const running = await target.inspect();
+  assert.equal(running.HostConfig.NetworkMode, 'none');
+  assert.equal(Object.keys(running.HostConfig.PortBindings ?? {}).length, 0);
+  assert.equal(await client.command('ping'), 'pong');
+  assert.equal(await client.command('split'), 'x'.repeat(4096) + '☀');
+  assert.equal(connections, 1);
+  const active = await helpers();
+  assert.equal(active.length, 1);
+  const relay = await docker.getContainer(active[0].Id).inspect();
+  assert.equal(relay.HostConfig.LogConfig.Type, 'none');
+  assert.equal(relay.HostConfig.ReadonlyRootfs, true);
+  assert.equal(relay.HostConfig.AutoRemove, true);
+  assert.equal(Object.keys(relay.HostConfig.PortBindings ?? {}).length, 0);
+  assert.equal(relay.Mounts.length, 0);
+  assert([ids.image, ids.manifest, ids.index].includes(relay.Image));
+  client.close();
+  const until = Date.now() + 5000;
+  while ((await helpers()).length && Date.now() < until) await sleep(100);
+  assert.equal((await helpers()).length, 0);
+} finally {
+  client.close();
+  await target.remove({ force: true, v: true });
 }

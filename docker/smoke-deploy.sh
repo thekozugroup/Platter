@@ -56,12 +56,15 @@ install_panel() {
   grep -q '^PLATTER_STORAGE_ID=\.platter-store\.' "$work/.env"
   docker logs "$cid" 2>&1 | grep -F "$2" >/dev/null
 
-  echo 'Checking persisted storage and both native workers'
+  echo 'Checking persisted storage and native workers'
   docker exec -i "$cid" node - "$1" "$work/data" <<'NODE'
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const [phase, data] = process.argv.slice(2);
 if (process.env.DATA_DIR !== data || !fs.statSync(data + '/platter.db').size) process.exit(1);
+if (process.env.PLATTER_CONTAINER_NETWORK !== 'bridge') process.exit(1);
+for (const ext of ['json', 'tar'])
+  fs.accessSync('/app/target/release/platter-net.' + ext, fs.constants.R_OK);
 const identity = process.env.PLATTER_STORAGE_ID;
 if (!/^\.platter-store\.[a-zA-Z0-9]{12}$/.test(identity)) process.exit(1);
 const marker = JSON.parse(fs.readFileSync(data + '/' + identity, 'utf8'));
