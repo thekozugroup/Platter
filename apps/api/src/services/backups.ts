@@ -7,6 +7,7 @@ import type { Backup as BackupRow } from '@prisma/client';
 import { BACKUP_STATUSES, PlatterError, type Backup, type BackupStatus } from '@platter/shared';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
+import { Deferred } from '../lib/async.js';
 import { conflict, internal, invalidState, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { createServerArchive, withArchiveSlot, restoreServerFiles } from '../lib/storage.js';
@@ -44,9 +45,11 @@ const MAX_AUTOMATIC_BACKUPS_PER_SERVER = 10;
 const MAX_BACKUPS_PER_SERVER = 50;
 
 // Claim the server synchronously, before looking up the node or creating a row.
-const backupJobs = new Set<Promise<void>>();
 let shuttingDown = false;
-const backupsInFlight = new Set<string>();
+const backupsInFlight = new Map<string, Promise<void>>();
+function checkShutdown() {
+  if (shuttingDown) throw invalidState('Platter is shutting down. Try again after it restarts.');
+}
 
 function backupArchivePath(serverId: string, backupId: string): string {
   return path.join(config.backupDir, serverId, `${backupId}.tar.gz`);
@@ -68,15 +71,16 @@ export async function createBackup(
   serverId: string,
   options: CreateBackupOptions = {},
 ): Promise<BackupRow> {
-  // Checked and set with no `await` between them, which is what makes this atomic: two
-  // concurrent calls both awaiting the lookups below would otherwise both see the guard
-  // clear and both start a backup. Nothing here is a lock in any other sense — it lives in
-  // this process only — but that is also all "one backup per server at a time" needs to be.
-  if (shuttingDown) throw invalidState('Platter is shutting down. Try again after it restarts.');
+  checkShutdown();
   if (backupsInFlight.has(serverId)) {
     throw conflict('A backup is already running for this server.');
   }
-  backupsInFlight.add(serverId);
+  const finished = new Deferred<void>();
+  backupsInFlight.set(serverId, finished.promise);
+  function release() {
+    backupsInFlight.delete(serverId);
+    finished.resolve(undefined);
+  }
 
   try {
     const server = await prisma.server.findUnique({ where: { id: serverId } });
@@ -98,6 +102,7 @@ export async function createBackup(
       );
     }
 
+    checkShutdown();
     const row = await prisma.backup.create({
       data: {
         id: newId('bak'),
@@ -119,16 +124,11 @@ export async function createBackup(
       metadata: { serverId, automatic: row.automatic },
     });
 
-    // Not awaited: the caller gets the `pending` row back now, and the archive is built
-    // in the background. `backupsInFlight` is only cleared once that finishes.
-    const job = runBackup(row, options.ignore ?? []).finally(() => {
-      backupsInFlight.delete(serverId);
-      backupJobs.delete(job);
-    });
-    backupJobs.add(job);
+    // Track the preflight and the background worker as one shutdown unit.
+    void runBackup(row, options.ignore ?? []).finally(release);
     return row;
   } catch (error) {
-    backupsInFlight.delete(serverId);
+    release();
     throw error;
   }
 }
@@ -191,7 +191,7 @@ export async function recoverInterruptedBackups(
 
 export async function drainBackupJobs(): Promise<void> {
   shuttingDown = true;
-  await Promise.allSettled(backupJobs);
+  await Promise.allSettled(backupsInFlight.values());
 }
 
 async function publishArchive(row: BackupRow, maxBytes: number, ignore: readonly string[]) {
@@ -231,10 +231,13 @@ async function takeSnapshot(row: BackupRow, ignore: readonly string[]): Promise<
   const driver = await getDriver(server.nodeId);
   // The node or game binding could have changed while this job was pending.
   await driver.assertDataMount(row.serverId);
+  checkShutdown();
   const commands = saveCommands(server);
   await prisma.backup.update({ where: { id: row.id }, data: { status: 'running' } });
   let result;
+  let failure: unknown;
   let warning: string | null = null;
+  checkShutdown();
   try {
     if (commands) {
       try {
@@ -244,8 +247,16 @@ async function takeSnapshot(row: BackupRow, ignore: readonly string[]): Promise<
       }
     }
     result = await publishArchive(row, server.diskMb * 1024 * 1024, ignore);
+  } catch (error) {
+    failure = error;
   } finally {
     if (commands) warning = await resumeSaving(row.serverId, commands.resume);
+  }
+  if (!result) {
+    if (!warning) throw failure;
+    throw new PlatterError('invalid_state', backupFailure(failure) + ' ' + warning, {
+      cause: failure,
+    });
   }
   await prisma.backup.update({
     where: { id: row.id },
@@ -259,6 +270,13 @@ async function takeSnapshot(row: BackupRow, ignore: readonly string[]): Promise<
   });
 }
 
+// Keep filesystem diagnostics (including private host paths) out of the API.
+function backupFailure(error: unknown) {
+  return error instanceof PlatterError
+    ? error.message
+    : 'Could not write the backup. Check disk space, permissions and the Platter logs.';
+}
+
 async function runBackup(row: BackupRow, ignore: readonly string[]): Promise<void> {
   try {
     await withArchiveSlot(() =>
@@ -267,11 +285,7 @@ async function runBackup(row: BackupRow, ignore: readonly string[]): Promise<voi
       ),
     );
   } catch (error) {
-    // Filesystem errors can include host paths. Keep those out of the API.
-    const message =
-      error instanceof PlatterError
-        ? error.message
-        : 'Could not write the backup. Check disk space, permissions and the Platter logs.';
+    const message = backupFailure(error);
     if (!(error instanceof PlatterError))
       process.stderr.write(`Backup ${row.id} failed: ${String(error)}\n`);
     getLogHub(row.serverId).system(message);
@@ -295,13 +309,13 @@ async function enforceRetention(serverId: string): Promise<void> {
   const eligible = await prisma.backup.findMany({
     where: { serverId, automatic: true, locked: false, status: { in: ['completed', 'failed'] } },
     orderBy: { createdAt: 'asc' },
-    select: { id: true, name: true },
+    select: { id: true, name: true, status: true },
   });
   const excess = eligible.length - MAX_AUTOMATIC_BACKUPS_PER_SERVER;
   if (excess <= 0) return;
 
   for (const old of eligible.slice(0, excess)) {
-    if (!(await removeArchive(serverId, old.id))) continue;
+    if (!(await removeArchive(serverId, old.id, old.status))) continue;
     // Routine housekeeping, not a human decision — recorded as system-initiated, same as
     // a schedule firing.
     await recordAudit({
@@ -390,13 +404,16 @@ export async function setBackupLocked(id: string, locked: boolean): Promise<Back
 // Claim a deletable row before unlinking anything. A concurrent restore or
 // lock wins if it changed the row after the caller read it. A failed unlink
 // rolls the deletion back, keeping the archive visible for another attempt.
-async function removeArchive(serverId: string, id: string): Promise<boolean> {
+async function removeArchive(serverId: string, id: string, status: string): Promise<boolean> {
+  if (status !== 'completed' && status !== 'failed') return false;
   return prisma.$transaction(async (tx) => {
     const removed = await tx.backup.deleteMany({
-      where: { id, serverId, locked: false, status: { in: ['completed', 'failed'] } },
+      where: { id, serverId, locked: false, status },
     });
     if (removed.count !== 1) return false;
-    await rm(backupArchivePath(serverId, id), { force: true });
+    // A failed no-clobber publication can mean the destination belonged to
+    // someone else. Only remove archives this row successfully published.
+    if (status === 'completed') await rm(backupArchivePath(serverId, id), { force: true });
     return true;
   });
 }
@@ -409,7 +426,7 @@ export async function deleteBackup(id: string, actorId: string | null = null): P
     throw invalidState('This backup is busy and cannot be deleted right now.');
   }
 
-  if (!(await removeArchive(row.serverId, row.id))) {
+  if (!(await removeArchive(row.serverId, row.id, row.status))) {
     throw conflict('That backup is now locked or busy. Refresh the list before deleting.');
   }
   await recordAudit({

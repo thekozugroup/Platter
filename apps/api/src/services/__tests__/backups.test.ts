@@ -558,6 +558,43 @@ describe('snapshot integrity and interruption recovery', () => {
     expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
   });
 
+  it('persists both errors if a flush and resuming game saves fail together', async () => {
+    const commands = await activeGame();
+    commands.mockResolvedValueOnce(undefined).mockRejectedValue(new Error('node offline'));
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('failed');
+    const failure = (await backups.getBackup(row.id)).error;
+    expect(failure).toContain('Could not pause game saving');
+    expect(failure).toContain('Could not resume saving');
+  });
+
+  it('drains a preflight that started before shutdown without pausing the game', async () => {
+    const commands = await activeGame();
+    const held = gate();
+    const entered = gate();
+    vi.spyOn(MockDriver.prototype, 'assertDataMount').mockImplementation(async () => {
+      entered.open();
+      await held.promise;
+    });
+    const creating = backups.createBackup(SERVER_ID);
+    await entered.promise;
+    const drained = vi.fn();
+    const drain = backups.drainBackupJobs().then(drained);
+    try {
+      await tick();
+      expect(drained).not.toHaveBeenCalled();
+      held.open();
+      await expect(creating).rejects.toMatchObject({ code: 'invalid_state' });
+      await drain;
+      expect(commands).not.toHaveBeenCalled();
+      expect(await prisma.backup.count()).toBe(0);
+    } finally {
+      held.open();
+      await Promise.allSettled([creating, drain]);
+      await backups.recoverInterruptedBackups({ warn: vi.fn() });
+    }
+  });
+
   it('keeps the archive with an operator warning when resuming fails', async () => {
     const commands = await activeGame();
     commands
@@ -609,6 +646,8 @@ describe('snapshot integrity and interruption recovery', () => {
       expect(await settle(row.id)).toBe('failed');
       expect(await readFile(foreign, 'utf8')).toBe('existing');
       expect(await readdir(dir)).toEqual([path.basename(foreign)]);
+      await backups.deleteBackup(row.id);
+      expect(await readFile(foreign, 'utf8')).toBe('existing');
     },
   );
 
