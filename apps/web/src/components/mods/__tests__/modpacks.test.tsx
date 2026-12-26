@@ -122,9 +122,15 @@ afterEach(() => {
 describe('Modrinth pack selection', () => {
   it('prefers stable builds and displays runtime requirements on an opt-in prerelease', async () => {
     const { user } = renderWithApi(<Picker />);
-    await user.click(await screen.findByRole('button', { name: 'Choose Arcadia' }));
+    const choose = await screen.findByRole('button', { name: 'Choose Arcadia' });
+    expect(choose).toHaveAccessibleDescription(/arcadia.*New biomes.*840 downloads/);
+    await user.click(choose);
     const versions = await screen.findByRole('combobox', { name: 'Pack version' });
     expect(versions).toHaveValue(update.id);
+    expect(versions).not.toHaveAccessibleDescription(/Arcadia 1\.3/);
+    expect(within(versions).getByRole('option', { name: /1\.3 · Stable/ })).toHaveTextContent(
+      'Fabric · 1.21.1',
+    );
     expect(versions).toHaveAccessibleDescription(/Fabric · Minecraft 1.21.1/);
     await user.selectOptions(versions, preview.id);
     expect(screen.getByText(/beta build is a prerelease/)).toBeInTheDocument();
@@ -257,6 +263,25 @@ describe('Modrinth version review', () => {
     expect(review).toHaveTextContent('ID old00001');
     expect(review).toHaveTextContent('ID new00001');
     expect(review).toHaveAccessibleDescription(/Make a backup first/);
+  });
+
+  it('distinguishes matching labels and wraps long release identifiers below the select', async () => {
+    const versionNumber = 'release-2026.05.09-with-a-very-long-suffix';
+    const first = { ...update, versionNumber, name: 'Winter edition' };
+    const second = { ...first, id: 'new00002' };
+    const { user } = renderWithApi(<PackUpdates server={server} />, {
+      ...detail,
+      versions: [first, second, current],
+      update: first,
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    const target = await screen.findByRole('combobox', { name: 'Target version' });
+    expect(target).toHaveAccessibleDescription(/Winter edition.*release-2026.*long-suffix/);
+    const option = within(target).getByRole('option', { name: /ID new00002/ });
+    expect(option).not.toHaveTextContent('Fabric');
+    await user.selectOptions(target, option);
+    expect(target).toHaveValue(second.id);
+    expect(target).toHaveAccessibleDescription(/ID new00002/);
   });
 
   it('keeps Java 25 visible at the point of confirmation for recent Minecraft releases', async () => {
@@ -501,6 +526,70 @@ describe('Backups during a pack review', () => {
     expect(pin()).toBeEnabled();
     expect(post).toHaveBeenCalledTimes(1);
     await user.click(pin());
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a save warning on a completed archive and drops that result on cancel', async () => {
+    const { user, rows, client, post } = await setup();
+    await user.click(await take());
+    rows[0] = {
+      ...rows[0]!,
+      status: 'completed',
+      completedAt: update.datePublished,
+      error: 'Check that game saves have resumed.',
+    };
+    await client.invalidateQueries({ queryKey: key });
+    const notice = await screen.findByText(/with a warning/);
+    expect(notice).toHaveTextContent('Check that game saves have resumed.');
+    expect(pin()).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(await review());
+    await waitFor(async () => expect(await take()).toBeEnabled());
+    expect(screen.queryByText(/Backup completed/)).toBeNull();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks cached status again before offering a pin or another backup on reopen', async () => {
+    const { user, rows, client, get, post } = await setup();
+    await user.click(await take());
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    client.setQueryData(key, { data: [{ ...rows[0]!, status: 'completed' }] });
+    let finish!: (value: { data: Backup[] }) => void;
+    get.mockReturnValueOnce(
+      new Promise<{ data: Backup[] }>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await user.click(await review());
+    expect(await screen.findByText('Checking backups…')).toBeInTheDocument();
+    expect(screen.queryByText(/Backup completed/)).toBeNull();
+    expect(pin()).toBeDisabled();
+    finish({ data: rows });
+    expect(await screen.findByText(/backup is in progress/)).toBeInTheDocument();
+    expect(pin()).toBeDisabled();
+    expect(await take()).toBeDisabled();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not carry a completed archive into a different target or server', async () => {
+    const { user, rows, client, post } = await setup();
+    await user.click(await take());
+    await user.keyboard('{Escape}');
+    const target = await screen.findByRole('combobox', { name: 'Target version' });
+    rows[0] = { ...rows[0]!, status: 'completed', completedAt: update.datePublished };
+    client.setQueryData(key, { data: [...rows] });
+    await user.selectOptions(target, preview.id);
+    await user.click(await screen.findByRole('button', { name: 'Review change' }));
+    await waitFor(async () => expect(await take()).toBeEnabled());
+    expect(screen.queryByText(/Backup completed/)).toBeNull();
+    await user.click(await take());
+    rows[0] = { ...rows[0]!, status: 'completed', completedAt: update.datePublished };
+    await client.invalidateQueries({ queryKey: key });
+    expect(await screen.findByText(/Backup completed/)).toBeInTheDocument();
+    client.setQueryData(queryKeys.servers.detail(server.id), { ...owner, id: 'srv_2' });
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(screen.queryByRole('combobox', { name: 'Target version' })).toBeNull();
     expect(post).toHaveBeenCalledTimes(2);
   });
 

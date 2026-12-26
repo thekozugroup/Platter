@@ -102,19 +102,28 @@ fn detail(
         return Err(INCOMPATIBLE);
     }
     let compatible = versions.iter().filter(|v| matches(v));
-    let update = current.and_then(|installed| {
-        compatible.clone().find(|candidate| {
-            candidate.version_type == Channel::Release
-                && candidate.date_published > installed.date_published
-        })
+    let stable = compatible
+        .clone()
+        .find(|candidate| candidate.version_type == Channel::Release);
+    let update = stable.filter(|candidate| {
+        current.is_some_and(|installed| candidate.date_published > installed.date_published)
     });
+    let mut choices: Vec<_> = requested
+        .into_iter()
+        .chain(compatible.filter(|v| requested.is_none_or(|r| r.id != v.id)))
+        .take(200)
+        .collect();
+    // A busy prerelease channel must not push the recommended stable build
+    // out of the selector. Preserve a requested exact link in the first slot.
+    if let Some(release) = stable
+        && choices.len() == 200
+        && !choices.iter().any(|item| item.id == release.id)
+    {
+        choices[199] = release;
+    }
     success(Detail {
         project,
-        versions: requested
-            .into_iter()
-            .chain(compatible.filter(|v| requested.is_none_or(|r| r.id != v.id)))
-            .take(200)
-            .collect(),
+        versions: choices,
         current,
         update,
     })

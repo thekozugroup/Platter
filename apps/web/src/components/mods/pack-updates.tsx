@@ -57,8 +57,9 @@ function useReviewBackup(server: Server, reviewing: boolean) {
   const failed =
     create.isError || requested?.status === 'failed' || (create.isSuccess && !requested);
   const completed = requested?.status === 'completed';
+  const checking = list.isPending || list.isFetching || list.isPaused;
   const blocked = permitted
-    ? busy || (!create.isIdle && (!completed || list.isError)) || list.isPending
+    ? busy || checking || (!create.isIdle && (!completed || list.isError))
     : !create.isIdle;
 
   function takeBackup() {
@@ -70,7 +71,7 @@ function useReviewBackup(server: Server, reviewing: boolean) {
   if (!permitted) {
     if (blocked) message = 'Ask an operator with backup access to verify the backup.';
   } else if (list.isError) message = 'Could not check the backup status.';
-  else if (list.isPending) message = 'Checking backups…';
+  else if (checking && !busy) message = 'Checking backups…';
   else if (busy)
     message =
       active?.status === 'restoring'
@@ -81,8 +82,12 @@ function useReviewBackup(server: Server, reviewing: boolean) {
     message = requested
       ? 'The backup failed. Try taking another backup.'
       : 'The requested backup is missing. Take another backup.';
-  else if (completed)
-    message = `Backup completed ${new Date(requested.completedAt ?? requested.createdAt).toLocaleString()}.`;
+  else if (completed) {
+    const when = new Date(requested.completedAt ?? requested.createdAt).toLocaleString();
+    message = requested.error
+      ? `Backup completed ${when} with a warning. ${requested.error}`
+      : `Backup completed ${when}.`;
+  }
 
   return {
     blocked,
@@ -92,12 +97,20 @@ function useReviewBackup(server: Server, reviewing: boolean) {
     failed,
     list,
     showAction: permitted && (!completed || list.isError),
-    disabled: !list.isSuccess || list.isFetching || busy || completed,
+    disabled: !list.isSuccess || checking || busy || completed,
+    resetFinished() {
+      if (completed || failed) create.reset();
+    },
     reset: create.reset,
   };
 }
 
 export function PackUpdates({ server }: { server: Server }) {
+  // Never carry a selection, dialog or backup request between servers.
+  return <ServerPackUpdates key={server.id} server={server} />;
+}
+
+function ServerPackUpdates({ server }: { server: Server }) {
   const artwork = useServerModpack(server.id);
   const check = useModpackVersions(server);
   const pin = usePinModpack(server);
@@ -155,6 +168,7 @@ export function PackUpdates({ server }: { server: Server }) {
   function refresh() {
     if (check.isFetching || pin.isPending) return;
     setReview(false);
+    backup.resetFinished();
     pin.reset();
     void check.refetch();
   }
@@ -245,9 +259,13 @@ export function PackUpdates({ server }: { server: Server }) {
             <>
               <PackVersion
                 label="Target version"
+                projectTitle={title}
                 versions={alternatives}
                 target={chosen}
-                onChange={(next) => setTargetId(next.version?.id ?? null)}
+                onChange={(next) => {
+                  backup.resetFinished();
+                  setTargetId(next.version?.id ?? null);
+                }}
               />
               {version ? (
                 <a
@@ -268,7 +286,7 @@ export function PackUpdates({ server }: { server: Server }) {
                   open={review}
                   onOpenChange={({ open }) => {
                     if (pin.isPending) return;
-                    if (!open && backup.failed) backup.reset();
+                    if (!open) backup.resetFinished();
                     setReview(open);
                   }}
                 >

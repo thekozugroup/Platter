@@ -299,6 +299,31 @@ fn old_pin_is_resolved_before_the_200_version_display_limit() {
 }
 
 #[test]
+fn stable_is_selectable_even_after_more_than_200_prereleases() {
+    let mut r = request("detail");
+    for i in 0..205 {
+        let mut beta = version(&format!("b{i:07}"), "2.0", "2025-05-02T00:00:00Z");
+        beta["version_type"] = json!("beta");
+        r["versions"].as_array_mut().unwrap().push(beta);
+    }
+    let fresh = data(&r);
+    assert!(fresh["update"].is_null());
+    assert_eq!(fresh["versions"][0]["versionType"], "beta");
+    assert_eq!(fresh["versions"][199]["id"], "Newer123");
+    r["currentVersion"] = json!("Older123");
+    r["requestedVersion"] = json!("b0000204");
+    let result = data(&r);
+    assert_eq!(result["versions"].as_array().unwrap().len(), 200);
+    assert_eq!(result["versions"][0]["id"], "b0000204");
+    assert_eq!(result["update"]["id"], "Newer123");
+    assert_eq!(result["versions"][199], result["update"]);
+    r["requestedVersion"] = json!("Newer123");
+    let linked = data(&r);
+    assert_eq!(linked["versions"][0]["id"], "Newer123");
+    assert_eq!(linked["versions"][199]["versionType"], "beta");
+}
+
+#[test]
 fn duplicate_controls_are_rejected_even_when_both_values_are_valid() {
     let mut r = request("pin");
     r["legacy"] = json!(false);

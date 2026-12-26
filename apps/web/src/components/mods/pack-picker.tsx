@@ -147,6 +147,7 @@ export function PackPicker({
             ) : null}
             <PackVersion
               label="Pack version"
+              projectTitle={project.title}
               versions={versions}
               target={target}
               onChange={(next) => onChange({ detail: choice.detail, target: next })}
@@ -259,7 +260,6 @@ export function PackPicker({
                     <li key={pack.id} className="min-w-0">
                       <Button
                         variant="ghost"
-                        aria-label={`Choose ${pack.title}`}
                         aria-describedby={`${resultsId}-${pack.id}`}
                         disabled={choose.isPending}
                         className="h-full w-full items-start justify-start gap-3 rounded-md border-separator-strong p-4 text-start whitespace-normal transition-colors hover:bg-surface-hover"
@@ -267,18 +267,21 @@ export function PackPicker({
                       >
                         <ModIcon iconUrl={pack.iconUrl} title={pack.title} />
                         <span className="flex min-w-0 flex-1 flex-col gap-1">
-                          <span className="text-body font-semibold text-label">{pack.title}</span>
+                          <span className="text-body font-semibold text-label">
+                            <span className="sr-only">Choose</span> {pack.title}
+                          </span>
                           <span
                             id={`${resultsId}-${pack.id}`}
-                            className="line-clamp-2 text-subhead font-normal text-label-secondary"
+                            className="flex flex-col gap-1 font-normal text-label-secondary"
+                            aria-hidden
                           >
-                            <span className="sr-only">{pack.slug}. </span>
-                            {pack.description}
-                          </span>
-                          <span className="text-caption font-normal text-label-secondary tabular">
-                            {choose.isPending && choose.variables?.project === pack.id
-                              ? 'Loading versions…'
-                              : `${pack.downloads.toLocaleString()} downloads`}
+                            <span className="sr-only">{pack.slug}.</span>{' '}
+                            <span className="line-clamp-2 text-subhead">{pack.description}</span>{' '}
+                            <span className="text-caption tabular">
+                              {choose.isPending && choose.variables?.project === pack.id
+                                ? 'Loading versions…'
+                                : `${pack.downloads.toLocaleString()} downloads`}
+                            </span>
                           </span>
                         </span>
                         <ChevronRight

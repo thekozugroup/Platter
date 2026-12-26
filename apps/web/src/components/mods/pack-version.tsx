@@ -39,16 +39,33 @@ export function packTarget(version: ModpackVersion | null): PackTarget {
 
 export function PackVersion({
   label,
+  projectTitle,
   versions,
   target,
   onChange,
 }: {
   label: string;
+  projectTitle: string;
   versions: readonly ModpackVersion[];
   target: PackTarget;
   onChange: (target: PackTarget) => void;
 }) {
   const { version, gameVersion } = target;
+  const counts = new Map<string, number>();
+  for (const { versionNumber } of versions) {
+    counts.set(versionNumber, (counts.get(versionNumber) ?? 0) + 1);
+  }
+  const targetsVary = versions.some(
+    (item) =>
+      item.loaders[0] !== versions[0]?.loaders[0] ||
+      item.gameVersions[0] !== versions[0]?.gameVersions[0],
+  );
+  const releaseName = version?.name.trim();
+  const distinctName =
+    version &&
+    releaseName !== version.versionNumber &&
+    releaseName !== projectTitle &&
+    releaseName !== `${projectTitle} ${version.versionNumber}`;
   return (
     <div className="flex min-w-0 max-w-xl flex-col gap-4">
       <Field className="min-w-0">
@@ -65,21 +82,24 @@ export function PackVersion({
           </NativeSelectOption>
           {versions.map((item) => (
             <NativeSelectOption key={item.id} value={item.id}>
-              {item.versionNumber} · {item.versionType === 'release' ? 'Stable' : item.versionType}{' '}
-              · {item.loaders.map(packLoaderName).join(', ')} · {item.gameVersions.join(', ')}
-              {versions.some(
-                (other) => other.id !== item.id && other.versionNumber === item.versionNumber,
-              )
-                ? ` · ${item.id}`
+              {item.versionNumber} · {item.versionType === 'release' ? 'Stable' : item.versionType}
+              {(counts.get(item.versionNumber) ?? 0) > 1 ? ` · ID ${item.id}` : ''}
+              {targetsVary
+                ? ` · ${item.loaders.map(packLoaderName).join(', ')} · ${item.gameVersions.join(', ')}`
                 : ''}
             </NativeSelectOption>
           ))}
         </NativeSelect>
         {version ? (
           <FieldHelper className="text-label-secondary wrap-anywhere" aria-live="polite">
-            <span className="block">{version.name}</span>
+            {distinctName ? <span className="block">{releaseName}</span> : null}
+            {/* Long identifiers may be clipped inside the native select on a phone. */}
+            {version.versionNumber.length > 12 &&
+            !(distinctName && releaseName?.includes(version.versionNumber)) ? (
+              <span className="block">{version.versionNumber}</span>
+            ) : null}
             <span className="block">
-              {version.versionNumber} · {packLoaderName(target.loader)} · Minecraft{' '}
+              {packLoaderName(target.loader)} · Minecraft{' '}
               {gameVersion || version.gameVersions.join(', ')}
               {requiresJava25(gameVersion) ? ' · Java 25 required' : ''}
             </span>
