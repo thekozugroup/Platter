@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ModpackDetail, ModpackSearch, PinModpackRequest, Server } from '@platter/shared';
 import { api } from '@/lib/api-client';
@@ -35,22 +36,53 @@ export function useChooseModpack() {
 
 export function useModpackVersions(server: Server) {
   const { MODRINTH_MODPACK, MODRINTH_VERSION, VERSION, MODRINTH_LOADER } = server.variables;
-  return useQuery({
+  // A request is scoped to the configuration the operator actually saw.
+  // The generation separates explicit checks, including a retry of the same ID.
+  const config = JSON.stringify([
+    server.id,
+    MODRINTH_MODPACK,
+    MODRINTH_VERSION,
+    VERSION,
+    MODRINTH_LOADER,
+  ]);
+  const [request, setRequest] = useState<{
+    config: string;
+    requestedVersion?: string;
+    generation: number;
+  }>();
+  const active = request?.config === config ? request : undefined;
+  const requestedVersion = active?.requestedVersion;
+  const versions = useQuery({
     queryKey: [
       ...queryKeys.servers.modpack(server.id),
       'versions',
-      MODRINTH_MODPACK,
-      MODRINTH_VERSION,
-      VERSION,
-      MODRINTH_LOADER,
+      config,
+      requestedVersion,
+      active?.generation,
     ],
     queryFn: ({ signal }) =>
-      api.get<ModpackDetail>(`/servers/${server.id}/modpack/versions`, { signal }),
-    // Manual check only. Do not resurrect an old comparison on the next visit.
-    enabled: false,
+      api.get<ModpackDetail>(`/servers/${server.id}/modpack/versions`, {
+        signal,
+        ...(requestedVersion && { query: { requestedVersion } }),
+      }),
+    enabled: !!active,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    staleTime: Infinity,
     gcTime: 0,
     retry: false,
   });
+  return {
+    ...versions,
+    requestedVersion,
+    run(version?: string) {
+      setRequest((prev) => ({
+        config,
+        requestedVersion: version,
+        generation: (prev?.generation ?? 0) + 1,
+      }));
+    },
+  };
 }
 
 export function usePinModpack(server: Server) {

@@ -1,17 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
-import {
-  LIMITS,
-  formatMegabytes,
-  requiresJava25,
-  type Blueprint,
-  type Node,
-  type Server,
-} from '@platter/shared';
+import { LIMITS, formatMegabytes, type Blueprint, type Node, type Server } from '@platter/shared';
 import { GameIcon } from '@/components/common/game-icon';
 import { ErrorState } from '@/components/common/error-state';
 import { PageBody, PageHeader } from '@/components/layout/page-header';
+import { packRuntime } from '@/components/mods/pack-runtime';
 import { PackPicker, type PackChoice } from '@/components/mods/pack-picker';
 import { BlueprintPicker, useBlueprint } from '@/components/servers/blueprint-picker';
 import {
@@ -128,6 +122,7 @@ export function CreateServerPage() {
   const stepHeading = useRef<HTMLHeadingElement>(null);
   const previousStep = useRef(stepIndex);
   const [pack, setPack] = useState<PackChoice | null>(null);
+  const [packJava, setPackJava] = useState<string>();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
@@ -158,6 +153,7 @@ export function CreateServerPage() {
   useEffect(() => {
     if (!blueprint) return;
     setPack(null);
+    setPackJava(undefined);
     setVariables(defaultVariableValues(blueprint.variables));
     setLimits(defaultResources(blueprint, capacity));
     setApiErrors({});
@@ -216,15 +212,28 @@ export function CreateServerPage() {
   const selectedType = variables[TYPE_VARIABLE_KEY] ?? RECOMMENDED_TYPE;
   const minecraftEula = blueprintKey === 'minecraft-java' || blueprintKey === 'minecraft-bedrock';
   const choosingPack = showTypeStep && selectedType === 'MODRINTH';
-  const java25 = choosingPack && requiresJava25(pack?.target.gameVersion ?? '');
+  const gameVersion = choosingPack ? pack?.target.gameVersion : undefined;
+  const runtime = useMemo(
+    () => (gameVersion ? packRuntime(gameVersion, packJava) : null),
+    [gameVersion, packJava],
+  );
+  const settingsVariables = useMemo(
+    () => (runtime ? blueprint?.variables.map(runtime.variable) : blueprint?.variables),
+    [blueprint, runtime],
+  );
+  const settingsValues = useMemo(
+    () => (runtime ? { ...variables, JAVA_VERSION: runtime.selected } : variables),
+    [variables, runtime],
+  );
+  const fixedJava = choosingPack && (!runtime || runtime.locked);
   const omitKeys = useMemo(() => {
     if (!showTypeStep) return [];
     return [
       TYPE_VARIABLE_KEY,
       ...PACK_KEYS.filter((key) => key !== 'VERSION' || choosingPack),
-      ...(java25 ? ['JAVA_VERSION'] : []),
+      ...(fixedJava ? ['JAVA_VERSION'] : []),
     ];
-  }, [showTypeStep, choosingPack, java25]);
+  }, [showTypeStep, choosingPack, fixedJava]);
   const promoteKeys = showTypeStep ? (PROMOTED_BY_TYPE[selectedType] ?? []) : [];
 
   const bounds = useMemo(
@@ -235,14 +244,14 @@ export function CreateServerPage() {
   const nameError = nameTouched ? serverNameProblem(name) : null;
 
   const settingsErrors = useMemo(() => {
-    if (!blueprint) return {};
-    const live = variableErrors(blueprint.variables, variables, omitKeys);
+    if (!settingsVariables) return {};
+    const live = variableErrors(settingsVariables, settingsValues, omitKeys);
     // The API's own complaints win: it knows things the client cannot check.
     for (const [key, message] of Object.entries(apiErrors)) {
       if (key.startsWith('variables.')) live[key.slice('variables.'.length)] = message;
     }
     return live;
-  }, [blueprint, variables, omitKeys, apiErrors]);
+  }, [settingsVariables, settingsValues, omitKeys, apiErrors]);
 
   const packError = omitKeys.map((key) => settingsErrors[key]).find(Boolean);
   const packBlocker = !choosingPack
@@ -431,12 +440,11 @@ export function CreateServerPage() {
       variables:
         choosingPack && pack?.target.version
           ? {
-              ...variables,
+              ...settingsValues,
               MODRINTH_MODPACK: pack.detail.project.id,
               MODRINTH_VERSION: pack.target.version.id,
               MODRINTH_LOADER: pack.target.loader,
               VERSION: pack.target.gameVersion,
-              ...(java25 && { JAVA_VERSION: '25' }),
             }
           : variables,
     });
@@ -444,17 +452,19 @@ export function CreateServerPage() {
 
   function changePack(next: PackChoice | null) {
     setPack(next);
+    setPackJava(undefined);
     setFormError(null);
     setApiErrors((previous) => {
       const remaining = { ...previous };
-      for (const key of omitKeys) delete remaining[`variables.${key}`];
+      for (const key of [...omitKeys, 'JAVA_VERSION']) delete remaining[`variables.${key}`];
       return remaining;
     });
   }
 
   function setVariable(key: string, value: string) {
     if (key === TYPE_VARIABLE_KEY && choosingPack) changePack(null);
-    setVariables((current) => ({ ...current, [key]: value }));
+    if (choosingPack && key === 'JAVA_VERSION') setPackJava(value);
+    else setVariables((current) => ({ ...current, [key]: value }));
     setApiErrors((current) => {
       if (!(`variables.${key}` in current)) return current;
       const next = { ...current };
@@ -597,7 +607,12 @@ export function CreateServerPage() {
                   ) : null}
 
                   {step.key === 'settings' && index === stepIndex && choosingPack ? (
-                    <PackPicker choice={pack} onChange={changePack} error={packError} />
+                    <PackPicker
+                      choice={pack}
+                      javaVersion={runtime?.selected}
+                      onChange={changePack}
+                      error={packError}
+                    />
                   ) : null}
 
                   {step.key === 'settings' && blueprint ? (
@@ -607,8 +622,8 @@ export function CreateServerPage() {
                       omitKeys={omitKeys}
                       onChange={setVariable}
                       promoteKeys={promoteKeys}
-                      values={variables}
-                      variables={blueprint.variables}
+                      values={settingsValues}
+                      variables={settingsVariables ?? blueprint.variables}
                     />
                   ) : null}
                 </section>
@@ -650,7 +665,7 @@ export function CreateServerPage() {
                   {` · ${blueprint.name}`}
                   {showTypeStep ? ` · ${minecraftTypeLabel(selectedType)}` : ''}
                   {choosingPack && pack?.target.version
-                    ? ` · ${pack.detail.project.title} ${pack.target.version.versionNumber}${java25 ? ' · Java 25' : ''}`
+                    ? ` · ${pack.detail.project.title} ${pack.target.version.versionNumber} · Java ${runtime?.selected}`
                     : ''}
                   {` · ${formatMegabytes(limits.memoryMb)} memory · ${formatMegabytes(limits.diskMb)} disk`}
                 </p>

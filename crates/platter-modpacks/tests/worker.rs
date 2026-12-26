@@ -222,6 +222,26 @@ fn newest_stable_update_uses_timestamps_and_locks_both_loader_and_game() {
 }
 
 #[test]
+fn managed_packs_require_a_release_line_with_a_known_runtime() {
+    for name in ["24w13a", "24w14a", "26w14a", "SNAPSHOT", "LATEST", "26"] {
+        let mut r = request("detail");
+        r["versions"][1]["game_versions"] = json!([name]);
+        let result = data(&r);
+        assert_eq!(result["versions"].as_array().unwrap().len(), 1, "{name}");
+        assert_eq!(result["versions"][0]["id"], "Older123");
+        r["op"] = json!("pin");
+        r["versionId"] = json!("Newer123");
+        fails(&r, "not_found");
+    }
+    for name in ["1.17", "1.20.5-pre2", "1.21-rc1", "26.1", "26.1.1"] {
+        let mut r = request("pin");
+        r["versions"][1]["game_versions"] = json!([name]);
+        r["versionId"] = json!("Newer123");
+        assert_eq!(data(&r)["variables"]["VERSION"], name);
+    }
+}
+
+#[test]
 fn unknown_and_multi_target_current_need_explicit_constraints() {
     let mut r = request("detail");
     r["versions"][0]["loaders"] = json!(["fabric", "quilt"]);

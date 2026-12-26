@@ -298,6 +298,86 @@ describe('Modrinth version review', () => {
     expect(await screen.findByRole('alertdialog')).toHaveTextContent(/26\.1\.1.*Java 25 required/);
   });
 
+  it('looks up an older release by exact link without forwarding tracking data or offering a different pack', async () => {
+    const { user, get, post } = renderWithApi(<PackUpdates server={server} />);
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByText('Find a specific version'));
+    const input = screen.getByRole('textbox', { name: 'Version ID, number or link' });
+    const submit = screen.getByRole('button', { name: 'Find version' });
+    await user.click(input);
+    await user.paste('https://modrinth.com/modpack/another/version/older123');
+    expect(submit).toBeDisabled();
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    await user.clear(input);
+    await user.paste('https://modrinth.com/modpack/arcadia/version/older123?private=hidden');
+    const old = {
+      ...current,
+      id: 'older123',
+      name: 'Arcadia Original',
+      versionNumber: '0.9+build',
+      datePublished: '2024-06-01T00:00:00Z',
+    };
+    get.mockResolvedValueOnce({ ...detail, versions: [old, ...detail.versions] });
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText(/Found 0\.9\+build/)).toBeVisible();
+    expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', {
+      query: { requestedVersion: old.id },
+      signal: expect.any(AbortSignal),
+    });
+    expect(screen.getByRole('combobox', { name: 'Target version' })).toHaveValue(old.id);
+    await user.click(screen.getByRole('button', { name: 'Review change' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent('older build');
+    expect(dialog).toHaveTextContent('ID older123');
+    expect(post).not.toHaveBeenCalled();
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: 'Recent versions' }));
+    expect(await screen.findByRole('combobox', { name: 'Target version' })).toHaveValue(update.id);
+  });
+
+  it('never substitutes the newest release for a missing or already configured ID', async () => {
+    const { user, get, post } = renderWithApi(<PackUpdates server={server} />);
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByText('Find a specific version'));
+    const input = screen.getByRole('textbox', { name: 'Version ID, number or link' });
+    await user.type(input, 'vanished{Enter}');
+    expect(await screen.findByText(/release was not found/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Review change' })).toBeDisabled();
+    await user.clear(input);
+    get.mockResolvedValueOnce({ ...detail, versions: [current, update] });
+    await user.type(input, current.id + '{Enter}');
+    expect(await screen.findByText(/already configured/)).toBeVisible();
+    expect(screen.getByRole('combobox', { name: 'Target version' })).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Review change' })).toBeDisabled();
+    await user.clear(input);
+    get.mockRejectedValueOnce(new Error('Removed from Modrinth'));
+    await user.type(input, '0.9+build{Enter}');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not find this version');
+    expect(screen.queryByRole('button', { name: 'Review update' })).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['1.12.2', '8'],
+    ['1.17.1', '16'],
+    ['1.20.1', '17'],
+  ])('shows Java for Minecraft %s and any required runtime change', async (game, java) => {
+    const variables = { ...server.variables, VERSION: game, JAVA_VERSION: '8' };
+    const release = { ...update, gameVersions: [game] };
+    const { user } = renderWithApi(<PackUpdates server={{ ...server, variables }} />, {
+      ...detail,
+      versions: [release],
+      update: release,
+      current: { ...current, gameVersions: [game] },
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Review update' }));
+    const review = await screen.findByRole('alertdialog');
+    expect(review).toHaveTextContent('Java ' + java);
+    if (java !== '8') expect(review).toHaveTextContent('switch from Java 8 to Java ' + java);
+    if (java === '16') expect(review).toHaveTextContent(/no longer receives security updates/);
+  });
+
   it('warns before a downgrade and closes with Escape without saving', async () => {
     const { user, post } = renderWithApi(
       <PackUpdates
@@ -369,6 +449,9 @@ describe('Modrinth version review', () => {
     expect(screen.getByText(/no pinned version/)).toBeInTheDocument();
     await user.selectOptions(target, current.id);
     await user.click(screen.getByRole('button', { name: 'Review change' }));
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent(
+      /cannot verify what this server last ran/,
+    );
     await user.click(await screen.findByRole('button', { name: 'Pin version' }));
     await waitFor(() =>
       expect(post).toHaveBeenCalledWith(

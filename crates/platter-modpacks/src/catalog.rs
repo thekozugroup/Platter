@@ -57,20 +57,15 @@ pub fn valid_loader(value: &str) -> bool {
     matches!(value, "fabric" | "forge" | "neoforge" | "quilt")
 }
 
-// Match the concrete releases and snapshots accepted by minecraft-java's
-// VERSION_PATTERN. Never copy a symbolic selector from registry metadata.
+// A managed pack needs a concrete release line for its Java runtime.
+// Weekly snapshots can change their minimum runtime mid-season. Keep
+// them in the manual server blueprint until their metadata is available.
 pub fn valid_game(value: &str) -> bool {
     fn digits(s: &str) -> bool {
         !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
     }
     if value.len() > 32 || !value.is_ascii() {
         return false;
-    }
-    if let [a, b, b'w', c, d, suffix] = value.as_bytes()
-        && [a, b, c, d].iter().all(|n| n.is_ascii_digit())
-        && suffix.is_ascii_lowercase()
-    {
-        return true;
     }
     let release = match value.split_once('-') {
         None => value,
@@ -85,7 +80,7 @@ pub fn valid_game(value: &str) -> bool {
             version
         }
     };
-    release.split('.').count() <= 3 && release.split('.').all(digits)
+    (2..=3).contains(&release.split('.').count()) && release.split('.').all(digits)
 }
 
 fn valid_cdn(url: &str) -> bool {

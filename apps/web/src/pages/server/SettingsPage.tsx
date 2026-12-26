@@ -1,3 +1,4 @@
+import { packRuntime } from '@/components/mods/pack-runtime';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import type { ServerPermission, ServerSubuser } from '@platter/shared';
@@ -8,7 +9,6 @@ import {
   formatCpu,
   formatMegabytes,
   formatRelativeTime,
-  requiresJava25,
 } from '@platter/shared';
 import { Reload } from 'pixelarticons/react/Reload.js';
 import { Trash } from 'pixelarticons/react/Trash.js';
@@ -479,7 +479,13 @@ function VariablesCard() {
   const managedPack =
     server.blueprintKey === 'minecraft-java' &&
     server.variables.TYPE?.trim().toUpperCase() === 'MODRINTH';
-  const java25 = managedPack && requiresJava25(server.variables.VERSION ?? '');
+  const runtime = useMemo(
+    () =>
+      managedPack
+        ? packRuntime(server.variables.VERSION ?? '', server.variables.JAVA_VERSION)
+        : null,
+    [managedPack, server.variables.VERSION, server.variables.JAVA_VERSION],
+  );
   const variables = useMemo(() => {
     if (!blueprint) return [];
     if (server.blueprintKey !== 'minecraft-java') return blueprint.variables;
@@ -489,7 +495,7 @@ function VariablesCard() {
         managedPack
           ? variable.key !== 'TYPE' &&
             !PACK_KEYS.includes(variable.key) &&
-            !(java25 && variable.key === 'JAVA_VERSION')
+            !(runtime?.locked && variable.key === 'JAVA_VERSION')
           : variable.key === 'VERSION' || !PACK_KEYS.includes(variable.key),
       )
       .map((variable) =>
@@ -498,11 +504,19 @@ function VariablesCard() {
               ...variable,
               options: variable.options.filter((option) => option.value !== 'MODRINTH'),
             }
-          : variable,
+          : runtime
+            ? runtime.variable(variable)
+            : variable,
       );
-  }, [blueprint, server.blueprintKey, managedPack, java25]);
+  }, [blueprint, server.blueprintKey, managedPack, runtime]);
 
-  const [values, setValues] = useState<VariableValues>(() => ({ ...server.variables }));
+  const [draft, setValues] = useState<VariableValues>(() => ({ ...server.variables }));
+  const values = runtime
+    ? {
+        ...draft,
+        JAVA_VERSION: packRuntime(server.variables.VERSION ?? '', draft.JAVA_VERSION).selected,
+      }
+    : draft;
   const [apiErrors, setApiErrors] = useState<Record<string, string>>({});
 
   useEffect(() => setValues({ ...server.variables }), [server.variables]);
@@ -512,7 +526,7 @@ function VariablesCard() {
   const changes = variables.filter(
     (variable) => (values[variable.key] ?? '') !== (server.variables[variable.key] ?? ''),
   );
-  const repairJava = java25 && server.variables.JAVA_VERSION !== '25';
+  const repairJava = runtime && runtime.selected !== server.variables.JAVA_VERSION;
   const dirty = repairJava || changes.length > 0;
   const valid = Object.keys(localErrors).length === 0;
 
@@ -535,9 +549,10 @@ function VariablesCard() {
         {managedPack ? (
           <p className="text-subhead text-label-secondary">
             The Modrinth pack controls the Minecraft version and loader.{' '}
-            {java25 ? 'This version requires Java 25. ' : null}
+            {runtime?.locked ? `This version requires Java ${runtime.selected}. ` : null}
+            {runtime?.warning ? `${runtime.warning} ` : null}
             {repairJava
-              ? 'Save settings to switch this server to Java 25 on its next start. '
+              ? `Save settings to switch this server to Java ${values.JAVA_VERSION} on its next start. `
               : null}
             <Link
               className="inline-flex min-h-11 items-center underline underline-offset-4"
@@ -573,7 +588,7 @@ function VariablesCard() {
                 {
                   variables: {
                     ...Object.fromEntries(changes.map(({ key }) => [key, values[key] ?? ''])),
-                    ...(repairJava && { JAVA_VERSION: '25' }),
+                    ...(repairJava && { JAVA_VERSION: values.JAVA_VERSION ?? '' }),
                   },
                 },
                 {
@@ -598,7 +613,7 @@ function VariablesCard() {
             }
             size="lg"
           >
-            {repairJava ? 'Save settings and use Java 25' : 'Save settings'}
+            {repairJava ? `Save settings and use Java ${values.JAVA_VERSION}` : 'Save settings'}
           </Button>
           {!dirty ? (
             <DisabledHint id="variables-save-hint">Nothing has changed yet.</DisabledHint>

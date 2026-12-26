@@ -3,13 +3,15 @@ import { Link } from 'react-router';
 import {
   canPerformPowerAction,
   parseModrinthReference,
-  requiresJava25,
   type ModpackDetail,
   type Server,
 } from '@platter/shared';
+import { Field, FieldLabel, FieldHelper, FieldError } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction, pageActionClass } from '@/components/layout/page-header';
 import { ModIcon } from '@/components/mods/mod-card';
+import { packRuntime } from '@/components/mods/pack-runtime';
 import { PackVersion, packTarget, packLoaderName } from '@/components/mods/pack-version';
 import {
   AlertDialog,
@@ -42,6 +44,100 @@ function comparison(detail: ModpackDetail, pinned: boolean) {
       : 'This server has no pinned version. Choose one to keep the same build across starts.';
   if (detail.update) return `A newer stable release is available · ${detail.update.versionNumber}`;
   return 'No newer stable release matches this Minecraft version and loader.';
+}
+
+/** The server always resolves the configured project. Never send a pasted URL or
+ * its tracking parameters to the API as a release label. */
+function exactReference(input: string, project?: ModpackDetail['project']) {
+  const text = input.trim();
+  if (!text) return null;
+  if (/[:/]/.test(text)) {
+    const link = parseModrinthReference(text.includes('://') ? text : `https://${text}`);
+    if (
+      !link?.version ||
+      !project ||
+      (link.ref !== project.id && link.ref.toLowerCase() !== project.slug.toLowerCase())
+    )
+      return null;
+    return link.version;
+  }
+  return text.length <= 64 && !/[?#\\]/.test(text) && text !== '.' && text !== '..' ? text : null;
+}
+
+function ExactPackVersion({
+  project,
+  pending,
+  selected,
+  onSearch,
+  onReset,
+}: {
+  project: ModpackDetail['project'];
+  pending: boolean;
+  selected?: string;
+  onSearch: (version: string) => void;
+  onReset: () => void;
+}) {
+  const [text, setText] = useState(selected ?? '');
+  const requested = exactReference(text, project);
+  const invalid = text.trim().length > 0 && !requested;
+  return (
+    <details className="max-w-xl">
+      <summary className="min-h-11 cursor-pointer py-3 text-subhead font-medium text-label underline underline-offset-4">
+        Find a specific version
+      </summary>
+      <form
+        className="mt-1 flex flex-col gap-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (requested && !pending) onSearch(requested);
+        }}
+      >
+        <Field invalid={invalid}>
+          <FieldLabel>Version ID, number or link</FieldLabel>
+          <Input
+            autoComplete="off"
+            className="min-h-11"
+            maxLength={400}
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+          />
+          {invalid ? (
+            <FieldError>
+              Enter a release number, an ID or a Modrinth version link for {project.title}.
+            </FieldError>
+          ) : (
+            <FieldHelper>
+              Use the version ID from your previous installation to find an older build.
+            </FieldHelper>
+          )}
+        </Field>
+        <div className="flex flex-wrap gap-2">
+          <PageAction
+            type="submit"
+            variant="outline"
+            className="min-h-11"
+            disabled={!requested || pending}
+          >
+            Find version
+          </PageAction>
+          {selected ? (
+            <PageAction
+              type="button"
+              variant="ghost"
+              className="min-h-11"
+              disabled={pending}
+              onClick={() => {
+                setText('');
+                onReset();
+              }}
+            >
+              Recent versions
+            </PageAction>
+          ) : null}
+        </div>
+      </form>
+    </details>
+  );
 }
 
 /** Only a backup requested in this review can count as its completed backup. */
@@ -115,6 +211,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
   const check = useModpackVersions(server);
   const pin = usePinModpack(server);
   const [targetId, setTargetId] = useState<string | null>(null);
+  const [lookupProject, setLookupProject] = useState<ModpackDetail['project']>();
   const [review, setReview] = useState(false);
   const backup = useReviewBackup(server, review);
   const checkButton = useRef<HTMLButtonElement>(null);
@@ -136,19 +233,34 @@ function ServerPackUpdates({ server }: { server: Server }) {
   const idle = canPerformPowerAction(server.status, 'start');
   const alternatives =
     detail?.versions.filter((item) => item.id !== (detail.current?.id ?? pinLabel)) ?? [];
-  // Refresh metadata for an explicit choice without substituting a different build.
+  // An exact lookup puts its result first. Verify it before allowing review:
+  // an older API could ignore the query and return its usual recommendations.
+  const wanted = check.requestedVersion;
+  const first = detail?.versions[0];
+  const match =
+    wanted &&
+    first &&
+    (first.id === wanted || (!/^[a-zA-Z0-9]{8}$/.test(wanted) && first.versionNumber === wanted))
+      ? first
+      : null;
+  const exactCurrent = match && match.id === (detail?.current?.id ?? pinLabel);
+  const explicit = targetId ?? (wanted ? (match?.id ?? '') : null);
   const chosen = packTarget(
-    targetId === null
+    explicit === null
       ? (detail?.update ?? null)
-      : (alternatives.find((item) => item.id === targetId) ?? null),
+      : (alternatives.find((item) => item.id === explicit) ?? null),
   );
   const { version, loader, gameVersion } = chosen;
+  const currentJava = server.variables.JAVA_VERSION;
+  const runtime = packRuntime(gameVersion, currentJava);
   const duplicateNumber = version && detail?.current?.versionNumber === version.versionNumber;
   const isUpdate = version && detail?.update?.id === version.id;
   const older =
     version &&
     detail?.current &&
     Date.parse(version.datePublished) < Date.parse(detail.current.datePublished);
+  const unknownTarget =
+    !detail?.current && (!VERSION || ['LATEST', 'SNAPSHOT'].includes(VERSION) || !MODRINTH_LOADER);
   const blocker = !idle
     ? 'Stop the server before changing the pack version.'
     : !version
@@ -170,7 +282,17 @@ function ServerPackUpdates({ server }: { server: Server }) {
     setReview(false);
     backup.resetFinished();
     pin.reset();
-    void check.refetch();
+    check.run(check.requestedVersion);
+  }
+
+  function findVersion(requested?: string) {
+    if (check.isFetching || pin.isPending || !canPin) return;
+    if (detail) setLookupProject(detail.project);
+    setTargetId(null);
+    setReview(false);
+    backup.resetFinished();
+    pin.reset();
+    check.run(requested);
   }
 
   function save() {
@@ -207,7 +329,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
               Configured · {configured}
               {VERSION && VERSION !== 'LATEST' ? ` · Minecraft ${VERSION}` : ''}
               {MODRINTH_LOADER ? ` · ${packLoaderName(MODRINTH_LOADER)}` : ''}
-              {requiresJava25(VERSION ?? '') ? ' · Java 25 required' : ''}
+              {currentJava ? ` · Java ${currentJava}` : ''}
             </p>
           </div>
         </div>
@@ -227,15 +349,30 @@ function ServerPackUpdates({ server }: { server: Server }) {
           ? 'Checking Modrinth for compatible versions…'
           : pin.isSuccess && idle && pin.variables.versionId === MODRINTH_VERSION
             ? 'Version pinned. Start the server to apply it, then check the console for installation progress.'
-            : detail
-              ? comparison(detail, !!pinLabel)
-              : null}
+            : detail && wanted && targetId === null
+              ? exactCurrent
+                ? 'This version is already configured.'
+                : match
+                  ? `Found ${match.versionNumber} · ID ${match.id}. Review it before changing the server.`
+                  : 'That release was not found. Check the version ID or try recent versions.'
+              : detail
+                ? comparison(detail, !!pinLabel)
+                : null}
       </div>
+      {canPin && !pin.isSuccess && !pin.isError && (detail || (wanted && lookupProject)) ? (
+        <ExactPackVersion
+          project={detail?.project ?? lookupProject!}
+          pending={check.isFetching || pin.isPending}
+          selected={wanted}
+          onSearch={findVersion}
+          onReset={() => findVersion()}
+        />
+      ) : null}
       {check.isError ? (
         <ErrorState
           variant="inline"
           error={check.error}
-          title="Could not check pack versions"
+          title={wanted ? 'Could not find this version' : 'Could not check pack versions'}
           recovery="Check Modrinth again before changing the pack version."
           onRetry={refresh}
         />
@@ -259,6 +396,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
             <>
               <PackVersion
                 label="Target version"
+                javaVersion={currentJava}
                 projectTitle={title}
                 versions={alternatives}
                 target={chosen}
@@ -316,6 +454,12 @@ function ServerPackUpdates({ server }: { server: Server }) {
                           Make a backup first. Changing mods can remove blocks and items from the
                           world.
                         </AlertDialogDescription>
+                        {unknownTarget ? (
+                          <p className="font-medium text-label">
+                            Platter cannot verify what this server last ran. Check the Minecraft
+                            version and loader against your world before pinning this build.
+                          </p>
+                        ) : null}
                         {older ? (
                           <p>
                             This is an older build. Worlds saved by newer versions may no longer
@@ -337,8 +481,16 @@ function ServerPackUpdates({ server }: { server: Server }) {
                             Minecraft {gameVersion} · {packLoaderName(loader)} ·{' '}
                             {version?.versionType === 'release' ? 'Stable' : version?.versionType} ·
                             ID {version?.id}
-                            {requiresJava25(gameVersion) ? ' · Java 25 required' : ''}
+                            {' · '}
+                            {runtime.label}
                           </p>
+                          {currentJava && currentJava !== runtime.selected ? (
+                            <p>
+                              The next start will switch from Java {currentJava} to Java{' '}
+                              {runtime.selected}.
+                            </p>
+                          ) : null}
+                          {runtime.warning ? <p>{runtime.warning}</p> : null}
                         </div>
                         <div className="flex flex-col items-start gap-2">
                           <p>

@@ -1,9 +1,5 @@
-import {
-  formatBytes,
-  formatRelativeTime,
-  requiresJava25,
-  type ModpackVersion,
-} from '@platter/shared';
+import { formatBytes, formatRelativeTime, type ModpackVersion } from '@platter/shared';
+import { packRuntime } from './pack-runtime';
 import { Field, FieldHelper, FieldLabel } from '@/components/ui/field';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 
@@ -42,15 +38,18 @@ export function PackVersion({
   projectTitle,
   versions,
   target,
+  javaVersion,
   onChange,
 }: {
   label: string;
   projectTitle: string;
   versions: readonly ModpackVersion[];
   target: PackTarget;
+  javaVersion?: string;
   onChange: (target: PackTarget) => void;
 }) {
   const { version, gameVersion } = target;
+  const runtime = packRuntime(gameVersion, javaVersion);
   const counts = new Map<string, number>();
   for (const { versionNumber } of versions) {
     counts.set(versionNumber, (counts.get(versionNumber) ?? 0) + 1);
@@ -101,7 +100,7 @@ export function PackVersion({
             <span className="block">
               {packLoaderName(target.loader)} · Minecraft{' '}
               {gameVersion || version.gameVersions.join(', ')}
-              {requiresJava25(gameVersion) ? ' · Java 25 required' : ''}
+              {gameVersion ? ` · ${runtime.label}` : ''}
             </span>
             <time
               dateTime={version.datePublished}
@@ -114,6 +113,11 @@ export function PackVersion({
           </FieldHelper>
         ) : null}
       </Field>
+      {version && runtime.warning ? (
+        <p className="text-subhead text-label" role="status">
+          {runtime.warning}
+        </p>
+      ) : null}
       {version && version.versionType !== 'release' ? (
         <p className="text-subhead text-label-secondary" role="status">
           This {version.versionType} build is a prerelease. It may contain unfinished changes.
