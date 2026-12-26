@@ -243,6 +243,55 @@ describe('updates from the server list', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
+  it.each([
+    { MODRINTH_MODPACK: 'https://modrinth.com/modpack/arcadia/version/1.2', MODRINTH_VERSION: '' },
+    { MODRINTH_MODPACK: 'arcadia', MODRINTH_VERSION: '1.2' },
+  ])(
+    'checks the canonical release before accepting a legacy suggestion (%o)',
+    async (variables) => {
+      const { post, get } = renderWithApi(
+        <PackUpdates server={{ ...server, variables }} />,
+        detail,
+        [],
+        { packUpdate },
+      );
+      expect(await screen.findByRole('button', { name: 'Review update' })).toBeEnabled();
+      expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', expect.anything());
+      expect(screen.getByRole('combobox', { name: 'Target version' })).toHaveValue(update.id);
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([null, { ...current, id: 'other001' }])(
+    'rejects a legacy suggestion with a missing or changed current release (%o)',
+    async (resolved) => {
+      const variables = { MODRINTH_MODPACK: 'arcadia', MODRINTH_VERSION: '1.2' };
+      const { get, post } = renderWithApi(
+        <PackUpdates server={{ ...server, variables }} />,
+        { ...detail, current: resolved },
+        [],
+        { packUpdate },
+      );
+      await screen.findByText(/changed since you checked the server list/);
+      expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', expect.anything());
+      expect(screen.queryByRole('combobox')).toBeNull();
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not send a suggested lookup if the server is no longer pinned', async () => {
+    const variables = { MODRINTH_MODPACK: 'arcadia' };
+    const { get, post } = renderWithApi(
+      <PackUpdates server={{ ...server, variables }} />,
+      detail,
+      [],
+      { packUpdate },
+    );
+    await screen.findByText(/changed since you checked the server list/);
+    expect(get).not.toHaveBeenCalledWith('/servers/srv_1/modpack/versions', expect.anything());
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it.each([{ projectId: 'another1' }, { expectedVersion: 'another1' }, { versionId: 'another1' }])(
     'never substitutes another release after the suggestion changes (%o)',
     async (changed) => {
@@ -956,12 +1005,36 @@ describe('Modrinth version review', () => {
     expect(review).toHaveAccessibleDescription(/Stop the server/);
   });
 
+  it.each([
+    [detail, /A newer stable release is available · 1\.3/],
+    [{ ...detail, update: null }, /No newer stable release matches/],
+    [{ ...detail, update: null, current: null }, /Configured version unknown/],
+  ] as const)(
+    'announces the permitted version result for a viewer without exposing actions or file details (%#)',
+    async (data, result) => {
+      const { user, post } = renderWithApi(
+        <PackUpdates server={{ ...server, permissions: ['server.view'] }} />,
+        data,
+      );
+      await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+      expect(await screen.findByText(result)).toHaveAttribute('role', 'status');
+      expect(screen.getByText(/Read-only access/)).toBeVisible();
+      expect(
+        screen.queryByRole('button', { name: /Review|Compare|Check server mods|Take a backup/i }),
+      ).toBeNull();
+      expect(screen.queryByRole('combobox')).toBeNull();
+      expect(screen.queryByText(/Find a specific version/)).toBeNull();
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
   it('does not offer a pin with only one of the required permissions', async () => {
     const { user } = renderWithApi(
       <PackUpdates server={{ ...server, permissions: ['files.write'] }} />,
     );
     await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
     expect(await screen.findByText(/requires permission/)).toBeInTheDocument();
+    expect(screen.queryByText(/A newer stable release/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Review update' })).toBeNull();
   });
 
@@ -1349,8 +1422,11 @@ describe('Backups during a pack review', () => {
     expect(notice).toHaveTextContent('Check that game saves have resumed.');
     expect(pin()).toBeEnabled();
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     await user.click(await review());
-    await waitFor(async () => expect(await take()).toBeEnabled());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Take a backup' })).toBeEnabled(),
+    );
     expect(screen.queryByText(/Backup completed/)).toBeNull();
     expect(post).toHaveBeenCalledTimes(1);
   });
@@ -1387,7 +1463,9 @@ describe('Backups during a pack review', () => {
     client.setQueryData(key, { data: [...rows] });
     await user.selectOptions(target, preview.id);
     await user.click(await screen.findByRole('button', { name: 'Review change' }));
-    await waitFor(async () => expect(await take()).toBeEnabled());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Take a backup' })).toBeEnabled(),
+    );
     expect(screen.queryByText(/Backup completed/)).toBeNull();
     await user.click(await take());
     rows[0] = { ...rows[0]!, status: 'completed', completedAt: update.datePublished };

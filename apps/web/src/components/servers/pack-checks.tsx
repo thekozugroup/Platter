@@ -17,6 +17,7 @@ type Check = Target & {
   result: ModpackUpdateSummary | null;
   issue?: 'incompatible' | 'unavailable';
   error?: string;
+  reviewConflict?: boolean;
 };
 
 function groupsFor(packs: ServerSummary[]) {
@@ -61,7 +62,8 @@ function failure(error: unknown) {
   if (error instanceof ApiError) {
     if (error.status === 403) return 'You don’t have permission to check this pack.';
     if (error.status === 429) return 'Too many checks. Wait a minute before retrying.';
-    if (error.status === 409) return 'The pack changed. Refresh the server list.';
+    if (error.status === 409)
+      return 'Refresh the list or check the Minecraft version and loader in Mods.';
   }
   return 'Could not check this pack. Try again.';
 }
@@ -77,6 +79,11 @@ function CheckRow({ check, name }: { check: Check; name: string }) {
   const linkClass =
     'inline-flex min-h-11 items-center font-medium text-label underline underline-offset-4';
   const to = `/servers/${server.id}/mods`;
+  const openMods = (
+    <Link className={linkClass} to={to} aria-label={`Open Mods for ${name}`}>
+      Open Mods
+    </Link>
+  );
 
   return (
     <li className="grid min-w-0 gap-x-6 gap-y-1 py-3 sm:grid-cols-2 sm:items-center">
@@ -86,9 +93,12 @@ function CheckRow({ check, name }: { check: Check; name: string }) {
       </div>
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4">
         {error || issue === 'unavailable' ? (
-          <p className="text-danger">
-            {error ?? 'Pack check unavailable. Refresh the server list.'}
-          </p>
+          <>
+            <p className="text-danger">
+              {error ?? 'Pack check unavailable. Refresh the server list.'}
+            </p>
+            {check.reviewConflict ? openMods : null}
+          </>
         ) : !project || !current ? (
           <>
             <p>
@@ -96,9 +106,7 @@ function CheckRow({ check, name }: { check: Check; name: string }) {
                 ? 'Pack version incompatible with this Minecraft version or loader'
                 : 'Configured version unknown'}
             </p>
-            <Link className={linkClass} to={to} aria-label={`Open Mods for ${name}`}>
-              Open Mods
-            </Link>
+            {openMods}
           </>
         ) : update ? (
           <>
@@ -215,7 +223,15 @@ function PageChecks({ packs, scope }: { packs: ServerSummary[]; scope: string })
         try {
           checked = await checkGroup(group, signal);
         } catch (error) {
-          checked = group.map((row) => ({ ...row, result: null, error: failure(error) }));
+          // A singleton can return 409 for either a changed pack or an
+          // incompatible runtime. Neither is a verified update.
+          const reviewConflict = error instanceof ApiError && error.status === 409;
+          checked = group.map((row) => ({
+            ...row,
+            result: null,
+            error: failure(error),
+            reviewConflict,
+          }));
         }
         if (!signal.aborted) setResults((rows) => [...rows, ...checked]);
       }

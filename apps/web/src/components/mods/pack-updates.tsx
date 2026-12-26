@@ -48,9 +48,11 @@ import {
 } from '@/hooks';
 import { errorMessage } from '@/lib/api-client';
 
-function comparison(detail: ModpackDetail, pinned: boolean) {
+function comparison(detail: ModpackDetail, pinned: boolean, canPin: boolean) {
   if (!detail.versions.length && !detail.update)
     return 'No compatible versions found. Check the pack’s Minecraft version and loader on Modrinth.';
+  if (!detail.current && !canPin)
+    return pinned ? 'Configured version unknown.' : 'This server has no pinned version.';
   if (!detail.current)
     return pinned
       ? 'Modrinth could not match the configured version. Check the target carefully before pinning.'
@@ -245,7 +247,16 @@ function ServerPackUpdates({ server }: { server: Server }) {
       ? parsed.data.packUpdate
       : null;
   });
-  const oldPin = suggestion && suggestion.expectedVersion !== server.variables.MODRINTH_VERSION;
+  const { MODRINTH_MODPACK, MODRINTH_VERSION, VERSION, MODRINTH_LOADER } = server.variables;
+  const ref = parseModrinthReference(MODRINTH_MODPACK ?? '');
+  const pinLabel = MODRINTH_VERSION?.trim() || ref?.version;
+  // Fleet checks return a canonical ID. A legacy release number needs a
+  // fresh catalog lookup before we can compare it with that ID.
+  const oldPin =
+    suggestion &&
+    (!pinLabel ||
+      (modpackVersionIdSchema.safeParse(pinLabel).success &&
+        suggestion.expectedVersion !== pinLabel));
   const check = useModpackVersions(server, !!suggestion && !oldPin);
   const pin = usePinModpack(server);
   const [targetId, setTargetId] = useState<string | null>(null);
@@ -276,7 +287,6 @@ function ServerPackUpdates({ server }: { server: Server }) {
     if (backup.starting) backupStatus.current?.focus();
   }, [backup.starting]);
 
-  const { MODRINTH_MODPACK, MODRINTH_VERSION, VERSION, MODRINTH_LOADER } = server.variables;
   const result = check.isSuccess && !check.isFetching ? check.data : null;
   const found = packTarget(result?.versions[0] ?? null);
   // A backup records only the configured IDs. Recheck the exact release against
@@ -307,8 +317,6 @@ function ServerPackUpdates({ server }: { server: Server }) {
     if (review && !detail) setReview(false);
   }, [detail, review]);
   const project = detail?.project ?? artwork.data?.modpack;
-  const ref = parseModrinthReference(MODRINTH_MODPACK ?? '');
-  const pinLabel = MODRINTH_VERSION?.trim() || ref?.version;
   const configured = detail?.current?.versionNumber || pinLabel || 'Unpinned';
   const title = project?.title || ref?.ref || 'Modrinth';
   const canPin =
@@ -403,8 +411,12 @@ function ServerPackUpdates({ server }: { server: Server }) {
         : 'The backup could not be verified. Return to Backups to check the archive.';
     if (result && server.status === 'suspended')
       return 'Pack changes are unavailable while the server is suspended.';
-    if (result && !canPin)
-      return 'Read-only access. You can check versions but cannot compare or change the pack.';
+    if (result && !canPin) {
+      const access = 'Read-only access.';
+      return server.permissions.includes('server.view') && detail
+        ? access + ' ' + comparison(detail, !!pinLabel, false)
+        : access;
+    }
     if (check.isFetching) return 'Checking Modrinth for compatible versions…';
     if (check.isError)
       return wanted
@@ -415,7 +427,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
     if (pin.isSuccess && idle && pin.variables.versionId === MODRINTH_VERSION)
       return 'Version pinned. Start the server to apply it, then check the console for installation progress.';
     if (!detail) return null;
-    if (!wanted || targetId !== null) return comparison(detail, !!pinLabel);
+    if (!wanted || targetId !== null) return comparison(detail, !!pinLabel, canPin);
     if (exactCurrent) return 'This version is already configured.';
     if (recovery && match) return 'This release matches the backup record.';
     if (!match) return 'That release was not found. Check the version ID or try recent versions.';
@@ -592,7 +604,8 @@ function ServerPackUpdates({ server }: { server: Server }) {
         <div className="flex min-w-0 flex-col gap-4 border-t border-separator pt-4">
           {!canPin ? (
             <p className="text-subhead text-label-secondary">
-              Changing the pack requires permission to update the server and write files.
+              Comparing or changing the pack requires permission to update the server and write
+              files.
             </p>
           ) : alternatives.length === 0 ? (
             <p className="text-subhead text-label-secondary">

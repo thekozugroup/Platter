@@ -95,6 +95,27 @@ it('contacts only visible Modrinth servers on request and carries a precise revi
   });
 });
 
+it('offers a plain Mods link on a singleton 409 without inventing a compatible target', async () => {
+  vi.spyOn(api, 'get').mockRejectedValueOnce(
+    new ApiError({ status: 409, code: 'conflict', message: 'Internal details' }),
+  );
+  const { user } = setup([server('srv_1')]);
+  await user.click(button());
+  const review = await screen.findByRole('link', { name: 'Open Mods for srv_1' });
+  expect(screen.getByRole('status')).toHaveTextContent('1 of 1 checked · 1 failed');
+  expect(result()).toHaveTextContent(
+    /Refresh the list or check the Minecraft version and loader in Mods/,
+  );
+  expect(result()).not.toHaveTextContent(
+    /Internal details|Review update|No newer stable|pack changed/i,
+  );
+  await user.click(review);
+  expect(JSON.parse(screen.getByTestId('location').textContent!)).toEqual({
+    pathname: '/servers/srv_1/mods',
+    state: null,
+  });
+});
+
 it('does not claim an unknown pin is current, isolates denied access and retains results on a poll', async () => {
   const get = vi
     .spyOn(api, 'get')
@@ -106,6 +127,7 @@ it('does not claim an unknown pin is current, isolates denied access and retains
   const { user, change } = setup(rows);
   await user.click(button());
   await screen.findByText(/You don’t have permission/);
+  expect(screen.queryByRole('link', { name: /for denied/ })).toBeNull();
   expect(screen.getAllByText(/No newer stable release/)).toHaveLength(1);
   expect(screen.getByText('Configured version unknown')).toBeVisible();
   expect(screen.getByRole('link', { name: 'Open Mods for unknown' })).toHaveAttribute(
