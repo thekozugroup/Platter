@@ -56,6 +56,9 @@ change behaviour — the entry will say so.
   and see the last confirmed restore time on each archive.
 - Preview a release before creating a server. Review required mods, optional
   file sizes and bundled overrides without installing the pack.
+- Read [Modrinth release notes](docs/MODRINTH.md#read-the-releases-you-would-skip)
+  for the target and skipped stable releases. Review migration steps while
+  the current version is still running, even for large packs.
 - Opt in to **Check server config files** when comparing two Modrinth
   releases. See missing files, local edits and conflicts before updating.
 - Compare the configured Modrinth release with required JARs in the server's

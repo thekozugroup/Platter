@@ -120,7 +120,15 @@ function packBuild(id, number, day, loader, channel = 'release', games = ['26.1.
 const packBuilds = [
   packBuild('Trail100', '1.0.0', '01', 'fabric'),
   packBuild('Trail200', '2.0.0', '23', 'forge'),
-  packBuild('Trail110', '1.1.0', '14', 'fabric'),
+  {
+    ...packBuild('Trail110', '1.1.0', '14', 'fabric'),
+    changelog: 'Start your client with the same version.',
+  },
+  {
+    ...packBuild('Trail105', '1.0.5', '08', 'fabric'),
+    changelog:
+      'Move your items out of the quarry before updating. [Guide](https://example.invalid/guide)',
+  },
   packBuild('Trail300', '3.0.0-beta', '28', 'fabric', 'beta'),
   packBuild('Trail210', '2.1.0', '24', 'fabric', 'release', ['26.1.2']),
 ];

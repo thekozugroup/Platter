@@ -476,7 +476,10 @@ impl Release {
     }
 }
 
-pub struct Versions {
+pub struct Versions<'a> {
+    // Keep the verified row by ID without decoding its changelog. Only
+    // visible choices are candidates for bounded text previews.
+    pub note_sources: Option<HashMap<String, &'a RawValue>>,
     pub eligible: Vec<Version>,
     pub mismatched_files: HashSet<String>,
     // A number can also exist on an incompatible or unlisted version.
@@ -484,7 +487,12 @@ pub struct Versions {
     pub numbers: HashMap<String, Option<String>>,
 }
 
-pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Versions> {
+pub fn versions<'a>(
+    raw: Option<&'a RawValue>,
+    project: &Pack,
+    notes: bool,
+) -> Result<Versions<'a>> {
+    let mut note_sources = notes.then(HashMap::new);
     let rows: List<&RawValue, 4096> =
         serde_json::from_str(raw.ok_or(Error::UPSTREAM)?.get()).map_err(|_| Error::UPSTREAM)?;
     let mut versions = Vec::new();
@@ -519,6 +527,9 @@ pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Versions> {
             .and_modify(|id| *id = None)
             .or_insert(Some(identity.id));
         if let Some(version) = release.and_then(|r| r.version(project)) {
+            if let Some(sources) = &mut note_sources {
+                sources.insert(version.id.clone(), row);
+            }
             versions.push(version);
         }
     }
@@ -544,6 +555,7 @@ pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Versions> {
             .then(a.id.cmp(&b.id))
     });
     Ok(Versions {
+        note_sources,
         eligible: versions,
         mismatched_files,
         numbers,

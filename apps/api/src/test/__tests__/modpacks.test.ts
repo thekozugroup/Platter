@@ -275,6 +275,109 @@ describe('Modrinth pack catalog', () => {
   });
 });
 
+describe('Modrinth release notes', () => {
+  it('reports skipped stable releases on request without fetching another resource', async () => {
+    const { id } = await configured();
+    const jump = version('Lately23', '1.3', 4);
+    const reminder = 'Move your items before updating.';
+    const url = servers + '/' + id + '/modpack/versions';
+    rows = [
+      { ...jump, changelog: 'New building set.' },
+      { ...beta, changelog: null },
+      { ...next, changelog: reminder },
+      { ...incompatible, changelog: 'For a different loader.' },
+      old,
+    ];
+    const result = await app.inject({
+      url,
+      headers,
+      query: { includeReleaseNotes: 'true', requestedVersion: jump.id },
+    });
+    expect(result.statusCode, result.body).toBe(200);
+    const detail = result.json<ModpackDetail>();
+    expect(requests).toHaveLength(2);
+    expect(detail.releaseNotes?.map(({ id }) => id)).toEqual(detail.versions.map(({ id }) => id));
+    expect(detail.releaseNotes).toEqual([
+      { id: jump.id, text: 'New building set.', truncated: false, intervening: 1 },
+      { id: beta.id, text: null, truncated: false, intervening: 1 },
+      { id: next.id, text: reminder, truncated: false, intervening: 0 },
+      { id: old.id, text: null, truncated: false, intervening: null },
+    ]);
+    expect(detail.current?.id).toBe(old.id);
+    expect(detail.update?.id).toBe(jump.id);
+    expect(result.body).not.toContain('different loader');
+    expect(result.body).not.toContain('keep-private');
+    const compact = [
+      await check(id),
+      await app.inject({ url, headers, query: { includeReleaseNotes: 'false' } }),
+      await summary(id),
+      await app.inject({ url: catalog + '/' + project.id, headers }),
+    ];
+    for (const reply of compact) {
+      expect(reply.statusCode, reply.body).toBe(200);
+      expect(reply.body).not.toContain('releaseNotes');
+      expect(reply.body).not.toContain(reminder);
+    }
+  });
+
+  it('authorizes notes on the server and validates the flag before reading any project', async () => {
+    const { id } = await configured();
+    const url = servers + '/' + id + '/modpack/versions';
+    const read = (headers: Record<string, string>, includeReleaseNotes = 'true') =>
+      app.inject({ url, headers, query: { includeReleaseNotes } });
+    expect((await read(headers, 'maybe')).statusCode).toBe(422);
+    expect((await read(await key(['console.read']))).statusCode).toBe(403);
+    expect((await read(authHeaders(await createTestUser('member')))).statusCode).toBe(404);
+    expect(requests).toHaveLength(0);
+    rows = [
+      { ...old, changelog: 'Release notes.' },
+      { ...next, changelog: 'À'.repeat(4096) },
+    ];
+    const reply = await read(await key(['server.view']));
+    expect(reply.statusCode, reply.body).toBe(200);
+    const note = reply.json<ModpackDetail>().releaseNotes?.[0];
+    expect(note).toMatchObject({ id: next.id, truncated: true, intervening: 0 });
+    expect(Buffer.byteLength(note?.text ?? '')).toBeGreaterThan(0);
+    expect(Buffer.byteLength(note?.text ?? '')).toBeLessThanOrEqual(4096);
+    expect(note?.text).not.toContain('�');
+    expect(requests).toHaveLength(2);
+  });
+
+  it('counts omitted history beyond the choice limit and handles an exact rollback', async () => {
+    const { id } = await configured();
+    const more = Array.from({ length: 210 }, (_, index) => ({
+      ...version('Test' + String(index).padStart(4, '0'), '2.' + index, 2),
+      date_published: new Date(Date.UTC(2025, 2, index + 1)).toISOString(),
+      changelog: 'Update ' + index,
+    }));
+    rows = [old, next, ...more];
+    const newest = more.at(-1)!;
+    const read = (requestedVersion: string) =>
+      app.inject({
+        url: servers + '/' + id + '/modpack/versions',
+        headers,
+        query: { includeReleaseNotes: 'true', requestedVersion },
+      });
+    const history = await read(newest.id);
+    expect(history.statusCode, history.body.slice(0, 240)).toBe(200);
+    const detail = history.json<ModpackDetail>();
+    expect(detail.versions).toHaveLength(200);
+    expect(detail.releaseNotes).toHaveLength(200);
+    expect(detail.releaseNotes?.[0]).toMatchObject({
+      id: newest.id,
+      text: 'Update 209',
+      intervening: 210,
+    });
+    expect((await pin(id, { ...target, versionId: newest.id })).statusCode).toBe(200);
+    const rollback = await read(old.id);
+    expect(rollback.statusCode).toBe(200);
+    expect(rollback.json<ModpackDetail>().releaseNotes?.[0]).toMatchObject({
+      id: old.id,
+      intervening: null,
+    });
+  });
+});
+
 describe('Modrinth update summaries', () => {
   it('lists a local provider hint without contacting Modrinth or returning configuration', async () => {
     const { id } = await configured();

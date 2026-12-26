@@ -236,6 +236,7 @@ describe('updates from the server list', () => {
     expect(await screen.findByRole('button', { name: 'Review update' })).toBeEnabled();
     expect(screen.getByRole('combobox', { name: 'Target version' })).toHaveValue(update.id);
     expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', {
+      query: { includeReleaseNotes: true },
       signal: expect.any(AbortSignal),
     });
     expect(post).not.toHaveBeenCalled();
@@ -694,6 +695,38 @@ describe('Modrinth file comparison', () => {
 });
 
 describe('Modrinth version review', () => {
+  it('shows skipped releases before pinning even without comparison, then resets when the target changes', async () => {
+    const large = { ...update, size: 256 * 1024 * 1024 + 1 };
+    const previous = { ...current, id: 'older123', versionNumber: '1.1' };
+    const { user, post, get } = renderWithApi(<PackUpdates server={server} />, {
+      ...detail,
+      update: large,
+      versions: [large, previous, current],
+      releaseNotes: [
+        { id: large.id, intervening: 2, text: 'Upgrade your world first.', truncated: false },
+        { id: previous.id, intervening: null, text: null, truncated: false },
+        { id: current.id, intervening: null, text: null, truncated: false },
+      ],
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Release notes' }));
+    expect(screen.getByText(/2 skipped releases are missing/)).toBeVisible();
+    expect(screen.getByText(/Upgrade your world/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Compare pack files' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Review update' }));
+    const prompt = await screen.findByRole('alertdialog');
+    expect(prompt).toHaveTextContent('skips 2 stable releases');
+    await dismissReview(user, prompt);
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Target version' }), previous.id);
+    expect(screen.queryByText(/Upgrade your world/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Release notes' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    expect(get.mock.calls.filter(([path]) => path.endsWith('/versions'))).toHaveLength(1);
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('checks on demand and sends the reviewed pin only after explicit confirmation', async () => {
     const { user, get, post, client } = renderWithApi(<LiveReview />);
     expect(get.mock.calls.some(([path]) => path.endsWith('/versions'))).toBe(false);
@@ -836,7 +869,7 @@ describe('Modrinth version review', () => {
     await user.keyboard('{Enter}');
     expect(await screen.findByText(/Found 0\.9\+build/)).toHaveFocus();
     expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', {
-      query: { requestedVersion: old.id },
+      query: { includeReleaseNotes: true, requestedVersion: old.id },
       signal: expect.any(AbortSignal),
     });
     expect(screen.getByRole('combobox', { name: 'Target version' })).toHaveValue(old.id);
@@ -1069,7 +1102,7 @@ describe('Backups during a pack review', () => {
     expect(summary).toHaveTextContent('ID old00001');
     expect(screen.queryByRole('combobox')).toBeNull();
     expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', {
-      query: { requestedVersion: current.id },
+      query: { includeReleaseNotes: true, requestedVersion: current.id },
       signal: expect.any(AbortSignal),
     });
     await user.click(screen.getByRole('button', { name: 'Review change' }));

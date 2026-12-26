@@ -712,3 +712,190 @@ mod jars {
         assert_eq!(raw(bytes)["code"], "bad_request");
     }
 }
+
+#[test]
+fn notes_are_opt_in_and_never_make_a_release_ineligible() {
+    let mut req = request("detail");
+    req["versions"][1]["changelog"] = json!(
+        "**Save builds**\r\nRead [instructions](https://guide.invalid/path) before updating.\n![banner](https://image.invalid)\n<b>Move\u{202e} items first.</b>"
+    );
+    req["versions"][0]["changelog"] = json!({"ignored":"not text"});
+    let original = data(&req);
+    assert!(original.get("releaseNotes").is_none());
+    assert!(!original.to_string().contains("Save builds"));
+    req["includeReleaseNotes"] = json!(true);
+    let mut annotated = data(&req);
+    let notes = annotated
+        .as_object_mut()
+        .unwrap()
+        .remove("releaseNotes")
+        .unwrap();
+    assert_eq!(annotated, original);
+    let text = notes[0]["text"].as_str().unwrap();
+    for kept in [
+        "Save builds",
+        "instructions",
+        "before updating.",
+        "Move",
+        "items first.",
+    ] {
+        assert!(text.contains(kept), "{text:?}");
+    }
+    for removed in ["https://", "<b>", "\r", "\u{202e}", "!["] {
+        assert!(!text.contains(removed), "{text:?}");
+    }
+    assert_eq!(notes[0]["truncated"], true);
+    assert_eq!(notes[0]["intervening"], Value::Null);
+    assert_eq!(
+        notes[1],
+        json!({"id":"Older123","text":null,"truncated":false,"intervening":null})
+    );
+    req["op"] = json!("pin");
+    req["versionId"] = json!("Newer123");
+    fails(&req, "bad_request");
+    req["includeReleaseNotes"] = json!(false);
+    assert!(!data(&req).to_string().contains("Save builds"));
+}
+
+#[test]
+fn broken_markup_does_not_consume_migration_instructions() {
+    let mut req = request("detail");
+    req["includeReleaseNotes"] = json!(true);
+    req["versions"][1]["changelog"] = json!(
+        "<img Move builds <b>before you stop</b><br>Save inventory.\n\
+         Read [notes](https://docs.invalid/a_(b)) first.\n\
+         [Guide](https://docs.invalid/missing Copy your save.\n\
+         <unclosed Back up the world."
+    );
+    req["versions"][0]["changelog"] = json!(format!(
+        "{} Do not restart.\n{} Move items.",
+        "<a".repeat(900),
+        "[](/".repeat(400)
+    ));
+    let result = data(&req);
+    let notes = &result["releaseNotes"];
+    let text = notes[0]["text"].as_str().unwrap();
+    for instruction in [
+        "Move builds before you stop\nSave inventory.",
+        "[notes] first.",
+        "Copy your save.",
+        "Back up the world.",
+    ] {
+        assert!(text.contains(instruction), "{text:?}");
+    }
+    assert!(!text.contains("https://"));
+    let repeated = notes[1]["text"].as_str().unwrap();
+    assert!(repeated.contains("Do not restart."));
+    assert!(repeated.contains("Move items."));
+    assert_eq!(notes[0]["truncated"], true);
+}
+
+#[test]
+fn intervals_count_only_strictly_intervening_eligible_stable_releases() {
+    let mut req = request("detail");
+    req["includeReleaseNotes"] = json!(true);
+    req["currentVersion"] = json!("Older123");
+    for (id, date) in [
+        ("Equal123", "2024-12-31T23:30:00Z"),
+        ("After123", "2024-12-31T23:30:00.000001Z"),
+        ("Tied1234", "2024-12-31T23:30:00.000001Z"),
+        ("Beta1234", "2024-12-31T23:30:00.000002Z"),
+        ("Incomp12", "2024-12-31T23:39:00Z"),
+        ("Hidden12", "2024-12-31T23:41:00Z"),
+        ("Later123", "2024-12-31T23:58:00Z"),
+        ("Prior123", "2024-12-30T23:59:59Z"),
+    ] {
+        let mut row = version(id, id, date);
+        match id {
+            "Beta1234" => row["version_type"] = json!("beta"),
+            "Incomp12" => row["loaders"] = json!(["quilt"]),
+            "Hidden12" => row["status"] = json!("unlisted"),
+            _ => {}
+        }
+        req["versions"].as_array_mut().unwrap().push(row);
+    }
+    let result = data(&req);
+    let expected = json!({"Equal123":null,"Older123":null,"After123":0,"Tied1234":0,"Beta1234":2,"Later123":2,"Newer123":2,"Prior123":null});
+    let notes = result["releaseNotes"].as_array().unwrap();
+    assert_eq!(notes.len(), expected.as_object().unwrap().len());
+    for (i, note) in notes.iter().enumerate() {
+        assert_eq!(note["id"], result["versions"][i]["id"]);
+        assert_eq!(
+            note["intervening"],
+            *expected.get(note["id"].as_str().unwrap()).unwrap()
+        );
+    }
+    req["currentVersion"] = json!("Gone1234");
+    req["gameVersion"] = json!("1.21.1");
+    req["loader"] = json!("fabric");
+    let unknown = data(&req);
+    assert!(
+        unknown["releaseNotes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["intervening"].is_null())
+    );
+}
+
+#[test]
+fn notes_budget_keeps_exact_link_and_recommended_stable_before_other_previews() {
+    let mut req = request("detail");
+    req["includeReleaseNotes"] = json!(true);
+    req["currentVersion"] = json!("Older123");
+    req["requestedVersion"] = json!("b0000204");
+    req["versions"][1]["changelog"] = json!("Read before upgrading.");
+    for i in 0..205 {
+        let mut beta = version(&format!("b{i:07}"), "beta", "2025-05-02T00:00:00Z");
+        beta["version_type"] = json!("beta");
+        beta["changelog"] = json!(format!("{}🐾", "\"".repeat(4095)));
+        req["versions"].as_array_mut().unwrap().push(beta);
+    }
+    let result = data(&req);
+    let notes = result["releaseNotes"].as_array().unwrap();
+    assert_eq!(notes.len(), 200);
+    assert_eq!(notes[0]["id"], "b0000204");
+    assert_eq!(notes[0]["intervening"], 1);
+    assert_eq!(notes[0]["text"].as_str().unwrap().len(), 4095);
+    assert_eq!(notes[0]["truncated"], true);
+    assert_eq!(notes[199]["id"], "Newer123");
+    assert_eq!(notes[199]["text"], "Read before upgrading.");
+    assert_eq!(notes[199]["truncated"], false);
+    let mut total = 0;
+    for (i, note) in notes.iter().enumerate() {
+        assert_eq!(note["id"], result["versions"][i]["id"]);
+        if let Some(s) = note["text"].as_str() {
+            assert!(s.len() <= 4096);
+            total += s.len();
+        } else {
+            assert_eq!(note["truncated"], true);
+        }
+    }
+    assert!(total <= 192 * 1024);
+    assert!(notes[198]["text"].is_null());
+    assert!(serde_json::to_vec(&result).unwrap().len() < 1024 * 1024);
+}
+
+#[test]
+fn interval_includes_undisplayed_rows_and_too_large_notes_do_not_break_selection() {
+    let mut req = request("detail");
+    req["includeReleaseNotes"] = json!(true);
+    req["currentVersion"] = json!("Older123");
+    let mut target = version("Future12", "3.0", "2025-03-03T16:47:00Z");
+    target["changelog"] = json!("x".repeat(500_000));
+    req["versions"].as_array_mut().unwrap().push(target);
+    for i in 0..205 {
+        req["versions"].as_array_mut().unwrap().push(version(
+            &format!("v{i:07}"),
+            "2.0",
+            "2025-01-02T12:00:00Z",
+        ));
+    }
+    let result = data(&req);
+    assert_eq!(
+        result["releaseNotes"][0],
+        json!({"id":"Future12","intervening":206,"text":null,"truncated":true})
+    );
+    assert_eq!(result["releaseNotes"][1]["intervening"], 1);
+    assert_eq!(result["update"]["id"], "Future12");
+}

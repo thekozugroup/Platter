@@ -90,9 +90,21 @@ export const modpackSearchSchema = z.object({
 });
 export type ModpackSearch = z.infer<typeof modpackSearchSchema>;
 
+/** Registry-authored plain text. Never render as HTML or resolve embedded assets. */
+export const modpackReleaseNoteSchema = z.object({
+  id: modpackVersionIdSchema,
+  text: z.string().min(1).max(4096).nullable(),
+  truncated: z.boolean(),
+  /** Stable builds strictly between the configured release and this one, even outside the list. */
+  intervening: z.number().int().nonnegative().nullable(),
+});
+export type ModpackReleaseNote = z.infer<typeof modpackReleaseNoteSchema>;
+
 export const modpackDetailSchema = z.object({
   project: modrinthPackSchema,
   versions: z.array(modpackVersionSchema).max(200),
+  /** Opt in on a server's version check. Rows follow the same order as versions. */
+  releaseNotes: z.array(modpackReleaseNoteSchema).max(200).optional(),
   /** Configured pin. Old servers tracking latest can have no known current release. */
   current: modpackVersionSchema.nullable(),
   /** A strictly newer stable release compatible with the configured game and loader. */

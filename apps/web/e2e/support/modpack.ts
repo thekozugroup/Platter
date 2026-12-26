@@ -123,6 +123,23 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await expect(target.getByRole('option', { name: /beta/ })).toHaveCount(1);
     await expect(target.getByRole('option', { name: /2\.0\.0|2\.1\.0/ })).toHaveCount(0);
     await expect(picker.getByRole('combobox', { name: 'Minecraft version' })).toHaveCount(0);
+    const notes = button('Release notes');
+    await expect(picker).toContainText('This change skips 1 stable release.');
+    await expect(notes).toHaveAttribute('aria-expanded', 'false');
+    await activate(notes);
+    const history = picker.getByRole('region', { name: /^Release notes,/ });
+    const releases = history.getByRole('listitem');
+    await expect(releases).toHaveCount(2);
+    await expect(releases.first()).toContainText('Move your items out of the quarry');
+    await expect(releases.first().getByRole('link')).toHaveAttribute(
+      'href',
+      'https://modrinth.com/modpack/PltrPack/version/Trail105',
+    );
+    await expect(releases.last()).toContainText('Start your client with the same version.');
+    await expect(history.getByRole('link')).toHaveCount(2);
+    await fits(history);
+    await activate(notes);
+    await expect(history).toBeHidden();
     const review = button('Review update');
     await expect(review).toBeDisabled();
     await expect(review).toHaveAccessibleDescription(/Stop the server/);
@@ -214,6 +231,7 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await activate(review);
     const dialog = page.getByRole('alertdialog');
     await expect(dialog).toContainText('Alpine Trails · 1.0.0 → 1.1.0');
+    await expect(dialog).toContainText('This change skips 1 stable release.');
     await expect(dialog).toContainText('Make a backup first');
     await expect(dialog).toContainText('Java 25');
     await fits(dialog);
@@ -350,6 +368,7 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await activate(button('Review change'));
     await expect(dialog).toContainText('Alpine Trails · 1.1.0 → 1.0.0');
     await expect(dialog).toContainText('older build');
+    await expect(dialog).not.toContainText('This change skips');
     await expect(dialog).toContainText('ID Trail100');
     await fits(dialog);
     expect((await platter.server(id)).variables).toEqual(beforeRestore);

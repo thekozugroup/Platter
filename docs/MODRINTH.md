@@ -116,9 +116,10 @@ fresh check. An unknown current version needs a separate review on the server.
    configured Minecraft version and loader. You can check while players are online.
    For a particular build, open **Find a specific version** and enter its ID,
    version number or Modrinth version link. **Recent versions** resets the list.
-2. Inspect the target release and its notes, especially for removed mods and
-   world migrations. Select **Compare pack files** to see which server files
-   changed. Record the previous pack version and its ID.
+2. Open **Release notes**. Check the skipped builds as well as the target
+   for steps to take while the old version is running. Select **Compare
+   pack files** to see which server files changed. Record the previous
+   pack version and its ID.
 3. Tell players, then stop the game. Select **Review update** or **Review change**.
 4. If you have backup access, **Take a backup** in the review and wait for
    completion. Alternatively, use **Backups** and verify a recent copy. Keep an
@@ -138,6 +139,28 @@ before allowing the pin. Creating a backup never approves a version change.
 <p><img src="assets/screenshot-pack-backup.png" width="320" alt="A sample server has completed a backup. The operator can pin version 1.1.0 or cancel."></p>
 
 </details>
+
+### Read the releases you would skip
+
+An author can announce a one-time migration in a release you never install.
+For example, the [Prominence II 4.1.5 notes](https://modrinth.com/modpack/prominence-2-fabric/version/PkuHSY0Y)
+ask players to move items before a dimension disappears. Check for instructions
+like this before you stop the old server.
+
+**Release notes** lists compatible stable builds between your configured
+version and the selected target, oldest first. The last entry is the target,
+which can also be a beta or alpha. For a long history, choose a range under
+**Releases shown**. A downgrade, a tie in publication time or an unknown
+current build shows the target alone. The count uses publication time, even
+when the labels look like version numbers.
+
+These are plain text previews from the author. Platter can shorten the text
+and omit formatting, links or entire entries. The count can also include
+builds outside the 200 choices shown. Follow the release links to check
+the original notes. Check the project's full history for missing entries
+and any instructions in prereleases. A pack too large for file comparison
+can still have notes. Opening them uses the catalog response you already
+have and never downloads the pack.
 
 ### Compare pack files
 
@@ -331,6 +354,15 @@ All paths below are under `/api/v1`. The interactive API reference is served at
 | POST   | `/servers/:serverId/modpack/compare`                       | Compare indexes, loader versions and bundled server overrides.          |
 | POST   | `/servers/:serverId/modpack/check-files`                   | Compare required JARs with the configured pack.                         |
 | POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                           |
+
+Add `includeReleaseNotes=true` to the server's `/modpack/versions` request
+for optional `releaseNotes` rows. Each `id` matches the same position in
+`versions`. Render `text` only as plain text. The preview budget is 4,096
+UTF-8 bytes per entry and 192 KiB across the response. A null `text` with
+`truncated: false` means no usable notes. A true flag indicates filtering,
+shortening or omission. `intervening` counts compatible stable publications
+strictly between the known current and target release, or is null if the
+target is not known to be newer. No notes are included by default.
 
 Preview requires a signed-in session with `server.create`. Use the exact
 project ID in the URL and send `versionId`, `gameVersion`, `loader` and

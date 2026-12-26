@@ -1,7 +1,7 @@
 //! Resolve immutable pins and recommend only newer stable releases in the
 //! current server's Minecraft and loader line.
 use crate::catalog::{self, Channel, Pack, Version, Versions};
-use crate::{Error, Operation, Request, Result, success};
+use crate::{Error, Operation, Request, Result, notes, success};
 use serde::Serialize;
 
 const NOT_FOUND: Error = Error::new(
@@ -94,11 +94,13 @@ struct Detail<'a> {
     versions: Vec<&'a Version>,
     current: Option<&'a Version>,
     update: Option<&'a Version>,
+    #[serde(rename = "releaseNotes", skip_serializing_if = "Option::is_none")]
+    release_notes: Option<Vec<notes::Note<'a>>>,
 }
 
 fn detail(
     project: &Pack,
-    versions: &[Version],
+    versions: &Versions,
     filter: Option<&Filter>,
     current: Option<&Version>,
     requested: Option<&Version>,
@@ -107,7 +109,7 @@ fn detail(
     if requested.is_some_and(|v| !matches(v)) {
         return Err(INCOMPATIBLE);
     }
-    let compatible = versions.iter().filter(|v| matches(v));
+    let compatible = versions.eligible.iter().filter(|v| matches(v));
     let stable = compatible
         .clone()
         .find(|candidate| candidate.version_type == Channel::Release);
@@ -116,7 +118,11 @@ fn detail(
     });
     let mut choices: Vec<_> = requested
         .into_iter()
-        .chain(compatible.filter(|v| requested.is_none_or(|r| r.id != v.id)))
+        .chain(
+            compatible
+                .clone()
+                .filter(|v| requested.is_none_or(|r| r.id != v.id)),
+        )
         .take(200)
         .collect();
     // A busy prerelease channel must not push the recommended stable build
@@ -127,7 +133,12 @@ fn detail(
     {
         choices[199] = release;
     }
+    let release_notes = versions
+        .note_sources
+        .as_ref()
+        .map(|sources| notes::history(&choices, compatible, current, update, sources));
     success(Detail {
+        release_notes,
         project,
         versions: choices,
         current,
@@ -194,7 +205,7 @@ pub fn resolve(request: Request) -> Result<Vec<u8>> {
         request.project,
         request.project_ref.as_deref().ok_or(Error::INVALID)?,
     )?;
-    let versions = catalog::versions(request.versions, &project)?;
+    let versions = catalog::versions(request.versions, &project, request.include_release_notes)?;
     // The current pin can predate the first 200 versions by years. Resolve
     // against the complete list before trimming choices for the interface.
     let reference = request.current_version.as_deref().filter(|s| !s.is_empty());
@@ -214,7 +225,7 @@ pub fn resolve(request: Request) -> Result<Vec<u8>> {
                 .transpose()?;
             detail(
                 &project,
-                &versions.eligible,
+                &versions,
                 constraints.as_ref().ok(),
                 current,
                 requested,

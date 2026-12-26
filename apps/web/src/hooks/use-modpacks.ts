@@ -73,7 +73,7 @@ export function useModpackVersions(server: Server, checkOnOpen = false) {
     queryFn: ({ signal }) =>
       api.get<ModpackDetail>(`/servers/${server.id}/modpack/versions`, {
         signal,
-        ...(requestedVersion && { query: { requestedVersion } }),
+        query: { includeReleaseNotes: true, requestedVersion },
       }),
     enabled: !!active,
     refetchOnWindowFocus: false,

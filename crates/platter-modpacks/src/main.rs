@@ -6,6 +6,8 @@
 //! (a link's exact ID or unique number). Its match is always first in the
 //! returned list of at most 200 eligible versions. currentVersion identifies
 //! the installed line independently and never selects a substitute on error.
+//! Only detail may opt into includeReleaseNotes. Its releaseNotes array is
+//! aligned by ID with versions. Render as plain text, never HTML or Markdown.
 //! Pin requires an exact ID. Only legacy creation may opt into release numbers
 //! or leave the selection blank to resolve a stable release.
 //! Only the internal pin response includes the optional archive descriptor.
@@ -16,6 +18,7 @@
 mod catalog;
 mod compare;
 mod jars;
+mod notes;
 mod selection;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -53,6 +56,8 @@ struct Request<'a> {
     loader: Option<String>,
     current_version: Option<String>,
     requested_version: Option<String>,
+    #[serde(default)]
+    include_release_notes: bool,
     version_id: Option<String>,
     #[serde(default)]
     legacy: bool,
@@ -158,7 +163,8 @@ fn run(input: impl Read) -> Result<Vec<u8>> {
         return Err(Error::UPSTREAM);
     }
     if (request.filter.is_some() && !matches!(request.op, Operation::ModVersions))
-        || (request.requested_version.is_some() && !matches!(request.op, Operation::Detail))
+        || ((request.requested_version.is_some() || request.include_release_notes)
+            && !matches!(request.op, Operation::Detail))
         || ((request.legacy || request.version_id.is_some())
             && !matches!(request.op, Operation::Pin))
     {

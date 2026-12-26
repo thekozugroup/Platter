@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import { z } from 'zod';
 import {
@@ -16,6 +16,11 @@ import { backupPin, backupReview } from '@/components/servers/backup-pack';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction, pageActionClass } from '@/components/layout/page-header';
 import { PackFileCheck } from '@/components/mods/pack-file-check';
+import {
+  PackReleaseNotes,
+  releaseHistory,
+  skipWarning,
+} from '@/components/mods/pack-release-notes';
 import { PackComparison } from '@/components/mods/pack-comparison';
 import { ModIcon } from '@/components/mods/mod-card';
 import { packMemoryHint, packRuntime } from '@/components/mods/pack-runtime';
@@ -330,6 +335,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
       : (alternatives.find((item) => item.id === explicit) ?? null),
   );
   const { version, loader, gameVersion } = chosen;
+  const notes = useMemo(() => releaseHistory(detail, version), [detail, version]);
   // A legacy pin can use inferred release metadata for archives only.
   const canCheckConfig =
     gameVersion === VERSION?.trim() &&
@@ -605,10 +611,13 @@ function ServerPackUpdates({ server }: { server: Server }) {
                   setTargetId(next.version?.id ?? null);
                 }}
               />
+              {notes ? (
+                <PackReleaseNotes key={version?.id} projectId={detail.project.id} history={notes} />
+              ) : null}
               {version ? (
                 <a
                   className="inline-flex min-h-11 items-center self-start text-subhead text-label-secondary underline underline-offset-4"
-                  href={`${detail.project.url}/version/${version.id}`}
+                  href={`https://modrinth.com/modpack/${detail.project.id}/version/${version.id}`}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
@@ -653,7 +662,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
                       {isUpdate ? 'Review update' : 'Review change'}
                     </PageAction>
                   </AlertDialogTrigger>
-                  <AlertDialogContent>
+                  <AlertDialogContent className="[--space:min(1.5rem,5vw)]">
                     <AlertDialogHeader>
                       <AlertDialogTitle className="font-sans text-title-3 font-semibold">
                         Change pack version?
@@ -670,6 +679,12 @@ function ServerPackUpdates({ server }: { server: Server }) {
                           Make a backup first. Changing mods can remove blocks and items from the
                           world.
                         </AlertDialogDescription>
+                        {notes && notes.skipped > 0 ? (
+                          <p className="font-medium text-label">
+                            {skipWarning(notes.skipped)} Cancel to check the release notes for extra
+                            steps.
+                          </p>
+                        ) : null}
                         {unknownTarget ? (
                           <p className="font-medium text-label">
                             Platter cannot verify what this server last ran. Check the Minecraft

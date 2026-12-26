@@ -127,6 +127,7 @@ export async function checkPackVersions(
   log: FastifyBaseLogger,
   signal: AbortSignal,
   requestedVersion?: string,
+  includeReleaseNotes = false,
 ): Promise<ModpackDetail> {
   const { pack } = configuredPack(server, log);
   // The worker checks the exact release against the stored target before
@@ -134,6 +135,7 @@ export async function checkPackVersions(
   const detail = await inspectModpack(
     { ...pack, ...(requestedVersion && { requestedVersion }) },
     signal,
+    includeReleaseNotes,
   );
   await assertPackUnchanged(server, signal, reader(server, auth, log));
   return detail;

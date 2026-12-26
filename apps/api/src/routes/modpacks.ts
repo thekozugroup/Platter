@@ -36,6 +36,12 @@ import { withProxiedIcon } from './mods.js';
 
 const serverParams = z.object({ serverId: z.string().min(1).max(64) });
 const versionsQuery = z.object({ requestedVersion: z.string().trim().min(1).max(64).optional() });
+const reviewQuery = versionsQuery.extend({
+  includeReleaseNotes: z
+    .enum(['true', 'false'])
+    .optional()
+    .describe('Include plain text previews and the number of stable builds skipped by a change.'),
+});
 const config = { rateLimit: { max: 40, timeWindow: '1 minute' } };
 // The image proxy verifies signed scopes and public CDN origins. The catalog
 // has its own scope because no server exists yet during creation.
@@ -143,7 +149,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         summary:
           'Check for compatible updates or look up a specific release of the configured pack',
         params: serverParams,
-        querystring: versionsQuery,
+        querystring: reviewQuery,
         response: { 200: modpackDetailSchema },
       },
     },
@@ -155,6 +161,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         request.log,
         clientAbortSignal(reply),
         request.query.requestedVersion,
+        request.query.includeReleaseNotes === 'true',
       );
       return { ...result, project: withProxiedIcon(server.id, result.project) };
     },

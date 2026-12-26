@@ -33,6 +33,18 @@ const pinSchema = z.object({
   }),
 });
 
+// Defensive agreement with the worker. Misaligned notes can warn an operator
+// about the wrong upgrade. Check IDs before forwarding any preview.
+const reviewSchema = modpackDetailSchema.refine(({ releaseNotes, versions }) => {
+  if (!releaseNotes || releaseNotes.length !== versions.length) return false;
+  let total = 0;
+  return releaseNotes.every((note, index) => {
+    const bytes = Buffer.byteLength(note.text ?? '');
+    total += bytes;
+    return note.id === versions[index]?.id && bytes <= 4096 && total <= 192 * 1024;
+  });
+});
+
 export interface PackSelection {
   projectRef: string;
   currentVersion?: string | null;
@@ -95,7 +107,11 @@ export function searchModpacks(
 }
 
 // Reuse one catalogue snapshot when verifying both sides of a comparison.
-async function loadProject(selection: PackSelection, signal: AbortSignal) {
+async function loadProject(
+  selection: PackSelection,
+  signal: AbortSignal,
+  includeReleaseNotes = false,
+) {
   const project = modpackProjectRefSchema.safeParse(selection.projectRef);
   if (!project.success) throw badRequest('Choose a Modrinth pack ID or slug.');
   const path = `/project/${encodeURIComponent(project.data)}`;
@@ -109,6 +125,7 @@ async function loadProject(selection: PackSelection, signal: AbortSignal) {
     // raw JSON bodies without making intermediate JS objects.
     const controls = JSON.stringify({
       op: pin ? 'pin' : 'detail',
+      ...(!pin && includeReleaseNotes && { includeReleaseNotes: true }),
       projectRef: project.data,
       currentVersion: selection.currentVersion ?? null,
       requestedVersion: selection.requestedVersion ?? null,
@@ -129,10 +146,11 @@ async function loadProject(selection: PackSelection, signal: AbortSignal) {
 export function inspectModpack(
   selection: PackSelection,
   signal?: AbortSignal,
+  includeReleaseNotes = false,
 ): Promise<ModpackDetail> {
   return withCatalog(signal, async (combined) => {
-    const read = await loadProject(selection, combined);
-    return read(modpackDetailSchema);
+    const read = await loadProject(selection, combined, includeReleaseNotes);
+    return read(includeReleaseNotes ? reviewSchema : modpackDetailSchema);
   });
 }
 

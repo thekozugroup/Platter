@@ -61,8 +61,9 @@ servers** may keep saves in a separate Docker volume. [Check the worlds first](d
 - **Modrinth packs for Java.** Search by name or paste a pack or version link.
   [Preview a release](docs/MODRINTH.md#preview-a-pack) before creating a server.
   Check a page of servers for updates that keep the same Minecraft version
-  and loader. Compare mod lists, loader versions and bundled server settings
-  while players are online. [Check local configuration](docs/MODRINTH.md#check-local-configuration)
+  and loader. Read [migration notes for releases you would skip](docs/MODRINTH.md#read-the-releases-you-would-skip).
+  Compare mod lists, loader versions and bundled server settings while
+  players are online. [Check local configuration](docs/MODRINTH.md#check-local-configuration)
   to spot edits a pack update could overwrite.
 - **Review before changing a world.** Stop the server, take a backup from the
   review, pin the new version and start when your players are ready. Then
