@@ -248,14 +248,30 @@ export interface ModrinthOptions {
   userAgent?: string;
 }
 
-function upstreamError(status: number): PlatterError {
+// Retry-After accepts seconds or an HTTP date. A malformed response must
+// never park the shared catalogue client beyond one normal window.
+function retryDelayMs(headers: Headers, now: number): number {
+  const value = headers.get('retry-after')?.trim();
+  if (!value) return 0;
+  const ms = /^\d+$/.test(value)
+    ? Number(value) * 1000
+    : value.endsWith(' GMT')
+      ? Date.parse(value) - now
+      : 0;
+  return ms > 0 ? Math.min(ms, MAX_RATE_LIMIT_WAIT_MS) : 0;
+}
+
+function upstreamError(status: number, waitMs = 0): PlatterError {
   if (status === 404) return new PlatterError('not_found', 'Modrinth does not have that project.');
   if (status === 410)
     return new PlatterError('not_found', 'That project was removed from Modrinth.');
   if (status === 429) {
+    const seconds = Math.ceil(waitMs / 1000);
+    const when =
+      seconds > 0 ? 'in ' + seconds + (seconds === 1 ? ' second' : ' seconds') : 'shortly';
     return new PlatterError(
       'rate_limited',
-      'Modrinth is rate limiting Platter. Try again shortly.',
+      'Platter reached Modrinth’s request limit. Try again ' + when + '.',
       { retryable: false },
     );
   }
@@ -282,6 +298,9 @@ export class ModrinthClient {
   /** Mirrors the server's view of the window so we can stop before it does. */
   private remaining = Number.POSITIVE_INFINITY;
   private resetAt = 0;
+  // Keep explicit 429s separate from advisory remaining counts. A slower
+  // successful response from another request must not clear this deadline.
+  private limitedUntil = 0;
   constructor(options: ModrinthOptions = {}) {
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.baseUrl = (options.baseUrl ?? defaultBaseUrl()).replace(/\/+$/, '');
@@ -289,24 +308,39 @@ export class ModrinthClient {
   }
 
   private noteHeaders(response: Response): void {
+    const now = Date.now();
     const remaining = Number(response.headers.get('x-ratelimit-remaining') ?? NaN);
     if (Number.isFinite(remaining)) this.remaining = remaining;
 
     const reset = Number(response.headers.get('x-ratelimit-reset') ?? NaN);
     // Documented as seconds until the window rolls over, not an absolute timestamp.
     if (Number.isFinite(reset) && reset >= 0) {
-      this.resetAt = Date.now() + Math.min(reset * 1000, MAX_RATE_LIMIT_WAIT_MS);
+      this.resetAt = now + Math.min(reset * 1000, MAX_RATE_LIMIT_WAIT_MS);
     }
+    if (response.status === 429) {
+      const resetMs = Number.isFinite(reset) && reset > 0 ? this.resetAt - now : 0;
+      this.limitedUntil = Math.max(
+        this.limitedUntil,
+        now + Math.max(resetMs, retryDelayMs(response.headers, now)),
+      );
+    }
+  }
+
+  private checkLimit(): void {
+    const delayMs = this.limitedUntil - Date.now();
+    if (delayMs > 0) throw upstreamError(429, delayMs);
   }
 
   /** A caller can abandon a wait without releasing any other caller's budget. */
   private async awaitBudget(signal: AbortSignal): Promise<void> {
+    this.checkLimit();
     const delayMs = this.resetAt - Date.now();
     if (this.remaining > RATE_LIMIT_RESERVE || delayMs <= 0) return;
     if (delayMs >= REQUEST_TIMEOUT_MS) {
-      throw upstreamError(429);
+      throw upstreamError(429, delayMs);
     }
     await sleep(delayMs, signal);
+    this.checkLimit();
   }
 
   /** Pack and individual release metadata are parsed in Rust. */
@@ -334,7 +368,7 @@ export class ModrinthClient {
           this.noteHeaders(response);
           if (!response.ok) {
             await response.body?.cancel().catch(() => undefined);
-            throw upstreamError(response.status);
+            throw upstreamError(response.status, this.limitedUntil - Date.now());
           }
           return await readBoundedBody(
             response,

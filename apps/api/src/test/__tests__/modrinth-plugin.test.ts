@@ -11,6 +11,7 @@ import {
   version,
 } from '../../../../../scripts/fixtures/modrinth-plugin.mjs';
 import { serverDataDir } from '../../lib/paths.js';
+import { createModrinthProvider } from '../../mods/modrinth.js';
 import { prisma } from '../../db.js';
 import { getModProvider, modVersionSchema, resetModProviders } from '../../mods/registry.js';
 import {
@@ -28,6 +29,7 @@ beforeAll(async () => {
 });
 afterEach(async () => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   resetModProviders();
   await resetDatabase();
 });
@@ -142,8 +144,7 @@ it('installs the reviewed Paper plugin on retry after the CDN recovers', async (
   await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-it('can find an update after row 60 and rejects stale cursors before any further lookups', async () => {
-  const { id, request } = await paperServer('192.0.2.2');
+async function seedPlugins(id: string) {
   const mods = Array.from({ length: 61 }, (_, index) => ({
     source: 'modrinth',
     projectId: 'Test' + String(index).padStart(4, '0'),
@@ -162,6 +163,35 @@ it('can find an update after row 60 and rejects stale cursors before any further
   await mkdir(folder, { recursive: true });
   const save = () => writeFile(path.join(folder, 'mods.json'), JSON.stringify({ mods }));
   await save();
+  return { mods, save };
+}
+
+it('stops a throttled page and reports a retry time instead of skipping all remaining mods', async () => {
+  const { id, request } = await paperServer('192.0.2.3');
+  await seedPlugins(id);
+  const fetch = vi.fn(
+    async () => new Response(null, { status: 429, headers: { 'Retry-After': '60' } }),
+  );
+  const client = createModrinthProvider({ fetch });
+  const lookup = vi
+    .spyOn(getModProvider('modrinth'), 'listVersions')
+    .mockImplementation(client.listVersions);
+  const check = () => request('GET', '/mods/updates', 429);
+  expect(await check()).toMatchObject({
+    error: { code: 'rate_limited', message: expect.stringMatching(/Try again in [0-9]+ seconds/) },
+  });
+  expect(lookup.mock.calls.length).toBeLessThanOrEqual(4);
+  expect(lookup.mock.calls.every(([, , signal]) => signal?.aborted)).toBe(true);
+  const sent = fetch.mock.calls.length;
+  expect(sent).toBeGreaterThan(0);
+  expect(sent).toBeLessThanOrEqual(4);
+  await check();
+  expect(fetch).toHaveBeenCalledTimes(sent);
+});
+
+it('can find an update after row 60 and rejects stale cursors before any further lookups', async () => {
+  const { id, request } = await paperServer('192.0.2.2');
+  const { mods, save } = await seedPlugins(id);
   const lookup = vi
     .spyOn(getModProvider('modrinth'), 'listVersions')
     .mockImplementation(async (projectId) => {

@@ -334,11 +334,15 @@ export async function checkModUpdates(
   }
   const candidates = context.installed.slice(offset, offset + MAX_UPDATE_CHECKS);
   const next = offset + candidates.length;
+  // A throttled registry cannot verify this page. Stop the other workers
+  // and let the caller retry the same cursor without losing earlier pages.
+  const stop = new AbortController();
+  const batch = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
   const found = await mapWithConcurrency(
     candidates,
     UPDATE_CHECK_CONCURRENCY,
     async (mod): Promise<ModUpdate | null | 'unavailable'> => {
-      signal?.throwIfAborted();
+      batch.throwIfAborted();
       try {
         const versions = await getModProvider(mod.source).listVersions(
           mod.projectId,
@@ -349,7 +353,7 @@ export async function checkModUpdates(
               ? { installedVersionId: mod.versionId }
               : {}),
           },
-          signal,
+          batch,
         );
         // Older manifests may lack a publication date. Recover it only from an
         // exact match. Without a baseline no release can be called newer.
@@ -380,7 +384,11 @@ export async function checkModUpdates(
           prerelease: choice.prerelease,
         } satisfies ModUpdate;
       } catch (error) {
-        signal?.throwIfAborted();
+        batch.throwIfAborted();
+        if (error instanceof PlatterError && error.code === 'rate_limited') {
+          stop.abort(error);
+          throw error;
+        }
         log?.warn(
           { err: error, serverId: server.id, projectId: mod.projectId },
           'mod update check failed',

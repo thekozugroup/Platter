@@ -59,6 +59,71 @@ describe('Modrinth transport', () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ['12', 12],
+    ['Sat, 26 Dec 2026 12:00:12 GMT', 12],
+    ['86400', 65],
+  ] as const)(
+    'honors Retry-After %s despite a late successful response',
+    async (retryAfter, seconds) => {
+      const now = Date.parse('Sat, 26 Dec 2026 12:00:00 GMT');
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        let finish!: (response: Response) => void;
+        const late = new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+        const fetch = vi
+          .fn(async () => new Response('{}'))
+          .mockImplementationOnce(() => late)
+          .mockImplementationOnce(
+            async () => new Response(null, { status: 429, headers: { 'Retry-After': retryAfter } }),
+          );
+        const client = new ModrinthClient({ fetch });
+        const read = () => client.getBytes('/search', null, 10);
+        const first = read();
+        await expect(read()).rejects.toMatchObject({
+          code: 'rate_limited',
+          retryable: false,
+          message: expect.stringContaining('in ' + seconds + ' seconds'),
+        });
+        finish(
+          new Response('{}', {
+            headers: { 'x-ratelimit-remaining': '299', 'x-ratelimit-reset': '0' },
+          }),
+        );
+        await first;
+        clock.mockReturnValue(now + seconds * 1000 - 1);
+        await expect(read()).rejects.toMatchObject({
+          code: 'rate_limited',
+          message: expect.stringContaining('in 1 second.'),
+        });
+        expect(fetch).toHaveBeenCalledTimes(2);
+        clock.mockReturnValue(now + seconds * 1000);
+        expect((await read()).toString()).toBe('{}');
+        expect(fetch).toHaveBeenCalledTimes(3);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it('does not invent a cooldown from a malformed Retry-After', async () => {
+    const fetch = vi
+      .fn(async () => new Response('{}'))
+      .mockImplementationOnce(
+        async () => new Response(null, { status: 429, headers: { 'retry-after': 'oops' } }),
+      );
+    const client = new ModrinthClient({ fetch });
+    await expect(client.getBytes('/search', null, 10)).rejects.toMatchObject({
+      code: 'rate_limited',
+      message: expect.stringContaining('Try again shortly'),
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    await client.getBytes('/search', null, 10);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('does not let an interrupted request release a different caller’s rate limit', async () => {
     const fetch = vi.fn(
       async () =>
