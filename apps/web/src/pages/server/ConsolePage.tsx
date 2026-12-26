@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { formatBytes, formatDuration, formatPercent } from '@platter/shared';
 import { ConsoleInput } from '@/components/console/console-input';
+import { LogCheck } from '@/components/console/log-check';
 import { ConsoleView } from '@/components/console/console-view';
 import { PageBody } from '@/components/layout/page-header';
 import { toast } from '@/components/ui/toast';
@@ -11,8 +12,7 @@ import { cn } from '@/lib/utils';
  * The console tab.
  *
  * It owns no connection of its own — the socket lives in `ServerLayout` so every tab shares
- * one — which leaves this screen responsible for exactly three things: showing the output,
- * saying honestly what the connection is doing, and taking a command.
+ * one. The optional log check requests a snapshot independently of this live connection.
  */
 
 const CONNECTION_COPY: Record<
@@ -82,16 +82,16 @@ export function ConsolePage() {
 
   return (
     <PageBody className="flex min-h-0 flex-1 flex-col gap-4" fullWidth>
-      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 wrap-anywhere sm:justify-start">
         <p
           aria-live="polite"
-          className="flex items-center gap-2 text-caption text-label-tertiary"
+          className="flex min-w-0 items-center gap-2 text-caption text-label-secondary"
           role="status"
         >
           <span
             aria-hidden
             className={cn(
-              'size-2 rounded-full',
+              'size-2 shrink-0 rounded-full',
               connection?.tone === 'danger'
                 ? 'bg-danger-dot'
                 : connection?.tone === 'warning'
@@ -107,29 +107,38 @@ export function ConsolePage() {
           ) : null}
         </p>
 
+        <LogCheck
+          serverId={server.id}
+          context={JSON.stringify([
+            status,
+            server.containerId,
+            server.startedAt,
+            live.lastExitCode ?? server.lastExitCode,
+          ])}
+        />
         {/*
           The live numbers, paired in text with the console rather than left to a chart on
           another tab. Tabular figures so a ticking percentage does not jitter the row.
         */}
         {stats ? (
-          <dl className="tabular flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-caption text-label-tertiary">
-            <div className="flex gap-1.5">
+          <dl className="tabular flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1 font-mono text-caption text-label-secondary sm:ms-auto">
+            <div className="flex min-w-0 flex-wrap gap-x-1.5">
               <dt>CPU</dt>
               <dd className="text-label-secondary">{formatPercent(stats.cpuPercent)}</dd>
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex min-w-0 flex-wrap gap-x-1.5">
               <dt>Memory</dt>
               <dd className="text-label-secondary">
                 {formatBytes(stats.memoryBytes)}
                 {stats.memoryLimitBytes > 0 ? ` / ${formatBytes(stats.memoryLimitBytes)}` : null}
               </dd>
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex min-w-0 flex-wrap gap-x-1.5">
               <dt>Uptime</dt>
               <dd className="text-label-secondary">{formatDuration(stats.uptimeSeconds)}</dd>
             </div>
             {stats.playersOnline !== null ? (
-              <div className="flex gap-1.5">
+              <div className="flex min-w-0 flex-wrap gap-x-1.5">
                 <dt>Players</dt>
                 <dd className="text-label-secondary">
                   {stats.playersOnline}

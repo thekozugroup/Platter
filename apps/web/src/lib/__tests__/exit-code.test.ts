@@ -7,20 +7,16 @@ import { describeExitCode } from '@/lib/exit-code.js';
  * from that number into a sentence and a next step.
  */
 describe('describeExitCode', () => {
-  it('reads 137 as running out of memory, and says so', () => {
-    const explained = describeExitCode(137);
-
-    expect(explained?.outOfMemory).toBe(true);
-    expect(explained?.summary).toMatch(/ran out of memory/i);
-    expect(explained?.fix).toMatch(/more memory/i);
-    // Hedged, not asserted: this side cannot read Docker's `OOMKilled` flag.
-    expect(explained?.summary).toMatch(/nearly always/i);
+  it('treats 137 as a possible forced stop and never diagnoses memory exhaustion from it', () => {
+    const explanation = describeExitCode(137);
+    expect(explanation?.summary).toContain('SIGKILL');
+    expect(explanation?.summary).toContain('cannot confirm an out-of-memory kill');
+    expect(explanation?.fix).toBeNull();
   });
 
   it('does not offer a memory fix for an ordinary error exit', () => {
     const explained = describeExitCode(1);
 
-    expect(explained?.outOfMemory).toBe(false);
     expect(explained?.fix).not.toMatch(/memory/i);
   });
 
@@ -30,7 +26,7 @@ describe('describeExitCode', () => {
   });
 
   it('still answers for a code it has no sentence for, and never for a missing one', () => {
-    expect(describeExitCode(42)?.summary).toBe('The server exited with code 42.');
+    expect(describeExitCode(42)?.summary).toContain('depends on the server software');
     expect(describeExitCode(null)).toBeNull();
   });
 });

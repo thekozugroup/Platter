@@ -83,6 +83,7 @@ servers** may keep saves in a separate Docker volume. [Check the worlds first](d
 | Task                | In Platter                                                                                                                  |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | Run games           | Allocate ports and memory, watch startup in the live console, and [schedule actions](docs/DEPLOYMENT.md#running-schedules). |
+| Investigate a stop  | [Check recent logs](docs/DEPLOYMENT.md#check-recent-logs) for startup errors and see whether Docker reported a memory kill. |
 | Manage files        | Browse large folders, upload a world before first boot, edit configuration and extract ZIP or tar archives.                 |
 | Protect worlds      | Schedule and lock backups, [check storage](docs/DEPLOYMENT.md#check-backup-storage), verify archives and stage a restore.   |
 | Monitor a host      | Inspect CPU, memory, disk and network history. Check node capacity before adding another server.                            |

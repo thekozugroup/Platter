@@ -1369,20 +1369,30 @@ docker images | grep itzg
 If the pull is failing, the server ends in `install_failed`, not `provisioning`. Check the
 server's console — the pull error is in it — and confirm the host has egress to the registry.
 
+### Check recent logs
+
+Open **Console → Check recent logs**. Anyone with `console.read` can
+check a running or stopped container. The check reads up to 500 lines
+from the latest run, even if the console was closed. It leaves the game
+and its files alone. Each possible issue includes the time, output
+stream and a suggestion for what to check next.
+
+Read the surrounding console lines before acting. Plugins can print
+messages that resemble game errors. A partial check can miss output and
+an empty result cannot rule out a problem. A restart during a check can
+invalidate it. Select **Check again** after the server settles.
+
 ### A Minecraft server starts and immediately stops
 
-Almost always the EULA. The `diagnose_crash` MCP tool names it exactly, and the same
-signature drives what the panel shows:
+[Check recent logs](#check-recent-logs) for installer, license, port,
+loader or memory errors. If Minecraft asks for agreement, read the
+[Minecraft EULA](https://aka.ms/MinecraftEULA) before deciding whether to
+accept it. A class file version can help identify the Java release a mod
+targets. Verify the game, loader, runtime and mod requirements together.
 
-```
-eula_not_accepted — The Minecraft EULA has not been accepted.
-                    Set the EULA variable to true and reinstall.
-```
-
-The other signatures Platter recognises from log output, each with the evidence line attached:
-`port_in_use`, `jvm_out_of_memory`, `unsupported_java_version`, `corrupt_world`,
-`exception_thrown`. These are _readings_, not diagnoses — each one carries the log line it came
-from so you can disagree with it.
+If the game cannot read a save, keep a copy before making changes.
+Check the world folder and file permissions. A plugin that fails to
+load says nothing about the state of the world.
 
 ### A pack keeps running out of memory during startup
 

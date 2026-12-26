@@ -274,7 +274,12 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
               <PowerControls dense={compact} server={server} showKill />
             </div>
 
-            <ServerBanner exitCode={consoleState.lastExitCode} server={server} status={status} />
+            <ServerBanner
+              onConsole={activeValue === 'console'}
+              exitCode={consoleState.lastExitCode}
+              server={server}
+              status={status}
+            />
 
             <div
               /* On a phone the nine tabs must scroll sideways; wrapping them into three
@@ -330,12 +335,14 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
  * above the tabs would push the page itself off screen.
  */
 function ServerBanner({
+  onConsole,
   server,
   status,
   exitCode,
 }: {
   server: Server;
   status: ServerStatus;
+  onConsole: boolean;
   exitCode: number | null;
 }) {
   if (status === 'deleting') {
@@ -387,33 +394,32 @@ function ServerBanner({
 
     return (
       <Alert variant="destructive">
-        <AlertTitle className="font-sans">It exited unexpectedly</AlertTitle>
-        <AlertDescription className="flex flex-col gap-2">
+        <AlertTitle className="font-sans wrap-anywhere">Server crashed</AlertTitle>
+        <AlertDescription className="text-label-secondary wrap-anywhere">
           <p>
-            {explained?.summary ?? 'The process stopped on its own.'}
-            {code === null ? null : (
+            {code === null ? (
+              'No exit code was recorded.'
+            ) : (
               <>
-                {' '}
-                Docker reported exit code <code className="font-mono">{code}</code>.
+                Exit code <code className="font-mono">{code}</code>.
               </>
             )}{' '}
-            {canReadConsole ? 'Check the last lines in the console for clues.' : null}
+            {explained?.summary} {explained?.fix}
           </p>
-          {explained?.fix ? <p>{explained.fix}</p> : null}
-          {/*
-            A crash banner without a next step leaves the person who is most worried with
-            nowhere to go, so the two things that actually fix a crash are one click away.
-          */}
-          <p className="flex flex-wrap gap-x-4 gap-y-1">
-            <Link className={BANNER_LINK} to={`/servers/${server.id}/settings`}>
-              {explained?.outOfMemory && canEdit ? 'Give it more memory' : 'Check its settings'}
-            </Link>
-            {server.permissions.includes('backups.read') &&
-            server.permissions.includes('backups.restore') ? (
-              <Link className={BANNER_LINK} to={`/servers/${server.id}/backups`}>
-                Restore a backup
+          {!canReadConsole ? (
+            <p>Ask the server owner to check recent logs.</p>
+          ) : onConsole ? (
+            <p>Check recent logs for clues.</p>
+          ) : null}
+          <p className="flex flex-wrap gap-x-4">
+            {canReadConsole && !onConsole ? (
+              <Link className={BANNER_LINK} to={`/servers/${server.id}`}>
+                Open Console to check logs
               </Link>
             ) : null}
+            <Link className={BANNER_LINK} to={`/servers/${server.id}/settings`}>
+              View settings
+            </Link>
           </p>
         </AlertDescription>
       </Alert>
@@ -423,7 +429,7 @@ function ServerBanner({
   return null;
 }
 
-const BANNER_LINK = 'font-medium underline underline-offset-2';
+const BANNER_LINK = 'inline-flex min-h-11 items-center font-medium underline underline-offset-2';
 
 // ---------------------------------------------------------------------------------------
 

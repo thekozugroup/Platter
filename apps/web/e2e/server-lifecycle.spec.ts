@@ -149,6 +149,29 @@ test.describe('a Minecraft server, from nothing to gone', () => {
     await expect(input).toHaveValue('');
     // …and the command coming back down the socket is the server's.
     await expect(consoleLog).toContainText(COMMAND);
+
+    // Exercise the production classifier and the protected API. A report
+    // carries guidance only, even when a command appears in log history.
+    const check = page.getByRole('button', { name: 'Check recent logs' });
+    const response = page.waitForResponse((r) =>
+      r.url().endsWith(`/servers/${serverId}/diagnostics`),
+    );
+    await check.click();
+    const result = await response;
+    expect(result.status()).toBe(200);
+    expect(result.headers()['cache-control']).toBe('no-store');
+    const report = await result.json();
+    expect(report).toMatchObject({
+      serverId,
+      state: 'available',
+      findings: [],
+      container: { running: true, exitCode: null },
+    });
+    expect(report.linesRead).toBeGreaterThan(0);
+    expect(JSON.stringify(report)).not.toContain(COMMAND);
+    await expect(page.getByText(/No known log patterns matched/)).toBeVisible();
+    await page.getByRole('button', { name: 'Dismiss log check' }).click();
+    await expect(check).toBeFocused();
   });
 
   test('stopping it reports the real state, and deleting it says what is lost', async ({

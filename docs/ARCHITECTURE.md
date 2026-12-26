@@ -274,6 +274,16 @@ other viewers. The web client batches live updates, keeps up to 2,000 lines
 and flags possible gaps after a sequence jump or a new hub. Save persistent
 logs through the container runtime when you need a complete history.
 
+`GET /api/v1/servers/{serverId}/diagnostics` requires `console.read`.
+It performs a finite history read with an eight-second budget for container
+and worker I/O. The API compares the container identity and run times on
+either side of the read. The [log classifier](../crates/platter-diagnostics)
+accepts up to 500 lines in 4 MiB of JSON. It returns only a code, line
+index and an optional Java release. The [API](../apps/api/src/services/log-analysis.ts)
+adds fixed guidance and the source timestamp and stream. It rechecks
+access before returning the report. The separate MCP tool includes raw
+console evidence for the caller.
+
 [RCON](../apps/api/src/minecraft/rcon.ts) uses a separate pool for player
 administration and supported agent commands. Each of the 64 connections
 serializes at most 32 active and waiting commands, up to 256 KiB in total.

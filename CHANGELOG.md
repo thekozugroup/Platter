@@ -41,6 +41,11 @@ change behaviour — the entry will say so.
 
 ### Added
 
+- [Check recent logs](docs/DEPLOYMENT.md#check-recent-logs) from Console.
+  The report lists common startup and runtime messages. Docker memory
+  kills and exit 137 are reported separately. The MCP `diagnose_crash`
+  tool uses the same Rust classifier. A failed plugin load no longer
+  suggests restoring a world.
 - [Offline owner recovery](docs/DEPLOYMENT.md#offline-owner-recovery)
   uses a private terminal on the Linux host. An existing owner can reset
   a password or replace a lost authenticator with the required proof.
