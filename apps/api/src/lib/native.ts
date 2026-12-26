@@ -33,7 +33,8 @@ export async function runNative<T>(
 ): Promise<T> {
   const executable = nativeExecutable(worker);
   const output = await new Promise<string>((resolve, reject) => {
-    options.signal?.throwIfAborted();
+    const { signal } = options;
+    signal?.throwIfAborted();
     let inputError: Error | undefined;
     const child = execFile(
       executable,
@@ -44,17 +45,23 @@ export async function runNative<T>(
         killSignal: 'SIGKILL',
         maxBuffer: options.maxBuffer ?? 1024 * 1024,
         encoding: 'utf8',
-        signal: options.signal,
         windowsHide: true,
       },
       (error, stdout) => {
-        // The HTTP handler suppresses AbortError only for a disconnected
-        // client. Keep timeouts and genuine worker failures visible.
-        if (options.signal?.aborted && error?.name === 'AbortError') reject(error);
+        signal?.removeEventListener('abort', cancelRead);
+        if (signal?.aborted) reject(signal.reason);
         else if (error || inputError) reject(nativeUnavailable(error ?? inputError));
         else resolve(stdout);
       },
     );
+    // Only read-only calls supply a signal. Passing it to execFile lets Node
+    // reject on AbortError before the process closes, leaving an inspection
+    // alive after its slot is reused. Stop it explicitly and await completion.
+    function cancelRead() {
+      child.kill('SIGKILL');
+    }
+    signal?.addEventListener('abort', cancelRead, { once: true });
+    if (signal?.aborted) cancelRead();
     // A failed spawn or a worker that exits early can close stdin during a
     // write. execFile reports the exit separately, outside this stream.
     // Record rather than settle here. A restore must hold the lifecycle lock
