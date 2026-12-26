@@ -1,9 +1,53 @@
+import { storedZip } from '../../../scripts/fixtures/stored-zip.mjs';
 import { expect, test } from './support/fixtures';
 
 const file = (name: string, text: string) => ({
   name,
   mimeType: 'text/plain',
   buffer: Buffer.from(text),
+});
+
+test('imports a zipped world and leaves later edits intact on a repeated extraction', async ({
+  owner: page,
+  platter,
+}) => {
+  const server = await platter.createPaperServer('E2E World ' + Date.now().toString(36));
+  const errors: Error[] = [];
+  const record = (error: Error) => errors.push(error);
+  page.on('pageerror', record);
+  try {
+    await page.goto('/servers/' + server + '/files');
+    const name = 'Pine Ridge.zip';
+    const path = 'Pine Ridge/region/notes.txt';
+    await page.locator('input[type=file]').setInputFiles({
+      name,
+      mimeType: 'application/zip',
+      buffer: storedZip('region/notes.txt', Buffer.from('Pine Ridge spawn')),
+    });
+
+    const review = page.getByRole('alertdialog', { name: 'Extract this archive?' });
+    const extract = async () => {
+      await page.getByRole('button', { name: 'Actions for ' + name }).click();
+      await page.getByRole('menuitem', { name: 'Extract…' }).click();
+      await expect(review.getByRole('textbox', { name: /Subfolder/ })).toHaveValue('Pine Ridge');
+      await review.getByRole('button', { name: 'Extract' }).click();
+    };
+    await extract();
+    await expect(review).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Pine Ridge', exact: true })).toBeVisible();
+    expect(await platter.readNote(server, path)).toBe('Pine Ridge spawn');
+
+    await platter.writeNote(server, 'A later change', path);
+    await extract();
+    await expect(review.getByRole('alert')).toContainText(/file already exists/i);
+    expect(await platter.readNote(server, path)).toBe('A later change');
+    await review.getByRole('button', { name: 'Cancel' }).click();
+    await expect(review).toBeHidden();
+    expect(errors.map((error) => error.message)).toEqual([]);
+  } finally {
+    page.off('pageerror', record);
+    await platter.deleteServer(server);
+  }
 });
 
 test('pages a large folder and never overwrites a hidden file without consent', async ({

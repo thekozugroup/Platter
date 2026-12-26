@@ -172,10 +172,10 @@ export class PlatterApi {
     expect(response.ok(), 'write a small world note').toBe(true);
   }
 
-  async readNote(serverId: string) {
+  async readNote(serverId: string, path = 'travel-notes.txt') {
     const response = await this.http.get(`/api/v1/servers/${serverId}/files/content`, {
       headers: this.headers,
-      params: { path: 'travel-notes.txt' },
+      params: { path },
     });
     expect(response.ok(), 'read the restored note').toBe(true);
     return ((await response.json()) as { content: string }).content;

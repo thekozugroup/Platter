@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { storedZip } from '../../../../../scripts/fixtures/stored-zip.mjs';
 import { createWriteStream } from 'node:fs';
 import {
   chmod,
@@ -692,6 +693,26 @@ describe('compress / extract', () => {
     });
     expect((await lstat(root())).ino).toBe(inode);
     expect(await storage.measureDiskUsage(root())).toBe(before + 5);
+  });
+
+  it('imports a nested ZIP world under the extraction budget without touching earlier files', async () => {
+    const payload = Buffer.from('pine ridge');
+    const name = 'Pine Ridge.ZIP';
+    await writeFile(path.join(root(), name), storedZip('region/notes.txt', payload));
+    const extract = (maxTotalBytes: number) =>
+      files.extractServerArchive(SERVER_ID, name, 'world', { maxTotalBytes });
+
+    await expect(extract(payload.length - 1)).rejects.toMatchObject({ code: 'payload_too_large' });
+    await expect(lstat(path.join(root(), 'world'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(extract(payload.length)).resolves.toMatchObject({
+      path: 'world',
+      type: 'directory',
+    });
+    const note = path.join(root(), 'world', 'region', 'notes.txt');
+    expect(await readFile(note)).toEqual(payload);
+    await writeFile(note, 'updated');
+    await expect(extract(payload.length)).rejects.toMatchObject({ code: 'conflict' });
+    expect(await readFile(note, 'utf8')).toBe('updated');
   });
 
   it('leaves an unrelated .part file alone when creating an archive', async () => {

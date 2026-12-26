@@ -109,7 +109,7 @@ import { cn, copyToClipboard } from '@/lib/utils';
 const ACTION = 'h-11 rounded-button px-4 text-subhead font-medium';
 
 /** Archives the API can actually extract. Anything else gets a disabled item with a reason. */
-export const ARCHIVE_PATTERN = /\.(tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz)$/i;
+export const ARCHIVE_PATTERN = /\.(tar|tar\.gz|tgz|zip)$/i;
 const IMAGE_PATTERN = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
 const AUDIO_PATTERN = /\.(mp3|ogg|wav|flac|m4a)$/i;
 const VIDEO_PATTERN = /\.(mp4|webm|mkv|mov)$/i;
@@ -160,7 +160,8 @@ function duplicateName(name: string): string {
 
 function iconFor(entry: FileEntry) {
   if (entry.type === 'directory') return Folder;
-  if (ARCHIVE_PATTERN.test(entry.name) || /\.(zip|jar|rar|7z)$/i.test(entry.name)) return Archive;
+  if (ARCHIVE_PATTERN.test(entry.name) || /\.(jar|rar|7z|bz2|tbz2|xz|txz)$/i.test(entry.name))
+    return Archive;
   if (IMAGE_PATTERN.test(entry.name)) return ImageIcon;
   if (AUDIO_PATTERN.test(entry.name)) return Music;
   if (VIDEO_PATTERN.test(entry.name)) return Video;
@@ -213,7 +214,11 @@ function uploadFile(
     if (token) request.setRequestHeader('authorization', `Bearer ${token}`);
 
     request.upload.addEventListener('progress', (event) => {
-      if (event.lengthComputable) onProgress(event.loaded);
+      // XHR counts the multipart headers and boundaries, which can be
+      // larger than the file. Project the wire fraction onto the file size.
+      if (!event.lengthComputable || event.total <= 0) return;
+      const fraction = Math.min(1, Math.max(0, event.loaded / event.total));
+      onProgress(Math.floor(file.size * fraction));
     });
     request.addEventListener('load', () => {
       if (request.status >= 200 && request.status < 300) {
@@ -1528,7 +1533,7 @@ function RowActions({
         }}
         value="extract"
       >
-        {archive ? 'Extract…' : 'Extract (not an archive)'}
+        {archive ? 'Extract…' : 'Extract (ZIP or tar only)'}
       </MenuItem>
 
       <MenuSeparator />

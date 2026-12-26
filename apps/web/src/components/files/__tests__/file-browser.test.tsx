@@ -247,34 +247,52 @@ describe('Folder pages', () => {
     });
   });
 
-  it('requires a separate decision before extracting into the current folder', async () => {
-    const { user, post } = setup(() => listing(['world.tar.gz']));
-    const actions = await screen.findByRole('button', { name: 'Actions for world.tar.gz' });
-    await user.click(actions);
-    await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
-    const dialog = await screen.findByRole('alertdialog');
-    // jsdom has no layout, so the focus trap can fall back to the dialog body.
-    await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
-    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-    expect(within(dialog).getByRole('button', { name: /Replace file|Extract/ })).not.toHaveFocus();
-    expect(post).not.toHaveBeenCalled();
-    await user.keyboard('{Escape}');
-    expect(post).not.toHaveBeenCalled();
-    await user.click(actions);
-    await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
-    const folder = within(await screen.findByRole('alertdialog')).getByRole('textbox', {
-      name: /Subfolder/,
-    });
-    expect(folder).toHaveValue('world');
-    await user.clear(folder);
-    await user.click(
-      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Extract' }),
-    );
-    expect(post).toHaveBeenCalledExactlyOnceWith('/servers/srv_1/files/extract', {
-      path: 'world/world.tar.gz',
-      destination: 'world',
-    });
-  });
+  it.each(['world.jar', 'world.tar.bz2', 'world.txz', 'world.zip.part'])(
+    'does not offer to extract %s',
+    async (name) => {
+      const { user, post } = setup(() => listing([name]));
+      await user.click(await screen.findByRole('button', { name: 'Actions for ' + name }));
+      expect(
+        await screen.findByRole('menuitem', { name: 'Extract (ZIP or tar only)' }),
+      ).toHaveAttribute('aria-disabled', 'true');
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['world.tar.gz', 'world.ZIP'])(
+    'requires a separate decision before extracting %s into the current folder',
+    async (name) => {
+      const { user, post } = setup(() => listing([name]));
+      const actions = await screen.findByRole('button', { name: 'Actions for ' + name });
+      await user.click(actions);
+      await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
+      const dialog = await screen.findByRole('alertdialog');
+      // jsdom has no layout, so the focus trap can fall back to the dialog body.
+      await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
+      expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+      expect(
+        within(dialog).getByRole('button', { name: /Replace file|Extract/ }),
+      ).not.toHaveFocus();
+      expect(post).not.toHaveBeenCalled();
+      await user.keyboard('{Escape}');
+      expect(post).not.toHaveBeenCalled();
+      await user.click(actions);
+      await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
+      const folder = within(await screen.findByRole('alertdialog')).getByRole('textbox', {
+        name: /Subfolder/,
+      });
+      expect(folder).toHaveValue('world');
+      await user.clear(folder);
+      await user.click(
+        within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Extract' }),
+      );
+      expect(post).toHaveBeenCalledExactlyOnceWith('/servers/srv_1/files/extract', {
+        path: 'world/' + name,
+        destination: 'world',
+      });
+    },
+  );
 
   it('validates one suggested extraction subfolder and keeps a server collision recoverable', async () => {
     const { user, post } = setup(
@@ -419,6 +437,41 @@ describe('Folder pages', () => {
     await waitFor(() => expect(get).toHaveBeenCalledTimes(3));
     expect(screen.queryByText('initial.txt')).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
+  });
+
+  it('uses the multipart fraction for tiny files and never reports more than 100%', async () => {
+    const events = new EventTarget();
+    class Upload extends EventTarget {
+      upload = events;
+      open() {}
+      setRequestHeader() {}
+      send() {}
+      abort() {
+        this.dispatchEvent(new Event('abort'));
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', Upload);
+    vi.spyOn(api, 'accessToken', 'get').mockReturnValue('fixture');
+    const { user, container } = setup(() => listing(['shown.txt']));
+    await screen.findByText('shown.txt');
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await user.upload(input, new File(['data'], 'tiny.txt', { type: 'text/plain' }));
+    const bar = await screen.findByRole('progressbar');
+    const progress = (loaded: number, total: number) =>
+      act(() => {
+        events.dispatchEvent(
+          new ProgressEvent('progress', { lengthComputable: true, loaded, total }),
+        );
+      });
+    progress(100, 200);
+    await waitFor(() => expect(bar).toHaveAttribute('aria-valuenow', '50'));
+    progress(100, 0);
+    expect(bar).toHaveAttribute('aria-valuenow', '50');
+    progress(200, 200);
+    await waitFor(() => expect(bar).toHaveAttribute('aria-valuenow', '100'));
+    progress(225, 200);
+    expect(bar).toHaveAttribute('aria-valuenow', '100');
+    await user.click(screen.getByRole('button', { name: 'Cancel uploading tiny.txt' }));
   });
 
   it('prevents invisible upload collisions and retries only after explicit replacement', async () => {

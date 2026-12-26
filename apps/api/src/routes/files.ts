@@ -316,7 +316,7 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireServerAccess('files.write'),
       schema: {
         tags: ['files'],
-        summary: 'Extract a .tar/.tar.gz archive without replacing existing files',
+        summary: 'Extract a ZIP, tar or gzip-compressed tar without replacing existing files',
         params: serverIdParamSchema,
         body: extractArchiveRequestSchema,
         response: { 200: fileEntrySchema },
