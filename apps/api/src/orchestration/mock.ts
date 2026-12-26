@@ -589,11 +589,12 @@ export class MockDriver implements OrchestrationDriver {
   ): AsyncGenerator<DriverLogLine> {
     const since = options.since?.getTime() ?? 0;
     const tail = options.tail ?? container.history.length;
-    const replay = container.history
-      .filter((line) => line.timestamp.getTime() >= since)
-      .slice(-Math.max(0, tail));
-
-    const pending: DriverLogLine[] = [...replay];
+    // slice(-0) returns the whole history. A live-only subscriber must
+    // never treat yesterday's crash or player join as a new event.
+    const pending: DriverLogLine[] =
+      tail > 0
+        ? container.history.filter((line) => line.timestamp.getTime() >= since).slice(-tail)
+        : [];
     // A one-shot read ends with the history, whether or not the container is still running.
     let ended = options.follow === false || !container.running;
     let waiter: Deferred<void> | null = null;

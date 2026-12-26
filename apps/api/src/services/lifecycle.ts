@@ -853,7 +853,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
     return;
   }
 
-  await armRunWatcher(serverId, blueprint, driver, isModrinth(server));
+  await armRunWatcher(serverId, blueprint, driver, isModrinth(server) ? 'pack' : 'boot');
 }
 
 /**
@@ -866,7 +866,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
  *
  * `crash` is why the subscription outlives the boot rather than ending at `ready`.
  * `checkLiveness` only ever notices a container that has *exited*; a server that logs a
- * fatal error and then hangs — a world that failed to load, an unaccepted EULA — would
+ * fatal error and then hangs during shutdown would
  * otherwise sit at `running` forever with nobody able to play on it. Staying subscribed
  * also keeps the driver's log stream open while the server runs, which is what makes that
  * detection work when no console is open: the hub tears the stream down at zero listeners,
@@ -879,18 +879,20 @@ async function armRunWatcher(
   serverId: string,
   blueprint: Blueprint,
   driver: OrchestrationDriver,
-  waitForPack: boolean,
+  mode: 'boot' | 'pack' | 'running',
 ): Promise<void> {
+  const resumed = mode === 'running';
+  if (resumed && runWatchers.has(serverId)) return;
   cancelRunWatcher(serverId);
 
   const hub = getLogHub(serverId);
   // Each boot gets its own stream: the hub latches "ready seen" per attach, and the
   // previous stream belonged to the container this start just replaced.
-  hub.detach();
+  if (!resumed) hub.detach();
 
   let timer: NodeJS.Timeout | null = null;
   let unsubscribe: (() => void) | null = null;
-  let booted = false;
+  let booted = resumed;
 
   const cleanup = (): void => {
     if (timer !== null) {
@@ -926,7 +928,7 @@ async function armRunWatcher(
   };
 
   unsubscribe = hub.subscribe((event) => {
-    if (event.type === 'ready') finishBootDetached('ready');
+    if (event.type === 'ready' && !booted) finishBootDetached('ready');
     else if (event.type === 'crash') {
       void onCrashSignal(serverId, event.line, cleanup).catch((error: unknown) => {
         report('warn', { err: error, serverId }, 'could not record a log-detected crash');
@@ -935,7 +937,14 @@ async function armRunWatcher(
   });
   runWatchers.set(serverId, { cleanup, ready: () => finishBoot('ready') });
 
-  if (!waitForPack && blueprint.signals.ready.length === 0) {
+  if (resumed) {
+    // A healthy game needs only live crash evidence. Join the player
+    // tracker's stream if it exists, without processing historical lines.
+    hub.attach({ driver, signals: blueprint.signals, tail: 0 });
+    return;
+  }
+
+  if (mode === 'boot' && blueprint.signals.ready.length === 0) {
     // Nothing to wait for. A blueprint with no ready pattern cannot tell us when the game
     // finished booting, and being slightly early beats being `starting` forever. Awaited so
     // `startServer` resolves with the status the caller is about to read.
@@ -945,7 +954,7 @@ async function armRunWatcher(
   }
 
   timer = setTimeout(() => {
-    if (waitForPack) {
+    if (mode === 'pack') {
       // Retain the subscriber and its ready pattern. A successful Minecraft
       // ping observed by the normal supervisor can also complete this boot.
       hub.system(
@@ -1460,9 +1469,10 @@ async function reconcileServer(
 
   // Attach only after persisting a changed container ID. Its log tail may
   // already contain the ready line and immediately promote the server.
-  if (waitingForPack) {
+  if (waitingForPack || (derived === 'running' && server.blueprintKey === 'minecraft-java')) {
     const blueprint = await loadBlueprintOrNull(server);
-    if (blueprint) await armRunWatcher(server.id, blueprint, driver, true);
+    if (blueprint)
+      await armRunWatcher(server.id, blueprint, driver, waitingForPack ? 'pack' : 'running');
   }
 
   if (server.autoStart && derived === 'offline' && WAS_ACTIVE.includes(server.status)) {

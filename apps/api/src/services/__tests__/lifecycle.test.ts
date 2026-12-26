@@ -475,9 +475,65 @@ describe('Modrinth pack lifecycle', () => {
           .filter((line) => line.stream === 'system' && line.content.includes(' is ready.'));
       const before = messages().length;
       expect(before).toBe(signal === 'healthy at reboot' ? 0 : 1);
-      hub.append({ stream: 'stdout', content: 'Done (3.0s)! For help' });
+      hub.append({
+        stream: 'stdout',
+        content: '[Server thread/INFO]: Done (3.0s)! For help, type "help"',
+      });
       await lifecycle.withServerLock(id, async () => {});
       expect(messages()).toHaveLength(before);
+    },
+  );
+
+  it.each(['tracker first', 'lifecycle first'])(
+    'resumes live-only Minecraft crash monitoring after reboot with %s',
+    async (order) => {
+      const { syncPlayerTrackers, resetPlayerState } = await import('../players.js');
+      const { id } = await create();
+      await lifecycle.startServer(id);
+      const driver = await driverFor();
+      driver.advance(5000);
+      await waitForStatus('running', id);
+      lifecycle.resetLifecycleState();
+      resetLogHubs();
+      // The same container can be restarted while the panel is offline.
+      // Its older fatal line must not kill the new, healthy process.
+      driver.crash(id);
+      await driver.start(id);
+      driver.advance(5000);
+      const logs = vi.spyOn(driver, 'streamLogs');
+      const hub = getLogHub(id);
+      try {
+        if (order === 'tracker first') await syncPlayerTrackers();
+        await lifecycle.reconcile();
+        await syncPlayerTrackers();
+        await lifecycle.reconcile();
+        expect(logs).toHaveBeenCalledExactlyOnceWith(id, expect.objectContaining({ tail: 0 }));
+        expect(hub.subscriberCount).toBe(2);
+        expect(hub.backlog().some((line) => line.stream !== 'system')).toBe(false);
+        hub.append({
+          stream: 'stdout',
+          content: '[Server thread/INFO]: <Alex> java.lang.OutOfMemoryError',
+        });
+        hub.append({
+          stream: 'stdout',
+          content: '[12:00:00 ERROR]: [Plugin] Encountered an unexpected exception',
+        });
+        await lifecycle.withServerLock(id, async () => {});
+        expect(await statusOf(id)).toBe('running');
+        resetPlayerState();
+        expect(hub.subscriberCount).toBe(1);
+        expect(hub.attached).toBe(true);
+        hub.append({
+          stream: 'stderr',
+          content: '[Server thread/ERROR]: Encountered an unexpected exception',
+        });
+        await waitForStatus('crashed', id);
+        expect((await driver.inspect(id)).running).toBe(false);
+        expect(hub.subscriberCount).toBe(0);
+      } finally {
+        logs.mockRestore();
+        resetPlayerState();
+      }
     },
   );
 
@@ -490,7 +546,10 @@ describe('Modrinth pack lifecycle', () => {
     const hub = getLogHub(id);
     expect(await statusOf(id)).toBe('starting');
     await lifecycle.stopServer(id);
-    hub.append({ stream: 'stdout', content: 'Done (1.2s)! For help' });
+    hub.append({
+      stream: 'stdout',
+      content: '[Server thread/INFO]: Done (1.2s)! For help, type "help"',
+    });
     await lifecycle.withServerLock(id, async () => {});
     expect(await statusOf(id)).toBe('offline');
     expect(hub.backlog().some((line) => line.content.includes(' is ready.'))).toBe(false);
@@ -1239,6 +1298,17 @@ describe('crash supervision', () => {
 });
 
 describe('reconcile', () => {
+  it('leaves other running games without a new background log stream', async () => {
+    await seed({ blueprintKey: CRASHY.key });
+    await lifecycle.installServer(SERVER_ID);
+    await lifecycle.startServer(SERVER_ID);
+    lifecycle.resetLifecycleState();
+    resetLogHubs();
+    await lifecycle.reconcile();
+    expect(await statusOf()).toBe('running');
+    expect(getLogHub(SERVER_ID).attached).toBe(false);
+  });
+
   it('keeps a failed first installation retryable across a panel restart', async () => {
     await seed();
     (await driverFor()).failNext('pullImage');

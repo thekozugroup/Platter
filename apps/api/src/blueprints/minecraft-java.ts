@@ -638,6 +638,22 @@ const TYPE_OPTIONS = MINECRAFT_SERVER_TYPES.map((info) => ({
 const VERSION_PATTERN =
   '^(?:LATEST|SNAPSHOT|\\d+(?:\\.\\d+){0,2}(?:-(?:pre|rc)\\d+)?|\\d{2}w\\d{2}[a-z])$';
 
+// Both lifecycle and diagnostics consume these strings. Match the complete
+// core message: chat, plugin notices and stack trace fragments can quote it.
+// Support vanilla/Fabric, Paper, Forge-family logger names and older consoles.
+const SGR = String.raw`(?:\x1b\[[\d;]{0,32}m){0,4}`;
+const CLOCK = String.raw`\d\d:\d\d:\d\d(?:[.,]\d{1,9})?`;
+const STAMP = String.raw`(?:(?:\d{4}-\d\d-\d\d[ T])?${CLOCK}(?:Z|[+-]\d\d:?\d\d)? )?`;
+const LOGGER = String.raw`(?: \[(?:minecraft/(?:DedicatedServer|MinecraftServer)|net\.minecraft\.server\.(?:dedicated\.DedicatedServer|MinecraftServer))\])?`;
+
+function javaLog(level: string, message: string): string {
+  const severity = SGR + level + SGR;
+  const server = String.raw`(?:\[${CLOCK}\]${SGR} ${SGR})?\[(?:Server thread|main)/${severity}\]${LOGGER}`;
+  const paper = String.raw`\[${CLOCK} ${severity}\]`;
+  const legacy = String.raw`\[${severity}\]`;
+  return String.raw`^${SGR}${STAMP}(?:${server}|${paper}|${legacy})${SGR}:? ${SGR}${message}${SGR}$`;
+}
+
 export const minecraftJavaBlueprint: BlueprintDefinition = {
   key: 'minecraft-java',
   name: 'Minecraft: Java Edition',
@@ -1163,17 +1179,18 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
     },
   ],
   signals: {
-    // Vanilla prints `[Server thread/INFO]: Done (5.123s)! For help, type "help"`; Paper's
-    // prefix differs, so match only the part they share.
-    ready: ['Done \\([\\d.,]+s\\)! For help', 'RCON running on [\\d.]+:\\d+'],
+    ready: [
+      javaLog(
+        'INFO',
+        String.raw`Done \(\d+(?:[.,]\d+)?s\)! For help(?:, type "help"(?: or "\?")?)?`,
+      ),
+    ],
     crash: [
-      'You need to agree to the EULA in order to run the server',
-      '\\[init\\] ERROR:',
-      'Exception in server tick loop',
-      'Failed to start the minecraft server',
-      'java\\.lang\\.OutOfMemoryError',
-      'Encountered an unexpected exception',
-      'Failed to bind to port',
+      javaLog(
+        '(?:ERROR|FATAL)',
+        '(?:Encountered an unexpected exception|Failed to start the minecraft server|Exception in server tick loop)',
+      ),
+      String.raw`^${SGR}${STAMP}Exception in thread "(?:Server thread|main)" java\.lang\.OutOfMemoryError(?:$|: )`,
     ],
     // Group 1 is the player name in all four patterns; the players service relies on that.
     playerJoin: [

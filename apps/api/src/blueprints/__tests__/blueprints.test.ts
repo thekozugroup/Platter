@@ -164,6 +164,58 @@ describe('listBlueprintSummaries', () => {
   });
 });
 
+describe('Minecraft Java lifecycle signals', () => {
+  const signals = getBlueprint('minecraft-java').signals;
+  const matches = (signal: 'ready' | 'crash', line: string) =>
+    signals[signal].some((source) => new RegExp(source).test(line));
+  const done = 'Done (4.625s)! For help, type "help"';
+
+  it.each([
+    ['vanilla', '[Server thread/INFO]: ' + done],
+    ['itzg with date prefix', '2026-01-30 07:14:22 [07:14:22] [Server thread/INFO]: ' + done],
+    ['Fabric', '[12:34:56] [Server thread/INFO]: ' + done],
+    ['Paper', '[12:34:56 INFO]: Done (4,625s)! For help, type "help" or "?"'],
+    ['Forge', '[12:34:56] [Server thread/INFO] [minecraft/DedicatedServer]: ' + done],
+    [
+      'NeoForge',
+      '[12:34:56] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer]: ' + done,
+    ],
+    ['legacy', '2013-04-21 12:34:56 [INFO] ' + done + ' or "?"'],
+    ['timestamped', '2025-01-01T12:34:56.001Z [12:34:56 INFO]: ' + done],
+    ['colored', '\x1b[32m[12:34:56] [Server thread/\x1b[32mINFO\x1b[m]: \x1b[0m' + done + '\x1b[m'],
+  ])('detects a completed %s boot', (_, line) => {
+    expect(matches('ready', line)).toBe(true);
+    expect(matches('crash', line)).toBe(false);
+  });
+
+  it('recognizes only direct failures and ignores chat, notices and partial startup', () => {
+    for (const line of [
+      '[Server thread/ERROR]: Encountered an unexpected exception',
+      '[02:12:43] [Server thread/FATAL] [minecraft/MinecraftServer]: Exception in server tick loop',
+      '[main/ERROR]: Failed to start the minecraft server',
+      'Exception in thread "Server thread" java.lang.OutOfMemoryError: Java heap space',
+    ])
+      expect(matches('crash', line)).toBe(true);
+    for (const line of [
+      '[Server thread/INFO]: <Alex> ' + done,
+      '[Server thread/INFO]: [Not Secure] <Alex> java.lang.OutOfMemoryError',
+      '[Server thread/INFO]: RCON running on 0.0.0.0:25575',
+      '[12:00:00 INFO]: [Plugin] ' + done,
+      '[12:00:00 ERROR]: [Plugin] Encountered an unexpected exception',
+      '[Server thread/ERROR] [example/Plugin]: Failed to start the minecraft server',
+      '[init] ERROR: optional configuration unavailable',
+      '[init] ERROR: Failed to start the minecraft server',
+      '[Server thread/WARN]: Failed to bind to port',
+      '[Server thread/INFO]: <Alex> [Server thread/ERROR]: Encountered an unexpected exception',
+      '[Server thread/INFO]: <Alex> You need to agree to the EULA in order to run the server',
+      'java.lang.OutOfMemoryError: Java heap space',
+    ]) {
+      expect(matches('ready', line)).toBe(false);
+      expect(matches('crash', line)).toBe(false);
+    }
+  });
+});
+
 describe('minecraft server types', () => {
   const minecraft = getBlueprint('minecraft-java');
   const typeVariable = minecraft.variables.find((variable) => variable.key === 'TYPE');
