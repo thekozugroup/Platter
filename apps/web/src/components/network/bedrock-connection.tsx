@@ -39,11 +39,13 @@ function Setup({
   id,
   port,
   revision,
+  onReview,
   fallback,
 }: {
   id: string;
   port: number;
   revision: string;
+  onReview: (open: boolean) => void;
   fallback: RefObject<HTMLElement | null>;
 }) {
   const change = useEnableBedrockSignal(id);
@@ -81,7 +83,10 @@ function Setup({
         variant="outline"
         type="button"
         className={action}
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          onReview(true);
+          setOpen(true);
+        }}
       >
         Set up TCP
       </Button>
@@ -109,6 +114,7 @@ function Setup({
             enableTcp: true,
           },
           {
+            onSuccess: () => onReview(false),
             onSettled: () => {
               submitting.current = false;
             },
@@ -174,6 +180,7 @@ function Setup({
             restore.current = true;
             setIp('');
             change.reset();
+            onReview(false);
             setOpen(false);
           }}
         >
@@ -197,6 +204,8 @@ export function BedrockConnection({
   canChange: boolean;
 }) {
   const section = useRef<HTMLElement>(null);
+  const notice = useRef<HTMLParagraphElement>(null);
+  const [reviewed, setReviewed] = useState<string | null>(null);
   const title = useId();
   const game = allocations.find(
     (row) => row.name === 'game' && row.primary && row.protocol === 'udp',
@@ -212,6 +221,13 @@ export function BedrockConnection({
     server.permissions.includes('server.update') &&
     server.permissions.includes('settings.write') &&
     server.settingsRevision;
+  // A 409 refresh can unmount the obsolete form. Keep the reason
+  // outside that form and discard any address the operator entered.
+  const snapshot = JSON.stringify([server.id, allowed, game?.hostPort, game?.hostIp, transport]);
+  const stale = Boolean(allowed && canChange && !paired && reviewed && reviewed !== snapshot);
+  useLayoutEffect(() => {
+    if (stale && document.activeElement === document.body) notice.current?.focus();
+  }, [stale]);
   const help = (
     <Link
       to={`/servers/${server.id}/settings`}
@@ -260,6 +276,11 @@ export function BedrockConnection({
           </p>
         )}
       </div>
+      {stale ? (
+        <p role="alert" tabIndex={-1} ref={notice} className="font-medium text-label">
+          Settings or ports changed. Review the server and set up TCP again.
+        </p>
+      ) : null}
       {game &&
       allocations.length === 1 &&
       game.hostIp === '0.0.0.0' &&
@@ -267,7 +288,8 @@ export function BedrockConnection({
       canChange &&
       allowed ? (
         <Setup
-          key={`${game.hostPort}-${allowed}`}
+          key={snapshot}
+          onReview={(open) => setReviewed(open ? snapshot : null)}
           id={server.id}
           port={game.hostPort}
           revision={allowed}

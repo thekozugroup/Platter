@@ -283,7 +283,15 @@ it('discards approval on a settings change and never offers TCP to a live game o
   await user.type(screen.getByRole('textbox'), '192.0.2.2');
   update({ ...bedrock, settingsRevision: 'b'.repeat(43) });
   expect(screen.queryByRole('textbox')).toBeNull();
+  const warning = screen.getByRole('alert');
+  expect(warning).toHaveTextContent(
+    'Settings or ports changed. Review the server and set up TCP again.',
+  );
+  await waitFor(() => expect(warning).toHaveFocus());
+  update({ ...bedrock, settingsRevision: 'b'.repeat(43) });
+  expect(warning).toBeVisible();
   await user.click(await open());
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.getByRole('textbox')).toHaveValue('');
   await user.click(screen.getByRole('button', { name: 'Cancel' }));
   await waitFor(() => expect(screen.getByRole('button', { name: 'Set up TCP' })).toHaveFocus());
