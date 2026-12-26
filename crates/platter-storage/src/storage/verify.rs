@@ -20,10 +20,18 @@ const CHANGED: Error = Error::new(
 );
 const MISSING: Error = Error::new("not_found", "That backup archive is missing.");
 
+pub(super) fn valid_checksum(checksum: &str) -> bool {
+    checksum.len() == 64 && checksum.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) const SIZE_MISMATCH: Error = Error::new(
+    "conflict",
+    "That backup archive does not match its recorded size.",
+);
+
 pub(super) fn validate(root: &Path, archive: &Path, checksum: &str, max_bytes: u64) -> Result<()> {
     if !(1..=MAX_BYTES).contains(&max_bytes)
-        || checksum.len() != 64
-        || !checksum.bytes().all(|b| b.is_ascii_hexdigit())
+        || !valid_checksum(checksum)
         || archive.starts_with(root)
         || !root.is_absolute()
         || root.file_name().is_none()
@@ -68,10 +76,7 @@ pub(super) fn backup(
     let file = open(archive)?;
     let before = fstat(&file)?;
     if size_bytes.is_some_and(|n| u64::try_from(before.st_size) != Ok(n)) {
-        return Err(Error::new(
-            "conflict",
-            "That backup archive does not match its recorded size.",
-        ));
+        return Err(SIZE_MISMATCH);
     }
     let mut check = Check {
         paths: BTreeMap::new(),

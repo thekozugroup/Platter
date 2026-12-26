@@ -52,6 +52,10 @@
 //! Read returns a JSON line with data {sizeBytes,bytes}, then raw bytes from
 //! one pinned file. maxBytes=null requires an exact-length download. A numeric
 //! cap requests a preview, which may end early if a log is truncated.
+//! Readbackup takes {root,path,checksum,sizeBytes} with a recorded SHA-256
+//! and optional expected size. It uses the same download framing. A checksum
+//! mismatch prevents delivery of the final 64 KiB and aborts any open stream.
+//! Check exit status and the exact byte count even after an accepted header.
 //! Editor reads at most 8 MiB before acknowledging {sizeBytes,bytes,sha256?}.
 //! bytes is the raw prefix read. Only complete UTF-8 without NUL gets a digest.
 //! A single JSON string follows, replacing malformed UTF-8 for display only.
@@ -235,6 +239,13 @@ enum Request {
         path: PathBuf,
         #[serde(rename = "maxBytes", deserialize_with = "Option::deserialize")]
         max_bytes: Option<u64>,
+    },
+    Readbackup {
+        root: PathBuf,
+        path: PathBuf,
+        checksum: String,
+        #[serde(rename = "sizeBytes", deserialize_with = "Option::deserialize")]
+        size_bytes: Option<u64>,
     },
     Mkdir {
         root: PathBuf,

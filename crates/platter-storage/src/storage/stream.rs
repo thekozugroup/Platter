@@ -1,6 +1,6 @@
 //! Stream only through verified descriptors. Upload bytes and control fields
 //! never share a parser. A missing final frame cannot publish a partial file.
-use super::{CHANGED, LIMIT, browser, caller_connected, jar, list};
+use super::{CHANGED, LIMIT, browser, caller_connected, jar, list, verify};
 use crate::{Error, Result};
 use rustix::fs::{self, AtFlags, FileType, Mode, RenameFlags, Stat};
 use rustix::io::Errno;
@@ -46,6 +46,13 @@ pub(crate) struct Download {
     exact: bool,
     #[serde(skip)]
     file: File,
+    #[serde(skip)]
+    check: Option<BackupCheck>,
+}
+
+enum BackupCheck {
+    Ready(Vec<u8>),
+    Pending(String),
 }
 
 pub(super) fn read(root: &Path, path: &Path, max_bytes: Option<u64>) -> Result<Download> {
@@ -65,6 +72,7 @@ pub(super) fn read(root: &Path, path: &Path, max_bytes: Option<u64>) -> Result<D
         size_bytes,
         bytes: max_bytes.unwrap_or(size_bytes).min(size_bytes),
         exact: max_bytes.is_none(),
+        check: None,
     })
 }
 
@@ -119,14 +127,81 @@ impl Editor {
     }
 }
 
+const TAIL: usize = 64 * 1024;
+const BAD_BACKUP: Error = Error::new(
+    "conflict",
+    "That backup archive failed its checksum check. Verify the archive before retrying.",
+);
+
+pub(super) fn read_backup(
+    root: &Path,
+    path: &Path,
+    checksum: String,
+    size_bytes: Option<u64>,
+) -> Result<Download> {
+    if !verify::valid_checksum(&checksum) {
+        return Err(Error::REQUEST);
+    }
+    let mut download = read(root, path, None)?;
+    if size_bytes.is_some_and(|n| n != download.size_bytes) {
+        return Err(verify::SIZE_MISMATCH);
+    }
+    // Small archives can fail before the HTTP handoff. Keep the verified
+    // bytes rather than rewinding a descriptor that might change in place.
+    download.check = Some(if download.bytes <= TAIL as u64 {
+        let mut bytes = vec![0; download.bytes as usize];
+        download.file.read_exact(&mut bytes)?;
+        if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&checksum) {
+            return Err(BAD_BACKUP);
+        }
+        BackupCheck::Ready(bytes)
+    } else {
+        BackupCheck::Pending(checksum)
+    });
+    Ok(download)
+}
+
+// Never deliver a complete Content-Length until the exact bytes that went
+// over the wire match the record. A late failure closes the stream with
+// a short body. Hash once, with no second open, rewind or decompression.
+fn send_checked(
+    mut input: File,
+    mut left: u64,
+    checksum: &str,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let mut hash = Sha256::new();
+    let mut block = vec![0; TAIL];
+    while left > TAIL as u64 {
+        let n = (left - TAIL as u64).min(TAIL as u64) as usize;
+        input.read_exact(&mut block[..n])?;
+        hash.update(&block[..n]);
+        output.write_all(&block[..n])?;
+        left -= n as u64;
+    }
+    input.read_exact(&mut block)?;
+    hash.update(&block);
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(checksum) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    output.write_all(&block)
+}
+
 impl Download {
     pub(crate) fn send(self, output: &mut impl Write) -> io::Result<()> {
-        let n = io::copy(&mut self.file.take(self.bytes), output)?;
-        output.flush()?;
-        if self.exact && n != self.bytes {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        match self.check {
+            Some(BackupCheck::Ready(bytes)) => output.write_all(&bytes)?,
+            Some(BackupCheck::Pending(checksum)) => {
+                send_checked(self.file, self.bytes, &checksum, output)?
+            }
+            None => {
+                let n = io::copy(&mut self.file.take(self.bytes), output)?;
+                if self.exact && n != self.bytes {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
         }
-        Ok(())
+        output.flush()
     }
 }
 

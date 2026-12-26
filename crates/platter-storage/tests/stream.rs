@@ -327,7 +327,11 @@ fn disconnected_writer_never_publishes() {
 }
 
 fn start_read(f: &Files, limit: Option<u64>) -> (Child, BufReader<std::process::ChildStdout>) {
-    let mut child = begin(f.read("log", limit));
+    header(f.read("log", limit))
+}
+
+fn header(control: Value) -> (Child, BufReader<std::process::ChildStdout>) {
+    let mut child = begin(control);
     drop(child.stdin.take());
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut header = String::new();
@@ -361,6 +365,107 @@ fn pinned_download_survives_rotation_and_fails_on_short_read_or_disconnect() {
         stdout.read_to_end(&mut bytes).unwrap();
         assert!(bytes.len() < original.len() && bytes.iter().all(|&b| b == b'a'));
         assert_eq!(child.wait().unwrap().success(), limit.is_some());
+    }
+}
+
+fn archive(f: &Files, data: &[u8]) -> Value {
+    use sha2::{Digest, Sha256};
+    json!({"op":"readbackup","root":f.root,"path":"backup.tar.gz",
+        "checksum":format!("{:x}", Sha256::digest(data)),"sizeBytes":data.len()})
+}
+
+#[test]
+fn backup_download_checks_every_byte_and_withholds_the_last_block() {
+    let f = Files::new();
+    let path = f.root.join("backup.tar.gz");
+    const BLOCK: usize = 64 * 1024;
+    for size in [1, BLOCK, BLOCK + 1, 2 * BLOCK, 5 * BLOCK + 23] {
+        let mut data = vec![0x85; size];
+        let request = archive(&f, &data);
+        fs::write(&path, &data).unwrap();
+        let (reply, bytes) = finish(begin(request.clone()), b"");
+        assert_eq!(reply["data"], json!({"sizeBytes":size,"bytes":size}));
+        assert_eq!(bytes, data);
+
+        data[size - 1] ^= 1;
+        fs::write(&path, &data).unwrap();
+        if size <= BLOCK {
+            let (reply, bytes) = finish(begin(request), b"");
+            assert_eq!(reply["code"], "conflict");
+            assert!(bytes.is_empty());
+        } else {
+            let (mut child, mut stdout) = header(request);
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).unwrap();
+            assert!(!child.wait().unwrap().success());
+            assert_eq!(bytes, data[..size - BLOCK]);
+        }
+    }
+}
+
+#[test]
+fn backup_download_never_falls_back_from_a_bad_record_or_opens_a_link() {
+    let f = Files::new();
+    let path = f.root.join("backup.tar.gz");
+    let data = b"original bytes";
+    fs::write(&path, data).unwrap();
+    let mut control = archive(&f, data);
+    control["sizeBytes"] = Value::Null;
+    control["checksum"] = json!(control["checksum"].as_str().unwrap().to_ascii_uppercase());
+    assert_eq!(finish(begin(control.clone()), b"").1, data);
+    for (field, value) in [
+        ("checksum", Value::Null),
+        ("checksum", json!("")),
+        ("checksum", json!("z".repeat(64))),
+        ("sizeBytes", json!(data.len() + 1)),
+        ("maxBytes", json!(1)),
+    ] {
+        let mut request = control.clone();
+        request[field] = value;
+        let (reply, bytes) = finish(begin(request), b"");
+        assert_eq!(reply["ok"], false);
+        assert!(bytes.is_empty());
+    }
+    fs::rename(&path, f.root.join("other")).unwrap();
+    symlink("other", path).unwrap();
+    let (reply, bytes) = finish(begin(control), b"");
+    assert_eq!(reply["ok"], false);
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn backup_download_checks_the_open_descriptor_through_rotation_mutation_and_cancellation() {
+    use std::os::unix::fs::FileExt;
+    let f = Files::new();
+    let path = f.root.join("backup.tar.gz");
+    let original = vec![0x78; 4 * 1024 * 1024];
+    let control = archive(&f, &original);
+    fs::write(&path, &original).unwrap();
+    let (mut child, mut stdout) = header(control.clone());
+    let rotated = f.root.join("old");
+    fs::rename(&path, &rotated).unwrap();
+    fs::write(&path, b"unrelated").unwrap();
+    let mut bytes = Vec::new();
+    stdout.read_to_end(&mut bytes).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(bytes, original);
+    fs::rename(rotated, &path).unwrap();
+    let (mut child, stdout) = header(control.clone());
+    drop(stdout);
+    assert!(!child.wait().unwrap().success());
+    for truncate in [false, true] {
+        fs::write(&path, &original).unwrap();
+        let (mut child, mut stdout) = header(control.clone());
+        let file = File::options().write(true).open(&path).unwrap();
+        if truncate {
+            file.set_len(0).unwrap();
+        } else {
+            file.write_all_at(b"!", original.len() as u64 - 1).unwrap();
+        }
+        bytes.clear();
+        stdout.read_to_end(&mut bytes).unwrap();
+        assert!(!child.wait().unwrap().success());
+        assert!(bytes.len() <= original.len() - 65536);
     }
 }
 

@@ -300,6 +300,12 @@ pub fn run(request: Request) -> Result<Output> {
             path,
             max_bytes,
         } => return stream::editor(&root, &path, max_bytes).map(Output::Editor),
+        Request::Readbackup {
+            root,
+            path,
+            checksum,
+            size_bytes,
+        } => return stream::read_backup(&root, &path, checksum, size_bytes).map(Output::Read),
         Request::Read {
             root,
             path,
