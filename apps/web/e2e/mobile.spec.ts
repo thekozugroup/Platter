@@ -1,4 +1,5 @@
 import { expect, signIn, test } from './support/fixtures';
+import { scheduledBackup } from './support/scheduled-backup';
 import { exerciseModpack } from './support/modpack';
 
 /**
@@ -24,6 +25,12 @@ test.describe('on a phone', () => {
     await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
     await signIn(page);
     await exerciseModpack(page, platter, true);
+  });
+
+  test('a stopped server can be backed up and checked by touch', async ({ page, platter }) => {
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+    await signIn(page);
+    await scheduledBackup(page, platter, true);
   });
 
   test('the server list fits a small phone at double text size', async ({ page, platter }) => {
