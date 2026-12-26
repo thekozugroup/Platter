@@ -125,6 +125,18 @@ describe('ConsoleView', () => {
     expect(screen.getByText('500 lines')).toBeInTheDocument();
   });
 
+  it('names the native wrap control and toggles it from the keyboard', async () => {
+    const user = userEvent.setup();
+    render(<ConsoleView connectionState="open" lines={[]} serverName="Survival SMP" />);
+
+    const wrap = screen.getByRole('checkbox', { name: 'Wrap long lines' });
+    expect(wrap).toBeChecked();
+    wrap.focus();
+    await user.keyboard('[Space]');
+    expect(wrap).not.toBeChecked();
+    expect(wrap).toHaveFocus();
+  });
+
   it('never moves focus when lines arrive', () => {
     const { rerender } = render(
       <>
@@ -171,6 +183,33 @@ describe('ConsoleView', () => {
       <ConsoleView connectionState="open" lines={manyLines(23)} serverName="Survival SMP" />,
     );
     expect(screen.getByRole('button', { name: /3 new lines/ })).toBeInTheDocument();
+  });
+
+  it('holds the paused view while the oldest rows roll out and restores focus at the live tail', async () => {
+    const user = userEvent.setup();
+    const lines = manyLines(2100);
+    const { rerender } = render(
+      <ConsoleView connectionState="open" lines={lines.slice(0, 2000)} serverName="Alpine" />,
+    );
+    const log = screen.getByRole('log');
+    measureScroller(log, { scrollHeight: 48000, clientHeight: 400, scrollTop: 0 });
+    fireEvent.scroll(log);
+    rerender(
+      <ConsoleView
+        connectionState="open"
+        lines={lines.slice(100)}
+        historyGap
+        serverName="Alpine"
+      />,
+    );
+    expect(within(log).getByText('line number 0')).toBeInTheDocument();
+    expect(screen.getByText(/Some earlier output may be missing/)).toBeVisible();
+    const jump = screen.getByRole('button', { name: /100 new lines/ });
+    jump.focus();
+    await user.keyboard('{Enter}');
+    expect(log).toHaveFocus();
+    expect(within(log).getByText('line number 2099')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Time' })).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('returns to following when the jump control is pressed', async () => {

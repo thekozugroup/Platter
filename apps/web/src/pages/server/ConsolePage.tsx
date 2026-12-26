@@ -41,8 +41,7 @@ const CONNECTION_COPY: Record<
   },
   reconnecting: {
     label: 'Reconnecting',
-    detail:
-      'The socket dropped. Retrying with a widening backoff — lines written meanwhile are backfilled.',
+    detail: 'Retrying automatically. Only recent output can be recovered.',
     tone: 'warning',
   },
   closed: {
@@ -139,6 +138,7 @@ export function ConsolePage() {
         className="h-[clamp(18rem,56svh,44rem)]"
         connectionState={live.connectionState}
         lines={live.lines}
+        historyGap={live.historyGap}
         onClear={live.clear}
         serverName={server.name}
       />

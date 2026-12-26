@@ -30,9 +30,8 @@ import { cn } from '@/lib/utils';
  *
  * 1. **Volume.** A modded Minecraft server logs thousands of lines a minute. Rendering the
  *    whole buffer re-lays-out the tab on every frame, so only the rows inside the viewport
- *    are ever in the DOM. Because the text is monospace, one measurement of a single glyph
- *    is enough to compute every wrapped row height exactly — no per-row measurement, no
- *    resize-observer per line, and no guessing.
+ *    are ever in the DOM. One monospace probe estimates wrapped heights. Follow the
+ *    actual final row, since emoji and fallback fonts can be wider than one glyph.
  * 2. **Reading while it moves.** Autoscroll follows the tail only while the reader is
  *    already at the tail. Scroll up and the view stays put; a pill appears with the count of
  *    what arrived while you were reading.
@@ -92,28 +91,19 @@ export function normaliseLogText(raw: string): string {
 }
 
 /** `2026-08-07T18:04:11.223Z` -> `18:04:11`. Falls back to blank rather than to `Invalid Date`. */
+const clock = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
 function clockTime(timestamp: string): string {
   const parsed = new Date(timestamp);
   if (Number.isNaN(parsed.getTime())) return '--:--:--';
-  return parsed.toLocaleTimeString(undefined, {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
+  return clock.format(parsed);
 }
 
-// --------------------------------------------------------------------------------------
-// Geometry
-// --------------------------------------------------------------------------------------
-
-/**
- * Row height in pixels, and the same value as a token for the CSS side. These two must agree:
- * the virtualiser positions rows arithmetically, so a row that renders taller than the
- * scroller thinks it is drifts the whole list.
- */
-const ROW_HEIGHT = 24; // keep in step with ROW_LEADING below (--pl-space-lg)
-const ROW_LEADING = 'leading-[var(--pl-space-lg)]';
+const ROW_LEADING = 'leading-6';
 
 /** How many characters wide the measurement probe is. Wider is more accurate; 80 is plenty. */
 const PROBE_WIDTH = 80;
@@ -126,9 +116,6 @@ const OVERSCAN_ROWS = 8;
  * very first paint, `clientHeight` is 0 and a purely computed window would render nothing.
  */
 const UNMEASURED_ROWS = 60;
-
-/** Treat "within one row of the bottom" as being at the bottom; exact equality never holds. */
-const STICK_THRESHOLD = ROW_HEIGHT;
 
 const STREAM_CLASS: Record<LogLine['stream'], string> = {
   stdout: 'text-console-fg',
@@ -143,7 +130,7 @@ const STREAM_LABEL: Record<LogLine['stream'], string> = {
 };
 
 interface PreparedLine {
-  key: number;
+  key: string;
   stream: LogLine['stream'];
   text: string;
   time: string;
@@ -151,9 +138,27 @@ interface PreparedLine {
 
 // --------------------------------------------------------------------------------------
 
+// A flush reuses the same immutable LogLine objects. Avoid redoing text
+// cleanup and date formatting for every retained line on each new batch.
+const preparedLines = new WeakMap<LogLine, PreparedLine>();
+function prepare(line: LogLine): PreparedLine {
+  let row = preparedLines.get(line);
+  if (!row) {
+    row = {
+      key: `${line.seq}:${line.timestamp}`,
+      stream: line.stream,
+      text: normaliseLogText(line.content),
+      time: clockTime(line.timestamp),
+    };
+    preparedLines.set(line, row);
+  }
+  return row;
+}
+
 export interface ConsoleViewProps {
   lines: readonly LogLine[];
   connectionState: ConnectionState;
+  historyGap?: boolean;
   /** Used in the download filename and the accessible name. */
   serverName: string;
   /** Clears the on-screen buffer. Omit to hide the control. */
@@ -164,6 +169,7 @@ export interface ConsoleViewProps {
 export function ConsoleView({
   lines,
   connectionState,
+  historyGap,
   serverName,
   onClear,
   className,
@@ -173,6 +179,7 @@ export function ConsoleView({
   const charProbeRef = useRef<HTMLSpanElement | null>(null);
 
   const searchId = useId();
+  const wrapLabelId = useId();
   const statusId = useId();
 
   const [query, setQuery] = useState('');
@@ -180,25 +187,19 @@ export function ConsoleView({
   const [showTimes, setShowTimes] = useState(true);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
 
-  const [charsPerRow, setCharsPerRow] = useState(0);
+  const [columns, setColumns] = useState(0);
+  const [rowHeight, setRowHeight] = useState(24);
+  const stacked = wrap && showTimes && columns > 0 && columns < 24;
+  const charsPerRow = showTimes && !stacked ? Math.max(1, columns - 9) : columns;
   const [viewport, setViewport] = useState({ top: 0, height: 0 });
 
-  /** Following the tail. Starts true so a fresh console opens at the newest line. */
-  const [following, setFollowing] = useState(true);
+  // Hold one bounded snapshot while reading. Otherwise truncating the
+  // live buffer scrolls the text under a stationary reader at the 2,000 cap.
+  const [paused, setPaused] = useState<readonly LogLine[] | null>(null);
   const [missed, setMissed] = useState(0);
-
-  // -- the buffer, normalised and filtered ----------------------------------------------
-
-  const prepared = useMemo<PreparedLine[]>(
-    () =>
-      lines.map((line, index) => ({
-        key: index,
-        stream: line.stream,
-        text: normaliseLogText(line.content),
-        time: clockTime(line.timestamp),
-      })),
-    [lines],
-  );
+  const following = paused === null;
+  const source = paused ?? lines;
+  const prepared = useMemo(() => source.map(prepare), [source]);
 
   const trimmedQuery = query.trim();
   const visible = useMemo(() => {
@@ -222,9 +223,11 @@ export function ConsoleView({
       const element = scrollerRef.current;
       if (!charProbe || !probe || !element) return;
 
-      const glyph = charProbe.getBoundingClientRect().width / PROBE_WIDTH;
+      const rect = charProbe.getBoundingClientRect();
+      const glyph = rect.width / PROBE_WIDTH;
+      if (rect.height) setRowHeight(rect.height);
       const available = probe.getBoundingClientRect().width;
-      setCharsPerRow(glyph > 0 && available > 0 ? Math.max(1, Math.floor(available / glyph)) : 0);
+      setColumns(glyph > 0 && available > 0 ? Math.max(1, Math.floor(available / glyph)) : 0);
       setViewport((previous) =>
         previous.height === element.clientHeight && previous.top === element.scrollTop
           ? previous
@@ -243,27 +246,25 @@ export function ConsoleView({
     const observer = new ResizeObserver(measure);
     observer.observe(scroller);
     observer.observe(contentProbe);
+    if (charProbeRef.current) observer.observe(charProbeRef.current);
     return () => observer.disconnect();
   }, []);
 
   // -- row layout ------------------------------------------------------------------------
 
-  /**
-   * Cumulative row offsets. Monospace means a line's height is exactly
-   * `ceil(length / charsPerRow)` rows — no DOM measurement per line, which is what keeps
-   * this O(n) over a cheap loop instead of O(n) layouts.
-   */
+  // Estimate offsets in rows rather than laying out the complete buffer.
   const { offsets, totalRows } = useMemo(() => {
     const result = new Array<number>(visible.length + 1);
     let running = 0;
     for (let index = 0; index < visible.length; index += 1) {
       result[index] = running;
       const length = visible[index]?.text.length ?? 0;
+      if (stacked) running += 1;
       running += wrap && charsPerRow > 0 ? Math.max(1, Math.ceil(length / charsPerRow)) : 1;
     }
     result[visible.length] = running;
     return { offsets: result, totalRows: running };
-  }, [visible, wrap, charsPerRow]);
+  }, [visible, wrap, charsPerRow, stacked]);
 
   /** First index whose row range contains `row`. */
   const indexAtRow = useCallback(
@@ -287,56 +288,67 @@ export function ConsoleView({
 
   const measured = viewport.height > 0;
   const visibleRows = measured
-    ? Math.ceil(viewport.height / ROW_HEIGHT) + OVERSCAN_ROWS * 2
+    ? Math.ceil(viewport.height / rowHeight) + OVERSCAN_ROWS * 2
     : UNMEASURED_ROWS;
 
-  const firstRow = measured
-    ? Math.max(0, Math.floor(viewport.top / ROW_HEIGHT) - OVERSCAN_ROWS)
-    : 0;
+  const firstRow = following
+    ? Math.max(0, totalRows - visibleRows)
+    : measured
+      ? Math.max(0, Math.floor(viewport.top / rowHeight) - OVERSCAN_ROWS)
+      : 0;
   const startIndex = visible.length === 0 ? 0 : indexAtRow(firstRow);
-  const endIndex = Math.min(visible.length, indexAtRow(firstRow + visibleRows) + 1);
+  const endIndex = following
+    ? visible.length
+    : Math.min(visible.length, indexAtRow(firstRow + visibleRows) + 1);
 
-  const padTop = (offsets[startIndex] ?? 0) * ROW_HEIGHT;
-  const padBottom = Math.max(0, (totalRows - (offsets[endIndex] ?? totalRows)) * ROW_HEIGHT);
+  const padTop = (offsets[startIndex] ?? 0) * rowHeight;
+  const padBottom = Math.max(0, (totalRows - (offsets[endIndex] ?? totalRows)) * rowHeight);
 
   // -- autoscroll ------------------------------------------------------------------------
 
-  const previousCount = useRef(visible.length);
+  const previousTail = useRef(lines.at(-1));
 
   const handleScroll = useCallback(() => {
     const element = scrollerRef.current;
     if (!element) return;
-    setViewport({ top: element.scrollTop, height: element.clientHeight });
-
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-    const atBottom = distance <= STICK_THRESHOLD;
-    setFollowing(atBottom);
-    if (atBottom) setMissed(0);
-  }, []);
+    if (distance <= rowHeight) {
+      setPaused(null);
+    } else {
+      setViewport({ top: element.scrollTop, height: element.clientHeight });
+      setPaused((held) => held ?? lines);
+    }
+  }, [lines, rowHeight]);
+
+  useLayoutEffect(() => {
+    const oldTail = previousTail.current;
+    previousTail.current = lines.at(-1);
+    if (following || !lines.length) {
+      setMissed(0);
+      if (!lines.length) setPaused(null);
+      return;
+    }
+    // Buffer length stops growing at the cap, but the tail keeps moving.
+    const prior = lines.findLastIndex(
+      (line) =>
+        line === oldTail ||
+        (line.seq === oldTail?.seq &&
+          line.timestamp === oldTail.timestamp &&
+          line.stream === oldTail.stream &&
+          line.content === oldTail.content),
+    );
+    const count = lines.length - prior - 1;
+    if (count > 0) setMissed((total) => total + count);
+  }, [lines, following]);
 
   useLayoutEffect(() => {
     const element = scrollerRef.current;
-    const grew = visible.length - previousCount.current;
-    previousCount.current = visible.length;
-
-    if (following) {
-      // `scrollTop` only — never `scrollIntoView`, which scrolls ancestors and can move the
-      // whole page out from under someone reading a different part of it.
-      if (element) element.scrollTop = element.scrollHeight;
-      if (missed !== 0) setMissed(0);
-      return;
-    }
-    if (grew > 0) setMissed((count) => count + grew);
-    // `missed` is deliberately not a dependency: it is written here, and reading it would
-    // re-run this effect on its own update.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible.length, totalRows, following]);
+    if (element && following) element.scrollTop = element.scrollHeight;
+  }, [following, visible, totalRows, rowHeight, viewport.height, columns, wrap, showTimes]);
 
   const jumpToLatest = useCallback(() => {
-    const element = scrollerRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
-    setFollowing(true);
-    setMissed(0);
+    setPaused(null);
+    scrollerRef.current?.focus({ preventScroll: true });
   }, []);
 
   // -- export ----------------------------------------------------------------------------
@@ -392,13 +404,13 @@ export function ConsoleView({
   return (
     <div
       className={cn(
-        'flex min-h-0 flex-col overflow-hidden rounded-md border border-separator-strong',
+        'flex min-h-min flex-col overflow-hidden rounded-md border border-separator-strong',
         'bg-console-bg',
         className,
       )}
     >
       {/* ---- toolbar ---- */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-console-dim/25 px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-console-dim/25 px-3 py-2">
         <div className="relative min-w-0 flex-1 basis-48">
           <label className="sr-only" htmlFor={searchId}>
             Filter console lines
@@ -432,25 +444,21 @@ export function ConsoleView({
           ) : null}
         </div>
 
-        {/*
-          Ark's Switch already renders its own label element, so it carries the name itself
-          rather than being wrapped in a second one. The visible word is contained in the
-          accessible name, which is what WCAG's "label in name" asks for.
-        */}
         <div className="flex h-11 items-center gap-2 px-1 text-caption text-console-dim">
           <Switch
-            aria-label="Wrap long lines"
             checked={wrap}
             className="hit-target"
+            ids={{ label: wrapLabelId }}
             onCheckedChange={({ checked }) => setWrap(checked === true)}
           />
-          <span aria-hidden>Wrap</span>
+          <span id={wrapLabelId}>
+            Wrap <span className="sr-only">long lines</span>
+          </span>
         </div>
 
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
-              aria-label={showTimes ? 'Hide timestamps' : 'Show timestamps'}
               aria-pressed={showTimes}
               className={cn(
                 'h-11 rounded-button px-3 text-caption font-medium',
@@ -521,7 +529,7 @@ export function ConsoleView({
       </div>
 
       {/* ---- output ---- */}
-      <div className="relative min-h-0 flex-1">
+      <div className="relative min-h-[12rem] flex-1">
         <div
           aria-atomic="false"
           aria-describedby={statusId}
@@ -534,7 +542,7 @@ export function ConsoleView({
            */
           aria-live={following && live ? 'polite' : 'off'}
           className={cn(
-            'h-full overflow-auto overscroll-contain px-3 py-2',
+            'absolute inset-0 overflow-auto overscroll-contain px-3 py-2 [overflow-anchor:none]',
             'font-mono text-footnote selection:bg-console-fg/25',
           )}
           onScroll={handleScroll}
@@ -543,12 +551,13 @@ export function ConsoleView({
           tabIndex={0}
         >
           {/*
-            A zero-height clone of a real row. The outer span reports the exact width text
-            gets after the gutter, and the inner one measures a single glyph — together they
-            give the character-per-row figure the virtualiser wraps with.
+            This hidden probe measures the full text width, glyph size and line height.
+            Its positioned parent keeps the measuring string out of the scroll area.
           */}
-          <div aria-hidden className="flex h-0 gap-3 overflow-hidden">
-            {showTimes ? <span className="w-[8ch] shrink-0">00:00:00</span> : null}
+          <div
+            aria-hidden
+            className={cn('invisible relative flex h-0 overflow-hidden', ROW_LEADING)}
+          >
             <span className="min-w-0 flex-1" ref={contentProbeRef}>
               <span className="absolute whitespace-pre" ref={charProbeRef}>
                 {'0'.repeat(PROBE_WIDTH)}
@@ -578,7 +587,7 @@ export function ConsoleView({
               <div style={{ height: padTop }} />
               {visible.slice(startIndex, endIndex).map((line) => (
                 <div
-                  className={cn('flex gap-3', ROW_LEADING)}
+                  className={cn('flex', stacked ? 'flex-col' : 'gap-[1ch]', ROW_LEADING)}
                   data-stream={line.stream}
                   key={line.key}
                 >
@@ -588,7 +597,7 @@ export function ConsoleView({
                   <span
                     className={cn(
                       'min-w-0 flex-1',
-                      wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre',
+                      wrap ? 'whitespace-pre-wrap break-all wrap-anywhere' : 'whitespace-pre',
                       STREAM_CLASS[line.stream],
                     )}
                   >
@@ -609,7 +618,7 @@ export function ConsoleView({
           <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
             <Button
               className={cn(
-                'pointer-events-auto h-11 rounded-pill px-4 text-caption font-medium',
+                'pointer-events-auto h-auto min-h-11 max-w-full rounded-pill px-4 py-2 whitespace-normal text-caption font-medium',
                 'border border-console-dim/40 bg-console-bg text-console-fg shadow-2',
                 'hover:bg-console-fg/10',
               )}
@@ -634,7 +643,7 @@ export function ConsoleView({
         *user action*: whether the view is following, and whether a copy landed.
       */}
       <p
-        className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-console-dim/25 px-3 py-2 text-caption-2 text-console-dim"
+        className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-console-dim/25 px-3 py-2 text-caption-2 text-console-dim"
         id={statusId}
       >
         <span className="tabular">
@@ -643,6 +652,11 @@ export function ConsoleView({
             : formatCount(prepared.length, 'line')}
         </span>
         <span aria-hidden>·</span>
+        {historyGap ? (
+          <span className="text-console-system" role="status">
+            Some earlier output may be missing.
+          </span>
+        ) : null}
         <span aria-live="polite" className="contents" role="status">
           <span>{following ? 'Following the latest output' : 'Paused while you scroll'}</span>
           {copyState === 'copied' ? (
@@ -672,7 +686,9 @@ function Highlighted({ text, needle }: { text: string; needle: string }) {
   let cursor = 0;
   let found = haystack.indexOf(target, cursor);
   let piece = 0;
-  while (found !== -1 && target.length > 0) {
+  // A repeated one-character filter must not create thousands of marks in
+  // one long line. Preserve the remaining text unmodified.
+  while (found !== -1 && target.length > 0 && piece < 32) {
     if (found > cursor) parts.push(text.slice(cursor, found));
     parts.push(
       <mark className="bg-[var(--pl-console-highlight)] text-console-fg" key={`${piece}-${found}`}>

@@ -23,28 +23,33 @@ function lineKey(line: LogLine): string {
 }
 
 /**
- * Everything on screen, everything in flight and everything the server just sent, once each
- * and in time order.
+ * Keep repeated messages even when the server emitted them in the same millisecond.
+ * Match each previous occurrence against at most one occurrence in the replay.
  */
 function mergeLines(
   previous: readonly LogLine[],
   pending: readonly LogLine[],
   backlog: readonly LogLine[],
 ): LogLine[] {
-  const byKey = new Map<string, LogLine>();
-  for (const line of [...backlog, ...previous, ...pending]) {
+  const merged = previous.concat(pending);
+  const counts = new Map<string, number>();
+  for (const line of merged) {
     const key = lineKey(line);
-    if (!byKey.has(key)) byKey.set(key, line);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-
-  const merged = [...byKey.values()].sort(
-    (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
-  );
+  for (const line of backlog) {
+    const key = lineKey(line);
+    const seen = counts.get(key) ?? 0;
+    if (seen) counts.set(key, seen - 1);
+    else merged.push(line);
+  }
+  merged.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
   return merged.length > LINE_BUFFER_CAP ? merged.slice(merged.length - LINE_BUFFER_CAP) : merged;
 }
 
 export interface UseConsoleResult {
   lines: LogLine[];
+  historyGap: boolean;
   connectionState: ConnectionState;
   serverStatus: ServerStatus | null;
   lastExitCode: number | null;
@@ -56,7 +61,7 @@ export interface UseConsoleResult {
   dismissNotice: () => void;
   /** False when the socket cannot accept input right now (disconnected or read-only). */
   sendCommand: (command: string) => boolean;
-  /** Re-reads the API's scrollback and replaces the on-screen buffer with it. */
+  /** Merge a fresh read of the API scrollback into the on-screen buffer. */
   requestBacklog: (lines?: number) => void;
   /** Clears the on-screen buffer without touching the connection. */
   clear: () => void;
@@ -64,6 +69,7 @@ export interface UseConsoleResult {
 
 export function useConsole(serverId: string): UseConsoleResult {
   const queryClient = useQueryClient();
+  const [historyGap, setHistoryGap] = useState(false);
   const [lines, setLines] = useState<LogLine[]>([]);
   const [connectionState, setConnectionState] = useState<ConnectionState>('closed');
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null);
@@ -98,6 +104,14 @@ export function useConsole(serverId: string): UseConsoleResult {
     mountedRef.current = true;
     pendingRef.current = [];
     setLines([]);
+    let lastSequence: number | undefined;
+    const track = (first: LogLine, last: LogLine) => {
+      // Sequence numbers can restart. A forward jump signals a possible gap,
+      // not an exact count of missed lines.
+      if (lastSequence !== undefined && first.seq > lastSequence + 1) setHistoryGap(true);
+      lastSequence = last.seq;
+    };
+    setHistoryGap(false);
     setServerStatus(null);
     setLastExitCode(null);
     setStats(null);
@@ -106,6 +120,12 @@ export function useConsole(serverId: string): UseConsoleResult {
 
     const socket = new ConsoleSocket(serverId, {
       onLog: (line) => {
+        track(line, line);
+        // Background tabs can suspend the flush timer. Trim in chunks so a
+        // burst cannot accumulate indefinitely or copy the buffer per line.
+        if (pendingRef.current.length >= LINE_BUFFER_CAP * 2) {
+          pendingRef.current = pendingRef.current.slice(-LINE_BUFFER_CAP);
+        }
         pendingRef.current.push(line);
         flush();
       },
@@ -125,6 +145,8 @@ export function useConsole(serverId: string): UseConsoleResult {
          * same second keep the order they arrived in.
          */
         if (!mountedRef.current) return;
+        const last = backlog.at(-1);
+        if (backlog[0] && last) track(backlog[0], last);
         const pending = pendingRef.current;
         pendingRef.current = [];
         setLines((previous) => mergeLines(previous, pending, backlog));
@@ -171,11 +193,16 @@ export function useConsole(serverId: string): UseConsoleResult {
     (count?: number) => socketRef.current?.requestBacklog(count),
     [],
   );
-  const clear = useCallback(() => setLines([]), []);
+  const clear = useCallback(() => {
+    pendingRef.current = [];
+    setHistoryGap(false);
+    setLines([]);
+  }, []);
   const dismissNotice = useCallback(() => setNotice(null), []);
 
   return {
     lines,
+    historyGap,
     connectionState,
     serverStatus,
     lastExitCode,
