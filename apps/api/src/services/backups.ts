@@ -29,7 +29,7 @@ import {
   restoreServerFiles,
   verifyServerArchive,
 } from '../lib/storage.js';
-import { readNativeFile } from '../lib/file-stream.js';
+import { readNativeFile, type BackupProgress } from '../lib/file-stream.js';
 import type { ContainerState, OrchestrationDriver } from '../orchestration/driver.js';
 import { getDriver } from '../orchestration/registry.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
@@ -621,7 +621,12 @@ export async function getBackup(id: string): Promise<BackupRow> {
   return row;
 }
 
-export async function getBackupDownload(serverId: string, id: string, signal?: AbortSignal) {
+export async function getBackupDownload(
+  serverId: string,
+  id: string,
+  signal?: AbortSignal,
+  onCheck?: BackupProgress,
+) {
   const row = await getBackup(id);
   if (row.serverId !== serverId) throw notFound('backup');
   if (row.status !== 'completed') throw notFound('backup archive');
@@ -640,7 +645,9 @@ export async function getBackupDownload(serverId: string, id: string, signal?: A
     `${row.id}.tar.gz`,
     null,
     signal,
-    row.checksum === null ? 'download' : { checksum: row.checksum, sizeBytes },
+    row.checksum === null
+      ? 'download'
+      : { checksum: row.checksum, sizeBytes, ...(onCheck && { onCheck }) },
   );
   if (row.sizeBytes !== null && BigInt(download.sizeBytes) !== row.sizeBytes) {
     download.stream.destroy();

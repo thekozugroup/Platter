@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -42,6 +42,8 @@ const RETAINED: Error = Error::new(
 pub(crate) struct Download {
     size_bytes: u64,
     bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
     #[serde(skip)]
     exact: bool,
     #[serde(skip)]
@@ -72,6 +74,7 @@ pub(super) fn read(root: &Path, path: &Path, max_bytes: Option<u64>) -> Result<D
         size_bytes,
         bytes: max_bytes.unwrap_or(size_bytes).min(size_bytes),
         exact: max_bytes.is_none(),
+        sha256: None,
         check: None,
     })
 }
@@ -148,6 +151,7 @@ pub(super) fn read_backup(
     }
     // Small archives can fail before the HTTP handoff. Keep the verified
     // bytes rather than rewinding a descriptor that might change in place.
+    let verified = checksum.to_ascii_lowercase();
     download.check = Some(if download.bytes <= TAIL as u64 {
         let mut bytes = vec![0; download.bytes as usize];
         download.file.read_exact(&mut bytes)?;
@@ -156,14 +160,64 @@ pub(super) fn read_backup(
         }
         BackupCheck::Ready(bytes)
     } else {
+        preflight(&download.file, download.bytes, &checksum)?;
         BackupCheck::Pending(checksum)
     });
+    // A mixed installation must not mistake the old, streaming-only
+    // worker's length header for acknowledgement of a completed check.
+    download.sha256 = Some(verified);
     Ok(download)
 }
 
-// Never deliver a complete Content-Length until the exact bytes that went
-// over the wire match the record. A late failure closes the stream with
-// a short body. Hash once, with no second open, rewind or decompression.
+// A proxy can turn a late failure into a successful short download.
+// Check the compressed bytes before emitting a success header. Positional
+// reads leave the same descriptor ready for the transfer from offset zero.
+fn preflight(file: &File, size: u64, checksum: &str) -> Result<()> {
+    let before = file.metadata()?;
+    if before.len() != size {
+        return Err(verify::SIZE_MISMATCH);
+    }
+    let mut hash = Sha256::new();
+    let mut block = vec![0; TAIL];
+    let mut checked = 0_u64;
+    let mut last = Instant::now();
+    while checked < size {
+        if checked.is_multiple_of(1024 * 1024) {
+            caller_connected()?;
+        }
+        let n = (size - checked).min(TAIL as u64) as usize;
+        file.read_exact_at(&mut block[..n], checked)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::UnexpectedEof {
+                    verify::SIZE_MISMATCH
+                } else {
+                    error.into()
+                }
+            })?;
+        hash.update(&block[..n]);
+        checked += n as u64;
+        if checked.is_multiple_of(64 * 1024 * 1024) || last.elapsed() >= Duration::from_secs(10) {
+            let mut output = io::stdout().lock();
+            writeln!(output, "{{\"checking\":{checked}}}")?;
+            output.flush()?;
+            last = Instant::now();
+        }
+    }
+    let after = file.metadata()?;
+    if after.len() != size {
+        return Err(verify::SIZE_MISMATCH);
+    }
+    // Renaming a backup can change ctime without affecting this file's data.
+    if before.modified()? != after.modified()?
+        || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(checksum)
+    {
+        return Err(BAD_BACKUP);
+    }
+    Ok(())
+}
+
+// An in-place edit can still race a successful preflight. Recheck exactly
+// the bytes sent and withhold the final block on any mismatch.
 fn send_checked(
     mut input: File,
     mut left: u64,

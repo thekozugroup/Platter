@@ -112,24 +112,38 @@ function start(signal?: AbortSignal) {
 
 type Job = ReturnType<typeof start>;
 
-async function header<T>(chunks: AsyncIterator<Buffer>, schema: z.ZodType<T>) {
+// Only readbackup can preface the result with progress records. Pipes
+// can split a line or deliver several lines and binary data together.
+async function header<T>(
+  chunks: AsyncIterator<Buffer>,
+  schema: z.ZodType<T>,
+  onCheck?: (checked: number) => void,
+) {
   const parts: Buffer[] = [];
   let size = 0;
   for (;;) {
     const result = await chunks.next();
     if (result.done) throw nativeUnavailable();
-    const chunk = result.value;
-    const newline = chunk.indexOf(10);
-    const part = newline < 0 ? chunk : chunk.subarray(0, newline);
-    size += part.length;
-    if (size > MAX_HEADER) throw nativeUnavailable();
-    parts.push(part);
-    if (newline >= 0) {
-      const data = nativeResult(Buffer.concat(parts, size).toString('utf8'), schema);
-      return { data, rest: chunk.subarray(newline + 1) };
+    let chunk = result.value;
+    for (;;) {
+      const newline = chunk.indexOf(10);
+      const part = newline < 0 ? chunk : chunk.subarray(0, newline);
+      size += part.length;
+      if (size > MAX_HEADER) throw nativeUnavailable();
+      parts.push(part);
+      if (newline < 0) break;
+      const line = Buffer.concat(parts, size).toString('utf8');
+      chunk = chunk.subarray(newline + 1);
+      const marker = onCheck && /^\{"checking":([1-9][0-9]{0,15})\}$/.exec(line);
+      if (!marker) return { data: nativeResult(line, schema), rest: chunk };
+      onCheck(Number(marker[1]));
+      size = 0;
+      parts.length = 0;
     }
   }
 }
+
+export type BackupProgress = (checked: number, total: number | null) => void;
 
 /** Only the protocol header crosses the JSON parser. The caller owns the
  * returned stream and must consume or destroy it, including on disconnect. */
@@ -142,7 +156,7 @@ export async function readNativeFile(
     | 'download'
     | 'internal'
     | 'editor'
-    | { checksum: string; sizeBytes: number | null } = 'download',
+    | { checksum: string; sizeBytes: number | null; onCheck?: BackupProgress } = 'download',
 ) {
   const release = await (purpose === 'internal' ? internalReads : reads).acquire(signal);
   let job: Job;
@@ -162,7 +176,28 @@ export async function readNativeFile(
         : { op: editor ? 'editor' : 'read', root, path, maxBytes };
     child.stdin.end(JSON.stringify(request) + '\n');
     const chunks: AsyncIterableIterator<Buffer> = child.stdout[Symbol.asyncIterator]();
-    const { data, rest } = await header(chunks, readSchema);
+    let checked = 0;
+    const backup = typeof purpose === 'object' ? purpose : undefined;
+    backup?.onCheck?.(0, backup.sizeBytes);
+    const { data, rest } = await header(
+      chunks,
+      readSchema,
+      backup &&
+        ((count) => {
+          if (
+            !Number.isSafeInteger(count) ||
+            count <= checked ||
+            (backup.sizeBytes !== null && count > backup.sizeBytes)
+          )
+            throw nativeUnavailable();
+          checked = count;
+          progress();
+          backup.onCheck?.(count, backup.sizeBytes);
+        }),
+    );
+    if (checked > data.bytes || (backup && data.sha256 !== backup.checksum.toLowerCase()))
+      throw nativeUnavailable();
+    progress();
     const expected = Math.min(maxBytes ?? data.sizeBytes, data.sizeBytes);
     if (
       editor

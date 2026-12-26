@@ -375,7 +375,7 @@ fn archive(f: &Files, data: &[u8]) -> Value {
 }
 
 #[test]
-fn backup_download_checks_every_byte_and_withholds_the_last_block() {
+fn backup_download_refuses_any_existing_corruption_before_the_header() {
     let f = Files::new();
     let path = f.root.join("backup.tar.gz");
     const BLOCK: usize = 64 * 1024;
@@ -384,21 +384,66 @@ fn backup_download_checks_every_byte_and_withholds_the_last_block() {
         let request = archive(&f, &data);
         fs::write(&path, &data).unwrap();
         let (reply, bytes) = finish(begin(request.clone()), b"");
-        assert_eq!(reply["data"], json!({"sizeBytes":size,"bytes":size}));
+        assert_eq!(
+            reply["data"],
+            json!({"sizeBytes":size,"bytes":size,"sha256":request["checksum"]})
+        );
         assert_eq!(bytes, data);
 
         data[size - 1] ^= 1;
         fs::write(&path, &data).unwrap();
-        if size <= BLOCK {
-            let (reply, bytes) = finish(begin(request), b"");
-            assert_eq!(reply["code"], "conflict");
-            assert!(bytes.is_empty());
-        } else {
-            let (mut child, mut stdout) = header(request);
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).unwrap();
-            assert!(!child.wait().unwrap().success());
-            assert_eq!(bytes, data[..size - BLOCK]);
+        let (reply, bytes) = finish(begin(request), b"");
+        assert_eq!(reply["code"], "conflict");
+        assert!(bytes.is_empty());
+    }
+}
+
+#[test]
+fn backup_preflight_progress_precedes_conflict_and_disconnect_stops_the_scan() {
+    let f = Files::new();
+    let path = f.root.join("backup.tar.gz");
+    let block = 64_u64 * 1024 * 1024;
+    for cancel in [false, true] {
+        // Sparse synthetic input. No backup or raw bytes may be returned.
+        let size = if cancel { 4_u64 << 30 } else { block };
+        File::create(&path).unwrap().set_len(size).unwrap();
+        let mut child = begin(
+            json!({"op":"readbackup","root":f.root,"path":"backup.tar.gz",
+            "checksum":"0".repeat(64),"sizeBytes":size}),
+        );
+        drop(child.stdin.take());
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut checked = 0;
+        loop {
+            let mut line = String::new();
+            assert!(stdout.read_line(&mut line).unwrap() > 0);
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if let Some(n) = value["checking"].as_u64() {
+                assert_eq!(value, json!({"checking":n}));
+                assert!(n > checked && n <= size);
+                checked = n;
+                if cancel {
+                    drop(stdout);
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while child.try_wait().unwrap().is_none() {
+                        if Instant::now() >= until {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            panic!("preflight continued after disconnect");
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(!child.wait().unwrap().success());
+                    break;
+                }
+                continue;
+            }
+            assert!(!cancel);
+            assert_eq!(checked, size);
+            assert_eq!(value["code"], "conflict");
+            assert_eq!(stdout.read(&mut [0; 1]).unwrap(), 0);
+            assert!(child.wait().unwrap().success());
+            break;
         }
     }
 }

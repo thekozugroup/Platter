@@ -53,9 +53,12 @@
 //! one pinned file. maxBytes=null requires an exact-length download. A numeric
 //! cap requests a preview, which may end early if a log is truncated.
 //! Readbackup takes {root,path,checksum,sizeBytes} with a recorded SHA-256
-//! and optional expected size. It uses the same download framing. A checksum
-//! mismatch prevents delivery of the final 64 KiB and aborts any open stream.
-//! Check exit status and the exact byte count even after an accepted header.
+//! and optional expected size. Only this operation may emit progress lines
+//! {"checking":N} before the final JSON header. N is the cumulative number
+//! of bytes hashed so far, strictly increasing, every 64 MiB or after 10s
+//! of reading. The final header includes the verified sha256. After
+//! success, an in-place edit can still abort the stream before the last
+//! 64 KiB. Check the exit status and the exact byte count.
 //! Editor reads at most 8 MiB before acknowledging {sizeBytes,bytes,sha256?}.
 //! bytes is the raw prefix read. Only complete UTF-8 without NUL gets a digest.
 //! A single JSON string follows, replacing malformed UTF-8 for display only.

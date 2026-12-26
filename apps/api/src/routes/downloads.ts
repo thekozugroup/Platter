@@ -4,6 +4,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { API_PREFIX, PlatterError, idSchema, readFileQuerySchema } from '@platter/shared';
 import { prisma } from '../db.js';
+import type { BackupProgress } from '../lib/file-stream.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
 import { forbidden, notFound, tokenExpired } from '../lib/errors.js';
 import { loadAuthUser, effectiveServerPermissions } from '../plugins/auth.js';
@@ -15,9 +16,9 @@ type Target = { serverId: string } & (
 );
 
 // Both REST and the browser form stream the same open descriptor.
-export async function attachment(target: Target, signal: AbortSignal) {
+export async function attachment(target: Target, signal: AbortSignal, onCheck?: BackupProgress) {
   if (target.kind === 'backup') {
-    const archive = await getBackupDownload(target.serverId, target.id, signal);
+    const archive = await getBackupDownload(target.serverId, target.id, signal, onCheck);
     return {
       ...archive,
       type: 'application/gzip',
@@ -49,6 +50,7 @@ export function sendAttachment(reply: FastifyReply, file: Awaited<ReturnType<typ
 }
 
 const TTL = 30_000;
+const CHECK_DEADLINE = 60 * 60_000;
 const consumePath = '/downloads/consume';
 const cookie = { path: API_PREFIX + consumePath, sameSite: 'strict', httpOnly: true } as const;
 const hash = (token: string, nonce: string) =>
@@ -60,6 +62,8 @@ type Grant = {
   owner: string;
   familyId: string;
   expires: number;
+  validUntil: number;
+  checking?: { state: 'checking'; checkedBytes: number; sizeBytes: number | null };
   timer: NodeJS.Timeout;
   claim?: { target: Target; digest: Buffer; paired: boolean };
   opening?: AbortController;
@@ -102,6 +106,11 @@ export function browserDownloads() {
     grants.delete(id);
     clearTimeout(grant.timer);
     grant.opening?.abort();
+  }
+  function expireIn(id: string, grant: Grant, ms: number) {
+    clearTimeout(grant.timer);
+    grant.expires = Date.now() + ms;
+    grant.timer = setTimeout(() => erase(id), ms).unref();
   }
   function revoke(owner: string, familyId?: string) {
     for (const [id, grant] of grants)
@@ -151,6 +160,7 @@ export function browserDownloads() {
         owner,
         familyId,
         expires,
+        validUntil,
         timer: setTimeout(() => erase(id), expires - now).unref(),
         claim: { target, digest: hash(token, nonce), paired: !!nonce },
       });
@@ -183,7 +193,10 @@ export function browserDownloads() {
       '/downloads/status',
       {
         preHandler: app.authenticate,
-        schema: { hide: true, body: z.strictObject({ id: statusId }) },
+        schema: {
+          hide: true,
+          body: z.strictObject({ id: statusId, cancel: z.literal(true).optional() }),
+        },
       },
       async (request) => {
         const grant = grants.get(request.body.id);
@@ -195,8 +208,21 @@ export function browserDownloads() {
           grant.expires <= Date.now()
         )
           throw notFound('download');
-        if (grant.outcome) erase(request.body.id);
-        return grant.outcome ?? { state: 'pending' };
+        if (grant.outcome) {
+          erase(request.body.id);
+          return grant.outcome;
+        }
+        if (request.body.cancel) {
+          erase(request.body.id);
+          return { state: 'cancelled' };
+        }
+        // A session can renew during a long checksum check. Only a
+        // successful poll in this same sign-in proves a fresh token.
+        if (grant.checking) {
+          grant.validUntil = Math.max(grant.validUntil, session.validUntil);
+          return grant.checking;
+        }
+        return { state: 'pending' };
       },
     );
 
@@ -246,12 +272,19 @@ export function browserDownloads() {
         let file: Awaited<ReturnType<typeof attachment>> | undefined;
         try {
           if (!(await allowed(grant, claim.target))) throw forbidden();
-          file = await attachment(claim.target, signal);
+          file = await attachment(claim.target, signal, (checkedBytes, sizeBytes) => {
+            if (signal.aborted || grant.expires <= Date.now()) throw forbidden();
+            // Extend only a spent receipt when the checksum worker
+            // starts. The single-use proof can never gain more time.
+            if (!grant.checking) expireIn(id, grant, CHECK_DEADLINE);
+            grant.checking = { state: 'checking', checkedBytes, sizeBytes };
+          });
           // Opening a busy transfer can queue. Check the live account, owner and
           // permission after that wait, before a single byte reaches the caller.
           if (
             !(await allowed(grant, claim.target)) ||
             signal.aborted ||
+            grant.validUntil <= Date.now() ||
             grant.expires <= Date.now()
           )
             throw forbidden();
@@ -264,12 +297,9 @@ export function browserDownloads() {
           return skip();
         } finally {
           delete grant.opening;
+          delete grant.checking;
           // Preserve the receipt for a late status poll, never the spent claim.
-          if (grants.has(id)) {
-            clearTimeout(grant.timer);
-            grant.expires = Date.now() + TTL;
-            grant.timer = setTimeout(() => erase(id), TTL).unref();
-          }
+          if (grants.has(id)) expireIn(id, grant, TTL);
         }
       },
     );

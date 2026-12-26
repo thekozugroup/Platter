@@ -140,7 +140,7 @@ it('refuses same-length damage before handing a small backup to the browser', as
   }
 });
 
-it('interrupts a large damaged archive before HTTP clients can receive the promised length', async () => {
+it('preflights a large archive before sending a download header, even for damage in its last byte', async () => {
   // Injection buffers the entire reply. Exercise actual HTTP framing and
   // cancellation on loopback, with a synthetic file and the native worker.
   const base = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -159,9 +159,14 @@ it('interrupts a large damaged archive before HTTP clients can receive the promi
     data[data.length - 1] = 0;
     await writeFile(archive, data);
     const damaged = await fetch(url, { headers });
-    expect(damaged.status).toBe(200);
-    expect(damaged.headers.get('content-length')).toBe(String(data.length));
-    await expect(damaged.arrayBuffer()).rejects.toThrow();
+    expect(damaged.status).toBe(409);
+    expect(damaged.headers.get('content-disposition')).toBeNull();
+    expect(await damaged.json()).toMatchObject({ error: { code: 'conflict' } });
+    const ticket = await grant(backup, {});
+    const refused = await consume(ticket);
+    expect(refused.statusCode).toBe(204);
+    expect(refused.rawPayload).toHaveLength(0);
+    expect((await status(ticket)).json()).toEqual({ state: 'failed' });
   } finally {
     await writeFile(archive, bytes);
     await prisma.backup.update({
@@ -352,5 +357,100 @@ it('requires the live permission after waiting for a descriptor', async () => {
     expect((await status(ticket, h)).json()).toEqual({ state: 'failed' });
   } finally {
     open.mockRestore();
+  }
+});
+
+it('allows only the issuing session to cancel a live checksum check after the proof is spent', async () => {
+  const backups = await import('../../services/backups.js');
+  let onStart!: () => void;
+  const started = new Promise<void>((resolve) => {
+    onStart = resolve;
+  });
+  const open = vi.spyOn(backups, 'getBackupDownload').mockImplementationOnce(
+    async (_server, _id, signal, progress) =>
+      new Promise((_resolve, reject) => {
+        signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+        progress!(0, 100_000_000);
+        progress!(67_108_864, 100_000_000);
+        onStart();
+      }),
+  );
+  const cancel = (ticket: Proof, auth: Record<string, string>) =>
+    app.inject({
+      method: 'POST',
+      url: API_PREFIX + '/downloads/status',
+      headers: auth,
+      payload: { id: ticket.id, cancel: true },
+    });
+  try {
+    const ticket = await grant(backup, {});
+    const response = Promise.resolve(consume(ticket));
+    await started;
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 31_000);
+    try {
+      expect((await status(ticket)).json()).toEqual({
+        state: 'checking',
+        checkedBytes: 67_108_864,
+        sizeBytes: 100_000_000,
+      });
+      expect((await consume(ticket)).statusCode).toBe(204);
+      expect((await cancel(ticket, authHeaders(member))).statusCode).toBe(404);
+      expect((await status(ticket)).json()).toMatchObject({ state: 'checking' });
+      expect((await cancel(ticket, headers)).json()).toEqual({ state: 'cancelled' });
+      expect((await response).statusCode).toBe(204);
+      expect((await status(ticket)).statusCode).toBe(404);
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  } finally {
+    open.mockRestore();
+  }
+});
+
+it('can cancel a proof while the form is still in transit', async () => {
+  const ticket = await grant(backup, {});
+  const result = await app.inject({
+    method: 'POST',
+    url: API_PREFIX + '/downloads/status',
+    headers,
+    payload: { id: ticket.id, cancel: true },
+  });
+  expect(result.json()).toEqual({ state: 'cancelled' });
+  expect((await consume(ticket)).statusCode).toBe(204);
+  expect((await status(ticket)).statusCode).toBe(404);
+});
+
+it('rechecks the live scope before sending a direct backup GET after a long archive read', async () => {
+  const key = generateApiKey();
+  const keyId = newId('key');
+  await prisma.apiKey.create({
+    data: {
+      id: keyId,
+      userId: owner.id,
+      name: 'backup-reader',
+      prefix: key.prefix,
+      tokenHash: key.tokenHash,
+      scopes: JSON.stringify(['backups.read']),
+    },
+  });
+  const request = () => app.inject({ url: backup, headers: apiKeyHeaders(key.token) });
+  const backups = await import('../../services/backups.js');
+  const original = backups.getBackupDownload;
+  expect((await request()).rawPayload).toEqual(bytes);
+  const opening = vi.spyOn(backups, 'getBackupDownload').mockImplementationOnce(async (...args) => {
+    const result = await original(...args);
+    await prisma.apiKey.update({ where: { id: keyId }, data: { scopes: '["files.read"]' } });
+    return result;
+  });
+  try {
+    const denied = await request();
+    expect(denied.statusCode).toBe(403);
+    expect(denied.headers['content-disposition']).toBeUndefined();
+    expect(opening).toHaveBeenCalledTimes(1);
+  } finally {
+    opening.mockRestore();
+    await prisma.apiKey.delete({ where: { id: keyId } });
   }
 });

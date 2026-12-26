@@ -10,8 +10,15 @@ import {
   okSchema,
   restoreBackupRequestSchema,
 } from '@platter/shared';
-import { effectiveServerPermissions, requireServer } from '../plugins/auth.js';
-import { notFound } from '../lib/errors.js';
+import {
+  assertScope,
+  liveActor,
+  effectiveServerPermissions,
+  requireServer,
+} from '../plugins/auth.js';
+import { forbidden, notFound } from '../lib/errors.js';
+import { writeTransaction } from '../db.js';
+import { serverPermissionsFor } from '../services/servers.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
 import { attachment, sendAttachment } from './downloads.js';
 import {
@@ -158,10 +165,31 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      return sendAttachment(
-        reply,
-        await attachment({ kind: 'backup', ...request.params }, clientAbortSignal(reply)),
-      );
+      const signal = clientAbortSignal(reply);
+      const file = await attachment({ kind: 'backup', ...request.params }, signal);
+      try {
+        // A full archive read may outlast the caller's access. Recheck
+        // in a short snapshot after disk I/O, including scoped GET keys.
+        await writeTransaction(async (tx) => {
+          if (!request.auth) throw forbidden();
+          const actor = await liveActor(tx, request.auth);
+          assertScope(actor, 'backups.read');
+          const server = await tx.server.findUnique({
+            where: { id: request.params.serverId },
+            select: { id: true, ownerId: true },
+          });
+          if (
+            !server ||
+            !(await serverPermissionsFor(server, actor.user, request.log, tx))?.has('backups.read')
+          )
+            throw forbidden();
+        });
+        signal.throwIfAborted();
+        return sendAttachment(reply, file);
+      } catch (error) {
+        file.stream.destroy();
+        throw error;
+      }
     },
   );
 
