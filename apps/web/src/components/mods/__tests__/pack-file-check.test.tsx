@@ -160,7 +160,10 @@ it.each([
   [{ ...noBoot, state: 'staged' }, 'Version saved.'],
   [noBoot, 'No startup record'],
   [bootAttempt, 'No readiness signal was recorded.'],
-  [{ ...bootReady, loader: 'same' }, 'The running Minecraft and loader versions matched'],
+  [
+    { ...bootReady, loader: 'same' },
+    'The startup log matches the pack’s Minecraft and loader versions',
+  ],
   [{ ...bootReady, loader: 'different' }, 'differs from the pack.'],
   [bootReady, 'Couldn’t verify the running loader version.'],
   [{ ...bootAttempt, settingsChanged: true }, 'Java or memory settings have changed'],
@@ -188,6 +191,42 @@ it.each([
     expect(report?.querySelector('time[datetime="2026-02-03T08:58:00Z"]')).not.toBeNull();
   expect(button('Check again')).toHaveFocus();
   expect(screen.getByText(/readiness signal cannot tell you/)).toBeVisible();
+});
+
+it('leads with a running loader conflict even when every eligible JAR matches', async () => {
+  const { user, lookup, post } = setup({
+    ...server,
+    permissions: ['server.view', 'files.read', 'console.read'],
+  });
+  post.mockResolvedValue({
+    ...clean,
+    boot: { ...bootReady, loader: 'different', settingsChanged: true },
+    installerRecord: 'different',
+  });
+  await lookup();
+  await user.click(start());
+  const warning = await screen.findByText(/logged Minecraft or loader version/);
+  const status = warning.closest('[role=status]');
+  expect(status?.firstElementChild).toBe(warning);
+  expect(status).toHaveTextContent('Java or memory settings have changed');
+  expect(status).toHaveTextContent('installer record lists a different release');
+  expect(status).toHaveTextContent('2 of 2 eligible JARs matched');
+  expect(status).toHaveTextContent('Minecraft reported ready');
+  expect(status).not.toHaveTextContent('For a new pin');
+});
+
+it('keeps historical evidence separate from log access and live comparisons', async () => {
+  const { user, lookup, post, update } = setup();
+  post.mockResolvedValueOnce({ ...clean, boot: bootAttempt });
+  await lookup();
+  await user.click(start());
+  await screen.findByText(/Ask the server owner to check the startup log/);
+  update({ status: 'offline', permissions: ['server.view', 'files.read', 'console.read'] });
+  post.mockResolvedValueOnce({ ...clean, boot: { ...bootReady, loader: 'same' } });
+  await user.click(start());
+  await screen.findByText(/Minecraft reported ready/);
+  expect(screen.queryByText(/startup log matches/)).toBeNull();
+  expect(post).toHaveBeenCalledTimes(2);
 });
 
 it('discards loader details and previous file data on loss of console access or a new boot', async () => {

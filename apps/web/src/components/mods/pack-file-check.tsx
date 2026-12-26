@@ -69,11 +69,12 @@ export function PackFileCheck({
 
   // A disabled query can still return cached data on mount. Give it the
   // same boundaries as the visible report, including loss of console access.
+  const canReadLogs = server.permissions.includes('console.read');
   const context = JSON.stringify([
     server.status,
     server.startedAt,
     server.containerId,
-    server.permissions.includes('console.read'),
+    canReadLogs,
     server.limits.memoryMb,
     server.variables.JAVA_VERSION,
     server.variables.MEMORY,
@@ -82,7 +83,8 @@ export function PackFileCheck({
     <Check
       key={JSON.stringify([server.id, context, input.data])}
       context={context}
-      compareLoader={server.status === 'running' && server.permissions.includes('console.read')}
+      canReadLogs={canReadLogs}
+      running={server.status === 'running'}
       serverId={server.id}
       input={input.data}
       returnFocus={returnFocus}
@@ -97,9 +99,12 @@ const installerNotes = {
   unavailable: 'Couldn’t read the installer record.',
 } satisfies Record<NonNullable<ModpackFileCheck['installerRecord']>, string>;
 
-function BootNote({ boot, compareLoader }: { boot: ModpackBoot; compareLoader: boolean }) {
+function BootNote({ boot, canReadLogs }: { boot: ModpackBoot; canReadLogs: boolean }) {
   const when = (time: string | null) =>
     time ? <time dateTime={time}>{new Date(time).toLocaleString()}</time> : null;
+  const checkLog = canReadLogs
+    ? 'Check the startup log.'
+    : 'Ask the server owner to check the startup log.';
   return (
     <span className="mt-1 block">
       {boot.state === 'staged' ? (
@@ -107,7 +112,7 @@ function BootNote({ boot, compareLoader }: { boot: ModpackBoot; compareLoader: b
       ) : boot.state === 'attempted' ? (
         <>
           Platter tried to start this version at {when(boot.attemptedAt)}. No readiness signal was
-          recorded. Check the startup log.
+          recorded. {checkLog}
         </>
       ) : boot.state === 'ready' ? (
         <>
@@ -115,27 +120,8 @@ function BootNote({ boot, compareLoader }: { boot: ModpackBoot; compareLoader: b
           version.
         </>
       ) : (
-        <>No startup record for this version. Check the latest startup log.</>
+        <>No startup record for this version. {checkLog}</>
       )}
-      {boot.settingsChanged ? (
-        <span className="block font-medium">
-          Java or memory settings have changed since that attempt. Review them before restarting.
-        </span>
-      ) : null}
-      {boot.state === 'ready' && compareLoader ? (
-        boot.loader === 'different' ? (
-          <span className="block font-medium text-danger">
-            The running Minecraft or loader version differs from the pack. Check the startup log and
-            pack requirements before players join.
-          </span>
-        ) : boot.loader === 'same' ? (
-          <span className="block">
-            The running Minecraft and loader versions matched the pack at this check.
-          </span>
-        ) : (
-          <span className="block">Couldn’t verify the running loader version.</span>
-        )
-      ) : null}
     </span>
   );
 }
@@ -206,12 +192,14 @@ function Check({
   serverId,
   input,
   context,
-  compareLoader,
+  canReadLogs,
+  running,
   returnFocus,
 }: {
   serverId: string;
   context: string;
-  compareLoader: boolean;
+  canReadLogs: boolean;
+  running: boolean;
   input: CheckModpackFilesRequest;
   returnFocus: Trigger;
 }) {
@@ -257,6 +245,8 @@ function Check({
   const pending = check.isFetching;
   const settled = !pending && !cancelled && check.isFetchedAfterMount;
   const data = settled && check.isSuccess ? check.data : null;
+  const boot = data?.boot;
+  const loader = running && canReadLogs && boot?.state === 'ready' ? boot.loader : null;
   const error = settled ? check.error : null;
   const issue = packCheckProblem(error);
   const dismiss = issue?.retryable === false;
@@ -305,17 +295,37 @@ function Check({
               'File check cancelled.'
             ) : data ? (
               <>
+                {loader === 'different' ? (
+                  <span className="block font-medium text-danger">
+                    The logged Minecraft or loader version differs from the pack. Check pack
+                    requirements before players join.{' '}
+                  </span>
+                ) : null}
+                {boot?.settingsChanged ? (
+                  <span className="block font-medium">
+                    Java or memory settings have changed since the last start attempt. Review them
+                    before restarting.{' '}
+                  </span>
+                ) : null}
                 {data.installerRecord ? (
                   <span className="block font-medium">{installerNotes[data.installerRecord]} </span>
                 ) : null}
                 {summary(data)}{' '}
-                {data.installerRecord === 'different'
+                {data.installerRecord === 'different' && (!boot || boot.state === 'staged')
                   ? 'For a new pin, check again after the next start. '
                   : null}
                 <time className="text-label-secondary" dateTime={data.checkedAt}>
                   Checked {new Date(data.checkedAt).toLocaleString()}.
-                </time>
-                {data.boot ? <BootNote boot={data.boot} compareLoader={compareLoader} /> : null}
+                </time>{' '}
+                {boot ? <BootNote boot={boot} canReadLogs={canReadLogs} /> : null}
+                {loader === 'same' ? (
+                  <span className="block">
+                    {' '}
+                    The startup log matches the pack’s Minecraft and loader versions.
+                  </span>
+                ) : loader === 'unavailable' ? (
+                  <span className="block"> Couldn’t verify the running loader version.</span>
+                ) : null}
               </>
             ) : null}
           </p>
