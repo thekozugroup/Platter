@@ -315,243 +315,293 @@ function PasswordCard() {
 
 // ---------------------------------------------------------------------------------------
 
-function TwoFactorCard({ user }: { user: SessionUser }) {
+const FACTOR_ACTION = cn(
+  ACTION,
+  'h-auto min-h-11 max-w-full whitespace-normal px-[min(1rem,4vw)] py-2',
+);
+
+// Keep the value out of automatic announcements. On HTTP a second, explicit
+// action selects the actual text without reading it into a live region.
+function FactorCopy({ label, value, rows }: { label: string; value: string; rows: number }) {
+  const field = useRef<HTMLTextAreaElement>(null);
+  const [state, setState] = useState<'idle' | 'copied' | 'manual'>('idle');
+  async function copy(button: HTMLButtonElement) {
+    if (state === 'manual') {
+      field.current?.focus();
+      field.current?.select();
+      return;
+    }
+    const copied = Boolean(navigator.clipboard?.writeText) && (await copyToClipboard(value));
+    if (!button.isConnected) return;
+    if (document.activeElement === document.body) button.focus();
+    setState(copied ? 'copied' : 'manual');
+  }
+  return (
+    <div className="flex min-w-0 flex-col items-start gap-2">
+      <Textarea
+        aria-label={label}
+        autoComplete="off"
+        spellCheck={false}
+        ref={field}
+        rows={rows}
+        value={value}
+        readOnly
+        className="min-w-0 resize-none px-[min(0.75rem,3vw)] font-mono text-footnote break-all text-label"
+      />
+      <Button
+        variant="outline"
+        className={FACTOR_ACTION}
+        onClick={(event) => void copy(event.currentTarget)}
+      >
+        {state === 'manual' ? 'Select' : 'Copy'} {label.toLowerCase()}
+      </Button>
+      <span
+        role="status"
+        className={state === 'idle' ? 'sr-only' : 'text-caption text-label-secondary'}
+      >
+        {state === 'manual'
+          ? 'Clipboard unavailable. Select the text, then copy it manually.'
+          : state === 'copied'
+            ? label + ' copied.'
+            : null}
+      </span>
+    </div>
+  );
+}
+
+export function TwoFactorCard({ user }: { user: SessionUser }) {
+  return <TwoFactorSettings key={user.id} user={user} />;
+}
+
+function TwoFactorSettings({ user }: { user: SessionUser }) {
   const { setUser } = useAuth();
   const [setupData, setSetupData] = useState<TotpSetup | null>(null);
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [disarming, setDisarming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
+  const account = useRef(user);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const codeField = useRef<HTMLInputElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusNext = useRef(false);
+  const editing = Boolean(setupData) || disarming;
+  const valid = /^\d{6}$/.test(code);
 
-  const begin = useMutation({
-    mutationFn: () => api.post<TotpSetup>('/auth/totp/setup'),
-    onSuccess: (data) => {
-      setSetupData(data);
-      setError(null);
-    },
-    onError: (cause: unknown) => setError(errorMessage(cause)),
-  });
+  useEffect(() => {
+    account.current = user;
+  }, [user]);
+  useEffect(() => {
+    if (!focusNext.current) return;
+    focusNext.current = false;
+    if (setupData && !error) heading.current?.focus();
+    else if (editing) {
+      codeField.current?.focus();
+      if (error) codeField.current?.scrollIntoView?.({ block: 'center' });
+    } else trigger.current?.focus();
+  }, [setupData, error, editing, disarming]);
 
-  const confirm = useMutation({
-    mutationFn: (token: string) => api.post<{ ok: true }>('/auth/totp/confirm', { token }),
-    onSuccess: () => {
-      setUser({ ...user, totpEnabled: true });
-      setSetupData(null);
+  // A slow response must not pull someone back from another settings card.
+  function actionFocused() {
+    const active = document.activeElement;
+    return (
+      active === document.body ||
+      active === trigger.current ||
+      codeField.current?.form?.contains(active) === true
+    );
+  }
+
+  function close() {
+    focusNext.current = actionFocused();
+    setSetupData(null);
+    setDisarming(false);
+    setCode('');
+    setError(null);
+  }
+
+  // The setup key, recovery codes and one-time inputs belong only to this
+  // interaction. Never keep them in mutation state after cancel or completion.
+  async function submit() {
+    if (pending.current || (editing && !valid)) return;
+    pending.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      if (!editing) {
+        const setup = await api.post<TotpSetup>('/auth/totp/setup');
+        focusNext.current = actionFocused();
+        setSetupData(setup);
+        return;
+      }
+      if (disarming) await api.delete('/auth/totp', { body: { token: code } });
+      else await api.post('/auth/totp/confirm', { token: code });
+      setUser({ ...account.current, totpEnabled: !disarming });
+      close();
+      toast.create({
+        title: disarming ? 'Two-factor authentication is off' : 'Two-factor authentication is on',
+        type: 'success',
+      });
+    } catch (cause) {
+      focusNext.current = actionFocused();
       setCode('');
-      setError(null);
-      toast.create({ title: 'Two-factor authentication is on', type: 'success' });
-    },
-    onError: (cause: unknown) => setError(errorMessage(cause)),
-  });
+      setError(
+        cause instanceof ApiError && cause.fieldErrors.token
+          ? 'Check your clock. Use a new code.'
+          : errorMessage(cause),
+      );
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  }
 
-  const disable = useMutation({
-    mutationFn: (token: string) => api.delete<{ ok: true }>('/auth/totp', { body: { token } }),
-    onSuccess: () => {
-      setUser({ ...user, totpEnabled: false });
-      setDisarming(false);
-      setCode('');
-      setError(null);
-      toast.create({ title: 'Two-factor authentication is off', type: 'success' });
-    },
-    onError: (cause: unknown) => setError(errorMessage(cause)),
-  });
-
+  const problem = error ? (
+    <p
+      className="rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-label"
+      role="alert"
+    >
+      {error}
+    </p>
+  ) : null;
   return (
-    <Card>
+    <Card className="min-w-0 wrap-anywhere [--space:min(1.5rem,5vw)]">
       <CardHeader>
-        <CardTitle className={SECTION_TITLE}>Two-factor authentication</CardTitle>
+        <CardTitle className={SECTION_TITLE}>Two-factor sign-in</CardTitle>
         <CardDescription>
-          A six-digit code from an authenticator app, in addition to your password. Codes are never
-          sent by email or SMS.
+          Sign in with your password and a six-digit code from an authenticator app.
         </CardDescription>
       </CardHeader>
-
-      <CardContent className="flex flex-col gap-5">
-        {error ? (
-          <p
-            className="rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-danger"
-            role="alert"
-          >
-            {error}
-          </p>
-        ) : null}
-
-        {user.totpEnabled && !disarming ? (
+      <CardContent className="flex min-w-0 flex-col gap-5">
+        {!editing ? (
           <>
             <p className="text-subhead text-label-secondary">
-              Two-factor authentication is <strong className="font-medium text-label">on</strong>.
-              You will be asked for a code every time you sign in.
+              Two-factor authentication is{' '}
+              <strong className="font-medium text-label">{user.totpEnabled ? 'on' : 'off'}</strong>.
+              {user.totpEnabled
+                ? ' Each code works once. Wait for a new one before signing in again.'
+                : null}
             </p>
+            {!user.totpEnabled &&
+            window.location.protocol === 'http:' &&
+            !window.isSecureContext ? (
+              <p className="text-subhead text-label-secondary">
+                HTTP can expose your setup key. Use HTTPS before setting this up.
+              </p>
+            ) : null}
+            {problem}
             <Button
-              className={cn(ACTION, 'w-fit')}
+              ref={trigger}
+              className={cn(FACTOR_ACTION, 'w-fit scroll-my-24')}
+              isLoading={busy}
               onClick={() => {
-                setDisarming(true);
-                setError(null);
+                if (pending.current) return;
+                if (user.totpEnabled) {
+                  focusNext.current = true;
+                  setError(null);
+                  setDisarming(true);
+                } else void submit();
               }}
               size="lg"
-              variant="outline"
+              variant={user.totpEnabled ? 'outline' : 'default'}
             >
-              Turn it off
+              {user.totpEnabled ? 'Turn it off' : 'Set it up'}
             </Button>
           </>
         ) : null}
-
-        {user.totpEnabled && disarming ? (
+        {setupData ? (
+          <>
+            <div className="flex min-w-0 flex-wrap gap-5">
+              <QrCode aria-hidden className="w-40 max-w-full" value={setupData.otpauthUrl}>
+                <QrCodeFrame className="aspect-square size-full p-2" />
+              </QrCode>
+              <div className="flex min-w-0 flex-1 basis-56 flex-col gap-3">
+                <h3
+                  ref={heading}
+                  tabIndex={-1}
+                  className="scroll-mt-24 text-subhead font-medium text-label"
+                >
+                  Connect your authenticator
+                </h3>
+                <p className="text-subhead text-label-secondary">
+                  Scan the QR code with your app or enter this setup key manually.
+                </p>
+                <FactorCopy label="Setup key" value={setupData.secret} rows={2} />
+              </div>
+            </div>
+            <Alert variant="warning" className="min-w-0 grid-cols-1 px-[min(0.875rem,4vw)]">
+              <AlertTitle className="font-sans">Save your recovery codes now</AlertTitle>
+              <AlertDescription className="min-w-0 text-label-secondary">
+                <p>
+                  Store these somewhere private before continuing. If you lose your authenticator,
+                  each code can sign you in once. Platter cannot show them again.
+                </p>
+                <FactorCopy
+                  label="All recovery codes"
+                  value={setupData.recoveryCodes.join('\n')}
+                  rows={setupData.recoveryCodes.length}
+                />
+              </AlertDescription>
+            </Alert>
+          </>
+        ) : null}
+        {editing ? (
           <form
             className="flex max-w-md flex-col gap-4"
             noValidate
             onSubmit={(event) => {
               event.preventDefault();
-              disable.mutate(code);
+              void submit();
             }}
           >
             <Field required>
-              <FieldLabel>Current code</FieldLabel>
+              <FieldLabel>{disarming ? 'Current code' : 'Code from your app'}</FieldLabel>
               <Input
-                autoFocus
-                className={cn(FIELD_HEIGHT, 'font-mono')}
+                autoComplete="one-time-code"
+                ref={codeField}
+                className={cn(FIELD_HEIGHT, 'scroll-my-24 font-mono')}
                 inputMode="numeric"
-                maxLength={6}
-                name="disable-totp"
-                onChange={(event) => setCode(event.target.value.replace(/\D/g, ''))}
+                name={disarming ? 'disable-totp' : 'confirm-totp'}
+                onChange={(event) => setCode(event.target.value.replace(/[\s-]/g, ''))}
                 value={code}
+                readOnly={busy}
               />
-              <FieldHelper>
-                A current code is required so that a stolen session cannot remove the second factor.
-              </FieldHelper>
+              {error ? (
+                problem
+              ) : (
+                <FieldHelper>
+                  {disarming
+                    ? 'Use a fresh code from your app. Turning this off invalidates your recovery codes.'
+                    : 'If a code expires, wait for the next one.'}
+                </FieldHelper>
+              )}
             </Field>
             <div className="flex flex-wrap items-center gap-3">
               <Button
-                {...(code.length === 6 ? {} : { 'aria-describedby': 'totp-off-hint' })}
-                className={ACTION}
-                disabled={code.length !== 6}
-                isLoading={disable.isPending}
+                {...(valid ? {} : { 'aria-describedby': 'totp-hint' })}
+                className={FACTOR_ACTION}
+                disabled={!valid}
+                isLoading={busy}
                 size="lg"
                 type="submit"
-                variant="destructive"
+                variant={disarming ? 'destructive' : 'default'}
               >
-                Turn off two-factor
+                {disarming ? 'Turn off two-factor' : 'Turn on two-factor'}
               </Button>
               <Button
-                className={ACTION}
-                onClick={() => {
-                  setDisarming(false);
-                  setCode('');
-                }}
+                className={FACTOR_ACTION}
+                disabled={busy}
+                onClick={close}
                 size="lg"
                 variant="ghost"
               >
                 Cancel
               </Button>
-              {code.length === 6 ? null : (
-                <DisabledHint id="totp-off-hint">Enter the six-digit code first.</DisabledHint>
+              {valid ? null : (
+                <DisabledHint id="totp-hint">Enter the six-digit code first.</DisabledHint>
               )}
             </div>
           </form>
-        ) : null}
-
-        {!user.totpEnabled && !setupData ? (
-          <>
-            <p className="text-subhead text-label-secondary">
-              Two-factor authentication is <strong className="font-medium text-label">off</strong>.
-            </p>
-            <Button
-              className={cn(ACTION, 'w-fit')}
-              isLoading={begin.isPending}
-              onClick={() => begin.mutate()}
-              size="lg"
-            >
-              Set it up
-            </Button>
-          </>
-        ) : null}
-
-        {!user.totpEnabled && setupData ? (
-          <div className="flex flex-col gap-8">
-            <div className="flex flex-col gap-6 sm:flex-row sm:items-start">
-              <QrCode className="[--qr-code-size:--spacing(40)]" value={setupData.otpauthUrl}>
-                <QrCodeFrame />
-              </QrCode>
-
-              <div className="flex min-w-0 flex-1 flex-col gap-3">
-                <p className="text-subhead text-label-secondary">
-                  Scan this with your authenticator app, then enter the code it shows.
-                </p>
-                <CopyField label="Setup key" showLabel value={setupData.secret} />
-                <p className="text-caption text-label-tertiary">
-                  Use the key if you cannot scan the square — for example when the app is on the
-                  same device.
-                </p>
-              </div>
-            </div>
-
-            <Alert variant="warning">
-              <AlertTitle className="font-sans">Save your recovery codes now</AlertTitle>
-              <AlertDescription>
-                <p>
-                  These are the only way to sign in if the authenticator is lost. They are shown
-                  once and are not stored in a recoverable form.
-                </p>
-                <ul className="grid grid-cols-2 gap-x-6 gap-y-1 font-mono text-footnote text-label sm:grid-cols-3">
-                  {setupData.recoveryCodes.map((recoveryCode) => (
-                    <li key={recoveryCode}>{recoveryCode}</li>
-                  ))}
-                </ul>
-                <CopyField
-                  label="All recovery codes"
-                  display={`${setupData.recoveryCodes.length} codes`}
-                  value={setupData.recoveryCodes.join('\n')}
-                  variant="inline"
-                />
-              </AlertDescription>
-            </Alert>
-
-            <form
-              className="flex max-w-md flex-col gap-4"
-              noValidate
-              onSubmit={(event) => {
-                event.preventDefault();
-                confirm.mutate(code);
-              }}
-            >
-              <Field required>
-                <FieldLabel>Code from your app</FieldLabel>
-                <Input
-                  className={cn(FIELD_HEIGHT, 'font-mono')}
-                  inputMode="numeric"
-                  maxLength={6}
-                  name="confirm-totp"
-                  onChange={(event) => setCode(event.target.value.replace(/\D/g, ''))}
-                  value={code}
-                />
-              </Field>
-              <div className="flex flex-wrap items-center gap-3">
-                <Button
-                  {...(code.length === 6 ? {} : { 'aria-describedby': 'totp-on-hint' })}
-                  className={ACTION}
-                  disabled={code.length !== 6}
-                  isLoading={confirm.isPending}
-                  size="lg"
-                  type="submit"
-                >
-                  Turn on two-factor
-                </Button>
-                <Button
-                  className={ACTION}
-                  onClick={() => {
-                    setSetupData(null);
-                    setCode('');
-                  }}
-                  size="lg"
-                  variant="ghost"
-                >
-                  Cancel
-                </Button>
-                {code.length === 6 ? null : (
-                  <DisabledHint id="totp-on-hint">Enter the six-digit code first.</DisabledHint>
-                )}
-              </div>
-            </form>
-          </div>
         ) : null}
       </CardContent>
     </Card>
