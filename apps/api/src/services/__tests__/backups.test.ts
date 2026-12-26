@@ -1,9 +1,7 @@
-import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { testPaths } from '../../test/setup.js';
 import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
 import type * as Blueprints from '../blueprints.js';
 
@@ -21,23 +19,7 @@ import type * as Blueprints from '../blueprints.js';
  *    boot the game onto a directory being emptied and repopulated underneath it.
  */
 
-const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const workdir = await mkdtemp(path.join(tmpdir(), 'platter-backups-'));
-const dataDir = path.join(workdir, 'data');
-const backupDir = path.join(workdir, 'backups');
-
-process.env['NODE_ENV'] = 'test';
-process.env['DATABASE_URL'] = `file:${path.join(workdir, 'test.db')}`;
-process.env['DATA_DIR'] = dataDir;
-process.env['BACKUP_DIR'] = backupDir;
-process.env['DEFAULT_NODE_DRIVER'] = 'mock';
-process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
-
-execFileSync(path.join(apiRoot, 'node_modules/.bin/prisma'), ['db', 'push', '--skip-generate'], {
-  cwd: apiRoot,
-  env: process.env,
-  stdio: 'ignore',
-});
+const dataDir = path.join(testPaths.workdir, 'data');
 
 const catalogue = vi.hoisted(() => new Map<string, unknown>());
 
@@ -166,7 +148,6 @@ afterEach(async () => {
   // Every test reuses `SERVER_ID`, so the directories have to go too or one test's archives
   // are counted by the next one's assertions.
   await rm(dataDir, { recursive: true, force: true });
-  await rm(backupDir, { recursive: true, force: true });
 });
 
 /** A promise the test resolves by hand, for holding a lock open at a chosen moment. */
@@ -198,6 +179,17 @@ describe('the ignore glob', () => {
     expect(match('a+b.txt', 'a+b.txt')).toBe(true); // regex metacharacters stay literal
     expect(match('a+b.txt', 'aab.txt')).toBe(false);
     expect(match('', 'anything')).toBe(false);
+  });
+
+  it('matches code points, repeated stars and long paths without crossing a single-star boundary', () => {
+    expect(match('world/?/level.*', 'world/🌲/level.dat')).toBe(true);
+    expect(match('world/?/level.*', 'world/ab/level.dat')).toBe(false);
+    expect(match('world/*/level.*', 'world/a/b/level.dat')).toBe(false);
+    expect(match('world/***/level.*', 'world/a/b/level.dat')).toBe(true);
+    expect(match('world/***/level.*', 'world//level.')).toBe(true);
+    expect(match('a*?*b', 'ab')).toBe(false);
+    expect(match('a*?*b', 'abb')).toBe(true);
+    expect(match('x'.repeat(140) + '*?z', 'x'.repeat(140) + 'az')).toBe(true);
   });
 
   it('ignores nothing when the list is empty, and everything named in it when it is not', () => {

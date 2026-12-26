@@ -1,9 +1,7 @@
-import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { testPaths } from '../../test/setup.js';
 import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
 import type * as Blueprints from '../blueprints.js';
 
@@ -13,21 +11,7 @@ import type * as Blueprints from '../blueprints.js';
  * would just be testing the fake.
  */
 
-const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const workdir = await mkdtemp(path.join(tmpdir(), 'platter-scheduler-'));
-const dataDir = path.join(workdir, 'data');
-
-process.env['NODE_ENV'] = 'test';
-process.env['DATABASE_URL'] = `file:${path.join(workdir, 'test.db')}`;
-process.env['DATA_DIR'] = dataDir;
-process.env['DEFAULT_NODE_DRIVER'] = 'mock';
-process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
-
-execFileSync(path.join(apiRoot, 'node_modules/.bin/prisma'), ['db', 'push', '--skip-generate'], {
-  cwd: apiRoot,
-  env: process.env,
-  stdio: 'ignore',
-});
+const dataDir = path.join(testPaths.workdir, 'data');
 
 const catalogue = vi.hoisted(() => new Map<string, unknown>());
 
@@ -197,7 +181,6 @@ afterEach(async () => {
 
 afterAll(async () => {
   await prisma.$disconnect();
-  await rm(workdir, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -297,7 +280,10 @@ describe('automatic dispatch', () => {
     await lifecycle.installServer(SERVER_ID);
     expect((await prisma.server.findUnique({ where: { id: SERVER_ID } }))?.status).toBe('offline');
 
-    const dueAt = new Date(Date.now() + 30);
+    // Start before inserting the row. Otherwise a slow insert can make the
+    // schedule overdue at boot, when it is intentionally skipped.
+    await scheduler.startScheduler({ intervalMs: 20 });
+    const dueAt = new Date();
     const row = await seedSchedule({
       action: 'start',
       payload: null,
@@ -306,7 +292,6 @@ describe('automatic dispatch', () => {
       nextRunAt: dueAt,
     });
 
-    await scheduler.startScheduler({ intervalMs: 20 });
     await waitForLastRun(row.id);
 
     const updated = await prisma.schedule.findUnique({ where: { id: row.id } });

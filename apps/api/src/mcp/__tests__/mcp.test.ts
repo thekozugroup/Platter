@@ -1,6 +1,4 @@
-import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,8 +6,6 @@ import type { FastifyBaseLogger } from 'fastify';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
-// Type-only, so these are erased: the modules themselves are imported after the environment
-// is configured, further down.
 import type * as ModsService from '../../services/mods.js';
 import type { McpPrincipal } from '../auth.js';
 
@@ -24,19 +20,6 @@ import type { McpPrincipal } from '../auth.js';
 
 const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const srcRoot = path.join(apiRoot, 'src');
-const workdir = await mkdtemp(path.join(tmpdir(), 'platter-mcp-'));
-
-process.env['NODE_ENV'] = 'test';
-process.env['DATABASE_URL'] = `file:${path.join(workdir, 'test.db')}`;
-process.env['DATA_DIR'] = path.join(workdir, 'data');
-process.env['DEFAULT_NODE_DRIVER'] = 'mock';
-process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
-
-execFileSync(path.join(apiRoot, 'node_modules/.bin/prisma'), ['db', 'push', '--skip-generate'], {
-  cwd: apiRoot,
-  env: process.env,
-  stdio: 'ignore',
-});
 
 /**
  * Only the upstream half of the mod service is replaced: resolving a project against Modrinth
@@ -256,7 +239,6 @@ afterEach(() => {
 
 afterAll(async () => {
   await prisma.$disconnect();
-  await rm(workdir, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------------------

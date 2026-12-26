@@ -1,9 +1,4 @@
-import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type Server as NetServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PlatterError, type BlueprintPort } from '@platter/shared';
 
@@ -13,24 +8,6 @@ import { PlatterError, type BlueprintPort } from '@platter/shared';
  * constraint the allocator leans on only exists there, and a fake would test the mock.
  */
 
-const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const workdir = await mkdtemp(path.join(tmpdir(), 'platter-allocations-'));
-
-process.env['NODE_ENV'] = 'test';
-process.env['DATABASE_URL'] = `file:${path.join(workdir, 'test.db')}`;
-process.env['DATA_DIR'] = path.join(workdir, 'data');
-process.env['DEFAULT_NODE_DRIVER'] = 'mock';
-process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
-
-// The schema is pushed rather than hand-written here so these tests cannot drift from
-// prisma/schema.prisma — the unique constraint under test is the one the app ships.
-execFileSync(path.join(apiRoot, 'node_modules/.bin/prisma'), ['db', 'push', '--skip-generate'], {
-  cwd: apiRoot,
-  env: process.env,
-  stdio: 'ignore',
-});
-
-// Imported after the environment is set: `config` reads it once, at module load.
 const { prisma } = await import('../../db.js');
 const { allocatePorts, listAllocations, releasePorts } = await import('../allocations.js');
 
@@ -146,7 +123,6 @@ afterEach(async () => {
 
 afterAll(async () => {
   await prisma.$disconnect();
-  await rm(workdir, { recursive: true, force: true });
 });
 
 describe('allocatePorts', () => {

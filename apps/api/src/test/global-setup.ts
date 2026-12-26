@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,10 +25,13 @@ export async function setup(): Promise<void> {
   workdir = mkdtempSync(path.join(tmpdir(), 'platter-schema-'));
   const templatePath = path.join(workdir, 'template.db');
 
+  // Prisma can miss the initial SQLite file-not-found signal with RUST_LOG=error.
+  // Only touch the private template in this run's newly allocated directory.
+  writeFileSync(templatePath, '', { flag: 'wx' });
   execFileSync(path.join(apiRoot, 'node_modules/.bin/prisma'), ['db', 'push', '--skip-generate'], {
     cwd: apiRoot,
     env: { ...process.env, DATABASE_URL: `file:${templatePath}` },
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'inherit'],
   });
 
   // Read back by every worker process, which inherits this env at fork time.

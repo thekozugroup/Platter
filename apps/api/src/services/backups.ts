@@ -111,60 +111,51 @@ function tokenizeGlob(pattern: string): GlobToken[] {
 }
 
 /**
- * `state[i]` means "the first `i` tokens can have consumed everything read so far".
- * `close` follows the zero-width edges: a star may match nothing, so reaching it also
- * reaches the position after it.
+ * Bit i means the first i tokens matched. A literal or '?' advances one
+ * position, a star can stay put, and either star can also match nothing.
+ * Adjacent stars have already been collapsed, so a single shift covers all
+ * zero-width transitions. A legal pattern has at most 201 bits of state.
  */
-function matchTokens(tokens: readonly GlobToken[], subject: string): boolean {
-  const width = tokens.length + 1;
-  const close = (state: Uint8Array): void => {
-    for (let i = 0; i < tokens.length; i += 1) {
-      if (!state[i]) continue;
-      const token = tokens[i];
-      if (token?.kind === 'star' || token?.kind === 'globstar') state[i + 1] = 1;
-    }
-  };
-
-  let current = new Uint8Array(width);
-  current[0] = 1;
-  close(current);
-
-  for (const ch of subject) {
-    const next = new Uint8Array(width);
-    let live = false;
-    for (let i = 0; i < tokens.length; i += 1) {
-      if (!current[i]) continue;
-      const token = tokens[i];
-      if (token === undefined) continue;
-      switch (token.kind) {
-        case 'char':
-          if (ch === token.value) next[i + 1] = 1;
-          break;
-        case 'one':
-          if (ch !== '/') next[i + 1] = 1;
-          break;
-        case 'star':
-          if (ch !== '/') next[i] = 1;
-          break;
-        case 'globstar':
-          next[i] = 1;
-          break;
-      }
-    }
-    close(next);
-    // Every position died, so no suffix can revive the match. Bailing out here is what
-    // makes a pattern with no wildcards cost its own length rather than the subject's.
-    for (let i = 0; i < width; i += 1) {
-      if (next[i]) {
-        live = true;
+function compileGlob(pattern: string): (subject: string) => boolean {
+  if (!pattern.includes('*') && !pattern.includes('?')) return (subject) => subject === pattern;
+  const tokens = tokenizeGlob(pattern);
+  const literals = new Map<string, bigint>();
+  let one = 0n;
+  let star = 0n;
+  let globstar = 0n;
+  let end = 1n;
+  for (const token of tokens) {
+    switch (token.kind) {
+      case 'char':
+        literals.set(token.value, (literals.get(token.value) ?? 0n) | end);
         break;
-      }
+      case 'one':
+        one |= end;
+        break;
+      case 'star':
+        star |= end;
+        break;
+      case 'globstar':
+        globstar |= end;
+        break;
     }
-    if (!live) return false;
-    current = next;
+    end <<= 1n;
   }
 
-  return current[tokens.length] === 1;
+  const wildcards = star | globstar;
+  const close = (states: bigint) => states | ((states & wildcards) << 1n);
+  const suffix = pattern.slice(Math.max(pattern.lastIndexOf('*'), pattern.lastIndexOf('?')) + 1);
+  return (subject) => {
+    if (suffix && !subject.endsWith(suffix)) return false;
+    let states = close(1n);
+    for (const ch of subject) {
+      const advance = (literals.get(ch) ?? 0n) | (ch === '/' ? 0n : one);
+      const stay = ch === '/' ? globstar : wildcards;
+      states = close(((states & advance) << 1n) | (states & stay));
+      if (states === 0n) return false;
+    }
+    return (states & end) !== 0n;
+  };
 }
 
 /**
@@ -173,16 +164,16 @@ function matchTokens(tokens: readonly GlobToken[], subject: string): boolean {
  * a globbing dependency for four characters.
  */
 export function compileIgnoreMatcher(patterns: readonly string[]): (entryPath: string) => boolean {
-  const compiled = patterns
+  const compiled = [...new Set(patterns)]
     .filter((pattern) => pattern.trim().length > 0)
-    .map((pattern) => ({ tokens: tokenizeGlob(pattern), basenameOnly: !pattern.includes('/') }));
+    .map((pattern) => ({ matches: compileGlob(pattern), basenameOnly: !pattern.includes('/') }));
   if (compiled.length === 0) return () => false;
 
   return (entryPath: string): boolean => {
     const normalised = entryPath.replace(/^\.\/+/, '');
     const basename = normalised.slice(normalised.lastIndexOf('/') + 1);
-    return compiled.some(({ tokens, basenameOnly }) =>
-      matchTokens(tokens, basenameOnly ? basename : normalised),
+    return compiled.some(({ matches, basenameOnly }) =>
+      matches(basenameOnly ? basename : normalised),
     );
   };
 }

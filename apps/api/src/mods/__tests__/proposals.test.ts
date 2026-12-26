@@ -1,10 +1,8 @@
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { testPaths } from '../../test/setup.js';
 import type { ModVersion } from '../registry.js';
 
 /**
@@ -16,21 +14,8 @@ import type { ModVersion } from '../registry.js';
  * is what most of these tests do.
  */
 
-const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const workdir = await mkdtemp(path.join(tmpdir(), 'platter-proposals-'));
-
-process.env['NODE_ENV'] = 'test';
-process.env['DATABASE_URL'] = `file:${path.join(workdir, 'test.db')}`;
-process.env['DATA_DIR'] = path.join(workdir, 'data');
-process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
-// CurseForge must stay unconfigured here: the point is that everything works without it.
+// These tests exercise the Modrinth provider only.
 delete process.env['CURSEFORGE_API_KEY'];
-
-execFileSync(path.join(apiRoot, 'node_modules/.bin/prisma'), ['db', 'push', '--skip-generate'], {
-  cwd: apiRoot,
-  env: process.env,
-  stdio: 'ignore',
-});
 
 /** The provider's answers, mutable so a test can move upstream under a pending proposal. */
 const graph = vi.hoisted(() => ({
@@ -224,14 +209,13 @@ beforeEach(async () => {
   resetModProviders();
   serveJar.mockClear();
   vi.stubGlobal('fetch', serveJar);
-  await rm(path.join(workdir, 'data', 'servers'), { recursive: true, force: true });
+  await rm(path.join(testPaths.workdir, 'data', 'servers'), { recursive: true, force: true });
   await seedServer();
 });
 
 afterAll(async () => {
   vi.unstubAllGlobals();
   await prisma.$disconnect();
-  await rm(workdir, { recursive: true, force: true });
 });
 
 function propose(rationale = 'Adds the admin commands the operator asked for.') {
