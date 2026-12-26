@@ -6,6 +6,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Blueprint, BlueprintSummary, Node, ServerSummary } from '@platter/shared';
 import { PowerControls, powerBlockedReason } from '@/components/servers/power-controls';
 import { ServerCard, blueprintSubtitle } from '@/components/servers/server-card';
+import {
+  VariableFields,
+  defaultVariableValues,
+  variableErrors,
+} from '@/components/servers/variable-fields';
 import { AdvancedModeProvider } from '@/lib/advanced-mode.js';
 import { AuthProvider } from '@/lib/auth.js';
 import { createQueryClient } from '@/lib/query.js';
@@ -483,6 +488,48 @@ describe('ServersPage', () => {
   });
 });
 
+describe('VariableFields', () => {
+  it('never pre-accepts a licence and keeps ordinary boolean settings as switches', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const consent = { ...MINECRAFT_FULL.variables[0]!, default: true, advanced: true };
+    const ordinary = {
+      ...consent,
+      key: 'ENABLE_WHITELIST',
+      label: 'Enable whitelist',
+      description: 'Limit who can join.',
+      required: false,
+      advanced: false,
+    };
+    const variables = [consent, ordinary];
+    const values = defaultVariableValues(variables);
+    expect(values).toEqual({ EULA: '', ENABLE_WHITELIST: 'true' });
+    const errors = variableErrors(variables, values);
+    expect(Object.keys(errors)).toEqual(['EULA']);
+    renderComponent(
+      <VariableFields
+        minecraftEula
+        errors={errors}
+        onChange={onChange}
+        values={values}
+        variables={variables}
+      />,
+    );
+    const eula = screen.getByRole('checkbox', { name: /Minecraft EULA/i });
+    expect(eula).not.toBeChecked();
+    const label = eula.closest('label');
+    expect(label).toHaveAttribute('data-slot', 'checkbox');
+    await user.click(label!);
+    expect(onChange).toHaveBeenCalledWith('EULA', 'true');
+    const toggle = screen.getByRole('checkbox', { name: 'Enable whitelist' });
+    expect(toggle.closest('label')).toHaveAttribute('data-slot', 'switch');
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    expect(onChange).toHaveBeenCalledWith('ENABLE_WHITELIST', 'false');
+    expect(variableErrors(variables, { EULA: 'true', ENABLE_WHITELIST: 'false' })).toEqual({});
+  });
+});
+
 describe('CreateServerPage', () => {
   it('requires a pack even after accepting the EULA, then clears that requirement for Paper', async () => {
     const user = userEvent.setup();
@@ -544,15 +591,37 @@ describe('CreateServerPage', () => {
 
     await user.click(screen.getByRole('button', { name: 'Next' }));
     expect(await screen.findByRole('heading', { name: 'Before it can start' })).toBeInTheDocument();
-    // The EULA is required and has no default, so Create is blocked and says so.
-    expect(screen.getByRole('button', { name: 'Create server' })).toBeDisabled();
-    expect(screen.getByText(/setting still needs attention/)).toBeInTheDocument();
-    // Advanced settings stay collapsed until asked for.
+    const create = screen.getByRole('button', { name: 'Create server' });
+    expect(create).toBeDisabled();
+    expect(create).toHaveAccessibleDescription('Accept the Minecraft EULA to create this server.');
     expect(screen.queryByLabelText('CurseForge pack slug')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('checkbox', { name: /Minecraft EULA/i }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Create server' })).toBeEnabled(),
-    );
+    const eula = screen.getByRole('checkbox', { name: 'I accept the Minecraft EULA' });
+    expect(eula.tagName).toBe('INPUT');
+    expect(eula).toBeRequired();
+    expect(eula).not.toBeChecked();
+    expect(eula).not.toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByText('Accept the EULA before starting this server.')).toBeNull();
+    const terms = screen.getByRole('link', { name: /Read the EULA/ });
+    expect(terms).toHaveAttribute('href', 'https://aka.ms/MinecraftEULA');
+    expect(terms).toHaveAttribute('target', '_blank');
+    expect(terms).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(terms.closest('label')).toBeNull();
+    await user.click(terms);
+    expect(eula).not.toBeChecked();
+    expect(create).toBeDisabled();
+
+    await user.tab({ shift: true });
+    expect(eula).toHaveFocus();
+    await user.keyboard(' ');
+    expect(eula).toBeChecked();
+    expect(create).toBeEnabled();
+    await user.keyboard(' ');
+    expect(eula).not.toBeChecked();
+    expect(eula).toHaveAccessibleDescription('Accept the EULA before starting this server.');
+    expect(create).toBeDisabled();
+    await user.click(screen.getByText('I accept the Minecraft EULA'));
+    expect(eula).toBeChecked();
+    expect(create).toBeEnabled();
   });
 });

@@ -58,16 +58,21 @@ test.describe('a Minecraft server, from nothing to gone', () => {
     // `level: 2` is the step heading; the panel below also has an h3 "Game settings".
     await expect(page.getByRole('heading', { level: 2, name: 'Settings' })).toBeVisible();
 
-    /*
-     * The EULA is a required boolean the client treats as unanswered while it is off. The API
-     * would accept `EULA=false` and hand back a server that installs and never boots, so the
-     * client refuses first — and says so, rather than silently disabling Create.
-     */
+    // Consent must be an explicit choice. Show its purpose before the first click.
     const eula = page.getByRole('checkbox', { name: /Minecraft EULA/i });
-    await expect(eula).toHaveAttribute('aria-invalid', 'true');
-    await choose(eula);
-
     const create = page.getByRole('button', { name: 'Create server' });
+    await expect(eula).not.toBeChecked();
+    await expect(eula).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(eula).toHaveJSProperty('required', true);
+    await expect(page.getByRole('link', { name: /Read the EULA/ })).toHaveAttribute(
+      'href',
+      'https://aka.ms/MinecraftEULA',
+    );
+    await expect(create).toBeDisabled();
+    await expect(create).toHaveAccessibleDescription(
+      'Accept the Minecraft EULA to create this server.',
+    );
+    await choose(eula);
     await expect(create).toBeEnabled();
     await create.click();
 

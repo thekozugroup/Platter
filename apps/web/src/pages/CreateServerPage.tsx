@@ -202,7 +202,7 @@ export function CreateServerPage() {
       {
         key: 'settings',
         title: 'Settings',
-        blurb: 'The game’s own options. Sensible defaults are already filled in.',
+        blurb: 'Review the settings before creating your server.',
       },
     );
     return list;
@@ -214,6 +214,7 @@ export function CreateServerPage() {
   }, [steps.length]);
 
   const selectedType = variables[TYPE_VARIABLE_KEY] ?? RECOMMENDED_TYPE;
+  const minecraftEula = blueprintKey === 'minecraft-java' || blueprintKey === 'minecraft-bedrock';
   const choosingPack = showTypeStep && selectedType === 'MODRINTH';
   const java25 = choosingPack && requiresJava25(pack?.target.gameVersion ?? '');
   const omitKeys = useMemo(() => {
@@ -296,6 +297,11 @@ export function CreateServerPage() {
         case 'settings': {
           if (packBlocker) return packBlocker;
           const outstanding = Object.keys(settingsErrors).length;
+          if (minecraftEula && outstanding === 1 && settingsErrors.EULA) {
+            return (
+              apiErrors['variables.EULA'] ?? 'Accept the Minecraft EULA to create this server.'
+            );
+          }
           return outstanding === 0
             ? null
             : `${outstanding} setting${outstanding === 1 ? ' still needs' : 's still need'} attention.`;
@@ -313,6 +319,8 @@ export function CreateServerPage() {
       limits,
       capacity,
       settingsErrors,
+      minecraftEula,
+      apiErrors,
       packBlocker,
     ],
   );
@@ -595,6 +603,7 @@ export function CreateServerPage() {
                   {step.key === 'settings' && blueprint ? (
                     <VariableFields
                       errors={settingsErrors}
+                      minecraftEula={minecraftEula}
                       omitKeys={omitKeys}
                       onChange={setVariable}
                       promoteKeys={promoteKeys}

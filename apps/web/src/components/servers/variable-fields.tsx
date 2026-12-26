@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import type { BlueprintVariable } from '@platter/shared';
 import { ChevronDown } from 'pixelarticons/react/ChevronDown.js';
+import { ExternalLink } from 'pixelarticons/react/ExternalLink.js';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Field,
   FieldContent,
@@ -10,6 +12,7 @@ import {
   FieldGroup,
   FieldLabel,
   FieldRequiredIndicator,
+  useField,
 } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
@@ -27,13 +30,8 @@ import { cn } from '@/lib/utils';
  * A blueprint's variables, rendered from its own declared schema.
  *
  * Blueprints are data: adding a game, or a setting to a game, must not mean shipping a new
- * build of this client. So nothing here is keyed to a particular variable — the *type* decides
- * the control, and the blueprint's `required` and `advanced` flags decide where it sits.
- *
- * The one judgement call this file makes is that a required variable is never behind a
- * disclosure. Minecraft's EULA is the case that matters: it has no default, the server refuses
- * to boot without it, and burying it under "Advanced" would produce a server that installs
- * perfectly and then dies on first start with a message nobody reads.
+ * build of this client. Types choose controls. The Minecraft wizard also distinguishes
+ * explicit agreement to a licence from a switch that changes a game setting.
  */
 
 /** Variables arrive as strings on the wire; booleans are `"true"` / `"false"`. */
@@ -53,7 +51,9 @@ export function defaultVariableValues(variables: readonly BlueprintVariable[]): 
   const values: VariableValues = {};
   for (const variable of variables) {
     if (!isVisible(variable)) continue;
-    values[variable.key] = variable.default === null ? '' : String(variable.default);
+    // A blueprint default must never stand in for a person's consent.
+    const consent = variable.key === 'EULA' && variable.type === 'boolean';
+    values[variable.key] = consent || variable.default === null ? '' : String(variable.default);
   }
   return values;
 }
@@ -74,6 +74,7 @@ export function validateVariableValue(
 
   if (variable.type === 'boolean') {
     if (variable.required && value !== 'true') {
+      if (variable.key === 'EULA') return 'Accept the EULA before starting this server.';
       return `Turn “${variable.label}” on before the server can start.`;
     }
     return null;
@@ -133,18 +134,63 @@ export function variableErrors(
 
 const CONTROL_HEIGHT = 'h-11';
 
+function EulaCheckbox({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const field = useField();
+  return (
+    <Checkbox
+      aria-describedby={field.invalid ? field.ids.errorText : undefined}
+      checked={value === 'true'}
+      className="hit-target mt-3 size-5"
+      id={field.ids.control}
+      ids={{ label: field.ids.label }}
+      onCheckedChange={({ checked }) => onChange(checked === true ? 'true' : 'false')}
+    />
+  );
+}
+
 function VariableField({
   variable,
   value,
   onChange,
   error,
+  minecraftEula = false,
 }: {
   variable: BlueprintVariable;
+  minecraftEula?: boolean;
   value: string;
   onChange: (next: string) => void;
   error?: string | undefined;
 }) {
   const invalid = Boolean(error);
+
+  if (minecraftEula) {
+    // Empty means untouched. The wizard still blocks submission, but an
+    // operator reading the terms has not made a validation mistake.
+    const showError = invalid && value !== '';
+    return (
+      <Field className="gap-3" invalid={showError} orientation="horizontal" required>
+        <EulaCheckbox value={value} onChange={onChange} />
+        <FieldContent>
+          <div className="flex flex-wrap items-center gap-x-5">
+            <FieldLabel className="min-h-11 cursor-pointer items-center text-subhead">
+              {variable.label}
+            </FieldLabel>
+            <a
+              className="inline-flex min-h-11 items-center gap-1.5 text-subhead text-label-secondary underline underline-offset-2 hover:text-label"
+              href="https://aka.ms/MinecraftEULA"
+              rel="noopener noreferrer"
+              target="_blank"
+            >
+              Read the EULA
+              <ExternalLink aria-hidden className="size-3.5" />
+              <span className="sr-only">(opens in a new tab)</span>
+            </a>
+          </div>
+          {showError ? <FieldError>{error}</FieldError> : null}
+        </FieldContent>
+      </Field>
+    );
+  }
 
   if (variable.type === 'boolean') {
     return (
@@ -259,6 +305,8 @@ export interface VariableFieldsProps {
   onChange: (key: string, value: string) => void;
   /** Keyed by variable key. Merge API field errors in here after a failed submit. */
   errors?: Record<string, string>;
+  /** Only Minecraft uses the Minecraft legal terms. */
+  minecraftEula?: boolean;
   /** Rendered elsewhere on the page — Minecraft's `TYPE` belongs to its own picker. */
   omitKeys?: readonly string[];
   /**
@@ -274,6 +322,7 @@ export function VariableFields({
   values,
   onChange,
   errors = {},
+  minecraftEula = false,
   omitKeys = [],
   promoteKeys = [],
   className,
@@ -282,12 +331,13 @@ export function VariableFields({
     (variable) => isVisible(variable) && !omitKeys.includes(variable.key),
   );
 
-  const promoted = visible.filter(
-    (variable) => !variable.advanced || promoteKeys.includes(variable.key),
-  );
-  const advanced = visible.filter(
-    (variable) => variable.advanced && !promoteKeys.includes(variable.key),
-  );
+  const consent = minecraftEula
+    ? visible.find((v) => v.key === 'EULA' && v.type === 'boolean' && v.required)
+    : undefined;
+  const isPromoted = (variable: BlueprintVariable) =>
+    variable === consent || !variable.advanced || promoteKeys.includes(variable.key);
+  const promoted = visible.filter(isPromoted);
+  const advanced = visible.filter((variable) => !isPromoted(variable));
 
   /*
    * Two ways in, and one override.
@@ -313,17 +363,13 @@ export function VariableFields({
     <div className={cn('flex flex-col gap-8', className)}>
       {required.length > 0 ? (
         <section className="flex flex-col gap-4">
-          <div className="flex flex-col gap-1">
-            <h3 className="font-sans text-title-3 font-semibold text-label">Before it can start</h3>
-            <p className="max-w-prose text-subhead text-label-secondary">
-              The server will not boot until these are answered.
-            </p>
-          </div>
+          <h3 className="font-sans text-title-3 font-semibold text-label">Before it can start</h3>
           <FieldGroup className="gap-6">
             {required.map((variable) => (
               <VariableField
                 error={errors[variable.key]}
                 key={variable.key}
+                minecraftEula={variable === consent}
                 onChange={(next) => onChange(variable.key, next)}
                 value={values[variable.key] ?? ''}
                 variable={variable}
@@ -338,8 +384,7 @@ export function VariableFields({
           <div className="flex flex-col gap-1">
             <h3 className="font-sans text-title-3 font-semibold text-label">Game settings</h3>
             <p className="max-w-prose text-subhead text-label-secondary">
-              Defaults are filled in. Each setting can be changed later without recreating the
-              server.
+              You can change these settings later.
             </p>
           </div>
           <FieldGroup className="gap-6">
