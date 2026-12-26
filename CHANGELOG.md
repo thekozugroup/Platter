@@ -80,8 +80,10 @@ change behaviour — the entry will say so.
   review compatible releases and stage a pin while the server is stopped.
   [Check a page of servers](docs/MODRINTH.md#check-several-servers) with
   one catalog lookup per project, even when versions differ. Compare indexed
-  files, loader versions and bundled overrides while players are online. Platter
-  discards a comparison if the configured pin changes during the transfer.
+  files, loader versions and bundled overrides while players are online.
+  [Review warnings](docs/MODRINTH.md#compare-pack-files) for changed JARs
+  that keep the same filename and packs that supply or remove
+  `server.properties`. Platter discards the comparison if the configured pin changes.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
 - Preview a release before creating a server. Review required mods, optional

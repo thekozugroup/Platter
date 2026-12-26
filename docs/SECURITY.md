@@ -561,7 +561,9 @@ restricts each archive to the matching project and version on
 index. It never follows download URLs from inside a pack. For bundled server
 overrides the Rust worker checks ZIP headers, sizes and integrity while
 streaming file contents into SHA-256. It returns paths and change counts.
-It never extracts those files to the game directory. A matching archive
+It never extracts those files to the game directory. The same-path JAR
+and `server.properties` warnings come from the two releases. They
+require no extra request or read of local settings. A matching archive
 digest confirms the registry's bytes.
 Only run packs from authors you trust.
 

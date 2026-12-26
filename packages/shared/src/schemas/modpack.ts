@@ -236,6 +236,9 @@ export const modpackComparisonSchema = z.object({
   current: serverIndex,
   target: serverIndex,
   ...changes,
+  // Archive hints only. No installed files or server settings are read.
+  reusedJars: fileChanges.optional(),
+  serverProperties: z.enum(['supplied', 'changed', 'removed', 'unavailable']).nullable().optional(),
   // Absent for archive-only comparisons. Null means the separate disk
   // check was requested but could not be performed safely.
   localConfig: modpackConfigCheckSchema.nullable().optional(),

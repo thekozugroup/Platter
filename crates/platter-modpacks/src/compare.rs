@@ -10,6 +10,7 @@
 //! read-only storage check. Never forward configPlan to a client.
 mod archive;
 mod config;
+mod installer;
 mod overrides;
 mod required;
 
@@ -372,6 +373,8 @@ struct Report<'a> {
     #[serde(flatten)]
     index: Comparison<'a, Summary>,
     loader_versions: LoaderVersions,
+    reused_jars: Changes<'a>,
+    server_properties: Option<installer::Properties>,
     overrides: Option<Comparison<'a, Totals>>,
     // Absent when not requested, null if either tree was unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -509,6 +512,13 @@ pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
     };
     let mut report = Report {
         index,
+        reused_jars: installer::reused_jars(&before.files, &after.files),
+        server_properties: installer::properties(
+            &before.files,
+            &after.files,
+            current_overrides.as_ref(),
+            target_overrides.as_ref(),
+        ),
         loader_versions: LoaderVersions {
             current: before.loader_version,
             target: after.loader_version,

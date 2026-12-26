@@ -171,8 +171,9 @@ fresh check. An unknown current version needs a separate review on the server.
    independent copy off the game host when the world is important.
 5. Select **Pin version**. This changes the configuration. The server stays
    stopped. Select **Start** when ready to install the new version.
-6. Read the console, check the world and have players update their clients.
-   A configured version by itself is not proof that installation succeeded.
+6. Read the console and [check the installed mods](#check-the-mods-on-disk).
+   Review your settings and the world before players reconnect. Have
+   players update their clients to the same release.
 
 **A modpack update can remove blocks and items.** Taking a backup from the review is
 optional. Once you ask Platter to create one, the dialog waits for it to finish
@@ -228,6 +229,21 @@ configuration and scripts. When `overrides/` and `server-overrides/` provide
 the same path, the server copy wins. Platter compares the resulting contents
 and reports them separately from indexed files. The summary keeps override
 and loader changes visible when you collapse the list.
+
+**Changed JARs at the same path** flags a mod when the new release
+keeps its filename but changes its size or a comparable checksum.
+The [installer can skip a file that already exists](https://github.com/itzg/mc-image-helper/blob/1.64.1/src/main/java/me/itzg/helpers/modrinth/ModrinthApiClient.java#L316-L323).
+The release marker can match even when an old JAR remains on disk.
+Run **Check server mods** after startup. If a required file differs,
+stop the server and save a copy outside the active mods folder before
+replacing anything. Check that the pack manages that file.
+
+**Server settings** need their own backup. Look for a warning if the pack
+supplies, changes or drops `server.properties`. The installer can
+[replace local edits](https://github.com/itzg/mc-image-helper/blob/1.64.1/src/main/java/me/itzg/helpers/modrinth/ModrinthPackInstaller.java#L179-L215)
+even when both releases ship identical overrides. It can also
+[remove previously tracked files](https://github.com/itzg/mc-image-helper/blob/1.64.1/src/main/java/me/itzg/helpers/files/Manifests.java#L35-L52).
+Save the settings, scripts and other custom files you need.
 
 - The comparison skips client-only files. It never downloads individual mods,
   reads the live world or predicts which local changes an installer will keep.
@@ -476,6 +492,13 @@ Comparing and staging require a signed-in user session with `server.view`,
 current ID as `expectedVersion`, the target `versionId`, `loader`,
 `gameVersion`, `currentSize` and `targetSize` in bytes. Use the values from
 the version response. Platter checks them against the catalog before downloading.
+
+In a comparison, `reusedJars` reports the count and first 30 paths
+of changed indexed JARs directly under `mods/` with supported names.
+`serverProperties` reports `changed`, `supplied`, `removed` or
+`unavailable`. It is absent when neither release declares the root file
+and both sets of overrides were checked. Older responses can omit both
+fields.
 
 Platter checks the sign-in again before committing a new pin or returning
 a server file report. If the sign-in ends during the transfer, sign in

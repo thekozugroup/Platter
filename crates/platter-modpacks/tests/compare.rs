@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 
 #[path = "compare/config.rs"]
 mod config;
+#[path = "compare/installer.rs"]
+mod installer;
 #[path = "compare/preview.rs"]
 mod preview;
 #[path = "compare/required.rs"]
@@ -436,6 +438,8 @@ fn effective_server_files_are_separate_from_indexed_files() {
     );
     let legacy = compare(&current, &target);
     let mut expected = legacy.clone();
+    expected["data"]["reusedJars"] = json!({"count":0,"paths":[]});
+    expected["data"]["serverProperties"] = Value::Null;
     expected["data"]["loaderVersions"] = json!({"current":"0.16.4","target":"0.17.0+test"});
     expected["data"]["overrides"] = json!({
         "current":{"count":3,"bytes":12}, "target":{"count":4,"bytes":11},

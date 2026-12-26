@@ -75,6 +75,13 @@ function FileTotals({
   );
 }
 
+const settingsRisk = {
+  changed: 'The pack changes server.properties. Back up your settings before starting.',
+  supplied: 'The target pack includes server.properties. Back up your settings before starting.',
+  removed: 'The pack drops server.properties. The installer may remove your local copy.',
+  unavailable: 'Could not check whether the pack supplies server.properties.',
+} satisfies Record<NonNullable<ModpackComparison['serverProperties']>, string>;
+
 function ComparisonSummary({ data, loader }: { data: ModpackComparison; loader: string }) {
   const { overrides, loaderVersions } = data;
   // Keep changes outside the index visible even with the report collapsed.
@@ -102,6 +109,15 @@ function ComparisonSummary({ data, loader }: { data: ModpackComparison; loader: 
         {' · '}
         {bundled}
       </span>
+      {data.reusedJars?.count ? (
+        <span className="block font-medium text-label">
+          {formatCount(data.reusedJars.count, 'JAR')} changed without a rename. The installer may
+          keep older copies.
+        </span>
+      ) : null}
+      {data.serverProperties ? (
+        <span className="block font-medium text-label">{settingsRisk[data.serverProperties]}</span>
+      ) : null}
       {loaderVersions && (!loaderVersions.current || !loaderVersions.target) ? (
         <span className="block">
           {packLoaderName(loader)} loader version comparison unavailable.
@@ -145,8 +161,12 @@ function OverrideChanges({ bundle }: { bundle: ModpackComparison['overrides'] })
         </div>
       ) : null}
       <p className="max-w-prose">
-        These files ship inside the pack. A server override takes priority over a shared file at the
-        same path.
+        Back up local edits.{' '}
+        {bundle.target.count
+          ? 'The installer may replace them even when the bundled file is unchanged. '
+          : null}
+        {bundle.removed.count ? 'It may delete files dropped by the pack. ' : null}
+        {bundle.target.count ? 'Server overrides take priority over shared files.' : null}
       </p>
     </section>
   );
@@ -201,7 +221,7 @@ function ConfigDetails({ check }: { check: ModpackConfigCheck }) {
       </p>
       <p className="max-w-prose">
         Files may change after this check. Back up local edits before switching packs. The installer
-        may keep or replace them.
+        may replace them or remove files the target pack drops.
       </p>
     </section>
   );
@@ -242,6 +262,16 @@ function Changes({
         These counts include optional server files from each index. Renamed files appear as removed
         and added.
       </p>
+      {data.reusedJars?.count ? (
+        <section className="min-w-0" aria-label="Same-name JAR changes">
+          <FileGroup label="Changed JARs at the same path" group={data.reusedJars} />
+          <p className="max-w-prose">
+            Check required JARs after startup. This list compares size or a shared checksum for
+            indexed server files directly in <code>mods/</code>, including optional server JARs. It
+            excludes hidden or overlong names and JARs supplied only by bundled overrides.
+          </p>
+        </section>
+      ) : null}
       <OverrideChanges bundle={data.overrides} />
       <p className="max-w-prose">
         {config === undefined

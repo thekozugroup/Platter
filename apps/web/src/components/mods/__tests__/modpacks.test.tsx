@@ -524,6 +524,50 @@ describe('Modrinth file comparison', () => {
     );
   });
 
+  it('keeps same-path warnings visible when collapsed and renders a separate safe sample', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={server} />);
+    post.mockResolvedValueOnce({
+      ...report,
+      reusedJars: { count: 2, paths: ['mods/<script>.jar'] },
+      serverProperties: 'changed',
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+    const group = await screen.findByRole('region', { name: 'Same-name JAR changes' });
+    expect(group).toHaveTextContent(/optional server JARs/);
+    expect(group).toHaveTextContent(/JARs supplied only by bundled overrides/);
+    await user.click(screen.getByText('Changed JARs at the same path (2)'));
+    expect(group).toHaveTextContent(/Showing the first 1 of 2/);
+    expect(group.querySelector('script')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Hide comparison' }));
+    expect(screen.getByText(/2 JARs changed without a rename/)).toBeVisible();
+    expect(screen.getByText(/pack changes server.properties/)).toBeVisible();
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it('warns about replacing local files even with no bundled changes', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={server} />);
+    const empty = { count: 0, paths: [] };
+    post.mockResolvedValueOnce({
+      ...report,
+      serverProperties: 'removed',
+      reusedJars: empty,
+      overrides: {
+        current: { count: 1, bytes: 1 },
+        target: { count: 1, bytes: 1 },
+        removed: empty,
+        added: empty,
+        changed: empty,
+        unchanged: 1,
+      },
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+    expect(await screen.findByText(/even when the bundled file is unchanged/)).toBeVisible();
+    expect(screen.getByText(/installer may remove your local copy/)).toBeVisible();
+    expect(screen.queryByText(/changed without a rename/)).toBeNull();
+  });
+
   it('separates bundled overrides from indexed files and keeps names as inert text', async () => {
     const { user, post } = renderWithApi(<PackUpdates server={server} />);
     post.mockResolvedValueOnce({
@@ -556,12 +600,16 @@ describe('Modrinth file comparison', () => {
     const { user, post } = renderWithApi(<PackUpdates server={server} />);
     post.mockResolvedValueOnce({
       ...report,
+      serverProperties: 'unavailable',
       loaderVersions: { current: null, target: '0.17.2' },
       overrides: null,
     });
     await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
     await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
     expect(await screen.findByText(/Bundled server overrides could not be compared/)).toBeVisible();
+    expect(
+      screen.getByText(/Could not check whether the pack supplies server.properties/),
+    ).toBeVisible();
     expect(screen.getByText('version unavailable')).toBeVisible();
     expect(screen.getByText('Fabric loader version comparison unavailable.')).toBeVisible();
     expect(screen.queryByText(/loader changes from/)).toBeNull();

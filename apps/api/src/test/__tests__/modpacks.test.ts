@@ -1819,6 +1819,8 @@ describe('Modrinth file comparison', () => {
       removed: { count: 1, paths: ['gone'] },
       changed: { count: 1, paths: ['settings'] },
       unchanged: 1,
+      reusedJars: { count: 0, paths: [] },
+      serverProperties: null,
       loaderVersions: { current: '0.16.0', target: '0.16.0' },
       overrides: {
         current: { count: 0, bytes: 0 },
@@ -2246,6 +2248,27 @@ describe('Modrinth file comparison', () => {
       expect(result.body).not.toMatch(/localConfig|configPlan/);
       expect(downloads).toHaveLength(2);
     });
+  });
+
+  it('reports same-name JAR changes and bundled settings risk without returning values', async () => {
+    const { id } = await configured();
+    const first = indexArchive(
+      [shared],
+      [['overrides/server.properties', Buffer.from('old-private-value')]],
+    );
+    const second = indexArchive(
+      [{ ...shared, hashes: { sha1: 'f'.repeat(40) } }],
+      [['server-overrides/server.properties', Buffer.from('new-private-value')]],
+    );
+    rows = [published(old, first), published(next, second)];
+    fetchFile = (body) => file(body === current ? first : second);
+    const result = await compare(id, { currentSize: first.length, targetSize: second.length });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.json()).toMatchObject({
+      reusedJars: { count: 1, paths: ['mods/shared.jar'] },
+      serverProperties: 'changed',
+    });
+    expect(result.body).not.toMatch(/private-value|sha1|configPlan|example.invalid/);
   });
 
   it('compares effective server overrides and loader versions without exposing private file contents', async () => {
