@@ -10,6 +10,7 @@ import { notFound } from '../lib/errors.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { getDriverForNode } from '../orchestration/registry.js';
 import {
+  parseTps,
   readMinecraftHealth,
   type HealthUnavailableReason,
   type MinecraftHealth,
@@ -335,9 +336,13 @@ function reconcileOnline(
 // Server context
 // ---------------------------------------------------------------------------
 
-interface ServerContext {
-  properties?: ReturnType<typeof readServerProperties>;
+interface ServerContext extends GameContext {
   server: ServerRow;
+}
+
+interface GameContext {
+  properties?: ReturnType<typeof readServerProperties>;
+  server: Pick<ServerRow, 'id' | 'name' | 'containerId' | 'blueprintKey' | 'suspended' | 'status'>;
   node: NodeRow;
   blueprint: Blueprint | null;
   allocations: Array<{
@@ -351,7 +356,7 @@ interface ServerContext {
 
 // Contexts live for one request only. Share a single read between the
 // RCON password lookup, two parallel ban queries and the roster settings.
-function propertiesFor(context: ServerContext) {
+function propertiesFor(context: GameContext) {
   return (context.properties ??= readProjected(context.server.id, 'rcon'));
 }
 
@@ -440,7 +445,7 @@ type RconResolution =
  * are checked, because the second is the default configuration — without it, RCON would be
  * unavailable on every server nobody explicitly configured.
  */
-function configuredRcon(context: ServerContext): RconResolution {
+function configuredRcon(context: GameContext): RconResolution {
   const { server, node, blueprint, variables } = context;
   const name = server.name;
 
@@ -519,7 +524,7 @@ function settingsProjection(context: ServerContext) {
   return configured.ok && !configured.endpoint.password ? 'all' : 'settings';
 }
 
-async function resolveRcon(context: ServerContext): Promise<RconResolution> {
+async function resolveRcon(context: GameContext): Promise<RconResolution> {
   const configured = configuredRcon(context);
   if (!configured.ok || configured.endpoint.password) return configured;
   const name = context.server.name;
@@ -813,7 +818,11 @@ interface LiveOnline {
  * which is a configuration plenty of operators choose deliberately. When neither answers,
  * the log-derived set stands on its own and the caller is told which it got.
  */
-async function readOnline(context: ServerContext, includeNames = true): Promise<LiveOnline> {
+async function readOnline(
+  context: GameContext,
+  includeNames = true,
+  sample?: { resolution: RconResolution; signal: AbortSignal },
+): Promise<LiveOnline> {
   const empty: LiveOnline = {
     source: 'logs',
     names: null,
@@ -828,7 +837,7 @@ async function readOnline(context: ServerContext, includeNames = true): Promise<
     return { ...empty, unavailable: 'offline', unavailableMessage: 'This server is not running.' };
   }
 
-  const resolution = await resolveRcon(context);
+  const resolution = sample?.resolution ?? (await resolveRcon(context));
   if (resolution.ok) {
     try {
       const parsed = parseListOutput(
@@ -859,6 +868,7 @@ async function readOnline(context: ServerContext, includeNames = true): Promise<
     empty.unavailableMessage = resolution.message;
   }
 
+  sample?.signal.throwIfAborted();
   const queryPort = context.allocations.find((row) => row.portName === 'query');
   if (
     queryPort &&
@@ -871,6 +881,7 @@ async function readOnline(context: ServerContext, includeNames = true): Promise<
       host: hostFor(context.node, queryPort.hostIp),
       port: queryPort.hostPort,
       timeoutMs: QUERY_TIMEOUT_MS,
+      ...(sample && { signal: sample.signal }),
       denyLoopback: panelUsesBridge() || remoteDaemon(context.node),
     };
     if (!includeNames) {
@@ -995,6 +1006,98 @@ export async function getPlayerCount(
   const live = await readOnline(context, false);
   if (live.onlineCount === null) return null;
   return { online: live.onlineCount, max: live.maxPlayers };
+}
+
+// A generated RCON password needs one of the three roster workers. Leave one
+// available to interactive readers even if every game has an auto-generated password.
+const backgroundResolution = workerPool(2, 2, 'Background game checks are busy.');
+
+// Fetch once per tick. Launching Prisma findUnique as each slot became
+// available would turn a single pass into up to three queries per server.
+export async function listGameTargets() {
+  const captured = performance.now();
+  const rows = await prisma.server.findMany({
+    where: { status: 'running', suspended: false, blueprintKey: 'minecraft-java' },
+    select: {
+      id: true,
+      createdAt: true,
+      nodeId: true,
+      containerId: true,
+      startedAt: true,
+      name: true,
+      blueprintKey: true,
+      status: true,
+      suspended: true,
+      node: true,
+      variables: true,
+      allocations: {
+        where: { portName: { in: ['rcon', 'query'] } },
+        select: { portName: true, hostIp: true, hostPort: true, protocol: true },
+      },
+    },
+  });
+  return rows.map(({ variables: raw, node, allocations, ...server }) => {
+    const all = parseVariables(raw);
+    const variables: Record<string, string> = {};
+    // Keep unrelated credentials out of the work queue.
+    for (const key of ['TYPE', 'ENABLE_QUERY', 'ENABLE_RCON', 'RCON_PASSWORD', 'RCON_PORT']) {
+      const value = all[key];
+      if (value !== undefined) variables[key] = value;
+    }
+    return { ...server, node, allocations, variables, captured };
+  });
+}
+
+/** Use one resolution for both readings. The chart needs TPS, never MSPT. */
+export async function getGameMetrics(
+  target: Awaited<ReturnType<typeof listGameTargets>>[number],
+  signal: AbortSignal,
+) {
+  let context: GameContext;
+  if (performance.now() - target.captured > 10_000) {
+    // A saturated queue can lag behind configuration or allocation changes.
+    const fresh = await loadContext(target.id);
+    const row = fresh.server;
+    if (
+      row.createdAt.getTime() !== target.createdAt.getTime() ||
+      row.nodeId !== target.nodeId ||
+      row.containerId !== target.containerId ||
+      row.startedAt?.getTime() !== target.startedAt?.getTime()
+    )
+      return null;
+    context = fresh;
+  } else {
+    const { node, allocations, variables } = target;
+    context = {
+      server: target,
+      node,
+      allocations,
+      variables,
+      blueprint: getBlueprint(target.blueprintKey),
+    };
+  }
+  const { server } = context;
+  if (
+    signal.aborted ||
+    server.suspended ||
+    server.status !== 'running' ||
+    context.blueprint?.key !== 'minecraft-java'
+  )
+    return null;
+
+  const resolution = await backgroundResolution(() => resolveRcon(context), signal);
+  if (signal.aborted) return null;
+  const [players, tps] = await Promise.all([
+    readOnline(context, false, { resolution, signal })
+      .then((live) => live.onlineCount)
+      .catch(() => null),
+    resolution.ok
+      ? rconCommand(resolution.endpoint, 'tps', { key: server.id, label: server.name })
+          .then((output) => parseTps(output)?.oneMinute ?? null)
+          .catch(() => null)
+      : null,
+  ]);
+  return signal.aborted ? null : { players, tps };
 }
 
 // ---------------------------------------------------------------------------

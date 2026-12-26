@@ -321,6 +321,15 @@ repeating it after a timeout.
 
 ## Monitoring history
 
+The [collector](../apps/api/src/services/metrics.ts) keeps one waiting
+entry per server per metric group. It starts up to 32 Docker stats calls,
+four disk measurements and four Java readings at once. Slow targets keep
+their slots while other servers move through the queue. The default
+intervals are ten seconds for container stats and one minute for disk
+and game readings. A busy node can leave gaps in the charts. Java
+readings share a connection lookup for the player count and tick rate.
+A local stop event discards a pending process reading for that run.
+
 The [time series store](../apps/api/src/services/timeseries.ts) keeps a
 separate `metrics.db`. It flushes buffered readings every ten seconds.
 The normal retention periods are three hours for ten-second samples,

@@ -1,10 +1,9 @@
-import type { Node as NodeRow } from '@prisma/client';
 import type { FastifyBaseLogger, FastifyPluginAsync } from 'fastify';
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 import { prisma } from '../db.js';
 import { getDriverForNode } from '../orchestration/registry.js';
-import { forEachDisk } from './disk-usage.js';
-import { getPlayerCount, getServerHealth } from './players.js';
+import { getLogHub } from '../orchestration/log-buffer.js';
+import { getGameMetrics, listGameTargets } from './players.js';
 import { recordSample } from './timeseries.js';
 
 /**
@@ -144,171 +143,205 @@ const HAS_DATA_DIR_STATUSES: readonly string[] = [
   'suspended',
 ];
 
-let collectTimer: NodeJS.Timeout | null = null;
-let diskTimer: NodeJS.Timeout | null = null;
-let gameTimer: NodeJS.Timeout | null = null;
-let collectingUsage = false;
-let collectingDisk = false;
-let collectingGame = false;
+const timers: NodeJS.Timeout[] = [];
 let collectorLogger: FastifyBaseLogger | null = null;
 
-type ServerWithNode = { id: string; node: NodeRow };
+const identity = { id: true, nodeId: true, createdAt: true } as const;
+const processIdentity = { ...identity, containerId: true, startedAt: true } as const;
+type Target = {
+  id: string;
+  nodeId: string;
+  createdAt: Date;
+  containerId?: string | null;
+  startedAt?: Date | null;
+};
+
+function sameTarget(a: Target, b: Target) {
+  return (
+    a.nodeId === b.nodeId &&
+    a.createdAt.getTime() === b.createdAt.getTime() &&
+    a.containerId === b.containerId &&
+    a.startedAt?.getTime() === b.startedAt?.getTime()
+  );
+}
 
 /**
- * CPU, memory and network are cheap to read (one call into the driver, already-computed
- * counters) and change fast enough to be worth a chart's fine resolution, so they run on
- * the short interval.
+ * One FIFO entry per waiting server. Refresh queued targets in place so
+ * a slow fleet retains its place across ticks. No barrier at the end of a
+ * pass: a stuck target occupies one slot, not everybody's next interval.
  */
-async function collectUsageOnce(): Promise<void> {
-  if (collectingUsage) return;
-  collectingUsage = true;
-  try {
-    const servers: ServerWithNode[] = await prisma.server.findMany({
-      where: { status: 'running' },
-      select: { id: true, node: true },
-    });
+function sampler<T extends Target>(
+  metric: string,
+  limit: number,
+  list: () => Promise<T[]>,
+  sample: (server: T, signal: AbortSignal) => Promise<void>,
+) {
+  type Task = { server: T; stop: AbortController };
+  const waiting = new Map<string, Task>();
+  const active = new Map<string, Task & { work: Promise<void> }>();
+  let listing: AbortController | null = null;
+  let restart = false;
 
-    await Promise.all(
-      servers.map(async (server) => {
-        try {
-          const driver = getDriverForNode(server.node);
-          const usage = await driver.usage(server.id);
-          if (!usage) return;
-          recordSample(server.id, 'cpu', usage.cpuPercent, usage.sampledAt);
-          recordSample(server.id, 'memory', usage.memoryBytes, usage.sampledAt);
-          // Cumulative counters, not deltas — a chart wanting throughput diffs consecutive
-          // points itself, the same way it would read a Prometheus counter.
-          recordSample(server.id, 'networkRx', usage.networkRxBytes, usage.sampledAt);
-          recordSample(server.id, 'networkTx', usage.networkTxBytes, usage.sampledAt);
-        } catch (error) {
-          collectorLogger?.warn(
-            { err: error, serverId: server.id },
-            'failed to sample container usage',
-          );
+  function pump() {
+    for (const [id, { server, stop }] of waiting) {
+      if (active.size >= limit) break;
+      // An old generation still owns this slot until its actual I/O settles.
+      if (active.has(id)) continue;
+      waiting.delete(id);
+      const work = Promise.resolve()
+        .then(() => {
+          if (!stop.signal.aborted) return sample(server, stop.signal);
+        })
+        .catch((error) => {
+          if (!stop.signal.aborted)
+            collectorLogger?.warn({ err: error, serverId: id }, 'failed to sample ' + metric);
+        })
+        .finally(() => {
+          stop.abort();
+          active.delete(id);
+          pump();
+        });
+      active.set(id, { server, stop, work });
+    }
+  }
+
+  async function refresh() {
+    if (listing) {
+      // Restart during a database read needs exactly one fresh list.
+      if (listing.signal.aborted) restart = true;
+      return;
+    }
+    listing = new AbortController();
+    try {
+      const servers = await list();
+      if (listing.signal.aborted) return;
+      const live = new Map(servers.map((server) => [server.id, server]));
+      for (const [id, task] of waiting) {
+        if (!live.has(id)) {
+          waiting.delete(id);
+          task.stop.abort();
         }
-      }),
-    );
-  } catch (error) {
-    collectorLogger?.error({ err: error }, 'usage collection pass failed');
-  } finally {
-    collectingUsage = false;
-  }
-}
-
-/** Disk usage on a slower cadence: it applies to any server with a data directory, running
- * or not, and walking one is orders of magnitude more expensive than reading a counter. */
-export async function collectDiskOnce(): Promise<void> {
-  if (collectingDisk) return;
-  collectingDisk = true;
-  try {
-    const servers: ServerWithNode[] = await prisma.server.findMany({
-      where: { status: { in: [...HAS_DATA_DIR_STATUSES] } },
-      select: { id: true, node: true },
-    });
-
-    await forEachDisk(servers, async (server) => {
-      try {
-        const driver = getDriverForNode(server.node);
-        const bytes = await driver.diskUsage(server.id);
-        recordSample(server.id, 'disk', bytes, new Date());
-      } catch (error) {
-        // Preserve the gap in the chart. A failed measurement is not an empty world.
-        collectorLogger?.warn({ err: error, serverId: server.id }, 'failed to sample disk usage');
       }
-    });
-  } catch (error) {
-    collectorLogger?.error({ err: error }, 'disk collection pass failed');
-  } finally {
-    collectingDisk = false;
+      for (const [id, task] of active) {
+        const target = live.get(id);
+        if (!target || !sameTarget(task.server, target)) task.stop.abort();
+      }
+      for (const server of servers) {
+        const { id } = server;
+        const task = active.get(id);
+        if (task && !task.stop.signal.aborted) continue;
+        const queued = waiting.get(id);
+        if (queued) {
+          queued.server = server;
+          continue;
+        }
+        const stop = new AbortController();
+        waiting.set(id, { server, stop });
+        // A running process may go away between ticks. Keep completed
+        // history, but never poll a queued endpoint after a stop event.
+        // Disk samples outlive the process and have no containerId field.
+        if ('containerId' in server) {
+          const unsubscribe = getLogHub(id).subscribe((event) => {
+            if (event.type === 'status' && event.status !== 'running') {
+              if (waiting.get(id)?.stop === stop) waiting.delete(id);
+              stop.abort();
+            }
+          });
+          stop.signal.addEventListener('abort', unsubscribe, { once: true });
+        }
+      }
+      pump();
+    } catch (error) {
+      if (!listing.signal.aborted)
+        collectorLogger?.error({ err: error }, metric + ' collection pass failed');
+    } finally {
+      listing = null;
+      if (restart) {
+        restart = false;
+        void refresh();
+      }
+    }
   }
+
+  return {
+    refresh,
+    stop() {
+      restart = false;
+      listing?.abort();
+      for (const task of waiting.values()) task.stop.abort();
+      waiting.clear();
+      for (const task of active.values()) task.stop.abort();
+    },
+    async once() {
+      await refresh();
+      while (active.size) await Promise.all(Array.from(active.values(), (task) => task.work));
+    },
+  };
 }
 
-/**
- * Player count and tick rate: the two series the charts offer that no container counter can
- * answer. Both need a live query into the game (RCON, else the game's query port), which is
- * why they are on their own slow timer rather than folded into the usage pass — a
- * round-trip per running server every ten seconds would be a poll the game can feel.
- *
- * A server that cannot answer records nothing rather than a zero: "nobody is playing" and
- * "we could not ask" are the same number and very different facts.
- */
-async function collectGameOnce(): Promise<void> {
-  if (collectingGame) return;
-  collectingGame = true;
-  try {
-    const servers = await prisma.server.findMany({
-      where: { status: 'running', suspended: false },
-      select: { id: true },
-    });
+// Docker stats can span a one-second sampling window. Keep enough slots
+// for 250 healthy servers in ten seconds while bounding concurrent calls.
+const usage = sampler(
+  'container usage',
+  32,
+  () =>
+    prisma.server.findMany({
+      where: { status: 'running' },
+      select: { ...processIdentity, node: true },
+    }),
+  async (server, signal) => {
+    const reading = await getDriverForNode(server.node).usage(server.id);
+    if (signal.aborted || !reading) return;
+    recordSample(server.id, 'cpu', reading.cpuPercent, reading.sampledAt);
+    recordSample(server.id, 'memory', reading.memoryBytes, reading.sampledAt);
+    // The network series stores cumulative counters.
+    recordSample(server.id, 'networkRx', reading.networkRxBytes, reading.sampledAt);
+    recordSample(server.id, 'networkTx', reading.networkTxBytes, reading.sampledAt);
+  },
+);
 
-    await Promise.all(
-      servers.map(async (server) => {
-        const at = new Date();
-        const [players, health] = await Promise.all([
-          getPlayerCount(server.id).catch(() => null),
-          getServerHealth(server.id).catch(() => null),
-        ]);
-        if (players) recordSample(server.id, 'players', players.online, at);
-        // The one-minute figure is the one an operator reads; the longer windows are a
-        // smoothing of it and would flatten exactly the dip a chart exists to show.
-        if (health?.tps) recordSample(server.id, 'tps', health.tps.oneMinute, at);
-      }),
-    );
-  } catch (error) {
-    collectorLogger?.error({ err: error }, 'game metric collection pass failed');
-  } finally {
-    collectingGame = false;
-  }
-}
+// Stopped games still have files on disk. A failed scan leaves a gap.
+const disk = sampler(
+  'disk usage',
+  4,
+  () =>
+    prisma.server.findMany({
+      where: { status: { in: [...HAS_DATA_DIR_STATUSES] } },
+      select: { ...identity, node: true },
+    }),
+  async (server, signal) => {
+    const bytes = await getDriverForNode(server.node).diskUsage(server.id);
+    if (!signal.aborted) recordSample(server.id, 'disk', bytes, new Date());
+  },
+);
+export const collectDiskOnce = disk.once;
 
-/** Called once from the app's boot sequence, alongside health polling and the crash supervisor. */
+// Only Java has a live count or TPS source. Leave at least half of the
+// eight Query workers free for operators and the active player views.
+const game = sampler('game metrics', 4, listGameTargets, async (server, signal) => {
+  const at = new Date();
+  const reading = await getGameMetrics(server, signal);
+  if (signal.aborted || !reading) return;
+  if (reading.players !== null) recordSample(server.id, 'players', reading.players, at);
+  if (reading.tps !== null) recordSample(server.id, 'tps', reading.tps, at);
+});
+
 export function startMetricsCollection(options: MetricsCollectorOptions = {}): void {
-  if (collectTimer || diskTimer || gameTimer) return;
+  if (timers.length) return;
   collectorLogger = options.logger ?? null;
-
-  const intervalMs = Math.max(
-    MIN_COLLECT_INTERVAL_MS,
-    options.intervalMs ?? DEFAULT_COLLECT_INTERVAL_MS,
-  );
-  collectTimer = setInterval(() => {
-    void collectUsageOnce();
-  }, intervalMs);
-  collectTimer.unref();
-
-  const diskIntervalMs = Math.max(
-    MIN_COLLECT_INTERVAL_MS,
-    options.diskIntervalMs ?? DEFAULT_DISK_INTERVAL_MS,
-  );
-  diskTimer = setInterval(() => {
-    void collectDiskOnce();
-  }, diskIntervalMs);
-  diskTimer.unref();
-
-  const gameIntervalMs = Math.max(
-    MIN_COLLECT_INTERVAL_MS,
-    options.gameIntervalMs ?? DEFAULT_GAME_INTERVAL_MS,
-  );
-  gameTimer = setInterval(() => {
-    void collectGameOnce();
-  }, gameIntervalMs);
-  gameTimer.unref();
-
-  void collectUsageOnce();
-  void collectDiskOnce();
-  void collectGameOnce();
+  function schedule(refresh: () => Promise<void>, interval: number) {
+    const timer = setInterval(() => void refresh(), Math.max(MIN_COLLECT_INTERVAL_MS, interval));
+    timers.push(timer);
+    timer.unref();
+    void refresh();
+  }
+  schedule(usage.refresh, options.intervalMs ?? DEFAULT_COLLECT_INTERVAL_MS);
+  schedule(disk.refresh, options.diskIntervalMs ?? DEFAULT_DISK_INTERVAL_MS);
+  schedule(game.refresh, options.gameIntervalMs ?? DEFAULT_GAME_INTERVAL_MS);
 }
 
 export function stopMetricsCollection(): void {
-  if (collectTimer) {
-    clearInterval(collectTimer);
-    collectTimer = null;
-  }
-  if (diskTimer) {
-    clearInterval(diskTimer);
-    diskTimer = null;
-  }
-  if (gameTimer) {
-    clearInterval(gameTimer);
-    gameTimer = null;
-  }
+  for (const timer of timers.splice(0)) clearInterval(timer);
+  for (const collector of [usage, disk, game]) collector.stop();
+  collectorLogger = null;
 }
