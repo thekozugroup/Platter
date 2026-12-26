@@ -6,6 +6,9 @@ use sha2::{Digest, Sha512};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[path = "compare/required.rs"]
+mod required;
+
 const INDEX: &str = "modrinth.index.json";
 
 fn archive(entries: &[(&str, &[u8])], compress: bool) -> Vec<u8> {
@@ -68,8 +71,12 @@ fn header(current: &[u8], target: &[u8]) -> Value {
 }
 
 fn invoke(header: &str, current: &[u8], target: &[u8]) -> Value {
+    invoke_command("compare", header, current, target)
+}
+
+fn invoke_command(command: &str, header: &str, current: &[u8], target: &[u8]) -> Value {
     let mut worker = Command::new(env!("CARGO_BIN_EXE_platter-modpacks"))
-        .arg("compare")
+        .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

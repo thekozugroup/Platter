@@ -9,7 +9,8 @@
 //! Pin requires an exact ID. Only legacy creation may opt into release numbers
 //! or leave the selection blank to resolve a stable release.
 //! Only the internal pin response includes the optional archive descriptor.
-//! The separate compare subcommand accepts two binary archives (see compare).
+//! The compare and required-jars subcommands accept two or one verified
+//! archives respectively. Only the parent can request installation checks.
 //! modVersions accepts an individual mod/plugin release response with a
 //! separate filter object. It never selects an artifact from a pack.
 mod catalog;
@@ -167,6 +168,9 @@ fn main() -> io::Result<()> {
     let reply = match args.next() {
         None => run(input),
         Some(cmd) if cmd == "compare" && args.next().is_none() => compare::run(input),
+        Some(cmd) if cmd == "required-jars" && args.next().is_none() => {
+            compare::required_jars(input)
+        }
         _ => Err(Error::INVALID),
     };
     match reply {

@@ -7,6 +7,9 @@
 //! are returned and no archive member is extracted.
 mod archive;
 mod overrides;
+mod required;
+
+pub use required::required_jars;
 
 use crate::catalog::{List, MAX_SAFE_INTEGER, valid_digest, valid_game, valid_loader};
 use crate::{Error, Result, success, upstream};
@@ -131,7 +134,7 @@ struct Environment {
     server: Side,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Hashes {
     sha512: Option<String>,
     sha1: Option<String>,
@@ -162,7 +165,7 @@ impl Hashes {
 struct File {
     path: String,
     file_size: u64,
-    #[serde(deserialize_with = "object")]
+    #[serde(default, deserialize_with = "object")]
     hashes: Hashes,
     #[serde(default, deserialize_with = "object")]
     env: Environment,
@@ -195,12 +198,13 @@ struct Pack {
     summary: Summary,
     files: Files,
     loader_version: Option<String>,
-    overrides: Option<overrides::Tree>,
 }
 
-fn files(input: &mut impl Read, meta: &Metadata, include_overrides: bool) -> Result<Pack> {
-    let zip = archive::receive(input, meta)?;
-    let bytes = archive::read_index(&zip)?;
+// Validate the complete index before either operation chooses a subset.
+// A two-release comparison needs a valid hash on every row. The optional
+// disk check instead counts unsupported hashes and never emits them.
+fn parse_index(zip: &platter_zip::Directory, meta: &Metadata) -> Result<Pack> {
+    let bytes = archive::read_index(zip)?;
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(INVALID_INDEX);
     }
@@ -215,7 +219,7 @@ fn files(input: &mut impl Read, meta: &Metadata, include_overrides: bool) -> Res
     for row in index.files.0 {
         let mut file: File = upstream(Some(row)).map_err(|_| INVALID_INDEX)?;
         let path = std::mem::take(&mut file.path);
-        if !safe_path(&path) || !file.hashes.valid() || file.file_size > MAX_SAFE_INTEGER {
+        if !safe_path(&path) || file.file_size > MAX_SAFE_INTEGER {
             return Err(INVALID_INDEX);
         }
         if file.env.server != Side::Unsupported {
@@ -242,19 +246,31 @@ fn files(input: &mut impl Read, meta: &Metadata, include_overrides: bool) -> Res
             return Err(INVALID_INDEX);
         }
     }
-    files.retain(|_, file| file.env.server != Side::Unsupported);
-    drop(bytes);
-    let overrides = if include_overrides {
-        overrides::read(&zip, &files)
-    } else {
-        None
-    };
     Ok(Pack {
         summary,
         files,
         loader_version,
-        overrides,
     })
+}
+
+fn files(
+    input: &mut impl Read,
+    meta: &Metadata,
+    include_overrides: bool,
+) -> Result<(Pack, Option<overrides::Tree>)> {
+    let zip = archive::receive(input, meta)?;
+    let mut pack = parse_index(&zip, meta)?;
+    if pack.files.values().any(|file| !file.hashes.valid()) {
+        return Err(INVALID_INDEX);
+    }
+    pack.files
+        .retain(|_, file| file.env.server != Side::Unsupported);
+    let overrides = if include_overrides {
+        overrides::read(&zip, &pack.files)
+    } else {
+        None
+    };
+    Ok((pack, overrides))
 }
 
 #[derive(Default, Serialize)]
@@ -334,7 +350,7 @@ struct Report<'a> {
     overrides: Option<Comparison<'a, overrides::Totals>>,
 }
 
-pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
+fn read_header<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T> {
     let mut line = Vec::new();
     input
         .by_ref()
@@ -344,13 +360,17 @@ pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
     if !line.ends_with(b"\n") || line.first() != Some(&b'{') {
         return Err(Error::INVALID);
     }
-    let header: Header = serde_json::from_slice(&line).map_err(|_| Error::INVALID)?;
+    serde_json::from_slice(&line).map_err(|_| Error::INVALID)
+}
+
+pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
+    let header: Header = read_header(&mut input)?;
     if !header.current.valid() || !header.target.valid() {
         return Err(Error::INVALID);
     }
-    let before = files(&mut input, &header.current, header.include_overrides)?;
+    let (before, current_overrides) = files(&mut input, &header.current, header.include_overrides)?;
     // A comparison needs both trees. Skip extra work if one was unavailable.
-    let after = files(&mut input, &header.target, before.overrides.is_some())?;
+    let (after, target_overrides) = files(&mut input, &header.target, current_overrides.is_some())?;
     if !input.fill_buf().map_err(|_| Error::INVALID)?.is_empty() {
         return Err(Error::INVALID);
     }
@@ -368,7 +388,7 @@ pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
     if !header.include_overrides {
         return success(index);
     }
-    let overrides = match (&before.overrides, &after.overrides) {
+    let overrides = match (&current_overrides, &target_overrides) {
         (Some(current), Some(target)) => Some(compare(
             current,
             target,

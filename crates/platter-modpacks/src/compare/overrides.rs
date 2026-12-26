@@ -3,6 +3,7 @@
 //! independently of indexed downloads or any live server exclusion rules.
 use super::{Files, archive::Decoder, safe_path};
 use platter_zip::Directory;
+use rawzip::{CompressionMethod, FileReader, ZipEntry};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,15 +37,38 @@ pub(super) fn totals(files: &Tree) -> Totals {
 /// None discards the entire optional result. Never present a partial
 /// comparison as complete or let it invalidate a checked index.
 pub(super) fn read(zip: &Directory, indexed: &Files) -> Option<Tree> {
+    let mut decoder = Decoder::new();
+    let mut remaining = MAX_EXPANDED;
+    collect(zip, indexed, |member, method, deadline| {
+        let bytes = member.reader().claim_verifier().uncompressed_size;
+        remaining = remaining.checked_sub(bytes)?;
+        let mut digest = Sha256::new();
+        decoder.visit(member, method, Some(deadline), |part| digest.update(part))?;
+        Some(Fingerprint {
+            bytes,
+            sha256: digest.finalize().into(),
+        })
+    })
+}
+
+/// The disk check only needs to rule out shadowed paths. Check headers,
+/// descriptors and file types, but never inflate unrelated bundled content.
+pub(super) fn paths(zip: &Directory, indexed: &Files) -> Option<BTreeMap<String, ()>> {
+    collect(zip, indexed, |_, _, _| Some(()))
+}
+
+fn collect<T>(
+    zip: &Directory,
+    indexed: &Files,
+    mut inspect: impl FnMut(&ZipEntry<'_, FileReader>, CompressionMethod, Instant) -> Option<T>,
+) -> Option<BTreeMap<String, T>> {
     let deadline = Instant::now().checked_add(TIME_BUDGET)?;
     let mut names = MAX_NAMES;
-    let mut remaining = MAX_EXPANDED;
-    let mut common = Tree::new();
-    let mut server = Tree::new();
+    let mut common = BTreeMap::new();
+    let mut server = BTreeMap::new();
     let mut directories = BTreeSet::new();
     let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
     let mut local = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
-    let mut decoder = Decoder::new();
     let mut entries = zip.entries(&mut buffer);
     while let Some(entry) = entries.next_entry().ok()? {
         if Instant::now() >= deadline {
@@ -64,29 +88,17 @@ pub(super) fn read(zip: &Directory, indexed: &Files) -> Option<Tree> {
         if !(entry.is_dir() && subpath.is_empty()) && !safe_path(path) {
             return None;
         }
-        // Charge even shadowed files and verify every selected stream.
-        let bytes = entry.uncompressed_size_hint();
-        remaining = remaining.checked_sub(bytes)?;
+        // Charge even shadowed files before applying precedence.
         if !entry.is_dir() && common.len() + server.len() >= MAX_FILES {
             return None;
         }
         let member = zip.member(&entry, &mut local).ok()?;
-        let mut digest = Sha256::new();
-        decoder.visit(
-            &member,
-            entry.compression_method(),
-            Some(deadline),
-            |part| digest.update(part),
-        )?;
+        let file = inspect(&member, entry.compression_method(), deadline)?;
         if entry.is_dir() {
             directories.insert(path.to_owned());
             continue;
         }
         let layer = if specific { &mut server } else { &mut common };
-        let file = Fingerprint {
-            bytes,
-            sha256: digest.finalize().into(),
-        };
         if layer.insert(path.to_owned(), file).is_some() {
             return None;
         }
