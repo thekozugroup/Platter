@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { API_PREFIX, PlatterError } from '@platter/shared';
 import { config } from '../config.js';
+import { readBoundedBody } from '../lib/read-body.js';
 
 /**
  * Same-origin delivery of registry artwork.
@@ -338,43 +339,6 @@ function baseContentType(header: string | null): string | null {
 }
 
 /**
- * Reads a body with a hard ceiling.
- *
- * Deliberately buffered rather than piped straight to the reply. Piping an upstream stream to a
- * client means Platter has no idea how much it is about to relay and no point at which it can
- * stop, so a CDN serving a multi-gigabyte body — compromised, misconfigured, or just a wrong
- * URL — becomes memory and bandwidth Platter spends on someone else's behalf. Counting on the
- * way through, and cancelling upstream the moment the cap is passed, bounds it at
- * `ICON_MAX_BYTES` regardless of what the response claims.
- */
-async function readCapped(response: Response): Promise<Buffer> {
-  const body = response.body;
-  if (body === null) throw iconUnavailable();
-
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value === undefined) continue;
-      total += value.byteLength;
-      if (total > ICON_MAX_BYTES) {
-        await reader.cancel();
-        throw new PlatterError('payload_too_large', 'That image is larger than Platter proxies.');
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  return Buffer.concat(chunks);
-}
-
-/**
  * Fetches one allowlisted image.
  *
  * Goes through the global `undici` dispatcher, which `lib/http-proxy.ts` replaces at startup —
@@ -444,14 +408,13 @@ export async function fetchModIcon(
       throw iconRejected('That URL did not return an image Platter can display.');
     }
 
-    // Cheap pre-check; `readCapped` is the one that actually enforces the bound.
-    const declared = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > ICON_MAX_BYTES) {
-      await response.body?.cancel();
-      throw new PlatterError('payload_too_large', 'That image is larger than Platter proxies.');
-    }
-
-    return { contentType, body: await readCapped(response) };
+    const body = await readBoundedBody(
+      response,
+      ICON_MAX_BYTES,
+      () => new PlatterError('payload_too_large', 'That image is larger than Platter proxies.'),
+    );
+    if (!body.length) throw iconUnavailable();
+    return { contentType, body };
   }
 
   throw iconUnavailable();

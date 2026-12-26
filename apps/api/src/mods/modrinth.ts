@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PlatterError } from '@platter/shared';
-import { retry } from '../lib/async.js';
+import { retry, sleep } from '../lib/async.js';
+import { readBoundedBody } from '../lib/read-body.js';
 import type {
   ModDependency,
   ModDetail,
@@ -44,7 +45,7 @@ function defaultBaseUrl(): string {
  */
 function defaultUserAgent(): string {
   const contact = process.env['PLATTER_CONTACT']?.trim();
-  const base = 'Platter/0.1.0 (+https://github.com/platter-panel/platter)';
+  const base = 'Platter/0.1.0 (+https://github.com/thekozugroup/Platter)';
   return contact && contact.length > 0 ? `${base} (${contact})` : base;
 }
 
@@ -333,7 +334,7 @@ export interface ModrinthOptions {
   userAgent?: string;
 }
 
-function upstreamError(status: number, body: string): PlatterError {
+function upstreamError(status: number): PlatterError {
   if (status === 404) return new PlatterError('not_found', 'Modrinth does not have that project.');
   if (status === 410)
     return new PlatterError('not_found', 'That project was removed from Modrinth.');
@@ -341,6 +342,7 @@ function upstreamError(status: number, body: string): PlatterError {
     return new PlatterError(
       'rate_limited',
       'Modrinth is rate limiting Platter. Try again shortly.',
+      { retryable: false },
     );
   }
   if (status === 400 || status === 422) {
@@ -351,14 +353,14 @@ function upstreamError(status: number, body: string): PlatterError {
       retryable: true,
     });
   }
-  // Anything else is ours to log and theirs to explain; the body is not shown to a client.
+  // An upstream error page can be arbitrarily large. Only retain its status.
   return new PlatterError('service_unavailable', 'Modrinth returned an unexpected response.', {
     retryable: false,
-    cause: new Error(`modrinth ${status}: ${body.slice(0, 200)}`),
+    cause: new Error(`modrinth ${status}`),
   });
 }
 
-class ModrinthClient {
+export class ModrinthClient {
   private readonly fetchImpl: FetchLike;
   private readonly baseUrl: string;
   private readonly userAgent: string;
@@ -366,51 +368,79 @@ class ModrinthClient {
   /** Mirrors the server's view of the window so we can stop before it does. */
   private remaining = Number.POSITIVE_INFINITY;
   private resetAt = 0;
-  /** Serialises the pre-flight wait so a burst of parallel calls sleeps once, not each. */
-  private gate: Promise<void> = Promise.resolve();
-
-  constructor(options: ModrinthOptions) {
+  constructor(options: ModrinthOptions = {}) {
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.baseUrl = (options.baseUrl ?? defaultBaseUrl()).replace(/\/+$/, '');
     this.userAgent = options.userAgent ?? defaultUserAgent();
   }
 
   private noteHeaders(response: Response): void {
-    const remaining = Number(response.headers.get('x-ratelimit-remaining'));
+    const remaining = Number(response.headers.get('x-ratelimit-remaining') ?? NaN);
     if (Number.isFinite(remaining)) this.remaining = remaining;
 
-    const reset = Number(response.headers.get('x-ratelimit-reset'));
+    const reset = Number(response.headers.get('x-ratelimit-reset') ?? NaN);
     // Documented as seconds until the window rolls over, not an absolute timestamp.
     if (Number.isFinite(reset) && reset >= 0) {
       this.resetAt = Date.now() + Math.min(reset * 1000, MAX_RATE_LIMIT_WAIT_MS);
     }
   }
 
-  /**
-   * Holds the next request until the window rolls over, once the budget is nearly spent.
-   *
-   * Chained through `this.gate` so ten concurrent dependency lookups share one sleep instead
-   * of each waiting the full window in parallel and then all firing at the same instant.
-   */
+  /** A caller can abandon a wait without releasing any other caller's budget. */
   private async awaitBudget(signal: AbortSignal): Promise<void> {
-    const wait = this.gate.then(async () => {
-      const delayMs = this.resetAt - Date.now();
-      if (signal.aborted || this.remaining > RATE_LIMIT_RESERVE || delayMs <= 0) return;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(finish, Math.min(delayMs, MAX_RATE_LIMIT_WAIT_MS));
-        function finish(): void {
-          clearTimeout(timer);
-          signal.removeEventListener('abort', finish);
-          resolve();
+    const delayMs = this.resetAt - Date.now();
+    if (this.remaining > RATE_LIMIT_RESERVE || delayMs <= 0) return;
+    if (delayMs >= REQUEST_TIMEOUT_MS) {
+      throw upstreamError(429);
+    }
+    await sleep(delayMs, signal);
+  }
+
+  /** Pack metadata is parsed in Rust. Other mod requests use get() below. */
+  async getBytes(
+    path: string,
+    params: URLSearchParams | null,
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<Buffer> {
+    const query = params && [...params.keys()].length > 0 ? `?${params.toString()}` : '';
+    const url = `${this.baseUrl}${path}${query}`;
+
+    return retry(
+      async () => {
+        const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+        const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        try {
+          await this.awaitBudget(combined);
+          combined.throwIfAborted();
+          const response = await this.fetchImpl(url, {
+            method: 'GET',
+            headers: { accept: 'application/json', 'user-agent': this.userAgent },
+            signal: combined,
+          });
+          this.noteHeaders(response);
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => undefined);
+            throw upstreamError(response.status);
+          }
+          return await readBoundedBody(
+            response,
+            maxBytes,
+            () =>
+              new PlatterError('service_unavailable', 'Modrinth returned too much data.', {
+                retryable: false,
+              }),
+          );
+        } catch (error) {
+          // The caller's own abort must not be laundered into a retryable upstream failure.
+          if (signal?.aborted || error instanceof PlatterError) throw error;
+          throw new PlatterError('service_unavailable', 'Modrinth could not be reached.', {
+            retryable: true,
+            cause: error,
+          });
         }
-        signal.addEventListener('abort', finish, { once: true });
-      });
-      // Optimistic: the next response will correct it. Without this, every queued caller sees
-      // the same exhausted budget and sleeps in turn.
-      this.remaining = Number.POSITIVE_INFINITY;
-    });
-    this.gate = wait.catch(() => undefined);
-    await wait;
+      },
+      { attempts: 3, baseMs: 400, maxMs: 4000, ...(signal ? { signal } : {}) },
+    );
   }
 
   async get<T>(
@@ -419,40 +449,15 @@ class ModrinthClient {
     schema: z.ZodType<T>,
     signal?: AbortSignal,
   ): Promise<T> {
-    const query = params && [...params.keys()].length > 0 ? `?${params.toString()}` : '';
-    const url = `${this.baseUrl}${path}${query}`;
-
-    const body = await retry(
-      async () => {
-        const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-        const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-        await this.awaitBudget(combined);
-        combined.throwIfAborted();
-
-        let response: Response;
-        try {
-          response = await this.fetchImpl(url, {
-            method: 'GET',
-            headers: { accept: 'application/json', 'user-agent': this.userAgent },
-            signal: combined,
-          });
-        } catch (error) {
-          // The caller's own abort must not be laundered into a retryable upstream failure.
-          if (signal?.aborted) throw error;
-          throw new PlatterError('service_unavailable', 'Modrinth could not be reached.', {
-            retryable: true,
-            cause: error,
-          });
-        }
-
-        this.noteHeaders(response);
-        if (!response.ok)
-          throw upstreamError(response.status, await response.text().catch(() => ''));
-        return (await response.json()) as unknown;
-      },
-      { attempts: 3, baseMs: 400, maxMs: 4000, ...(signal ? { signal } : {}) },
-    );
-
+    const bytes = await this.getBytes(path, params, 16 * 1024 * 1024, signal);
+    let body: unknown;
+    try {
+      body = JSON.parse(bytes.toString('utf8'));
+    } catch {
+      throw new PlatterError('service_unavailable', 'Modrinth returned invalid JSON.', {
+        retryable: false,
+      });
+    }
     const parsed = schema.safeParse(body);
     if (!parsed.success) {
       // Their contract changed, not ours. Not retryable — the next attempt returns the same
@@ -522,8 +527,14 @@ function buildFacets(query: ModSearchQuery): string[][] {
   return facets;
 }
 
-export function createModrinthProvider(options: ModrinthOptions = {}): ModProvider {
-  const client = new ModrinthClient(options);
+// Both catalogues spend the same upstream allowance. Initialise after dotenv has loaded.
+let sharedClient: ModrinthClient | undefined;
+export function modrinthClient(): ModrinthClient {
+  return (sharedClient ??= new ModrinthClient());
+}
+
+export function createModrinthProvider(options?: ModrinthOptions): ModProvider {
+  const client = options ? new ModrinthClient(options) : modrinthClient();
 
   /**
    * The project endpoint returns a team id, not an author. The approval UI needs a name, so

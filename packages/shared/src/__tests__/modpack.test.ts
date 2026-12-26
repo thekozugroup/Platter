@@ -35,6 +35,7 @@ describe('Modrinth modpack contracts', () => {
     const invalid = [
       { expectedVersion: undefined },
       { expectedVersion: '' },
+      { projectId: 'a-slug' },
       { versionId: '1.2.3' },
       { versionId: 'latest' },
       { loader: 'paper' },

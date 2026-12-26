@@ -3,7 +3,7 @@ import { isoDateSchema } from './common.js';
 
 /** The image resolves an eight-character ID exactly. Other strings are version labels. */
 export const modpackVersionIdSchema = z.string().regex(/^[a-zA-Z0-9]{8}$/);
-export const modpackProjectIdSchema = z.string().regex(/^[a-zA-Z0-9]{1,64}$/);
+export const modpackProjectIdSchema = modpackVersionIdSchema;
 export const modpackProjectRefSchema = z
   .string()
   .regex(/^[a-zA-Z0-9_.-]{1,128}$/)
