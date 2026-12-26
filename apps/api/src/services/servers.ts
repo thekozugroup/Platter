@@ -297,6 +297,9 @@ function toServerSummary(row: SummaryRow, connectString: string | undefined): Se
     blueprintKey: row.blueprintKey,
     status: presentStatus(row),
     nodeId: row.nodeId,
+    // Parse only Minecraft settings. No network calls or project names belong
+    // on a list request that also feeds the sidebar's polling loop.
+    modpackSource: row.blueprintKey === 'minecraft-java' ? (modpackFor(row)?.source ?? null) : null,
     // The resolved connect string, never `hostIp` — that column is the bind address
     // (`0.0.0.0`), which is not something any player can dial. `publicHost:port` is the
     // fallback when no hostname resolves, which is what `connectString` already returns.

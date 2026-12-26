@@ -87,6 +87,14 @@ export const modpackDetailSchema = z.object({
 });
 export type ModpackDetail = z.infer<typeof modpackDetailSchema>;
 
+const releaseSummary = modpackVersionSchema.pick({ id: true, versionNumber: true });
+export const modpackUpdateSummarySchema = z.object({
+  project: modrinthPackSchema.pick({ id: true, title: true }),
+  current: releaseSummary.nullable(),
+  update: releaseSummary.nullable(),
+});
+export type ModpackUpdateSummary = z.infer<typeof modpackUpdateSummarySchema>;
+
 export const pinModpackRequestSchema = z.strictObject({
   projectId: modpackProjectIdSchema,
   versionId: modpackVersionIdSchema,

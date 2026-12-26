@@ -8,6 +8,8 @@ import {
   modpackProjectRefSchema,
   modpackSearchQuerySchema,
   modpackSearchSchema,
+  modpackUpdateSummarySchema,
+  type ModpackVersion,
   pinModpackRequestSchema,
   serverSchema,
 } from '@platter/shared';
@@ -79,6 +81,36 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         clientAbortSignal(reply),
       );
       return { ...result, project: withProxiedIcon(catalogScope, result.project) };
+    },
+  );
+
+  // The server list needs two labels, not the full history of up to 200 releases.
+  // Always resolve from the caller's permitted server, never a supplied project.
+  app.get(
+    '/servers/:serverId/modpack/update',
+    {
+      config,
+      preHandler: app.requireServerAccess('server.view'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Check a configured Modrinth pack for a newer compatible stable release',
+        params: serverParams,
+        response: { 200: modpackUpdateSummarySchema },
+      },
+    },
+    async (request, reply) => {
+      const { project, current, update } = await checkPackVersions(
+        requireServer(request),
+        request.log,
+        clientAbortSignal(reply),
+      );
+      const label = (release: ModpackVersion | null) =>
+        release && { id: release.id, versionNumber: release.versionNumber };
+      return {
+        project: { id: project.id, title: project.title },
+        current: label(current),
+        update: label(update),
+      };
     },
   );
 

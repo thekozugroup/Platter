@@ -104,6 +104,8 @@ export const serverSummarySchema = z.object({
   blueprintKey: z.string(),
   status: z.enum(SERVER_STATUSES),
   nodeId: idSchema,
+  /** Fast local hint for the grid. Older installations omit it. No pack IDs or variables. */
+  modpackSource: serverModpackSchema.shape.source.nullable().optional(),
   /** The address a player types — same rule as `serverSchema.connectString`. */
   primaryAddress: z.string().nullable(),
   memoryMb: z.number().int(),

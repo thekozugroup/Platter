@@ -139,6 +139,8 @@ async function configured() {
 }
 const pin = (id: string, payload: Record<string, unknown> = target, auth = headers) =>
   app.inject({ method: 'POST', url: `${servers}/${id}/modpack/version`, headers: auth, payload });
+const summary = (id: string, auth = headers) =>
+  app.inject({ url: `${servers}/${id}/modpack/update`, headers: auth });
 const check = (id: string, auth = headers) =>
   app.inject({ url: `${servers}/${id}/modpack/versions`, headers: auth });
 const lookup = (id: string, requestedVersion: string) =>
@@ -257,6 +259,42 @@ describe('Modrinth pack catalog', () => {
     for (const response of responses)
       expect(response.json().modpack).toMatchObject({ title: project.title, ref: project.id });
     expect(requests).toHaveLength(1);
+  });
+});
+
+describe('Modrinth update summaries', () => {
+  it('lists a local provider hint without contacting Modrinth or returning configuration', async () => {
+    const { id } = await configured();
+    const response = await app.inject({ url: servers, headers });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json().data).toContainEqual(
+      expect.objectContaining({ id, modpackSource: 'modrinth' }),
+    );
+    for (const value of [project.id, old.id, 'keep-private', 'MODRINTH_VERSION']) {
+      expect(response.body).not.toContain(value);
+    }
+    expect(requests).toHaveLength(0);
+  });
+
+  it('reports only compatible stable versions and rechecks after a pin', async () => {
+    const { id } = await configured();
+    const response = await summary(id);
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toEqual({
+      project: { id: project.id, title: project.title },
+      current: { id: old.id, versionNumber: old.version_number },
+      update: { id: next.id, versionNumber: next.version_number },
+    });
+    expect((await pin(id)).statusCode).toBe(200);
+    expect((await summary(id)).json()).toMatchObject({ current: { id: next.id }, update: null });
+  });
+
+  it('requires view access to the specific server before making an upstream request', async () => {
+    const { id } = await configured();
+    const auth = authHeaders(await createTestUser('member'));
+    expect((await summary(id, auth)).statusCode).toBe(404);
+    expect((await summary(id, await key(['console.read']))).statusCode).toBe(403);
+    expect(requests).toHaveLength(0);
   });
 });
 
