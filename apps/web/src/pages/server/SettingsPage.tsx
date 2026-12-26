@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import type { ServerPermission, ServerSubuser } from '@platter/shared';
 import {
   DEFAULT_SUBUSER_PERMISSIONS,
@@ -8,11 +8,13 @@ import {
   formatCpu,
   formatMegabytes,
   formatRelativeTime,
+  requiresJava25,
 } from '@platter/shared';
 import { Reload } from 'pixelarticons/react/Reload.js';
 import { Trash } from 'pixelarticons/react/Trash.js';
 import { avatarStyle } from '@/components/common/avatar-ink';
 import { ErrorState } from '@/components/common/error-state';
+import { PACK_KEYS } from '@/components/servers/minecraft-type-picker';
 import { PageBody } from '@/components/layout/page-header';
 import {
   ResourceFields,
@@ -474,7 +476,31 @@ function VariablesCard() {
   const { server, blueprint } = useServerScope();
   const update = useUpdateServer(server.id);
 
-  const variables = useMemo(() => blueprint?.variables ?? [], [blueprint]);
+  const managedPack =
+    server.blueprintKey === 'minecraft-java' &&
+    server.variables.TYPE?.trim().toUpperCase() === 'MODRINTH';
+  const java25 = managedPack && requiresJava25(server.variables.VERSION ?? '');
+  const variables = useMemo(() => {
+    if (!blueprint) return [];
+    if (server.blueprintKey !== 'minecraft-java') return blueprint.variables;
+    // A pack changes what runs on the server. Only the version review may change its pin.
+    return blueprint.variables
+      .filter((variable) =>
+        managedPack
+          ? variable.key !== 'TYPE' &&
+            !PACK_KEYS.includes(variable.key) &&
+            !(java25 && variable.key === 'JAVA_VERSION')
+          : variable.key === 'VERSION' || !PACK_KEYS.includes(variable.key),
+      )
+      .map((variable) =>
+        variable.key === 'TYPE'
+          ? {
+              ...variable,
+              options: variable.options.filter((option) => option.value !== 'MODRINTH'),
+            }
+          : variable,
+      );
+  }, [blueprint, server.blueprintKey, managedPack, java25]);
 
   const [values, setValues] = useState<VariableValues>(() => ({ ...server.variables }));
   const [apiErrors, setApiErrors] = useState<Record<string, string>>({});
@@ -483,9 +509,11 @@ function VariablesCard() {
 
   const localErrors = variableErrors(variables, values);
   const errors = { ...localErrors, ...apiErrors };
-  const dirty = variables.some(
+  const changes = variables.filter(
     (variable) => (values[variable.key] ?? '') !== (server.variables[variable.key] ?? ''),
   );
+  const repairJava = java25 && server.variables.JAVA_VERSION !== '25';
+  const dirty = repairJava || changes.length > 0;
   const valid = Object.keys(localErrors).length === 0;
 
   if (!blueprint) return null;
@@ -503,6 +531,22 @@ function VariablesCard() {
             blueprint owns are re-rendered on the next boot.
           </AlertDescription>
         </Alert>
+
+        {managedPack ? (
+          <p className="text-subhead text-label-secondary">
+            The Modrinth pack controls the Minecraft version and loader.{' '}
+            {java25 ? 'This version requires Java 25. ' : null}
+            {repairJava
+              ? 'Save settings to switch this server to Java 25 on its next start. '
+              : null}
+            <Link
+              className="inline-flex min-h-11 items-center underline underline-offset-4"
+              to={`/servers/${server.id}/mods`}
+            >
+              Manage pack versions in Mods
+            </Link>
+          </p>
+        ) : null}
 
         <VariableFields
           errors={errors}
@@ -526,7 +570,12 @@ function VariablesCard() {
             isLoading={update.isPending}
             onClick={() =>
               update.mutate(
-                { variables: values },
+                {
+                  variables: {
+                    ...Object.fromEntries(changes.map(({ key }) => [key, values[key] ?? ''])),
+                    ...(repairJava && { JAVA_VERSION: '25' }),
+                  },
+                },
                 {
                   onSuccess: () => {
                     setApiErrors({});
@@ -549,7 +598,7 @@ function VariablesCard() {
             }
             size="lg"
           >
-            Save settings
+            {repairJava ? 'Save settings and use Java 25' : 'Save settings'}
           </Button>
           {!dirty ? (
             <DisabledHint id="variables-save-hint">Nothing has changed yet.</DisabledHint>

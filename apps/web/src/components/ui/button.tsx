@@ -36,11 +36,13 @@ export const buttonVariants = tv({
         "hover:bg-primary/90",
         "focus-visible:border-background",
       ],
+      // The app's --color-accent maps to ink. Shark pairs --accent-foreground with
+      // the --accent *surface*, otherwise both foreground and background become ink.
       outline: [
         "bg-transparent",
         "text-foreground",
         "border border-input shadow-sm/5",
-        "hover:bg-accent hover:text-accent-foreground",
+        "hover:bg-(--accent) hover:text-accent-foreground",
         "dark:bg-input/32 dark:hover:bg-input/64",
         "focus-visible:border-primary",
       ],
@@ -61,7 +63,7 @@ export const buttonVariants = tv({
         "hover:bg-secondary/80",
       ],
       ghost: [
-        "hover:bg-accent hover:text-accent-foreground",
+        "hover:bg-(--accent) hover:text-accent-foreground",
         "border border-transparent",
         "focus-visible:border-primary",
       ],

@@ -9,7 +9,7 @@ import { Input } from '@/components/ui/input';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import type { InstalledMod, ModSearchParams, ModSource, ModSummary } from '@/hooks';
-import { useModSearch } from '@/hooks';
+import { useDebouncedValue, useModSearch } from '@/hooks';
 import { cn } from '@/lib/utils';
 
 /**
@@ -26,17 +26,6 @@ import { cn } from '@/lib/utils';
  */
 
 const SEARCH_DEBOUNCE_MS = 300;
-
-function useDebouncedValue<T>(value: T, delayMs: number): T {
-  const [debounced, setDebounced] = useState(value);
-
-  useEffect(() => {
-    const timer = setTimeout(() => setDebounced(value), delayMs);
-    return () => clearTimeout(timer);
-  }, [value, delayMs]);
-
-  return debounced;
-}
 
 const SOURCE_LABEL: Record<ModSource, string> = {
   modrinth: 'Modrinth',

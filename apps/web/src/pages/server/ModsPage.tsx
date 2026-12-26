@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { InstalledMods } from '@/components/mods/installed-mods';
 import { ModDetailSheet } from '@/components/mods/mod-detail-sheet';
+import { PackUpdates } from '@/components/mods/pack-updates';
 import { ModSearch } from '@/components/mods/mod-search';
 import { ProposalQueue, useProposalQueue } from '@/components/mods/proposal-review';
 import { PageBody } from '@/components/layout/page-header';
@@ -61,6 +62,9 @@ export function ModsPage() {
 
   const gameVersion = concreteGameVersion(server.variables);
   const serverType = minecraftTypeLabel((server.variables.TYPE ?? '').trim());
+  const modrinthPack =
+    server.blueprintKey === 'minecraft-java' &&
+    server.variables.TYPE?.trim().toUpperCase() === 'MODRINTH';
   const hasSuggestions = proposals.length > 0;
 
   const suggestions = (
@@ -82,6 +86,7 @@ export function ModsPage() {
   return (
     <PageBody>
       <div className="flex flex-col gap-16 sm:gap-24">
+        {modrinthPack ? <PackUpdates server={server} /> : null}
         {hasSuggestions ? suggestions : null}
 
         <section aria-labelledby="mods-browse" className="flex flex-col gap-5">
@@ -90,10 +95,18 @@ export function ModsPage() {
               Add a mod
             </h2>
             <p className="max-w-prose text-subhead text-label-secondary">
-              Search Modrinth
-              {(installedQuery.data?.sources ?? []).includes('curseforge') ? ' and CurseForge' : ''}
-              {serverType === '' ? '' : `, narrowed to what a ${serverType} server runs`}. Open one
-              to read what it does, then add it.
+              {modrinthPack ? (
+                'The pack manages its own mods and may remove extra mods on startup.'
+              ) : (
+                <>
+                  Search Modrinth
+                  {(installedQuery.data?.sources ?? []).includes('curseforge')
+                    ? ' and CurseForge'
+                    : ''}
+                  {serverType === '' ? '' : `, narrowed to what a ${serverType} server runs`}. Open
+                  one to read what it does, then add it.
+                </>
+              )}
             </p>
           </div>
           <ModSearch

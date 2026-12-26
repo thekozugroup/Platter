@@ -69,7 +69,7 @@ const FAMILIES: readonly Family[] = [
     key: 'modpack',
     title: 'Modpacks',
     blurb:
-      'Installs a published pack — CurseForge, Modrinth or Feed the Beast — and keeps it in sync on every restart. The pack chooses the loader and the version for you.',
+      'Start with a published collection of mods. Players should use the same pack and version as the server.',
     more: { one: 'modpack source', other: 'modpack sources' },
   },
   {
@@ -211,7 +211,8 @@ const TYPE_COPY: Record<string, TypeCopy> = {
     label: 'Modrinth pack',
     family: 'modpack',
     accepts: 'mods',
-    blurb: 'Installs a Modrinth pack from its project slug or URL. No API key needed.',
+    blurb:
+      'Search Modrinth or paste a pack link in Settings. Choose a version and check for updates later in Mods.',
     primary: true,
   },
   FTBA: {
@@ -476,8 +477,8 @@ export function MinecraftTypePicker({
   return (
     <div className={cn('flex flex-col gap-8', className)}>
       <p className="max-w-prose text-body text-balance text-label-secondary">
-        Determines what the server can run. It can be changed later, but switching between plugins
-        and mods usually requires a new world.
+        Switching between plugins and mods usually requires a new world. Modrinth packs need a new
+        server.
       </p>
 
       <RadioGroup
@@ -524,5 +525,7 @@ export function hasMinecraftTypePicker(blueprintKey: string): boolean {
 export function minecraftTypeLabel(value: string): string {
   return TYPE_COPY[value]?.label ?? value;
 }
+
+export const PACK_KEYS = ['MODRINTH_MODPACK', 'MODRINTH_VERSION', 'MODRINTH_LOADER', 'VERSION'];
 
 export { TYPE_VARIABLE_KEY };

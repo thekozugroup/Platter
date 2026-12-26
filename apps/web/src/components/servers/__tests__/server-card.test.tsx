@@ -81,6 +81,7 @@ const MINECRAFT_FULL: Blueprint = {
         { value: 'PAPER', label: 'Paper — Plugins (Bukkit API)' },
         { value: 'FABRIC', label: 'Fabric — Mod loader' },
         { value: 'AUTO_CURSEFORGE', label: 'CurseForge modpack — Modpack platform' },
+        { value: 'MODRINTH', label: 'Modrinth modpack — Modpack platform' },
         { value: 'WEIRD_NEW', label: 'Weird New — Utility' },
       ],
       min: null,
@@ -212,6 +213,8 @@ function mockApi(server: ServerSummary) {
       }
       if (url.includes('/blueprints/minecraft-java')) return json(MINECRAFT_FULL);
       if (url.includes('/blueprints')) return json({ data: [MINECRAFT] });
+      if (url.includes('/modpacks/modrinth'))
+        return json({ hits: [], limit: 6, total: 0, offset: 0 });
       if (url.includes('/nodes')) return json({ data: [NODE] });
       if (url.includes('/audit')) {
         return json({
@@ -481,6 +484,31 @@ describe('ServersPage', () => {
 });
 
 describe('CreateServerPage', () => {
+  it('requires a pack even after accepting the EULA, then clears that requirement for Paper', async () => {
+    const user = userEvent.setup();
+    mockApi(serverFixture());
+    renderScreen(<CreateServerPage />);
+    const go = (name: string) => user.click(screen.getByRole('button', { name }));
+    await user.click(await screen.findByRole('radio', { name: /Minecraft/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled());
+    await go('Next');
+    await user.click(screen.getByRole('radio', { name: /^Modrinth pack/ }));
+    await go('Next');
+    await go('Next');
+    expect(await screen.findByRole('searchbox', { name: 'Search Modrinth packs' })).toBeVisible();
+    await user.click(screen.getByRole('checkbox', { name: /Minecraft EULA/i }));
+    const create = screen.getByRole('button', { name: 'Create server' });
+    expect(create).toBeDisabled();
+    expect(create).toHaveAccessibleDescription(/Choose a Modrinth pack/);
+    await go('Back');
+    await go('Back');
+    await user.click(screen.getByRole('radio', { name: /^Paper/ }));
+    await go('Next');
+    await go('Next');
+    expect(screen.queryByRole('searchbox', { name: 'Search Modrinth packs' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Create server' })).toBeEnabled();
+  });
+
   it('walks every step, explaining each thing it is waiting for', async () => {
     const user = userEvent.setup();
     mockApi(serverFixture());

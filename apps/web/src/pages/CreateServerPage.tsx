@@ -1,13 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
-import { LIMITS, formatMegabytes, type Blueprint, type Node, type Server } from '@platter/shared';
+import {
+  LIMITS,
+  formatMegabytes,
+  requiresJava25,
+  type Blueprint,
+  type Node,
+  type Server,
+} from '@platter/shared';
 import { GameIcon } from '@/components/common/game-icon';
 import { ErrorState } from '@/components/common/error-state';
 import { PageBody, PageHeader } from '@/components/layout/page-header';
+import { PackPicker, type PackChoice } from '@/components/mods/pack-picker';
 import { BlueprintPicker, useBlueprint } from '@/components/servers/blueprint-picker';
 import {
   MinecraftTypePicker,
+  PACK_KEYS,
   RECOMMENDED_TYPE,
   TYPE_VARIABLE_KEY,
   hasMinecraftTypePicker,
@@ -75,7 +84,6 @@ interface StepDefinition {
  */
 const PROMOTED_BY_TYPE: Record<string, readonly string[]> = {
   AUTO_CURSEFORGE: ['CF_SLUG', 'CF_PAGE_URL', 'CF_FILE_ID', 'CF_API_KEY'],
-  MODRINTH: ['MODRINTH_MODPACK', 'MODRINTH_VERSION', 'MODRINTH_LOADER'],
   FTBA: ['FTB_MODPACK_ID', 'FTB_MODPACK_VERSION_ID'],
   CUSTOM: ['CUSTOM_SERVER', 'CUSTOM_JAR_EXEC'],
   FABRIC: ['FABRIC_LOADER_VERSION'],
@@ -117,6 +125,9 @@ export function CreateServerPage() {
 
   const [blueprintKey, setBlueprintKey] = useState<string | null>(null);
   const [stepIndex, setStepIndex] = useState(0);
+  const stepHeading = useRef<HTMLHeadingElement>(null);
+  const previousStep = useRef(stepIndex);
+  const [pack, setPack] = useState<PackChoice | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
@@ -146,6 +157,7 @@ export function CreateServerPage() {
   // variables are meaningless for the new one.
   useEffect(() => {
     if (!blueprint) return;
+    setPack(null);
     setVariables(defaultVariableValues(blueprint.variables));
     setLimits(defaultResources(blueprint, capacity));
     setApiErrors({});
@@ -202,7 +214,16 @@ export function CreateServerPage() {
   }, [steps.length]);
 
   const selectedType = variables[TYPE_VARIABLE_KEY] ?? RECOMMENDED_TYPE;
-  const omitKeys = useMemo(() => (showTypeStep ? [TYPE_VARIABLE_KEY] : []), [showTypeStep]);
+  const choosingPack = showTypeStep && selectedType === 'MODRINTH';
+  const java25 = choosingPack && requiresJava25(pack?.target.gameVersion ?? '');
+  const omitKeys = useMemo(() => {
+    if (!showTypeStep) return [];
+    return [
+      TYPE_VARIABLE_KEY,
+      ...PACK_KEYS.filter((key) => key !== 'VERSION' || choosingPack),
+      ...(java25 ? ['JAVA_VERSION'] : []),
+    ];
+  }, [showTypeStep, choosingPack, java25]);
   const promoteKeys = showTypeStep ? (PROMOTED_BY_TYPE[selectedType] ?? []) : [];
 
   const bounds = useMemo(
@@ -221,6 +242,17 @@ export function CreateServerPage() {
     }
     return live;
   }, [blueprint, variables, omitKeys, apiErrors]);
+
+  const packError = omitKeys.map((key) => settingsErrors[key]).find(Boolean);
+  const packBlocker = !choosingPack
+    ? null
+    : !pack
+      ? 'Choose a Modrinth pack before creating the server.'
+      : !pack.target.version
+        ? 'Choose a pack version.'
+        : !pack.target.gameVersion || !pack.target.loader
+          ? 'This build needs a single Minecraft version and loader. Choose another version.'
+          : (packError ?? null);
 
   const resourceErrors = useMemo(
     () => ({
@@ -262,6 +294,7 @@ export function CreateServerPage() {
           return null;
         }
         case 'settings': {
+          if (packBlocker) return packBlocker;
           const outstanding = Object.keys(settingsErrors).length;
           return outstanding === 0
             ? null
@@ -280,6 +313,7 @@ export function CreateServerPage() {
       limits,
       capacity,
       settingsErrors,
+      packBlocker,
     ],
   );
 
@@ -290,6 +324,15 @@ export function CreateServerPage() {
     },
     [steps, blockerFor],
   );
+
+  // The navigation sits below a long form. Put keyboard and scroll position back at
+  // the new step, without stealing focus on the first render.
+  useEffect(() => {
+    if (stepIndex === previousStep.current) return;
+    previousStep.current = stepIndex;
+    stepHeading.current?.focus();
+    stepHeading.current?.scrollIntoView({ block: 'start' });
+  }, [stepIndex]);
 
   const currentStep = steps[stepIndex];
   const currentBlocker = currentStep ? blockerFor(currentStep.key) : null;
@@ -363,7 +406,7 @@ export function CreateServerPage() {
   });
 
   function submit() {
-    if (!blueprintKey || !blueprint || !limits || !bounds) return;
+    if (create.isPending || !blueprintKey || !blueprint || !limits || !bounds) return;
 
     const problems = steps
       .map((step) => blockerFor(step.key))
@@ -377,11 +420,32 @@ export function CreateServerPage() {
       description: description.trim(),
       blueprintKey,
       limits: clampResources(limits, bounds),
-      variables,
+      variables:
+        choosingPack && pack?.target.version
+          ? {
+              ...variables,
+              MODRINTH_MODPACK: pack.detail.project.id,
+              MODRINTH_VERSION: pack.target.version.id,
+              MODRINTH_LOADER: pack.target.loader,
+              VERSION: pack.target.gameVersion,
+              ...(java25 && { JAVA_VERSION: '25' }),
+            }
+          : variables,
+    });
+  }
+
+  function changePack(next: PackChoice | null) {
+    setPack(next);
+    setFormError(null);
+    setApiErrors((previous) => {
+      const remaining = { ...previous };
+      for (const key of omitKeys) delete remaining[`variables.${key}`];
+      return remaining;
     });
   }
 
   function setVariable(key: string, value: string) {
+    if (key === TYPE_VARIABLE_KEY && choosingPack) changePack(null);
     setVariables((current) => ({ ...current, [key]: value }));
     setApiErrors((current) => {
       if (!(`variables.${key}` in current)) return current;
@@ -443,7 +507,13 @@ export function CreateServerPage() {
               <StepsContent className="pt-4" index={index} key={step.key}>
                 <section className="flex flex-col gap-6">
                   <div className="flex flex-col gap-1">
-                    <h2 className="text-title-2 text-label">{step.title}</h2>
+                    <h2
+                      className="scroll-mt-6 text-title-2 text-label"
+                      ref={index === stepIndex ? stepHeading : null}
+                      tabIndex={-1}
+                    >
+                      {step.title}
+                    </h2>
                     <p className="max-w-prose text-body text-balance text-label-secondary">
                       {step.blurb}
                     </p>
@@ -518,6 +588,10 @@ export function CreateServerPage() {
                     </div>
                   ) : null}
 
+                  {step.key === 'settings' && index === stepIndex && choosingPack ? (
+                    <PackPicker choice={pack} onChange={changePack} error={packError} />
+                  ) : null}
+
                   {step.key === 'settings' && blueprint ? (
                     <VariableFields
                       errors={settingsErrors}
@@ -562,10 +636,13 @@ export function CreateServerPage() {
                   name={blueprint.name}
                   size="sm"
                 />
-                <p className="text-caption text-label-secondary">
+                <p className="text-caption wrap-anywhere text-label-secondary">
                   <span className="font-medium text-label">{name.trim() || 'Unnamed server'}</span>
                   {` · ${blueprint.name}`}
                   {showTypeStep ? ` · ${minecraftTypeLabel(selectedType)}` : ''}
+                  {choosingPack && pack?.target.version
+                    ? ` · ${pack.detail.project.title} ${pack.target.version.versionNumber}${java25 ? ' · Java 25' : ''}`
+                    : ''}
                   {` · ${formatMegabytes(limits.memoryMb)} memory · ${formatMegabytes(limits.diskMb)} disk`}
                 </p>
               </div>
@@ -586,7 +663,7 @@ export function CreateServerPage() {
                 <Button
                   {...(submitBlocker ? { 'aria-describedby': 'create-blocker' } : {})}
                   className="h-11 rounded-button px-5 text-subhead font-medium"
-                  disabled={Boolean(submitBlocker) || !blueprint || !limits}
+                  disabled={Boolean(submitBlocker) || !blueprint || !limits || create.isPending}
                   isLoading={create.isPending}
                   size="lg"
                   type="submit"
