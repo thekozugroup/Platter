@@ -3,6 +3,7 @@ import auditRoutes from './audit.js';
 import authRoutes from './auth.js';
 import backupRoutes from './backups.js';
 import blueprintRoutes from './blueprints.js';
+import { browserDownloads } from './downloads.js';
 import fileRoutes from './files.js';
 import mcpRoutes from './mcp.js';
 import metricsRoutes from './metrics.js';
@@ -25,7 +26,9 @@ import userRoutes from './users.js';
  * without every handler re-reading it.
  */
 const routes: FastifyPluginAsync = async (app) => {
-  await app.register(authRoutes, { prefix: '/auth' });
+  const downloads = browserDownloads();
+  await app.register(downloads.routes);
+  await app.register(authRoutes, { prefix: '/auth', revokeDownloads: downloads.revoke });
   await app.register(serverRoutes, { prefix: '/servers' });
   await app.register(fileRoutes, { prefix: '/servers/:serverId/files' });
   await app.register(backupRoutes, { prefix: '/servers/:serverId/backups' });

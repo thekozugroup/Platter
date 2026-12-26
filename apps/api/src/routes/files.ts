@@ -20,6 +20,7 @@ import {
 } from '@platter/shared';
 import { requireServer } from '../plugins/auth.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
+import { attachment, sendAttachment } from './downloads.js';
 import { badRequest } from '../lib/errors.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
@@ -28,7 +29,6 @@ import {
   createServerDirectory,
   deleteServerPaths,
   extractServerArchive,
-  getServerFileForDownload,
   listServerFiles,
   readServerFile,
   renameServerPath,
@@ -58,12 +58,6 @@ const uploadQuerySchema = z.object({
  * not a 422 that tells a prober the difference.
  */
 const serverIdParamSchema = z.object({ serverId: z.string().min(1).max(64) });
-
-/** RFC 5987, so a filename with spaces, quotes or non-ASCII characters survives the header. */
-function contentDisposition(filename: string): string {
-  const ascii = filename.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, "'");
-  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
-}
 
 /** The multipart part only ever gives us the client's claimed filename — never a path. */
 function sanitiseUploadName(rawName: string): string {
@@ -129,16 +123,13 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      const file = await getServerFileForDownload(
-        request.params.serverId,
-        request.query.path,
-        clientAbortSignal(reply),
+      return sendAttachment(
+        reply,
+        await attachment(
+          { kind: 'file', serverId: request.params.serverId, path: request.query.path },
+          clientAbortSignal(reply),
+        ),
       );
-      reply
-        .header('content-type', file.mimeType ?? 'application/octet-stream')
-        .header('content-length', file.sizeBytes)
-        .header('content-disposition', contentDisposition(file.name));
-      return file.stream;
     },
   );
 

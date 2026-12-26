@@ -1,5 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
-import { choose, expect, type PlatterApi } from './fixtures';
+import { choose, expect, expectNativeDownload, type PlatterApi } from './fixtures';
 
 /** Same server lifecycle at both widths. The phone opens an exact link, desktop searches. */
 export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: boolean) {
@@ -132,7 +132,7 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     }
     await activate(dialog.getByRole('button', { name: 'Take a backup' }));
     await expect(dialog).toContainText('Backup completed', { timeout: 90_000 });
-    const backupId = await platter.verifySingleBackup(id);
+    const { id: backupId, digest } = await platter.verifySingleBackup(id);
     expect(await platter.server(id)).toMatchObject({ status: 'offline', variables: pin });
     await fits(dialog);
     const pinButton = dialog.getByRole('button', { name: 'Pin version' });
@@ -194,6 +194,14 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await expect(validation).toBeVisible();
     await expect(validation.locator('time')).toHaveAttribute('datetime', report.verifiedAt);
     await fits(validation);
+    await activate(menu);
+    const filename = await expectNativeDownload(
+      page,
+      () => activate(page.getByRole('menuitem', { name: 'Download the archive' })),
+      digest,
+    );
+    expect(filename).toMatch(/^Before_a_Modrinth_pack_change.*\.tar\.gz$/);
+    await expect(validation).toBeVisible();
     expect((await platter.server(id)).status).toBe('running');
     expect(await platter.readNote(id)).toBe('After the upgrade');
     await activate(button('Restore'));

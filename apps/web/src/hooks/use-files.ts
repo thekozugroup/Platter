@@ -7,6 +7,7 @@ import type {
   WriteFileRequest,
 } from '@platter/shared';
 import { api } from '@/lib/api-client.js';
+import { startDownload } from '@/lib/download.js';
 import { queryKeys } from '@/lib/query.js';
 
 export type { ReadFileResponse };
@@ -231,6 +232,7 @@ export function useUploadFile(
 // ---------------------------------------------------------------------------
 
 /**
+ * Retained for the audit export. Files and backups use startDownload instead.
  * Fetches an authenticated binary resource, bypassing `api.request` on purpose: it decodes
  * every non-JSON response as UTF-8 text, which corrupts a gzip archive or a binary file.
  * The API only accepts a Bearer token or an API key (see `plugins/auth.ts`), never a plain
@@ -266,14 +268,7 @@ export function saveBlob(blob: Blob, filename: string): void {
 
 export function useDownloadFile(serverId: string): UseMutationResult<void, Error, string> {
   return useMutation({
-    mutationFn: async (path: string) => {
-      const fallback = path.slice(path.lastIndexOf('/') + 1) || 'file';
-      const { blob, filename } = await fetchAuthenticatedBlob(
-        `/servers/${serverId}/files/download`,
-        { path },
-        fallback,
-      );
-      saveBlob(blob, filename);
-    },
+    mutationFn: (path: string) =>
+      startDownload(`/servers/${serverId}/files/download-grant`, { path }),
   });
 }

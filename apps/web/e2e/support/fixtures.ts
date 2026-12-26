@@ -73,6 +73,33 @@ export async function choose(control: Locator): Promise<void> {
   await expect(control).toBeChecked();
 }
 
+/** Exercise the browser's native handoff and verify every byte. Neither
+ * the grant nor a bearer credential may be part of the download URL. */
+export async function expectNativeDownload(
+  page: Page,
+  start: () => Promise<void>,
+  expectedDigest: string,
+) {
+  const original = page.url();
+  const [download, consume] = await Promise.all([
+    page.waitForEvent('download'),
+    page.waitForRequest((request) =>
+      new URL(request.url()).pathname.endsWith('/downloads/consume'),
+    ),
+    start(),
+  ]);
+  expect(consume.method()).toBe('POST');
+  expect(consume.url()).toBe(new URL('/api/v1/downloads/consume', original).href);
+  expect(consume.headers().authorization).toBeUndefined();
+  expect(download.url()).toBe(consume.url());
+  const digest = createHash('sha256');
+  for await (const chunk of await download.createReadStream()) digest.update(chunk);
+  expect(await download.failure()).toBeNull();
+  expect(digest.digest('hex')).toBe(expectedDigest);
+  expect(page.url()).toBe(original);
+  return download.suggestedFilename();
+}
+
 /** Reads the value out of a `CopyField`, which is a labelled group around a `<code>`. */
 export function copyFieldValue(page: Page, label: string): Locator {
   return page.getByRole('group', { name: label }).locator('code').first();
@@ -214,8 +241,9 @@ export class PlatterApi {
     expect(archive.headers()['cache-control']).toContain('no-store');
     const bytes = await archive.body();
     expect(bytes.length).toBe(backup.sizeBytes);
-    expect(createHash('sha256').update(bytes).digest('hex')).toBe(backup.checksum);
-    return backup.id;
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    expect(digest).toBe(backup.checksum);
+    return { id: backup.id, digest };
   }
 
   /** A separate authenticated request proves a staged pin reached storage. */

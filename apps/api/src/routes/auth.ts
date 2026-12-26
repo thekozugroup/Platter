@@ -131,7 +131,10 @@ function parseRecoveryHashes(raw: string): string[] {
   }
 }
 
-const authRoutes: FastifyPluginAsync = async (fastify) => {
+const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void }> = async (
+  fastify,
+  options,
+) => {
   const app = fastify.withTypeProvider<ZodTypeProvider>();
   // Token helpers live on the untyped instance; `fastify` is the exact `FastifyInstance`
   // they were declared against, while `app` only exists to type route schemas.
@@ -385,6 +388,7 @@ const authRoutes: FastifyPluginAsync = async (fastify) => {
       reply.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions(0));
 
       if (request.auth) {
+        if (request.auth.via === 'jwt') options.revokeDownloads?.(request.auth.user.id);
         await recordAuditFromRequest(request, {
           action: 'auth.logout',
           targetType: 'user',

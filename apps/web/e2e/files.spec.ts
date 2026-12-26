@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { storedZip } from '../../../scripts/fixtures/stored-zip.mjs';
-import { expect, test } from './support/fixtures';
+import { expect, expectNativeDownload, test } from './support/fixtures';
 
 const file = (name: string, text: string) => ({
   name,
@@ -19,11 +20,17 @@ test('imports a zipped world and leaves later edits intact on a repeated extract
     await page.goto('/servers/' + server + '/files');
     const name = 'Pine Ridge.zip';
     const path = 'Pine Ridge/region/notes.txt';
-    await page.locator('input[type=file]').setInputFiles({
-      name,
-      mimeType: 'application/zip',
-      buffer: storedZip('region/notes.txt', Buffer.from('Pine Ridge spawn')),
-    });
+    const buffer = storedZip('region/notes.txt', Buffer.from('Pine Ridge spawn'));
+    await page
+      .locator('input[type=file]')
+      .setInputFiles({ name, mimeType: 'application/zip', buffer });
+    await page.getByRole('button', { name: 'Actions for ' + name }).click();
+    const filename = await expectNativeDownload(
+      page,
+      () => page.getByRole('menuitem', { name: 'Download', exact: true }).click(),
+      createHash('sha256').update(buffer).digest('hex'),
+    );
+    expect(filename).toBe(name);
 
     const review = page.getByRole('alertdialog', { name: 'Extract this archive?' });
     const extract = async () => {

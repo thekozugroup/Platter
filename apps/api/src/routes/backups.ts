@@ -12,11 +12,11 @@ import {
 import { effectiveServerPermissions, requireServer } from '../plugins/auth.js';
 import { notFound } from '../lib/errors.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
+import { attachment, sendAttachment } from './downloads.js';
 import {
   createBackup,
   deleteBackup,
   getBackup,
-  getBackupDownload,
   listBackups,
   restoreBackup,
   setBackupLocked,
@@ -137,17 +137,10 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      const download = await getBackupDownload(
-        request.params.serverId,
-        request.params.id,
-        clientAbortSignal(reply),
+      return sendAttachment(
+        reply,
+        await attachment({ kind: 'backup', ...request.params }, clientAbortSignal(reply)),
       );
-      reply.header('cache-control', 'private, no-store');
-      reply
-        .header('content-type', 'application/gzip')
-        .header('content-length', download.sizeBytes)
-        .header('content-disposition', `attachment; filename="${download.filename}"`);
-      return download.stream;
     },
   );
 

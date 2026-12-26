@@ -8,7 +8,7 @@ import {
 } from '@platter/shared';
 import { api } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
-import { fetchAuthenticatedBlob, saveBlob } from './use-files.js';
+import { startDownload } from '@/lib/download.js';
 
 /** `restoreBackupRequestSchema` has no exported named type; inferred rather than hand-typed. */
 type RestoreBackupRequest = z.infer<typeof restoreBackupRequestSchema>;
@@ -139,16 +139,9 @@ export function useRestoreBackup(
   });
 }
 
-/** See `fetchAuthenticatedBlob` in `use-files.ts` for why this is not a plain URL. */
 export function useDownloadBackup(serverId: string): UseMutationResult<void, Error, string> {
   return useMutation({
-    mutationFn: async (backupId: string) => {
-      const { blob, filename } = await fetchAuthenticatedBlob(
-        `/servers/${serverId}/backups/${backupId}/download`,
-        undefined,
-        `${backupId}.tar.gz`,
-      );
-      saveBlob(blob, filename);
-    },
+    mutationFn: (backupId: string) =>
+      startDownload(`/servers/${serverId}/backups/${backupId}/download-grant`, {}),
   });
 }
