@@ -47,6 +47,12 @@ const MAX_BUFFERED_BYTES = 256 * 1024;
 /** A `list` on a 500-player server is a few kilobytes; a megabyte is already pathological. */
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 
+// Bound commands waiting behind a slow server, including the in-flight one.
+// Admit ordinary bursts of player requests without accumulating megabytes
+// of longer commands per pooled connection.
+const MAX_COMMANDS = 32;
+const MAX_COMMAND_BYTES = 256 * 1024;
+
 const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 
@@ -170,7 +176,7 @@ export class RconPacketReader {
           offset += size;
           continue;
         }
-        this.partial = Buffer.allocUnsafe(size);
+        this.partial = Buffer.alloc(size);
       }
       const take = Math.min(this.partial.length - this.used, chunk.length - offset);
       chunk.copy(this.partial, this.used, offset, offset + take);
@@ -178,7 +184,7 @@ export class RconPacketReader {
       this.used += take;
       if (this.used < this.partial.length) return;
       if (this.partial === this.prefix) {
-        this.partial = Buffer.allocUnsafe(this.frameSize(this.prefix, 0));
+        this.partial = Buffer.alloc(this.frameSize(this.prefix, 0));
         this.prefix.copy(this.partial);
         continue;
       }
@@ -216,6 +222,21 @@ export interface RconConnectionOptions {
   label?: string;
 }
 
+function commandBytes(line: string): number {
+  const bytes = Buffer.byteLength(line, 'utf8');
+  if (bytes + MIN_PAYLOAD_BYTES > MAX_PAYLOAD_BYTES) {
+    throw new PlatterError('bad_request', 'That command is too long to send over RCON.');
+  }
+  return bytes;
+}
+
+interface QueuedCommand {
+  line: string;
+  bytes: number;
+  resolve: (body: string) => void;
+  reject: (error: unknown) => void;
+}
+
 interface PendingCommand {
   commandId: number;
   sentinelId: number;
@@ -234,7 +255,7 @@ interface PendingCommand {
  * outstanding request is what makes the sentinel below unambiguous.
  */
 export class RconConnection {
-  private readonly endpoint: RconEndpoint;
+  readonly #endpoint: Readonly<RconEndpoint>;
   private readonly connectTimeoutMs: number;
   private readonly commandTimeoutMs: number;
   private readonly logger: FastifyBaseLogger | undefined;
@@ -247,9 +268,8 @@ export class RconConnection {
   private authHandler: ((id: number, type: number) => void) | null = null;
   /** Rejects whichever handshake leg is active when the connection is closed. */
   private handshakeReject: ((error: unknown) => void) | null = null;
-  /** Serialises callers; each command chains onto the previous one's settlement. */
-  private tail: Promise<unknown> = Promise.resolve();
-  private connecting: Promise<void> | null = null;
+  readonly #queue: QueuedCommand[] = [];
+  private queuedBytes = 0;
   private authed = false;
   private disposed = false;
   /** Wraps at 2^30 so an id stays a positive int32 in a daemon that runs for months. */
@@ -258,15 +278,29 @@ export class RconConnection {
   lastUsedAt = Date.now();
 
   constructor(endpoint: RconEndpoint, options: RconConnectionOptions = {}) {
-    this.endpoint = endpoint;
+    // Keep a snapshot even if the caller later mutates its endpoint object.
+    // No pool fingerprint, duplicated password or password-derived log field.
+    this.#endpoint = { host: endpoint.host, port: endpoint.port, password: endpoint.password };
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.logger = options.logger;
     this.label = options.label ?? `${endpoint.host}:${endpoint.port}`;
   }
 
+  matches(endpoint: RconEndpoint): boolean {
+    return (
+      endpoint.host === this.#endpoint.host &&
+      endpoint.port === this.#endpoint.port &&
+      endpoint.password === this.#endpoint.password
+    );
+  }
+
+  get busy(): boolean {
+    return this.#queue.length !== 0;
+  }
+
   get connected(): boolean {
-    return this.socket !== null && this.authed;
+    return this.socket !== null && !this.socket.destroyed && this.authed;
   }
 
   /**
@@ -290,18 +324,48 @@ export class RconConnection {
    * being mistaken for the next command's output.
    */
   async command(line: string): Promise<string> {
-    const run = this.tail.then(
-      () => this.execute(line),
-      () => this.execute(line),
-    );
-    // The chain must not reject, or every later command inherits the failure.
-    this.tail = run.catch(() => undefined);
-    return run;
+    if (this.disposed) throw rconError('offline', 'This RCON connection has been closed.');
+    const bytes = commandBytes(line);
+    if (this.#queue.length >= MAX_COMMANDS || this.queuedBytes + bytes > MAX_COMMAND_BYTES) {
+      throw new PlatterError(
+        'rate_limited',
+        'The RCON queue is full. This command was not sent. Try again shortly.',
+      );
+    }
+    return new Promise<string>((resolve, reject) => {
+      this.#queue.push({ line, bytes, resolve, reject });
+      this.queuedBytes += bytes;
+      if (this.#queue.length === 1) void this.drain();
+    });
+  }
+
+  private async drain(): Promise<void> {
+    // Keep the head in the queue until settled. One owner executes each line
+    // exactly once, including while the first caller is opening the socket.
+    while (this.#queue.length > 0) {
+      const job = this.#queue[0]!;
+      try {
+        job.resolve(await this.execute(job.line));
+      } catch (error) {
+        if (!this.connected) {
+          // A failed handshake or retired socket invalidates this burst.
+          // Do not reconnect per waiter or replay commands on a new target.
+          for (const queued of this.#queue) queued.reject(error);
+          this.#queue.length = 0;
+          this.queuedBytes = 0;
+          return;
+        }
+        job.reject(error);
+      }
+      this.#queue.shift();
+      this.queuedBytes -= job.bytes;
+    }
   }
 
   private async execute(line: string): Promise<string> {
     if (this.disposed) throw rconError('offline', 'This RCON connection has been closed.');
-    await this.ensureConnected();
+    if (!this.connected) await this.connect();
+    if (this.disposed) throw rconError('offline', 'This RCON connection has been closed.');
 
     const socket = this.socket;
     if (!socket) throw rconError('unreachable', `RCON to ${this.label} is not connected.`);
@@ -336,9 +400,7 @@ export class RconConnection {
         socket.write(encodeRconPacket({ id: commandId, type: RCON_TYPE.command, body: line }));
         socket.write(encodeRconPacket({ id: sentinelId, type: RCON_TYPE.sentinel, body: '' }));
       } catch (error) {
-        clearTimeout(timer);
-        this.pending = null;
-        reject(rconError('unreachable', `Could not write to RCON on ${this.label}.`, error));
+        this.fail(rconError('unreachable', `Could not write to RCON on ${this.label}.`, error));
       }
     }).finally(() => {
       const pending = this.pending;
@@ -354,15 +416,6 @@ export class RconConnection {
     const id = this.nextId;
     this.nextId = id >= 0x3fff_ffff ? 1 : id + 1;
     return id;
-  }
-
-  private async ensureConnected(): Promise<void> {
-    if (this.connected) return;
-    // A second caller arriving mid-handshake joins it instead of opening a rival socket.
-    this.connecting ??= this.connect().finally(() => {
-      this.connecting = null;
-    });
-    await this.connecting;
   }
 
   private async connect(): Promise<void> {
@@ -404,7 +457,7 @@ export class RconConnection {
         this.handshakeReject = settle;
         socket.once('connect', onConnect);
         try {
-          socket.connect({ host: this.endpoint.host, port: this.endpoint.port });
+          socket.connect({ host: this.#endpoint.host, port: this.#endpoint.port });
         } catch (error) {
           settle(rconError('unreachable', 'Could not reach RCON on ' + this.label + '.', error));
         }
@@ -463,7 +516,7 @@ export class RconConnection {
       };
 
       try {
-        socket.write(encodeRconPacket({ id, type: RCON_TYPE.auth, body: this.endpoint.password }));
+        socket.write(encodeRconPacket({ id, type: RCON_TYPE.auth, body: this.#endpoint.password }));
       } catch (error) {
         settle(rconError('unreachable', `Could not write to RCON on ${this.label}.`, error));
       }
@@ -506,7 +559,7 @@ export class RconConnection {
             MAX_RESPONSE_BYTES,
             Math.max(total, 2 * (pending.body?.length ?? 0)),
           );
-          const next = Buffer.allocUnsafe(capacity);
+          const next = Buffer.alloc(capacity);
           pending.body?.copy(next, 0, 0, pending.bytes);
           pending.body = next;
         }
@@ -579,8 +632,6 @@ const AUTH_FAILURE_COOLDOWN_MS = 60_000;
 
 interface PoolEntry {
   connection: RconConnection;
-  /** Everything about the endpoint that makes it a *different* endpoint. */
-  fingerprint: string;
   failures: number;
   /** Epoch ms before which a new connect attempt is refused outright. */
   blockedUntil: number;
@@ -590,19 +641,12 @@ interface PoolEntry {
 const pool = new Map<string, PoolEntry>();
 let sweeper: NodeJS.Timeout | null = null;
 
-function fingerprintOf(endpoint: RconEndpoint): string {
-  // The password is part of the identity — changing it must retire the connection — but it
-  // is never rendered anywhere, so its length stands in for it. A same-length replacement
-  // is caught by the auth failure that follows.
-  return `${endpoint.host}:${endpoint.port}:${endpoint.password.length}`;
-}
-
 function startSweeper(): void {
   if (sweeper) return;
   sweeper = setInterval(() => {
     const cutoff = Date.now() - IDLE_TIMEOUT_MS;
     for (const [key, entry] of pool) {
-      if (entry.connection.lastUsedAt > cutoff) continue;
+      if (entry.connection.busy || entry.connection.lastUsedAt > cutoff) continue;
       entry.connection.close();
       pool.delete(key);
     }
@@ -621,12 +665,17 @@ function evictOldest(): void {
   let oldestKey: string | null = null;
   let oldest = Number.POSITIVE_INFINITY;
   for (const [key, entry] of pool) {
-    if (entry.connection.lastUsedAt < oldest) {
+    if (!entry.connection.busy && entry.connection.lastUsedAt < oldest) {
       oldest = entry.connection.lastUsedAt;
       oldestKey = key;
     }
   }
-  if (oldestKey === null) return;
+  if (oldestKey === null) {
+    throw new PlatterError(
+      'rate_limited',
+      'All RCON connections are busy. This command was not sent. Try again shortly.',
+    );
+  }
   pool.get(oldestKey)?.connection.close();
   pool.delete(oldestKey);
 }
@@ -655,32 +704,28 @@ export async function rconCommand(
   line: string,
   options: RconCommandOptions,
 ): Promise<string> {
-  const fingerprint = fingerprintOf(endpoint);
-  let entry = pool.get(options.key);
+  const { key } = options;
+  let entry = pool.get(key);
 
-  if (entry && entry.fingerprint !== fingerprint) {
-    // The port or the password changed. The old socket is authenticated against something
-    // that no longer exists, so it is retired rather than reused.
-    entry.connection.close();
-    pool.delete(options.key);
-    entry = undefined;
-  }
-
-  if (entry && !entry.connection.connected && entry.blockedUntil > Date.now() && entry.lastError) {
-    throw entry.lastError;
-  }
-
-  if (!entry) {
+  if (!entry || !entry.connection.matches(endpoint)) {
+    // Reject an oversized line before it can evict a session or retire
+    // work accepted under the previous settings.
+    commandBytes(line);
+    if (entry) {
+      entry.connection.close();
+      pool.delete(key);
+    }
     if (pool.size >= MAX_POOLED_CONNECTIONS) evictOldest();
     entry = {
       connection: new RconConnection(endpoint, options),
-      fingerprint,
       failures: 0,
       blockedUntil: 0,
       lastError: null,
     };
-    pool.set(options.key, entry);
+    pool.set(key, entry);
     startSweeper();
+  } else if (!entry.connection.connected && entry.blockedUntil > Date.now() && entry.lastError) {
+    throw entry.lastError;
   }
 
   try {
@@ -691,16 +736,17 @@ export async function rconCommand(
     return output;
   } catch (error) {
     const reason = rconFailureOf(error);
-    if (reason !== null && error instanceof PlatterError) {
+    // Every command in a disconnected burst shares the same failure.
+    // Record one backoff and never mutate a replacement connection.
+    if (
+      reason !== null &&
+      error instanceof PlatterError &&
+      pool.get(key) === entry &&
+      error !== entry.lastError
+    ) {
       entry.failures += 1;
       entry.blockedUntil = Date.now() + backoffFor(entry.failures, reason);
       entry.lastError = error;
-      // An unusable connection is dropped so the next attempt starts from a clean socket
-      // rather than inheriting half-read framing.
-      if (reason !== 'timeout') {
-        entry.connection.close();
-        entry.connection = new RconConnection(endpoint, options);
-      }
     }
     throw error;
   }

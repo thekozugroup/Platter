@@ -33,6 +33,7 @@ function frame(id: number, type: number, body: string | Buffer): Buffer {
 interface FakeRconOptions {
   password: string;
   holdAuth?: () => void;
+  onDisconnect?: () => void;
   intercept?: (socket: Socket, id: number) => boolean;
   respond?: (command: string) => string;
   /** Bytes per response packet. Source caps at 4096; smaller keeps the tests fast. */
@@ -59,9 +60,13 @@ async function startFakeRcon(options: FakeRconOptions): Promise<FakeRcon> {
 
   const sockets = new Set<Socket>();
   const server: NetServer = createServer((socket) => {
+    socket.setNoDelay(true);
     state.connections += 1;
     sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
+    socket.on('close', () => {
+      sockets.delete(socket);
+      options.onDisconnect?.();
+    });
     socket.on('error', () => undefined);
 
     let authed = false;
@@ -365,6 +370,132 @@ describe('commands', () => {
 
     closeAllRcon();
     expect(pooledRconCount()).toBe(0);
+  });
+});
+
+describe('pool identity and admission', () => {
+  it('compares the full private endpoint snapshot after the caller changes its settings', () => {
+    const endpoint = { host: '127.0.0.1', port: 25575, password: 'synthetic-original' };
+    const connection = new RconConnection(endpoint);
+    expect(connection.matches({ ...endpoint })).toBe(true);
+    expect(connection.matches({ ...endpoint, host: 'localhost' })).toBe(false);
+    expect(connection.matches({ ...endpoint, port: 25576 })).toBe(false);
+    endpoint.password = 'synthetic-modified';
+    expect(connection.matches(endpoint)).toBe(false);
+    expect(JSON.stringify(connection)).not.toContain('synthetic-');
+    connection.close();
+  });
+
+  it('reauthenticates after equal-length changes and retires stale work without replay', async () => {
+    let observed!: () => void;
+    const active = new Promise<void>((resolve) => {
+      observed = resolve;
+    });
+    let retired!: () => void;
+    const disconnected = new Promise<void>((resolve) => {
+      retired = resolve;
+    });
+    const config: FakeRconOptions = {
+      onDisconnect: retired,
+      password: 'before',
+      respond: (command) => {
+        if (command === 'active') observed();
+        return 'ok';
+      },
+    };
+    const server = await fakeRcon(config);
+    const endpoint = { host: '127.0.0.1', port: server.port, password: config.password };
+    const run = (line: string) => rconCommand(endpoint, line, { key: 'srv_rotate' });
+    const first = run('first');
+    // The original settings must still be used by the in-progress handshake.
+    endpoint.password = 'unused';
+    expect(await first).toBe('ok');
+    endpoint.password = 'before';
+    config.ignoreSentinel = true;
+    const old = ['active', 'queued'].map((line) => run(line).catch((e: unknown) => e));
+    await active;
+    config.password = 'second';
+    config.ignoreSentinel = false;
+    endpoint.password = config.password;
+    const fresh = run('fresh');
+    expect((await Promise.all(old)).map(rconFailureOf)).toEqual(['offline', 'offline']);
+    expect(await fresh).toBe('ok');
+    await disconnected;
+    expect(await run('next')).toBe('ok');
+    expect(server.connections).toBe(2);
+    expect(server.commands).toEqual(['first', 'active', 'fresh', 'next']);
+  });
+
+  it('leaves accepted work alone when an oversized request supplies a new endpoint', async () => {
+    const server = await fakeRcon({ password: 'secret', respond: (line) => line });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const opts = { key: 'srv_invalid' };
+    const first = rconCommand(endpoint, 'first', opts);
+    const next = rconCommand(endpoint, 'next', opts);
+    const invalid = rconCommand({ ...endpoint, password: 'unused' }, 'é'.repeat(32768), opts);
+    await expect(invalid).rejects.toMatchObject({ code: 'bad_request' });
+    expect(await Promise.all([first, next])).toEqual(['first', 'next']);
+    expect(server.connections).toBe(1);
+  });
+
+  it('attempts a failed handshake once per burst and immediately accepts corrected settings', async () => {
+    const server = await fakeRcon({ password: 'secret', respond: (line) => line });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'wrong!' };
+    const run = (line: string) => rconCommand(endpoint, line, { key: 'srv_failed_burst' });
+    const failed = await Promise.all(
+      Array.from({ length: 12 }, (_, i) => run(String(i)).catch((e: unknown) => e)),
+    );
+    expect(failed.every((e) => rconFailureOf(e) === 'auth_failed')).toBe(true);
+    await expect(run('cooldown')).rejects.toBe(failed[0]);
+    expect(server.connections).toBe(1);
+    endpoint.password = 'secret';
+    expect(await run('corrected')).toBe('corrected');
+    expect(server.connections).toBe(2);
+    expect(server.commands).toEqual(['corrected']);
+  });
+
+  it('keeps 32 callers in arrival order and refuses excess before sending', async () => {
+    const server = await fakeRcon({ password: 'secret', respond: (line) => line });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const run = (line: string) => rconCommand(endpoint, line, { key: 'srv_queue' });
+    const lines = Array.from({ length: 32 }, (_, i) => (i === 0 ? '' : 'list ' + i));
+    const outputs = Promise.all(lines.map(run));
+    await expect(run('overflow')).rejects.toMatchObject({ code: 'rate_limited', retryable: true });
+    expect(await outputs).toEqual(lines);
+    expect(await run('retry')).toBe('retry');
+    expect(server.commands).toEqual([...lines, 'retry']);
+    expect(server.connections).toBe(1);
+  });
+
+  it('bounds queued UTF-8 bytes, rejecting only the requests over either limit', async () => {
+    const server = await fakeRcon({ password: 'secret', respond: () => 'ok' });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const run = (line: string) => rconCommand(endpoint, line, { key: 'srv_queue_bytes' });
+    const full = 'é'.repeat((64 * 1024 - 10) / 2);
+    const lines = [full, full, full, full, 'é'.repeat(20)];
+    const accepted = Promise.all(lines.map(run));
+    await expect(run('x')).rejects.toMatchObject({ code: 'rate_limited', retryable: true });
+    await expect(run(full + 'x')).rejects.toMatchObject({ code: 'bad_request' });
+    expect(await accepted).toEqual(lines.map(() => 'ok'));
+    expect(await run('retry')).toBe('ok');
+    expect(server.commands).toEqual([...lines, 'retry']);
+    expect(server.connections).toBe(1);
+  });
+
+  it('never evicts in-flight commands when every pool slot is occupied', async () => {
+    const server = await fakeRcon({ password: 'secret', respond: (line) => line });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const submit = (key: string) => rconCommand(endpoint, key, { key });
+    const keys = Array.from({ length: 64 }, (_, i) => 'srv_' + i);
+    const replies = Promise.all(keys.map(submit));
+    await expect(submit('srv_overflow')).rejects.toMatchObject({
+      code: 'rate_limited',
+      retryable: true,
+    });
+    expect(await replies).toEqual(keys);
+    expect(await submit('srv_retry')).toBe('srv_retry');
+    expect(server.commands).toHaveLength(65);
+    expect(pooledRconCount()).toBe(64);
   });
 });
 
