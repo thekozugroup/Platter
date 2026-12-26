@@ -253,6 +253,7 @@ it.each([
   ['scratch', /free space/, true],
   ['integrity', /failed its checksum/, true],
   ['SECRET', /Could not verify/, true],
+  ['unknown', /cannot verify this archive/, false],
 ] as const)(
   'offers safe guidance for %s and waits for a deliberate transfer',
   async (reason, hint, retry) => {
@@ -263,6 +264,7 @@ it.each([
         code: 'service_unavailable',
         message: 'SECRET',
         details: { packCheck: [reason], paths: ['SECRET'] },
+        ...(reason === 'unknown' ? { retryable: false } : {}),
       }),
     );
     await lookup();

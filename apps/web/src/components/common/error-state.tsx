@@ -104,7 +104,7 @@ export function ErrorState({
     recoveryOverride ??
     (isNetwork
       ? 'Check your connection and retry. If the API runs on another machine, confirm it is running.'
-      : apiError
+      : apiError && apiError.retryableOverride !== false
         ? RECOVERY[apiError.code]
         : undefined);
 

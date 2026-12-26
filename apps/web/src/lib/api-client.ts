@@ -1,6 +1,7 @@
 import {
   API_PREFIX,
   ERROR_MESSAGES,
+  defaultHttpRetryable,
   isApiErrorBody,
   type ErrorCode,
   type AuthResponse,
@@ -19,6 +20,7 @@ export class ApiError extends Error {
   readonly status: number;
   readonly details?: Record<string, string[]>;
   readonly requestId?: string;
+  readonly retryableOverride?: boolean;
 
   constructor(init: {
     code: ErrorCode;
@@ -26,11 +28,13 @@ export class ApiError extends Error {
     status: number;
     details?: Record<string, string[]>;
     requestId?: string;
+    retryable?: boolean;
   }) {
     super(init.message);
     this.name = 'ApiError';
     this.code = init.code;
     this.status = init.status;
+    if (typeof init.retryable === 'boolean') this.retryableOverride = init.retryable;
     if (init.details) this.details = init.details;
     if (init.requestId) this.requestId = init.requestId;
   }
@@ -47,12 +51,12 @@ export class ApiError extends Error {
 
   /** Whether retrying the same request could plausibly succeed. */
   get retryable(): boolean {
-    return (
-      this.status >= 500 ||
-      this.code === 'rate_limited' ||
-      this.code === 'node_unreachable' ||
-      this.code === 'service_unavailable'
-    );
+    return this.retryableOverride ?? defaultHttpRetryable(this.code, this.status);
+  }
+
+  /** A positive hint lets the user retry. Never expand automatic replays. */
+  get autoRetryable(): boolean {
+    return this.retryableOverride !== false && defaultHttpRetryable(this.code, this.status);
   }
 }
 
@@ -202,7 +206,9 @@ class ApiClient {
          * perfectly valid. Those cases leave the current token alone and let the original
          * request surface its own error, which is the one worth reading.
          */
-        if (error instanceof ApiError && !error.retryable) this.setAccessToken(null);
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          this.setAccessToken(null);
+        }
         return null;
       } finally {
         // Cleared in a microtask so callers awaiting this promise all see the same result.
@@ -322,6 +328,7 @@ async function toApiError(response: Response): Promise<ApiError> {
     return new ApiError({
       code: parsed.error.code,
       message: parsed.error.message,
+      retryable: parsed.error.retryable,
       status: response.status,
       ...(parsed.error.details ? { details: parsed.error.details } : {}),
       ...((parsed.error.requestId ?? requestId)

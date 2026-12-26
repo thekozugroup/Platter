@@ -61,11 +61,24 @@ export interface ApiErrorBody {
   error: {
     code: ErrorCode;
     message: string;
+    /** Explicit retry advice when it differs from the HTTP client's default. */
+    retryable?: boolean;
     /** Field-level detail for `validation_failed`, keyed by dotted path. */
     details?: Record<string, string[]>;
     /** Correlates a user-visible failure with a server log line. */
     requestId?: string;
   };
+}
+
+/** Preserve the historical client fallback for older envelopes and proxy errors.
+ * Server-side retry policy is separate and operates on error codes alone. */
+export function defaultHttpRetryable(code: ErrorCode, status: number): boolean {
+  return (
+    status >= 500 ||
+    code === 'rate_limited' ||
+    code === 'node_unreachable' ||
+    code === 'service_unavailable'
+  );
 }
 
 /**
@@ -78,6 +91,7 @@ export class PlatterError extends Error {
   readonly details?: Record<string, string[]>;
   /** Set for errors that are worth retrying (driver hiccups, upstream timeouts). */
   readonly retryable: boolean;
+  readonly #httpOverride?: boolean;
 
   constructor(
     code: ErrorCode,
@@ -90,6 +104,12 @@ export class PlatterError extends Error {
     this.status = ERROR_STATUS[code];
     if (options.details) this.details = options.details;
     this.retryable = options.retryable ?? RETRYABLE_CODES.includes(code);
+    if (
+      options.retryable !== undefined &&
+      options.retryable !== defaultHttpRetryable(code, this.status)
+    ) {
+      this.#httpOverride = options.retryable;
+    }
   }
 
   toBody(requestId?: string): ApiErrorBody {
@@ -97,6 +117,7 @@ export class PlatterError extends Error {
       error: {
         code: this.code,
         message: this.message,
+        ...(this.#httpOverride !== undefined ? { retryable: this.#httpOverride } : {}),
         ...(this.details ? { details: this.details } : {}),
         ...(requestId ? { requestId } : {}),
       },
@@ -119,7 +140,8 @@ export function isApiErrorBody(value: unknown): value is ApiErrorBody {
     typeof err === 'object' &&
     err !== null &&
     typeof (err as { code?: unknown }).code === 'string' &&
-    typeof (err as { message?: unknown }).message === 'string'
+    typeof (err as { message?: unknown }).message === 'string' &&
+    (!('retryable' in err) || typeof err.retryable === 'boolean')
   );
 }
 

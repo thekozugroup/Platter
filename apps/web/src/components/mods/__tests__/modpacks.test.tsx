@@ -463,6 +463,7 @@ describe('Modrinth file comparison', () => {
         code: 'service_unavailable',
         status: 503,
         message: 'PRIVATE PATH',
+        retryable: false,
         details: { packCheck: ['index'] },
       }),
     );

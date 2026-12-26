@@ -41,5 +41,20 @@ export const missingFileMetadata = guidance.metadata.message;
 export function packCheckProblem(error: unknown) {
   if (!(error instanceof ApiError) || error.status !== 503) return null;
   const reason = modpackCheckProblemSchema.safeParse(error.details?.['packCheck']?.[0]);
-  return reason.success ? guidance[reason.data] : null;
+  if (reason.success) {
+    const hint = guidance[reason.data];
+    if (hint.retryable && error.retryableOverride === false)
+      return {
+        message: 'Check the release and panel configuration before another download.',
+        retryable: false,
+      };
+    return hint;
+  }
+  return error.retryableOverride === false
+    ? {
+        message:
+          'Platter cannot verify this archive. Review the release notes or ask the panel administrator.',
+        retryable: false,
+      }
+    : null;
 }

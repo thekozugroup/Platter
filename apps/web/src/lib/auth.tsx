@@ -93,7 +93,7 @@ async function restoreSession(): Promise<AuthResponse | null> {
       return session;
     } catch (error) {
       const worthRetrying =
-        error instanceof NetworkError || (error instanceof ApiError && error.retryable);
+        error instanceof NetworkError || (error instanceof ApiError && error.autoRetryable);
       if (!worthRetrying || attempt === RESTORE_ATTEMPTS - 1) return null;
 
       const wait = Math.min(backoffDelay(attempt), RESTORE_MAX_WAIT_MS);

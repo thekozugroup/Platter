@@ -209,6 +209,15 @@ for a reply. A command can expire before transmission. If the connection
 fails after transmission, Platter reports an uncertain outcome and leaves
 any decision to repeat the command to the operator.
 
+### Retry advice
+
+An API error may include `error.retryable` when a status code alone gives
+the wrong advice. A false value suppresses automatic query retries and the
+default retry action. A true value can offer a manual retry without adding
+an automatic one. Older clients may infer retry behavior from the HTTP
+status alone. Integrations should confirm the result of a write before
+repeating it after a timeout.
+
 ## Monitoring history
 
 The [time series store](../apps/api/src/services/timeseries.ts) keeps a

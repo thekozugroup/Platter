@@ -69,6 +69,9 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Count queue time toward the RCON deadline. Flag commands that may have
+  run when the connection closed. Avoid suggesting a retry after a lost
+  reply, and keep a valid session through a temporary token refresh error.
 - Recover from outdated server-list links and keep filter controls in view
   with enlarged text. Keyboard file menus stay open when focus scrolls the
   selected row into view.

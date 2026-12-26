@@ -75,7 +75,7 @@ export const queryKeys = {
 function shouldRetry(failureCount: number, error: unknown): boolean {
   if (failureCount >= 2) return false;
   if (error instanceof NetworkError) return true;
-  if (error instanceof ApiError) return error.retryable;
+  if (error instanceof ApiError) return error.autoRetryable;
   return false;
 }
 
