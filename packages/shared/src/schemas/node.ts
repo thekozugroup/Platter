@@ -68,6 +68,8 @@ export const nodeCapacitySchema = z.object({
   memoryUsedMb: z.number().int(),
   diskTotalMb: z.number().int(),
   diskAllocatedMb: z.number().int(),
+  /** When false, diskUsedMb covers only the servers that could be measured. */
+  diskUsageAvailable: z.boolean().optional(),
   diskUsedMb: z.number().int(),
   cpuCores: z.number(),
   cpuPercent: z.number(),

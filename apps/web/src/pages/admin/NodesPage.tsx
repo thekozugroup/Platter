@@ -258,7 +258,11 @@ function NodeCard({ node, onEdit, onDelete }: NodeCardProps) {
           label="Disk"
           total={capacity.data?.diskTotalMb ?? node.diskTotalMb}
           unavailable={
-            capacity.isError ? 'Could not read live disk usage from this node.' : undefined
+            capacity.isError
+              ? 'Could not read live disk usage from this node.'
+              : capacity.data?.diskUsageAvailable === false
+                ? `Could not measure all servers. ${formatMegabytes(capacity.data.diskAllocatedMb)} allocated of ${formatMegabytes(capacity.data.diskTotalMb)}.`
+                : undefined
           }
           used={capacity.data?.diskUsedMb ?? 0}
         />

@@ -18,6 +18,7 @@ import type { DriverHealth } from '../orchestration/driver.js';
 import { MockDriver, isMockDriver } from '../orchestration/mock.js';
 import { getDriverForNode } from '../orchestration/registry.js';
 import { listAllocations } from './allocations.js';
+import { liveDiskUsage } from './disk-usage.js';
 
 /**
  * Node CRUD, capacity, and the driver probe behind "test connection". Nodes are few — a
@@ -346,7 +347,7 @@ export async function getNodeCapacity(nodeId: string): Promise<NodeCapacity> {
   });
 
   const driver = getDriverForNode(node);
-  const [health, usages, diskUsages] = await Promise.all([
+  const [health, usages, disk] = await Promise.all([
     driver.health(),
     Promise.all(
       runningServers.map(async (server) => {
@@ -357,15 +358,7 @@ export async function getNodeCapacity(nodeId: string): Promise<NodeCapacity> {
         }
       }),
     ),
-    Promise.all(
-      installedServers.map(async (server) => {
-        try {
-          return await driver.diskUsage(server.id);
-        } catch {
-          return 0;
-        }
-      }),
-    ),
+    liveDiskUsage(driver, installedServers),
   ]);
 
   const memoryUsedBytes = usages.reduce((sum, usage) => sum + (usage?.memoryBytes ?? 0), 0);
@@ -373,7 +366,6 @@ export async function getNodeCapacity(nodeId: string): Promise<NodeCapacity> {
   // summing it across containers and dividing by the node's core count turns it into
   // "percent of this node's total capacity" — the number a capacity gauge needs.
   const cpuPercentSum = usages.reduce((sum, usage) => sum + (usage?.cpuPercent ?? 0), 0);
-  const diskUsedBytes = diskUsages.reduce((sum, bytes) => sum + bytes, 0);
 
   return {
     nodeId: node.id,
@@ -383,7 +375,8 @@ export async function getNodeCapacity(nodeId: string): Promise<NodeCapacity> {
     memoryUsedMb: Math.round(memoryUsedBytes / MIB),
     diskTotalMb: node.diskTotalMb,
     diskAllocatedMb: allocated.diskMb,
-    diskUsedMb: Math.round(diskUsedBytes / MIB),
+    diskUsedMb: Math.round(disk.bytes / MIB),
+    diskUsageAvailable: disk.available,
     cpuCores: node.cpuCores,
     cpuPercent: node.cpuCores > 0 ? cpuPercentSum / node.cpuCores : 0,
     portsTotal: Math.max(0, node.portRangeEnd - node.portRangeStart + 1),

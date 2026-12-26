@@ -164,6 +164,8 @@ export const serverStatsSchema = z.object({
   cpuPercent: z.number(),
   memoryBytes: z.number(),
   memoryLimitBytes: z.number(),
+  /** When false, diskBytes is a legacy placeholder. Older servers omit this field. */
+  diskUsageAvailable: z.boolean().optional(),
   diskBytes: z.number(),
   networkRxBytes: z.number(),
   networkTxBytes: z.number(),

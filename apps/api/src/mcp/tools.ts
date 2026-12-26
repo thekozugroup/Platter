@@ -1148,6 +1148,7 @@ const getServerStatusTool = defineTool({
     'A point-in-time reading of one running server: lifecycle status, uptime, CPU percent, memory ' +
     'and disk bytes, network counters, and the player count when the game exposes one. Read-only ' +
     'and cheap enough to poll while waiting for an install or a boot to finish.\n' +
+    'Ignore diskBytes if diskUsageAvailable is false. The server files could not be measured.\n' +
     '`playersOnline` is null when the count could not be read — the server is off, or the game has ' +
     'no way to report it. Null is not zero. For history rather than a single sample use get_metrics.',
   input: z.object({ serverId: serverIdArg }),
@@ -1159,6 +1160,7 @@ const getServerStatusTool = defineTool({
     memoryBytes: z.number(),
     memoryLimitBytes: z.number(),
     diskBytes: z.number(),
+    diskUsageAvailable: z.boolean(),
     networkRxBytes: z.number(),
     networkTxBytes: z.number(),
     playersOnline: z.number().int().nullable(),
@@ -1201,6 +1203,7 @@ const getServerStatusTool = defineTool({
       memoryBytes: stats.memoryBytes,
       memoryLimitBytes: stats.memoryLimitBytes,
       diskBytes: stats.diskBytes,
+      diskUsageAvailable: stats.diskUsageAvailable !== false,
       networkRxBytes: stats.networkRxBytes,
       networkTxBytes: stats.networkTxBytes,
       playersOnline,

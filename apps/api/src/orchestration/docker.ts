@@ -1,4 +1,5 @@
 import { invalidState } from '../lib/errors.js';
+import { isId } from '../lib/ids.js';
 import { measureDiskUsage } from '../lib/storage.js';
 import { serverDataDir } from '../lib/paths.js';
 import path from 'node:path';
@@ -264,6 +265,7 @@ export class DockerDriver implements OrchestrationDriver {
   private readonly local: boolean;
   /** serverId -> container id. Saves a list call per operation; refreshed on any 404. */
   private readonly idCache = new Map<string, string>();
+  private readonly diskCommands = new Map<string, Promise<number>>();
 
   constructor(options: DockerDriverOptions) {
     const connection = parseDockerEndpoint(options.endpoint);
@@ -696,23 +698,49 @@ export class DockerDriver implements OrchestrationDriver {
   }
 
   async diskUsage(serverId: string): Promise<number> {
+    if (!isId(serverId, 'srv')) throw new PlatterError('not_found', 'Unknown server.');
     const info = await this.withContainer(serverId, 'inspect', async (container) =>
       container.inspect(),
     );
-    if (!info) throw new PlatterError('not_found', 'That container no longer exists.');
-
     const root = serverDataDir(serverId);
+    if (!info) {
+      // The container may have been removed with its files kept intact. With
+      // no bind to inspect, require an independent proof of shared storage.
+      await this.assertDataMount();
+      return measureDiskUsage(root);
+    }
     const bind = info.Mounts.find(
       (mount) => mount.Type === 'bind' && mount.Destination === info.Config.WorkingDir,
     );
-    if (this.local && bind && path.resolve(bind.Source) === root) {
-      // Only scan Platter's own verified path, never another mount from a
-      // replaced container. The worker cannot follow game-created links.
-      return measureDiskUsage(root);
+    if (bind && bind.Source === root) {
+      // A Unix socket can proxy another daemon and a TCP proxy can be
+      // local. Only a matching marker proves both see the same files.
+      if (this.local || info.State?.Running === false || this.mountProof) {
+        const proof = await this.dataMountStatus();
+        if (proof.ok && !proof.skipped) return measureDiskUsage(root);
+      }
     }
+    if (info.State?.Running === false)
+      throw invalidState('Cannot measure files on a stopped game without verified shared storage.');
     const target = bind?.Destination ?? '/data';
     if (!path.posix.isAbsolute(target))
       throw new PlatterError('driver_error', 'Invalid container data directory.');
+    // Slow remote du processes can outlive a live snapshot. Share a running
+    // command across polls and keep the number pending on each node bounded.
+    const current = this.diskCommands.get(serverId);
+    if (current) return current;
+    if (this.diskCommands.size >= 4)
+      throw new PlatterError('rate_limited', 'The node is already measuring other game files.');
+    const job = this.remoteDiskUsage(serverId, target);
+    this.diskCommands.set(serverId, job);
+    try {
+      return await job;
+    } finally {
+      this.diskCommands.delete(serverId);
+    }
+  }
+
+  private async remoteDiskUsage(serverId: string, target: string): Promise<number> {
     const result = await this.exec(serverId, ['du', '-sb', target], { timeoutMs: 60_000 });
     const field = result.stdout.trim().split(/\s+/)[0] ?? '';
     const bytes = /^\d+$/.test(field) ? Number(field) : NaN;

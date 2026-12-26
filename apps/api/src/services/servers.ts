@@ -42,6 +42,7 @@ import { withDataEdit } from '../lib/restore-guard.js';
 import { getDriver } from '../orchestration/registry.js';
 import { allocatePorts, releasePorts } from './allocations.js';
 import { getBlueprint } from './blueprints.js';
+import { liveDiskUsage } from './disk-usage.js';
 import { installServer, withServerLock, withStoppedServer } from './lifecycle.js';
 import { resolveConnectStrings } from './network.js';
 import { detectModpack, type ModpackRef } from './modpacks.js';
@@ -1059,11 +1060,9 @@ export async function getServerStats(server: ServerRecord): Promise<ServerStats>
   const status = presentStatus(server);
   const driver = await getDriver(server.nodeId);
 
-  const [usage, diskBytes, players] = await Promise.all([
+  const [usage, disk, players] = await Promise.all([
     driver.usage(server.id),
-    // A server that has never installed has no data directory yet. That is a zero, not a
-    // failure of the whole stats call.
-    driver.diskUsage(server.id).catch(() => 0),
+    liveDiskUsage(driver, [server]),
     // One live query (RCON, else the game's query port) against one server. Affordable
     // here in a way it is not in the list endpoint. A failure means "we could not ask",
     // which stays null rather than being reported as an empty server.
@@ -1082,7 +1081,8 @@ export async function getServerStats(server: ServerRecord): Promise<ServerStats>
     cpuPercent: usage?.cpuPercent ?? 0,
     memoryBytes: usage?.memoryBytes ?? 0,
     memoryLimitBytes: usage?.memoryLimitBytes ?? server.memoryMb * 1024 * 1024,
-    diskBytes,
+    diskBytes: disk.bytes,
+    diskUsageAvailable: disk.available,
     networkRxBytes: usage?.networkRxBytes ?? 0,
     networkTxBytes: usage?.networkTxBytes ?? 0,
     uptimeSeconds,

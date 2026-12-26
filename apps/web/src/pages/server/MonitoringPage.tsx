@@ -76,12 +76,6 @@ function historyOf(response: MetricSeries | undefined): number[] {
   return (response?.points ?? []).map((point) => point.avg);
 }
 
-function latestOf(response: MetricSeries | undefined): number | null {
-  const points = response?.points ?? [];
-  const last = points[points.length - 1];
-  return last ? last.avg : null;
-}
-
 export function MonitoringPage() {
   const { server, status, console: consoleState } = useServerScope();
   const serverId = server.id;
@@ -91,7 +85,8 @@ export function MonitoringPage() {
   const isRunning = status === 'running';
   // Live usage arrives on the layout's console socket. Polling `/stats` alongside it would
   // be a second source of the same numbers, drifting a few seconds apart.
-  const stats = consoleState.stats;
+  const sample = consoleState.connectionState === 'open' ? consoleState.stats : null;
+  const stats = isRunning ? sample : null;
 
   const health = useServerHealth(serverId, { refetchInterval: isRunning ? 15_000 : false });
 
@@ -99,7 +94,10 @@ export function MonitoringPage() {
   const refetchInterval = isRunning ? 30_000 : (false as const);
   const cpuHour = useMetricSeries(serverId, 'cpu', { range: '1h', refetchInterval });
   const memoryHour = useMetricSeries(serverId, 'memory', { range: '1h', refetchInterval });
-  const diskHour = useMetricSeries(serverId, 'disk', { range: '1h', refetchInterval });
+  const diskHour = useMetricSeries(serverId, 'disk', {
+    range: '1h',
+    refetchInterval: refetchInterval || 60_000,
+  });
   const playersHour = useMetricSeries(serverId, 'players', { range: '1h', refetchInterval });
 
   /*
@@ -125,12 +123,20 @@ export function MonitoringPage() {
   const limits = server.limits;
   const memoryLimitBytes = stats?.memoryLimitBytes ?? limits.memoryMb * MB;
   const diskLimitBytes = limits.diskMb * MB;
-  const diskBytes = stats?.diskBytes ?? latestOf(diskHour.data);
-  const diskPending = diskHour.isPending && stats === null;
+  const diskPending = diskHour.isPending && !sample;
+  const diskFailed = sample?.diskUsageAvailable === false || (!sample && diskHour.isError);
+  const previous = !sample && !diskFailed ? diskHour.data?.points.at(-1) : undefined;
+  const diskBytes = diskFailed ? null : (sample?.diskBytes ?? previous?.avg ?? null);
+  const diskUnavailable = diskFailed
+    ? 'Could not measure disk usage. Platter will try again.'
+    : diskBytes === null
+      ? 'Disk usage has not been measured yet.'
+      : undefined;
+  const diskAge = previous ? `Last measured ${formatRelativeTime(previous.timestamp)}. ` : '';
 
   const offlineNote = isRunning
     ? null
-    : 'Live readings are taken only while the server is running. Everything below comes from earlier samples.';
+    : 'Platter can measure disk usage while the server is stopped. Other live readings resume when it starts.';
 
   return (
     <PageBody>
@@ -142,11 +148,11 @@ export function MonitoringPage() {
               Right now
             </h2>
             <p aria-live="polite" className="text-caption text-label-tertiary" role="status">
-              {stats
-                ? `Sampled ${formatRelativeTime(stats.sampledAt)}`
+              {sample && (isRunning || !diskFailed)
+                ? `Sampled ${formatRelativeTime(sample.sampledAt)}`
                 : isRunning
                   ? 'Waiting for the first sample'
-                  : 'Not being sampled'}
+                  : null}
             </p>
           </div>
 
@@ -183,18 +189,13 @@ export function MonitoringPage() {
               detail={
                 diskBytes === null
                   ? `${formatBytes(diskLimitBytes)} is allowed for this server.`
-                  : `${Math.round((diskBytes / diskLimitBytes) * 100)}% of the ${formatBytes(diskLimitBytes)} this server may use.`
+                  : `${diskAge}${Math.round((diskBytes / diskLimitBytes) * 100)}% of the ${formatBytes(diskLimitBytes)} this server may use.`
               }
               history={historyOf(diskHour.data)}
               icon={<Database />}
               isLoading={diskPending}
               label="Disk"
-              {...(diskBytes === null
-                ? {
-                    unavailable:
-                      'Disk has not been measured yet. Platter walks the data directory every few minutes.',
-                  }
-                : {})}
+              unavailable={diskUnavailable}
               value={diskBytes === null ? null : formatBytes(diskBytes)}
             />
 
@@ -253,13 +254,18 @@ export function MonitoringPage() {
             History
           </h2>
           <ResourceChart
-            {...(server.startedAt === null
+            {...(metric === 'disk'
               ? {
                   emptyHint:
-                    'This server has not started yet. History begins the first time it runs.',
+                    'Platter checks server files every minute, even while the server is stopped.',
                 }
-              : {})}
-            live={isRunning}
+              : server.startedAt === null
+                ? {
+                    emptyHint:
+                      'This server has not started yet. History begins the first time it runs.',
+                  }
+                : {})}
+            live={isRunning || metric === 'disk'}
             metric={metric}
             onMetricChange={setMetric}
             onRangeChange={setRange}
@@ -283,12 +289,12 @@ export function MonitoringPage() {
               value={stats?.memoryBytes ?? 0}
             />
             <LiveMeter
-              description="Backups and world data share this allowance."
+              description={`${diskAge}This measures the server’s data directory. Backup archives are stored separately.`}
               format={(value) => formatBytes(value)}
               isLoading={diskPending}
               label="Disk"
               limit={diskLimitBytes}
-              {...(diskBytes === null ? { unavailable: 'Not measured yet.' } : {})}
+              unavailable={diskUnavailable}
               value={diskBytes ?? 0}
             />
           </div>

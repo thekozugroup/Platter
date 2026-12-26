@@ -3,6 +3,7 @@ import type { FastifyBaseLogger, FastifyPluginAsync } from 'fastify';
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 import { prisma } from '../db.js';
 import { getDriverForNode } from '../orchestration/registry.js';
+import { forEachDisk } from './disk-usage.js';
 import { getPlayerCount, getServerHealth } from './players.js';
 import { recordSample } from './timeseries.js';
 
@@ -130,7 +131,7 @@ const DEFAULT_DISK_INTERVAL_MS = 60_000;
 const DEFAULT_GAME_INTERVAL_MS = 60_000;
 const MIN_COLLECT_INTERVAL_MS = 1000;
 
-/** Statuses whose container is expected to still exist, so a disk sample is worth trying. */
+/** A stopped or missing container may still have files on disk. */
 const HAS_DATA_DIR_STATUSES: readonly string[] = [
   'installing',
   'install_failed',
@@ -196,7 +197,7 @@ async function collectUsageOnce(): Promise<void> {
 
 /** Disk usage on a slower cadence: it applies to any server with a data directory, running
  * or not, and walking one is orders of magnitude more expensive than reading a counter. */
-async function collectDiskOnce(): Promise<void> {
+export async function collectDiskOnce(): Promise<void> {
   if (collectingDisk) return;
   collectingDisk = true;
   try {
@@ -205,17 +206,16 @@ async function collectDiskOnce(): Promise<void> {
       select: { id: true, node: true },
     });
 
-    await Promise.all(
-      servers.map(async (server) => {
-        try {
-          const driver = getDriverForNode(server.node);
-          const bytes = await driver.diskUsage(server.id);
-          recordSample(server.id, 'disk', bytes, new Date());
-        } catch (error) {
-          collectorLogger?.warn({ err: error, serverId: server.id }, 'failed to sample disk usage');
-        }
-      }),
-    );
+    await forEachDisk(servers, async (server) => {
+      try {
+        const driver = getDriverForNode(server.node);
+        const bytes = await driver.diskUsage(server.id);
+        recordSample(server.id, 'disk', bytes, new Date());
+      } catch (error) {
+        // Preserve the gap in the chart. A failed measurement is not an empty world.
+        collectorLogger?.warn({ err: error, serverId: server.id }, 'failed to sample disk usage');
+      }
+    });
   } catch (error) {
     collectorLogger?.error({ err: error }, 'disk collection pass failed');
   } finally {

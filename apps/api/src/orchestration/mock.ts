@@ -6,6 +6,8 @@ import { Readable } from 'node:stream';
 import { create as createTar } from 'tar';
 import { PlatterError } from '@platter/shared';
 import { Deferred } from '../lib/async.js';
+import { isId } from '../lib/ids.js';
+import { serverDataDir } from '../lib/paths.js';
 import { DRIVER_LABELS } from './driver.js';
 import type {
   ContainerSpec,
@@ -379,8 +381,8 @@ export class MockDriver implements OrchestrationDriver {
   async usage(serverId: string): Promise<ContainerUsage | null> {
     this.check('usage');
     await Promise.resolve();
-    const container = this.require(serverId);
-    if (!container.running) return null;
+    const container = this.containers.get(serverId);
+    if (!container?.running) return null;
 
     const limitBytes = container.spec.limits.memoryMb * MIB;
     const phase = container.uptimeMs / 1000 + container.seed;
@@ -448,8 +450,11 @@ export class MockDriver implements OrchestrationDriver {
 
   async diskUsage(serverId: string): Promise<number> {
     this.check('diskUsage');
-    const container = this.require(serverId);
-    return measureDiskUsage(container.spec.dataHostPath);
+    const container = this.containers.get(serverId);
+    if (container) return measureDiskUsage(container.spec.dataHostPath);
+    // The mock's container map is in memory, but game files survive an API restart.
+    if (!isId(serverId, 'srv')) throw new PlatterError('not_found', 'Unknown server.');
+    return measureDiskUsage(serverDataDir(serverId));
   }
 
   async archivePath(serverId: string, target: string): Promise<Readable> {

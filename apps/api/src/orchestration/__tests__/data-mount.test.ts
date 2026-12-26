@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { Deferred } from '../../lib/async.js';
 import { serverDataDir } from '../../lib/paths.js';
 import { measureDiskUsage } from '../../lib/storage.js';
 import { DockerDriver } from '../docker.js';
@@ -94,6 +95,61 @@ describe('storage on the selected daemon', () => {
     vi.mocked(measureDiskUsage).mockResolvedValueOnce(45);
     expect(await driver().diskUsage(id)).toBe(45);
     expect(measureDiskUsage).toHaveBeenCalledWith(root);
+  });
+  it('does not trust identical path strings when a Unix socket points at another host', async () => {
+    const d = driver();
+    const exec = vi
+      .spyOn(d, 'exec')
+      .mockResolvedValue({ exitCode: 0, stdout: '72\t/game', stderr: '' });
+    engine.wait.mockResolvedValue({ StatusCode: 1 });
+    engine.inspect.mockResolvedValueOnce({ ...container(root), State: { Running: false } });
+    await expect(d.diskUsage(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(exec).not.toHaveBeenCalled();
+    engine.inspect.mockResolvedValueOnce({ ...container(root), State: { Running: true } });
+    expect(await d.diskUsage(id)).toBe(72);
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(measureDiskUsage).not.toHaveBeenCalled();
+  });
+
+  it.each([local, tcp])(
+    'measures retained files for an absent game only after proof on %s',
+    async (endpoint) => {
+      engine.list.mockResolvedValue([]);
+      const d = driver(endpoint);
+      engine.wait.mockResolvedValueOnce({ StatusCode: 1 });
+      await expect(d.diskUsage(id)).rejects.toMatchObject({ code: 'invalid_state' });
+      expect(measureDiskUsage).not.toHaveBeenCalled();
+      vi.mocked(measureDiskUsage).mockResolvedValueOnce(751);
+      expect(await d.diskUsage(id)).toBe(751);
+      expect(measureDiskUsage).toHaveBeenCalledWith(root);
+      await expect(d.diskUsage('../outside')).rejects.toMatchObject({ code: 'not_found' });
+      expect(measureDiskUsage).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('measures a stopped game through a verified TCP bind and never executes du there', async () => {
+    const d = driver(tcp);
+    const exec = vi.spyOn(d, 'exec');
+    engine.inspect.mockResolvedValue({ ...container(root), State: { Running: false } });
+    vi.mocked(measureDiskUsage).mockResolvedValueOnce(123);
+    expect(await d.diskUsage(id)).toBe(123);
+    engine.inspect.mockResolvedValue({ ...container('/other'), State: { Running: false } });
+    await expect(d.diskUsage(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(measureDiskUsage).toHaveBeenCalledTimes(1);
+    expect(exec).not.toHaveBeenCalled();
+  });
+  it('shares overlapping remote scans, bounds pending commands and releases failed slots', async () => {
+    const d = driver(tcp);
+    const gate = new Deferred<{ exitCode: number; stdout: string; stderr: string }>();
+    const exec = vi.spyOn(d, 'exec').mockReturnValue(gate.promise);
+    const readings = Promise.allSettled(
+      [id, id, 'srv_two', 'srv_three', 'srv_four'].map((key) => d.diskUsage(key)),
+    );
+    await vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(4));
+    await expect(d.diskUsage('srv_five')).rejects.toMatchObject({ code: 'rate_limited' });
+    gate.resolve({ exitCode: 1, stdout: '', stderr: 'failed' });
+    expect((await readings).every((result) => result.status === 'rejected')).toBe(true);
+    exec.mockResolvedValueOnce({ exitCode: 0, stdout: '0\t/game', stderr: '' });
+    expect(await d.diskUsage(id)).toBe(0);
   });
   it('does not scan a host path supplied by a different daemon and rejects failed du', async () => {
     const d = driver(tcp);
