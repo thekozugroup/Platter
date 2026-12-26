@@ -63,11 +63,18 @@ launch. It also keeps large registry JSON trees and filesystem walks out of
 the API's JavaScript heap. A worker runs with the panel user's filesystem
 permissions. Process separation alone provides no filesystem sandbox.
 
-A Modrinth catalog query accepts up to 12 MiB of input and returns at most 1 MiB.
+A Modrinth **pack** catalog query accepts up to 12 MiB of input and returns at most 1 MiB.
 Only the API contacts the registry. A successful pin records the exact project,
 release, Minecraft version, loader and Java choice. The game image downloads
 the pack on the next start. The configured pin says what should launch.
 Use the console to check what actually launched.
+
+For individual mods and plugins the API passes the raw Modrinth version
+response to [the Rust selector](../crates/platter-modpacks/src/jars.rs).
+It accepts up to 16 MiB and 8,192 rows. It returns up to 200 eligible
+versions in 8 MiB, keeping the installed baseline and latest compatible
+stable release in view. Pack and JAR catalog requests share four active
+slots and a queue of sixteen.
 
 An optional [file comparison](../apps/api/src/mods/pack-comparison.ts)
 resolves both releases from one catalog response. The API streams each body

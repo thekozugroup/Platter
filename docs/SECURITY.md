@@ -400,6 +400,12 @@ the author and dependencies before approving a change.
 
 ### Individual mods and plugins
 
+For Modrinth, the [version selector](../crates/platter-modpacks/src/jars.rs)
+checks the project and release IDs, file size, filename, digest format and
+CDN path. Release listings consider listed builds. Only an explicit version
+lookup can return an unlisted build. A release with ambiguous primary JARs
+or missing hashes cannot be selected.
+
 The [installer](../apps/api/src/mods/install.ts) checks HTTPS, credentials,
 port and host on the first URL and every redirect. Modrinth files must come
 from `cdn.modrinth.com`. CurseForge downloads use `edge.forgecdn.net`,
