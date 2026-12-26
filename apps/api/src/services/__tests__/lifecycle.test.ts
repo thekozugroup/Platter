@@ -1521,6 +1521,24 @@ describe('reconcile', () => {
 });
 
 describe('deleteServer', () => {
+  it('leaves a shadowed server available for recovery before claiming deletion', async () => {
+    const id = await seed({ autoStart: true });
+    await lifecycle.installServer(id);
+    const driver = await driverFor();
+    const check = vi
+      .fn()
+      .mockRejectedValue(new PlatterError('invalid_state', 'Recover this world.'));
+    Object.assign(driver, { assertReplaceable: check });
+    const remove = vi.spyOn(driver, 'remove');
+    await expect(lifecycle.deleteServer(id)).rejects.toThrow('Recover this world');
+    expect(check).toHaveBeenCalledWith(id);
+    expect(remove).not.toHaveBeenCalled();
+    expect(await statusOf(id)).toBe('running');
+    expect(await prisma.allocation.count({ where: { serverId: id } })).toBe(1);
+    await lifecycle.stopServer(id);
+    expect(await statusOf(id)).toBe('offline');
+  });
+
   it('retains the row, archives and ports on failure, then retries without the container or data root', async () => {
     const id = await seed({ id: 'srv_retry' });
     await lifecycle.installServer(id);

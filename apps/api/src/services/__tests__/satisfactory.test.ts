@@ -6,7 +6,14 @@ import { createServerRequestSchema } from '@platter/shared';
 import { prisma } from '../../db.js';
 import { getDriver, resetDrivers } from '../../orchestration/registry.js';
 import { changeServerPort, listServerAllocations } from '../network.js';
-import { installServer, resetLifecycleState, startServer, withServerLock } from '../lifecycle.js';
+import {
+  installServer,
+  reinstallServer,
+  restartServer,
+  resetLifecycleState,
+  startServer,
+  withServerLock,
+} from '../lifecycle.js';
 import { createServer } from '../servers.js';
 import { getBlueprint } from '../blueprints.js';
 import * as allocations from '../allocations.js';
@@ -308,4 +315,31 @@ it('rejects a cross-protocol race at final claim and rolls back the entire provi
     hostPort: 25123,
   });
   await create({ messaging: 25124 });
+});
+
+it('keeps a live pre-upgrade server reachable when restart or reinstall needs intervention', async () => {
+  const { id } = await create();
+  const driver = await getDriver(node.id);
+  vi.spyOn(driver, 'pullImage').mockResolvedValue(undefined);
+  await installServer(id);
+  await driver.start(id);
+  await prisma.server.update({ where: { id }, data: { status: 'running' } });
+  const stop = vi.spyOn(driver, 'stop');
+  const recreate = vi.spyOn(driver, 'recreate');
+  const original = await driver.inspect(id);
+  await prisma.allocation.updateMany({
+    where: { serverId: id, portName: 'api' },
+    data: { hostPort: 24599 },
+  });
+  await expect(restartServer(id)).rejects.toThrow('change the API port');
+  await expect(reinstallServer(id)).rejects.toThrow('change the API port');
+  await expect(changeServerPort(id, 'api', 24000)).rejects.toThrow('Stop the server');
+  vi.spyOn(driver, 'assertDataMount').mockRejectedValue(new Error('nested Docker mount'));
+  await expect(restartServer(id)).rejects.toThrow('nested Docker mount');
+  expect(stop).not.toHaveBeenCalled();
+  expect(recreate).not.toHaveBeenCalled();
+  expect(await driver.inspect(id)).toMatchObject({ id: original.id, running: true });
+  expect(await prisma.server.findUniqueOrThrow({ where: { id } })).toMatchObject({
+    status: 'running',
+  });
 });

@@ -624,6 +624,22 @@ export async function installServer(serverId: string): Promise<void> {
   });
 }
 
+// Do not take down a working server to discover that an upgrade needs
+// operator intervention. Check again at replacement time under the same lock.
+async function checkBeforeRebuild(server: ServerRow): Promise<void> {
+  const driver = await getDriver(server.nodeId);
+  await driver.assertDataMount(server.id);
+  if (server.blueprintKey === 'satisfactory') {
+    const blueprint = await loadBlueprint(server);
+    const rows = await prisma.allocation.findMany({ where: { serverId: server.id } });
+    buildEnv(
+      server,
+      blueprint,
+      rows.map((row) => toServerAllocation(row, blueprint)),
+    );
+  }
+}
+
 /**
  * Re-runs the install over the existing data directory: the blueprint's files are restored
  * to their rendered form and the container is rebuilt. World data is deliberately kept —
@@ -644,6 +660,7 @@ export async function reinstallServer(
     getLogHub(serverId).system(withActor(`Reinstalling ${server.name}…`, who));
 
     if (WAS_ACTIVE.includes(server.status)) {
+      await checkBeforeRebuild(server);
       cancelRunWatcher(serverId);
       await setStatus(serverId, 'stopping', {
         message: `Stopping ${server.name} for the reinstall…`,
@@ -1114,6 +1131,7 @@ export async function restartServer(
   await withServerLock(serverId, async () => {
     const server = await requireServerRow(serverId);
     assertAllowed(server, 'restart');
+    await checkBeforeRebuild(server);
 
     const who = await actorLabel(actorId);
     clearCrashRecord(serverId);
@@ -1264,6 +1282,9 @@ export async function deleteServer(serverId: string, actorId: string | null = nu
 async function deleteServerHeld(serverId: string, actorId: string | null): Promise<void> {
   const { server, driver } = await loadServer(serverId);
   const who = await actorLabel(actorId);
+  // Keep the server stoppable and recoverable if an image volume hides a
+  // world. The driver also checks the exact container it will remove.
+  await driver.assertReplaceable?.(serverId);
   await setStatus(serverId, 'deleting', { message: withActor(`Deleting ${server.name}…`, who) });
   clearCrashRecord(serverId);
 

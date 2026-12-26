@@ -17,7 +17,7 @@ export const satisfactoryEnvironment: EnvironmentHook = ({ server }) => {
   ) {
     throw new PlatterError(
       'invalid_state',
-      'Satisfactory needs one game and API port. In Network, change the API port to match the game port, then start the server.',
+      'Satisfactory needs one game and API port. With the server stopped, open Network and change the API port to match the game port, then start the server.',
     );
   }
   if (!messaging || messaging.protocol !== 'tcp' || game.hostPort === messaging.hostPort) {
