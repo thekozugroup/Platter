@@ -357,6 +357,27 @@ describe('Modrinth version staging', () => {
     const saved = await prisma.server.findUniqueOrThrow({ where: { id } });
     expect(JSON.parse(saved.variables).MODRINTH_VERSION).toBe(old.id);
   });
+  it('never substitutes client metadata for an incomplete legacy pin withdrawn after review', async () => {
+    const { id, variables } = await configured();
+    const legacy = { ...variables, VERSION: 'LATEST', MODRINTH_LOADER: '' };
+    await prisma.server.update({ where: { id }, data: { variables: JSON.stringify(legacy) } });
+    expect((await check(id)).json()).toMatchObject({ update: { id: next.id } });
+
+    rows = [next];
+    const response = await pin(id, { ...target, gameVersion: '1.21.1', loader: 'fabric' });
+    expect(response.statusCode, response.body).toBe(400);
+    expect((await check(id)).json().versions).toEqual([]);
+    const stored = await prisma.server.findUniqueOrThrow({ where: { id } });
+    expect(JSON.parse(stored.variables)).toEqual(legacy);
+
+    // When the original build is available, it provides the missing constraints.
+    rows = [old, next];
+    const stale = await pin(id, { ...target, gameVersion: '1.21.2', loader: 'fabric' });
+    expect(stale.statusCode, stale.body).toBe(409);
+    const valid = await pin(id, { ...target, gameVersion: '1.21.1', loader: 'fabric' });
+    expect(valid.statusCode, valid.body).toBe(200);
+  });
+
   it('adopts an old unpinned server without inventing an installed version', async () => {
     const { id, variables } = await configured();
     await prisma.server.update({

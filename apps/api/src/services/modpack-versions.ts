@@ -89,16 +89,18 @@ export async function changePackVersion(
   ) {
     throw badRequest('A pack update must keep the current Minecraft version and loader.');
   }
+  // A caller can confirm what they reviewed. Only saved settings or the
+  // current release can establish compatibility, even if a pin has vanished.
   const pin = await resolveModpackPin(
-    {
-      ...pack,
-      ...(input.gameVersion && { gameVersion: input.gameVersion }),
-      ...(input.loader && { loader: input.loader }),
-      versionId: input.versionId,
-      legacy: false,
-    },
+    { ...pack, versionId: input.versionId, legacy: false },
     signal,
   );
+  if (
+    (input.gameVersion && pin.gameVersion !== input.gameVersion) ||
+    (input.loader && pin.loader !== input.loader)
+  ) {
+    throw conflict('The release changed. Check for updates again.');
+  }
   if (pin.projectId !== input.projectId)
     throw conflict('The configured project changed. Check for updates again.');
   await stageModrinthPack(server, pin, log);
