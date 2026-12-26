@@ -82,6 +82,15 @@ const server: Server = {
   },
 };
 
+// Ark mounts the dialog before its focus trap and Escape listener are active.
+// Exercise keyboard dismissal after focus enters it, and wait for the portal
+// to close before looking up controls on the underlying page.
+async function dismissReview(user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement) {
+  await waitFor(() => expect(dialog).toContainElement(document.activeElement));
+  await user.keyboard('{Escape}');
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+}
+
 function Picker() {
   const [choice, setChoice] = useState<PackChoice | null>(null);
   return <PackPicker choice={choice} onChange={setChoice} memoryHint={packMemoryHint(4096, {})} />;
@@ -526,8 +535,8 @@ describe('Modrinth version review', () => {
     expect(dialog).toHaveTextContent('older build');
     expect(dialog).toHaveTextContent('ID older123');
     expect(post).not.toHaveBeenCalled();
-    await user.keyboard('{Escape}');
-    await user.click(screen.getByRole('button', { name: 'Recent versions' }));
+    await dismissReview(user, dialog);
+    await user.click(await screen.findByRole('button', { name: 'Recent versions' }));
     expect(await screen.findByRole('combobox', { name: 'Target version' })).toHaveValue(update.id);
     expect(screen.getByText(/A newer stable release/)).toHaveFocus();
   });
@@ -590,9 +599,9 @@ describe('Modrinth version review', () => {
     expect(versions).toHaveValue('');
     await user.selectOptions(versions, current.id);
     await user.click(screen.getByRole('button', { name: 'Review change' }));
-    expect(await screen.findByRole('alertdialog')).toHaveTextContent('older build');
-    await user.keyboard('{Escape}');
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent('older build');
+    await dismissReview(user, dialog);
     expect(post).not.toHaveBeenCalled();
   });
 
