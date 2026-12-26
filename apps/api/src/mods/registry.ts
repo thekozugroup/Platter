@@ -195,6 +195,8 @@ export interface ModSearchQuery {
 }
 
 export interface ModVersionFilter {
+  /** A legacy install without a publication date may need this exact row for comparison. */
+  installedVersionId?: string;
   gameVersion?: string | null;
   loaders?: readonly string[];
   /** Upper bound on versions returned. Providers page internally; this caps the total. */

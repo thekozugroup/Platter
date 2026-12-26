@@ -10,8 +10,11 @@
 //! or leave the selection blank to resolve a stable release.
 //! Only the internal pin response includes the optional archive descriptor.
 //! The separate compare subcommand accepts two binary archives (see compare).
+//! modVersions accepts an individual mod/plugin release response with a
+//! separate filter object. It never selects an artifact from a pack.
 mod catalog;
 mod compare;
+mod jars;
 mod selection;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -27,6 +30,7 @@ enum Operation {
     Search,
     Detail,
     Pin,
+    ModVersions,
 }
 
 // Keep upstream responses as slices. In particular, huge changelogs and dependency
@@ -37,6 +41,8 @@ struct Request<'a> {
     op: Operation,
     #[serde(borrow)]
     response: Option<&'a RawValue>,
+    #[serde(borrow)]
+    filter: Option<&'a RawValue>,
     #[serde(borrow)]
     project: Option<&'a RawValue>,
     #[serde(borrow)]
@@ -85,13 +91,17 @@ fn upstream<T: DeserializeOwned>(data: Option<&RawValue>) -> Result<T> {
 }
 
 fn success(data: impl Serialize) -> Result<Vec<u8>> {
+    success_limited(data, MAX_OUTPUT)
+}
+
+fn success_limited(data: impl Serialize, limit: usize) -> Result<Vec<u8>> {
     #[derive(Serialize)]
     struct Success<T> {
         ok: bool,
         data: T,
     }
     let output = serde_json::to_vec(&Success { ok: true, data }).map_err(|_| Error::UPSTREAM)?;
-    if output.len() > MAX_OUTPUT {
+    if output.len() > limit {
         return Err(Error::UPSTREAM);
     }
     Ok(output)
@@ -100,13 +110,16 @@ fn success(data: impl Serialize) -> Result<Vec<u8>> {
 fn run(input: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     input
-        .take(MAX_INPUT + 1)
+        .take(jars::MAX_REQUEST + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::INVALID)?;
-    if bytes.len() as u64 > MAX_INPUT {
+    if bytes.len() as u64 > jars::MAX_REQUEST {
         return Err(Error::UPSTREAM);
     }
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        if bytes.len() as u64 > MAX_INPUT {
+            return Err(Error::UPSTREAM);
+        }
         return Err(Error::INVALID);
     }
     // The parent appends unparsed upstream JSON to trusted controls. A
@@ -119,13 +132,18 @@ fn run(input: impl Read) -> Result<Vec<u8>> {
             Error::UPSTREAM
         }
     })?;
-    if (request.requested_version.is_some() && !matches!(request.op, Operation::Detail))
+    if bytes.len() as u64 > MAX_INPUT && !matches!(request.op, Operation::ModVersions) {
+        return Err(Error::UPSTREAM);
+    }
+    if (request.filter.is_some() && !matches!(request.op, Operation::ModVersions))
+        || (request.requested_version.is_some() && !matches!(request.op, Operation::Detail))
         || ((request.legacy || request.version_id.is_some())
             && !matches!(request.op, Operation::Pin))
     {
         return Err(Error::INVALID);
     }
     match request.op {
+        Operation::ModVersions => jars::run(request),
         Operation::Search => {
             if request.project.is_some() || request.versions.is_some() {
                 return Err(Error::UPSTREAM);

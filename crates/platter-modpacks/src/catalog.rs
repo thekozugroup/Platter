@@ -83,27 +83,27 @@ pub fn valid_game(value: &str) -> bool {
     (2..=3).contains(&release.split('.').count()) && release.split('.').all(digits)
 }
 
-fn valid_cdn(url: &str) -> bool {
+pub(crate) fn valid_cdn(url: &str) -> bool {
     url.starts_with("https://cdn.modrinth.com/")
         && url.len() <= 2048
         && !url.contains(['\\', '#'])
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn text(value: &str, max: usize) -> bool {
+pub(crate) fn text(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Side {
+pub(crate) enum Side {
     Required,
     Optional,
 }
 
 // v2.7 introduced per-version environments. The deprecated server_side field
 // alone can report "unsupported" for a project with a dedicated server build.
-fn environment(value: &str) -> Option<Side> {
+pub(crate) fn environment(value: &str) -> Option<Side> {
     match value {
         "client_and_server"
         | "server_only"

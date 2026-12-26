@@ -13,11 +13,9 @@ import {
 import { z } from 'zod';
 import { badRequest, conflict } from '../lib/errors.js';
 import { runNative } from '../lib/native.js';
-import { modrinthClient } from './modrinth.js';
+import { modrinthClient, withModrinthCatalog } from './modrinth.js';
 
 const MIB = 1024 * 1024;
-const CATALOG_LIMIT = 4;
-let active = 0;
 
 const pinSchema = z.object({
   project: modrinthPackSchema,
@@ -52,15 +50,11 @@ async function withCatalog<T>(
   signal: AbortSignal | undefined,
   use: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  if (active >= CATALOG_LIMIT) {
-    throw new PlatterError('rate_limited', 'The modpack catalogue is busy. Try again shortly.');
-  }
   const stop = new AbortController();
   const budget = AbortSignal.timeout(20_000);
   const combined = AbortSignal.any([stop.signal, budget, ...(signal ? [signal] : [])]);
-  active++;
   try {
-    return await use(combined);
+    return await withModrinthCatalog(() => use(combined), combined);
   } catch (error) {
     signal?.throwIfAborted();
     if (budget.aborted)
@@ -68,7 +62,6 @@ async function withCatalog<T>(
     throw error;
   } finally {
     stop.abort();
-    active--;
   }
 }
 

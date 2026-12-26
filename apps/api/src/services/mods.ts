@@ -300,7 +300,13 @@ export async function checkModUpdates(
     try {
       const versions = await getModProvider(mod.source).listVersions(
         mod.projectId,
-        { gameVersion: context.gameVersion, loaders: context.loaders },
+        {
+          gameVersion: context.gameVersion,
+          loaders: context.loaders,
+          ...(mod.source === 'modrinth' && !mod.publishedAt
+            ? { installedVersionId: mod.versionId }
+            : {}),
+        },
         signal,
       );
       // Older manifests may lack a publication date. Recover it only from an

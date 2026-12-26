@@ -20,6 +20,7 @@ delete process.env['CURSEFORGE_API_KEY'];
 
 /** The provider's answers, mutable so a test can move upstream under a pending proposal. */
 const graph = vi.hoisted(() => ({
+  filters: vi.fn(),
   projects: new Map<string, unknown>(),
   versions: new Map<string, unknown>(),
 }));
@@ -33,8 +34,12 @@ vi.mock('../modrinth.js', () => ({
       if (!found) throw new Error(`no project ${ref}`);
       return found;
     },
-    listVersions: async (ref: string) =>
-      [...graph.versions.values()].filter((entry) => (entry as ModVersion).projectId === ref),
+    listVersions: async (ref: string, filter: unknown) => {
+      graph.filters(ref, filter);
+      return [...graph.versions.values()].filter(
+        (entry) => (entry as ModVersion).projectId === ref,
+      );
+    },
     getVersion: async (versionRef: string) => {
       const found = graph.versions.get(versionRef);
       if (!found) throw new Error(`no version ${versionRef}`);
@@ -438,7 +443,14 @@ describe('approve', () => {
     // registry match can establish it, while an unrelated build cannot.
     const installed = (await readModManifest(SERVER_ID)).find((mod) => mod.projectId === 'carpet')!;
     await recordInstalledMod(SERVER_ID, { ...installed, publishedAt: null });
+    graph.filters.mockClear();
     expect(await checkModUpdates(row)).toEqual([]);
+    expect(graph.filters).toHaveBeenCalledWith(
+      'carpet',
+      expect.objectContaining({
+        installedVersionId: installed.versionId,
+      }),
+    );
     graph.versions.set('carpet-1', version('carpet', 'carpet-1'));
     expect(await checkModUpdates(row)).toMatchObject([{ latest: { versionId: 'new' } }]);
   });

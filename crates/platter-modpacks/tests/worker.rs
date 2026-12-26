@@ -498,3 +498,164 @@ fn only_pin_returns_the_exact_selected_archives_metadata() {
         assert_eq!(data(&request).get("archive"), Some(&Value::Null));
     }
 }
+
+mod jars {
+    use super::*;
+
+    fn release(i: usize) -> Value {
+        let id = format!("V{i:07}");
+        json!({
+            "project_id":"Project1", "id":id, "name":"World tools", "version_number":"1.2+24",
+            "date_published":format!("2026-05-03T00:{:02}:{:02}Z",i/60,i%60),
+            "status":"listed", "environment":"server_only", "version_type":"beta",
+            "game_versions":["1.21.3","1.21.4"],"loaders":["paper","spigot","bukkit"],
+            "dependencies":[{"dependency_type":"required","project_id":"Library1","version_id":"Build001"}],
+            "files":[{"filename":"World+Tools.jar","size":103,"primary":true,
+                "url":format!("https://cdn.modrinth.com/data/Project1/versions/{id}/World%2BTools.jar"),
+                "hashes":{"sha512":"A".repeat(128),"sha1":"f".repeat(40)}}],
+            "changelog":"  Hello", "future_key": {"ignored":true}
+        })
+    }
+
+    fn list(rows: Vec<Value>) -> Value {
+        json!({"op":"modVersions","filter":{"projectId":"Project1","loaders":["PAPER"],"gameVersion":"1.21.4","limit":200},"response": rows})
+    }
+
+    fn exact(row: Value) -> Value {
+        json!({"op":"modVersions","filter":{"projectId":"Project1","versionId":"V0000001","loaders":[],"limit":1},"response":row})
+    }
+
+    #[test]
+    fn preserves_plugin_targets_dependency_pins_and_both_fingerprints() {
+        let v = release(1);
+        let result = data(&list(vec![v.clone()]));
+        assert_eq!(result, data(&exact(v.clone())));
+        assert_eq!(
+            result[0],
+            json!({
+                "source":"modrinth","projectId":"Project1","versionId":"V0000001",
+                "name":"World tools","versionNumber":"1.2+24","channel":"beta","downloads":0,
+                "gameVersions":["1.21.3","1.21.4"],"loaders":["paper","spigot","bukkit"],
+                "publishedAt":"2026-05-03T00:00:01Z","changelog":"  Hello",
+                "dependencies":[{"source":"modrinth","kind":"required","projectId":"Library1","versionId":"Build001","fileName":null}],
+                "file":{"filename":"World+Tools.jar","sizeBytes":103,"url":v["files"][0]["url"],
+                    "sha512":"A".repeat(128),"sha1":"f".repeat(40)}
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_url_and_one_jar_fallback_do_not_relax_identity_or_primary_rules() {
+        let mut v = release(1);
+        let file = &mut v["files"][0];
+        file["primary"] = false.into();
+        file["url"] =
+            "https://cdn.modrinth.com//data/Project1/versions/1.2%2B24/World%2BTools.jar".into();
+        file["filename"] = "World%2BTools.jar".into();
+        assert_eq!(
+            data(&exact(v.clone()))[0]["file"]["filename"],
+            "World%2BTools.jar"
+        );
+        let other = v["files"][0].clone();
+        v["files"].as_array_mut().unwrap().push(other);
+        fails(&exact(v.clone()), "not_found");
+        v["files"][0]["primary"] = true.into();
+        assert_eq!(data(&exact(v.clone()))[0]["file"]["sizeBytes"], 103);
+        v["files"][1]["primary"] = true.into();
+        fails(&exact(v), "not_found");
+    }
+
+    #[test]
+    fn no_automatic_selection_of_incompatible_unlisted_or_client_only_releases() {
+        let mut v = release(1);
+        v["status"] = "unlisted".into();
+        assert!(data(&exact(v.clone()))[0]["file"].is_object());
+        let mut rows = vec![v];
+        for (i, (field, value)) in [
+            ("status", json!("archived")),
+            ("loaders", json!(["fabric"])),
+            ("version_type", json!("preview")),
+            ("game_versions", json!(["1.20"])),
+            ("environment", json!("client_only")),
+            ("loaders", json!([])),
+            ("dependencies", json!([{"dependency_type":"unrecognized"}])),
+            (
+                "dependencies",
+                Value::Array(vec![json!({"dependency_type":"required"}); 65]),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bad = release(i + 2);
+            bad[field] = value;
+            rows.push(bad);
+        }
+        assert_eq!(data(&list(rows)), json!([]));
+    }
+
+    #[test]
+    fn selects_after_ranking_and_keeps_legacy_baseline_without_losing_newest() {
+        let mut request = list((0..235).map(release).collect());
+        request["filter"]["installedVersionId"] = "V0000000".into();
+        let versions = data(&request);
+        assert_eq!(versions.as_array().unwrap().len(), 200);
+        assert_eq!(versions[0]["versionId"], "V0000234");
+        assert_eq!(versions[199]["versionId"], "V0000000");
+        request["response"][1]["version_type"] = json!("release");
+        let versions = data(&request);
+        assert_eq!(versions[0]["versionId"], "V0000234");
+        assert_eq!(versions[198]["versionId"], "V0000001");
+        assert_eq!(versions[199]["versionId"], "V0000000");
+        request["filter"]["limit"] = 1.into();
+        assert_eq!(data(&request)[0]["versionId"], "V0000234");
+        request["response"][2]["project_id"] = "Other123".into();
+        fails(&request, "conflict");
+        fails(&list(vec![release(1), release(1)]), "conflict");
+        fails(&exact(release(2)), "conflict");
+    }
+
+    #[test]
+    fn corrupt_metadata_bad_urls_and_unverifiable_files_are_not_installable() {
+        for (field, value) in [
+            ("size", json!(0)),
+            ("size", json!(268435457)),
+            ("filename", json!("../foo.jar")),
+            (
+                "url",
+                json!("http://cdn.modrinth.com/data/Project1/versions/V0000001/World%2BTools.jar"),
+            ),
+            (
+                "url",
+                json!("https://cdn.modrinth.com/data/Another1/versions/V0000001/World%2BTools.jar"),
+            ),
+            (
+                "url",
+                json!("https://cdn.modrinth.com/data/Project1/versions/V0000002/World%2BTools.jar"),
+            ),
+            (
+                "url",
+                json!("https://cdn.modrinth.com/data/Project1/versions/V0000001/Other.jar"),
+            ),
+            (
+                "url",
+                json!(
+                    "https://cdn.modrinth.com/data/Project1/versions/V0000001/%2FWorld%2BTools.jar"
+                ),
+            ),
+            ("hashes", json!({})),
+            ("hashes", json!({"sha1":"f".repeat(40),"sha512":"invalid"})),
+        ] {
+            let mut v = release(1);
+            v["files"][0][field] = value;
+            fails(&exact(v), "not_found");
+        }
+        fails(&exact(json!([])), "service_unavailable");
+        fails(&list(vec![Value::Null; 8193]), "service_unavailable");
+        let mut request = list(vec![]);
+        request["filter"]["limit"] = 201.into();
+        fails(&request, "bad_request");
+        let bytes=br#"{"op":"modVersions","filter":{"projectId":"Project1","limit":2,"limit":1,"loaders":[]},"response":[]}"#;
+        assert_eq!(raw(bytes)["code"], "bad_request");
+    }
+}

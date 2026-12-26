@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { PlatterError } from '@platter/shared';
+import { runNative } from '../lib/native.js';
+import { workerPool } from '../lib/worker-pool.js';
 import { retry, sleep } from '../lib/async.js';
 import { readBoundedBody } from '../lib/read-body.js';
 import type {
-  ModDependency,
   ModDetail,
-  ModFile,
   ModProvider,
   ModSearchQuery,
   ModSearchResult,
@@ -59,6 +59,11 @@ const MAX_RATE_LIMIT_WAIT_MS = 65_000;
 
 const MAX_SEARCH_LIMIT = 100;
 const MAX_VERSIONS = 200;
+const MODRINTH_ID = /^[A-Za-z0-9]{8}$/;
+
+// Hold a slot from the first HTTP read through native normalization. Sharing
+// the budget with the pack catalogue caps memory across concurrent servers.
+export const withModrinthCatalog = workerPool(4, 16, 'Modrinth is busy. Try again shortly.');
 
 // ---------------------------------------------------------------------------
 // Wire shapes
@@ -143,43 +148,6 @@ const projectSchema = z.object({
 const memberSchema = z.object({
   role: z.string().default(''),
   user: z.object({ username: z.string().default(''), name: z.string().nullish() }),
-});
-
-const versionSchema = z.object({
-  id: z.string(),
-  project_id: z.string(),
-  name: z.string().default(''),
-  version_number: z.string().default(''),
-  changelog: z.string().nullish(),
-  date_published: z.string().nullish(),
-  downloads: z.number().default(0),
-  version_type: z.enum(['release', 'beta', 'alpha']).catch('release').default('release'),
-  game_versions: z.array(z.string()).default([]),
-  loaders: z.array(z.string()).default([]),
-  files: z
-    .array(
-      z.object({
-        filename: z.string(),
-        url: z.string(),
-        size: z.number().default(0),
-        primary: z.boolean().default(false),
-        hashes: z.object({ sha512: z.string().nullish(), sha1: z.string().nullish() }).default({}),
-      }),
-    )
-    .default([]),
-  dependencies: z
-    .array(
-      z.object({
-        project_id: z.string().nullish(),
-        version_id: z.string().nullish(),
-        file_name: z.string().nullish(),
-        dependency_type: z
-          .enum(['required', 'optional', 'incompatible', 'embedded'])
-          .catch('optional')
-          .default('optional'),
-      }),
-    )
-    .default([]),
 });
 
 // ---------------------------------------------------------------------------
@@ -267,60 +235,6 @@ function toDetail(project: z.infer<typeof projectSchema>, author: string | null)
   };
 }
 
-/**
- * Picks the artifact to install.
- *
- * `primary` is Modrinth's own answer and is right almost always; the fallbacks exist for the
- * handful of versions that never set it, where a `.jar` beats the sources zip sitting next
- * to it.
- */
-function pickFile(files: z.infer<typeof versionSchema>['files']): ModFile | null {
-  const candidate =
-    files.find((file) => file.primary) ??
-    files.find((file) => file.filename.toLowerCase().endsWith('.jar')) ??
-    files[0];
-  if (!candidate) return null;
-  return {
-    filename: candidate.filename,
-    url: candidate.url,
-    sizeBytes: Math.max(0, Math.trunc(candidate.size)),
-    sha512: nullish(candidate.hashes.sha512),
-    sha1: nullish(candidate.hashes.sha1),
-  };
-}
-
-function toDependency(raw: z.infer<typeof versionSchema>['dependencies'][number]): ModDependency {
-  return {
-    source: 'modrinth',
-    projectId: nullish(raw.project_id),
-    versionId: nullish(raw.version_id),
-    kind: raw.dependency_type,
-    fileName: nullish(raw.file_name),
-  };
-}
-
-function toVersion(raw: z.infer<typeof versionSchema>): ModVersion | null {
-  const file = pickFile(raw.files);
-  // A version with no downloadable file cannot be installed and cannot be reasoned about, so
-  // it is dropped rather than offered and then failing at the last step.
-  if (!file) return null;
-  return {
-    source: 'modrinth',
-    projectId: raw.project_id,
-    versionId: raw.id,
-    name: raw.name.length > 0 ? raw.name : raw.version_number,
-    versionNumber: raw.version_number,
-    channel: raw.version_type,
-    gameVersions: raw.game_versions,
-    loaders: raw.loaders,
-    publishedAt: nullish(raw.date_published),
-    downloads: Math.max(0, Math.trunc(raw.downloads)),
-    dependencies: raw.dependencies.map(toDependency),
-    file,
-    changelog: nullish(raw.changelog),
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -395,7 +309,7 @@ export class ModrinthClient {
     await sleep(delayMs, signal);
   }
 
-  /** Pack metadata is parsed in Rust. Other mod requests use get() below. */
+  /** Pack and individual release metadata are parsed in Rust. */
   async getBytes(
     path: string,
     params: URLSearchParams | null,
@@ -449,29 +363,31 @@ export class ModrinthClient {
     schema: z.ZodType<T>,
     signal?: AbortSignal,
   ): Promise<T> {
-    const bytes = await this.getBytes(path, params, 16 * 1024 * 1024, signal);
-    let body: unknown;
-    try {
-      body = JSON.parse(bytes.toString('utf8'));
-    } catch {
-      throw new PlatterError('service_unavailable', 'Modrinth returned invalid JSON.', {
-        retryable: false,
-      });
-    }
-    const parsed = schema.safeParse(body);
-    if (!parsed.success) {
-      // Their contract changed, not ours. Not retryable — the next attempt returns the same
-      // shape — and never `internal_error`, which would point an operator at Platter's logs.
-      throw new PlatterError(
-        'service_unavailable',
-        'Modrinth returned data Platter could not read.',
-        {
+    return withModrinthCatalog(async () => {
+      const bytes = await this.getBytes(path, params, 16 * 1024 * 1024, signal);
+      let body: unknown;
+      try {
+        body = JSON.parse(bytes.toString('utf8'));
+      } catch {
+        throw new PlatterError('service_unavailable', 'Modrinth returned invalid JSON.', {
           retryable: false,
-          cause: parsed.error,
-        },
-      );
-    }
-    return parsed.data;
+        });
+      }
+      const parsed = schema.safeParse(body);
+      if (!parsed.success) {
+        // Their contract changed, not ours. Not retryable — the next attempt returns the same
+        // shape — and never `internal_error`, which would point an operator at Platter's logs.
+        throw new PlatterError(
+          'service_unavailable',
+          'Modrinth returned data Platter could not read.',
+          {
+            retryable: false,
+            cause: parsed.error,
+          },
+        );
+      }
+      return parsed.data;
+    }, signal);
   }
 }
 
@@ -557,32 +473,60 @@ export function createModrinthProvider(options?: ModrinthOptions): ModProvider {
     }
   }
 
+  // All service and dependency lookups use the ID from getProject. Resolve
+  // a direct slug caller separately, before acquiring the release slot.
+  async function projectId(ref: string | null, signal?: AbortSignal) {
+    if (ref === null || MODRINTH_ID.test(ref)) return ref;
+    if (!/^[a-z0-9_.-]{1,128}$/i.test(ref) || ref === '.' || ref === '..')
+      throw new PlatterError('bad_request', 'Choose a Modrinth project ID or slug.');
+    const project = await client.get(
+      `/project/${encodeURIComponent(ref)}`,
+      null,
+      z.object({ id: z.string().regex(MODRINTH_ID), slug: z.string() }),
+      signal,
+    );
+    if (project.slug.toLowerCase() !== ref.toLowerCase())
+      throw new PlatterError('conflict', 'Modrinth returned a different project.');
+    return project.id;
+  }
+
   async function versionsFor(
-    ref: string,
+    ref: string | null,
+    versionId: string | null,
     filter: ModVersionFilter,
     signal?: AbortSignal,
   ): Promise<ModVersion[]> {
-    const params = new URLSearchParams();
-    if (filter.loaders && filter.loaders.length > 0) {
-      params.set('loaders', JSON.stringify([...filter.loaders]));
-    }
-    if (filter.gameVersion) params.set('game_versions', JSON.stringify([filter.gameVersion]));
-
-    const raw = await client.get(
-      `/project/${encodeURIComponent(ref)}/version`,
-      params,
-      z.array(versionSchema),
-      signal,
-    );
-
+    const id = await projectId(ref, signal);
     const limit = Math.min(filter.limit ?? MAX_VERSIONS, MAX_VERSIONS);
-    const versions: ModVersion[] = [];
-    for (const entry of raw) {
-      const version = toVersion(entry);
-      if (version) versions.push(version);
-      if (versions.length >= limit) break;
-    }
-    return versions;
+    if (limit <= 0) return [];
+    const params = new URLSearchParams();
+    if (filter.loaders?.length) params.set('loaders', JSON.stringify(filter.loaders));
+    if (filter.gameVersion) params.set('game_versions', JSON.stringify([filter.gameVersion]));
+    const controls = JSON.stringify({
+      projectId: id,
+      versionId,
+      installedVersionId: filter.installedVersionId ?? null,
+      gameVersion: filter.gameVersion ?? null,
+      loaders: filter.loaders ?? [],
+      limit,
+    });
+    return withModrinthCatalog(async () => {
+      // The registry constructs providers. Read its wire schema only after
+      // initialization, without an import cycle at module load.
+      const { modVersionSchema } = await import('./registry.js');
+      const raw = await client.getBytes(
+        versionId === null ? `/project/${id}/version` : `/version/${versionId}`,
+        params,
+        16 * 1024 * 1024,
+        signal,
+      );
+      return runNative(
+        'platter-modpacks',
+        ['{"op":"modVersions","filter":', controls, ',"response":', raw, '}'],
+        z.array(modVersionSchema).max(limit),
+        { timeoutMs: 5000, maxBuffer: 8 * 1024 * 1024, signal },
+      );
+    }, signal);
   }
 
   return {
@@ -613,19 +557,16 @@ export function createModrinthProvider(options?: ModrinthOptions): ModProvider {
       return toDetail(project, author);
     },
 
-    listVersions: versionsFor,
+    listVersions(ref, filter, signal) {
+      return versionsFor(ref, null, filter, signal);
+    },
 
-    async getVersion(versionRef, _projectRef, signal): Promise<ModVersion> {
-      const raw = await client.get(
-        `/version/${encodeURIComponent(versionRef)}`,
-        null,
-        versionSchema,
-        signal,
-      );
-      const version = toVersion(raw);
-      if (!version) {
+    async getVersion(versionRef, projectRef, signal): Promise<ModVersion> {
+      if (!MODRINTH_ID.test(versionRef))
+        throw new PlatterError('not_found', 'Choose a Modrinth version ID.');
+      const [version] = await versionsFor(projectRef, versionRef, { limit: 1 }, signal);
+      if (!version)
         throw new PlatterError('not_found', 'That Modrinth version has no downloadable file.');
-      }
       return version;
     },
   };

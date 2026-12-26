@@ -214,6 +214,6 @@ pub fn resolve(request: Request) -> Result<Vec<u8>> {
                 requested,
             )
         }
-        Operation::Search => Err(Error::INVALID),
+        Operation::Search | Operation::ModVersions => Err(Error::INVALID),
     }
 }
