@@ -22,7 +22,7 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write \"**/*.{ts,tsx,js,mjs,json,md,css,yaml,yml}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,json,md,css,yaml,yml}\"",
-    "test:tooling": "node --test docker/install.test.mjs scripts/setup-dev.test.mjs",
+    "test:tooling": "node --test docker/install.test.mjs scripts/release-notes.test.mjs scripts/setup-dev.test.mjs",
     "test": "pnpm test:tooling && pnpm test:native && pnpm build:native && pnpm -r test",
     "test:e2e": "pnpm build:native && pnpm --filter @platter/web test:e2e",
     "db:generate": "pnpm --filter @platter/api db:generate",
