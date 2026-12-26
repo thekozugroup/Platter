@@ -95,7 +95,9 @@ available or set `E2E_WEB_PORT`, `E2E_API_PORT` and `E2E_MODRINTH_PORT`.
 The API uses Node's ESM resolution. Include the `.js` suffix in relative imports
 in API TypeScript. For a deployment change, check the Docker job in CI. It runs
 the installer on a disposable host and verifies that an upgrade keeps the owner
-and the same storage.
+and the same storage. CI also runs the native worker suite on macOS with
+Rust 1.88. The macOS job covers file operations that use different system calls
+on Linux, including archive publication and server directory checks.
 
 ## Adding a game blueprint
 

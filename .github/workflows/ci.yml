@@ -65,6 +65,21 @@ jobs:
       - name: Production build
         run: pnpm build
 
+  rust-macos:
+    name: Rust workers on macOS (1.88)
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The minimum toolchain and macOS filesystem APIs both differ from
+      # the Linux production build. Exercise the actual native binaries.
+      - name: Install the minimum supported Rust toolchain
+        run: rustup toolchain install 1.88.0 --profile minimal
+      - name: Test native workers on macOS
+        run: cargo +1.88.0 test --workspace --locked
+
   e2e:
     name: End-to-end
     runs-on: ubuntu-latest
