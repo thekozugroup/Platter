@@ -101,6 +101,15 @@ after `server-overrides/` takes precedence over `overrides/`. If either scan is
 incomplete, `overrides` is null. The index remains available. A final settings
 check rejects comparisons that raced a new pin.
 
+For [server mod checks](MODRINTH.md#check-the-mods-on-disk),
+[the pack worker](../crates/platter-modpacks/src/compare/required.rs) derives
+a list of up to 2,048 direct, required JARs and their SHA-512 digests. The API
+limits the private response to 2 MiB and rechecks server access and the pin.
+[The storage worker](../crates/platter-storage/src/storage/packjars.rs)
+hashes local files with a 25-second scan budget, then rechecks metadata.
+The public response omits hashes and unrelated file names. Comparisons and
+file checks share two slots, with one review per server.
+
 The [storage queue](../apps/api/src/lib/storage.ts) gives archive jobs,
 directory pages and disk walks separate concurrency limits. Two workers can
 run in each group. Disk requests for the same path share a scan and reuse

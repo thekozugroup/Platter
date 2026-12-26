@@ -62,7 +62,8 @@ then rerun the original command from the updated checkout.
   version and loader. Check the packs on a page of servers together and compare
   mod lists, loader versions and bundled server settings while players are online.
 - **Review before changing a world.** Stop the server, take a backup from the
-  review, pin the new version and start when your players are ready.
+  review, pin the new version and start when your players are ready. Then
+  [check required mods on disk](docs/MODRINTH.md#check-the-mods-on-disk).
 - **Individual mods and plugins.** Browse compatible files and verify downloads
   against the registry's published checksums. Review agent proposals in the panel.
 - **Player management.** Inspect the player list, manage access and send console

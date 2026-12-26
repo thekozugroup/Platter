@@ -465,6 +465,14 @@ It never extracts those files to the game directory. A matching archive
 digest confirms the registry's bytes.
 Only run packs from authors you trust.
 
+**Check server mods** uses the same registry restrictions for the current
+release. It also requires `files.read`. The worker accepts direct JAR paths
+under `mods/`, rejects links and limits total expected bytes. On Linux it
+also checks mount boundaries. The report covers indexed files that Platter
+could check. A missing file may reflect the image's exclusion rules.
+Read [Check the mods on disk](MODRINTH.md#check-the-mods-on-disk) before
+deciding whether to change anything.
+
 ### The human approval gate
 
 An agent's proposal is a record, not an action. Two rules make the gate mean something:

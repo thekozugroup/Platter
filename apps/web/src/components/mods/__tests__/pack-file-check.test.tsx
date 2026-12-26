@@ -1,0 +1,301 @@
+import { QueryClientProvider } from '@tanstack/react-query';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { ModpackDetail, ModpackFileCheck, ModpackVersion, Server } from '@platter/shared';
+import { PackUpdates } from '@/components/mods/pack-updates';
+import { api, ApiError } from '@/lib/api-client';
+import { createQueryClient } from '@/lib/query';
+
+const current: ModpackVersion = {
+  id: 'old00001',
+  name: 'Arcadia 1.2',
+  versionNumber: '1.2',
+  versionType: 'release',
+  gameVersions: ['1.21.1'],
+  loaders: ['fabric'],
+  datePublished: '2026-02-01T00:00:00Z',
+  size: 1024,
+};
+const detail: ModpackDetail = {
+  project: {
+    id: 'ArcadiaX',
+    slug: 'arcadia',
+    title: 'Arcadia',
+    description: 'New biomes',
+    downloads: 840,
+    iconUrl: null,
+    serverSide: 'required',
+    url: 'https://modrinth.com/modpack/arcadia',
+  },
+  versions: [current],
+  current,
+  update: null,
+};
+const server: Server = {
+  description: '',
+  blueprintKey: 'minecraft-java',
+  nodeId: 'node_1',
+  ownerId: 'usr_1',
+  containerId: null,
+  limits: { memoryMb: 4096, diskMb: 8192, cpuCores: 2, swapMb: 0, ioWeight: 500 },
+  allocations: [],
+  connectString: null,
+  redactedVariables: [],
+  autoStart: true,
+  autoRestart: true,
+  lastExitCode: null,
+  lastCrashAt: null,
+  installedAt: null,
+  startedAt: null,
+  createdAt: current.datePublished,
+  updatedAt: current.datePublished,
+  id: 'srv_1',
+  name: 'Meadow',
+  status: 'running',
+  permissions: ['server.view', 'files.read'],
+  variables: {
+    TYPE: 'MODRINTH',
+    MODRINTH_MODPACK: 'ArcadiaX',
+    MODRINTH_VERSION: current.id,
+    VERSION: '1.21.1',
+    MODRINTH_LOADER: 'fabric',
+  },
+};
+const empty = { count: 0, paths: [] };
+const clean: ModpackFileCheck = {
+  projectId: 'ArcadiaX',
+  versionId: current.id,
+  checkedAt: '2026-02-03T09:00:00Z',
+  complete: true,
+  expected: 2,
+  matched: 2,
+  hashedBytes: 4096,
+  missing: empty,
+  changed: empty,
+  unsafe: empty,
+  unchecked: empty,
+  excluded: { optional: 0, clientOnly: 0, other: 0, overridden: 0, unverifiable: 0 },
+};
+const button = (name: string) => screen.getByRole('button', { name });
+const start = () => button('Check server mods');
+const metadata = () => button('Check for pack updates');
+
+function setup(initial = server, catalog = detail) {
+  const client = createQueryClient(),
+    user = userEvent.setup();
+  const get = vi
+    .spyOn(api, 'get')
+    .mockImplementation(async (path) => (path.endsWith('/modpack') ? { modpack: null } : catalog));
+  const post = vi.spyOn(api, 'post').mockResolvedValue(clean);
+  const view = (item: Server) => (
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <PackUpdates server={item} />
+      </MemoryRouter>
+    </QueryClientProvider>
+  );
+  const { rerender } = render(view(initial));
+  const update = (changes: Partial<Server>) => rerender(view({ ...server, ...changes }));
+  async function lookup() {
+    await user.click(metadata());
+    await waitFor(() =>
+      expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', expect.anything()),
+    );
+    await waitFor(() => expect(metadata()).not.toHaveAttribute('aria-disabled', 'true'));
+  }
+  return { user, get, post, update, lookup };
+}
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+it('requires fresh metadata and a deliberate transfer, even for readers without an update or newer version', async () => {
+  const { user, lookup, post } = setup();
+  expect(screen.queryByText('Check server mods')).toBeNull();
+  await lookup();
+  const trigger = await screen.findByRole('button', { name: 'Check server mods' });
+  expect(trigger).toHaveAccessibleDescription(/Downloads .*old00001.*without uploading or running/);
+  expect(post).not.toHaveBeenCalled();
+  await user.click(trigger);
+  expect(await screen.findByText(/2 of 2 eligible JARs matched/)).toBeVisible();
+  expect(post).toHaveBeenCalledOnce();
+  expect(post).toHaveBeenCalledWith(
+    '/servers/srv_1/modpack/check-files',
+    {
+      projectId: 'ArcadiaX',
+      expectedVersion: current.id,
+      currentSize: current.size,
+      gameVersion: '1.21.1',
+      loader: 'fabric',
+    },
+    expect.objectContaining({ signal: expect.any(AbortSignal) }),
+  );
+  expect(button('Check again')).toHaveFocus();
+  expect(screen.getByText(/skip incompatible mods/)).toBeVisible();
+  expect(screen.queryByText('Review change')).toBeNull();
+});
+
+it('separates missing, changed, unsafe and unfinished checks from exclusions, including bounded path samples', async () => {
+  const { user, post, lookup } = setup({ ...server, status: 'install_failed' });
+  post.mockResolvedValueOnce({
+    ...clean,
+    expected: 38,
+    matched: 2,
+    complete: false,
+    missing: { count: 33, paths: Array.from({ length: 30 }, (_, i) => `mods/${i}.jar`) },
+    changed: { count: 1, paths: ['mods/changed.jar'] },
+    unsafe: { count: 1, paths: ['mods/link.jar'] },
+    unchecked: { count: 1, paths: ['mods/timeout.jar'] },
+    excluded: { optional: 3, clientOnly: 4, other: 1, unverifiable: 2, overridden: 7 },
+  });
+  await lookup();
+  await user.click(start());
+  expect(await screen.findByText(/2 of 38 eligible JARs matched/)).toHaveTextContent(
+    /33 missing from disk, 1 changed, 1 unsafe, 1 unchecked/,
+  );
+  expect(screen.getByText(/3 optional/)).toHaveTextContent(
+    /4 client-only.*2 unverifiable.*7 overridden/,
+  );
+  for (const label of [
+    'Missing from disk (33)',
+    'Changed (1)',
+    'Unsafe paths (1)',
+    'Unchecked (1)',
+  ]) {
+    await user.click(screen.getByText(label));
+  }
+  expect(screen.getByText(/first 30 of 33/)).toBeVisible();
+  expect(screen.getByRole('list', { name: 'Missing from disk (33)' }).children).toHaveLength(30);
+  expect(screen.getByText('mods/link.jar')).toBeVisible();
+  expect(screen.getByRole('list', { name: 'Unsafe paths (1)' })).toHaveAttribute('tabindex', '0');
+  expect(screen.getByText(/time limit/)).toBeVisible();
+});
+
+it('distinguishes zero eligible files from a successful match and discards a stale report on a failed recheck', async () => {
+  const { lookup, user, post } = setup({ ...server, status: 'offline' });
+  post
+    .mockResolvedValueOnce({
+      ...clean,
+      expected: 0,
+      matched: 0,
+      hashedBytes: 0,
+      excluded: { ...clean.excluded, clientOnly: 5 },
+    })
+    .mockRejectedValueOnce(new ApiError({ status: 409, code: 'conflict', message: 'SECRET path' }));
+  await lookup();
+  await user.click(start());
+  expect(await screen.findByText(/No eligible JARs/)).toBeVisible();
+  expect(screen.getByText(/5 client-only/)).toBeVisible();
+  await user.click(button('Check again'));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Check for pack updates again/);
+  expect(screen.queryByText(/No eligible JARs|SECRET|5 client-only/)).toBeNull();
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+it('cancels an active read, rejects a different release and permits an explicit retry', async () => {
+  const { post, user, lookup } = setup({ ...server, status: 'crashed' });
+  post
+    .mockReturnValueOnce(new Promise(() => {}))
+    .mockResolvedValueOnce({ ...clean, versionId: 'other001' });
+  await lookup();
+  await user.click(start());
+  await user.click(await screen.findByRole('button', { name: 'Cancel file check' }));
+  expect(post.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
+  expect(await screen.findByText(/File check cancelled/)).toBeVisible();
+  await user.click(start());
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Could not verify/);
+  expect(post).toHaveBeenCalledTimes(2);
+  await user.click(button('Retry file check'));
+  expect(await screen.findByText(/2 of 2 eligible/)).toBeVisible();
+});
+
+it('stops reading on permission loss and removes results on server, lifecycle or pin changes', async () => {
+  const { update, user, post, lookup } = setup();
+  post.mockReturnValueOnce(new Promise(() => {}));
+  await lookup();
+  await user.click(start());
+  await screen.findByRole('button', { name: 'Cancel file check' });
+  update({ permissions: ['server.view'] });
+  await waitFor(() => expect(post.mock.calls[0]?.[2]?.signal?.aborted).toBe(true));
+  expect(metadata()).toHaveFocus();
+  update({});
+  await user.click(start());
+  await screen.findByText(/2 of 2 eligible/);
+  update({ status: 'starting' });
+  expect(screen.queryByText(/2 of 2 eligible|Check server mods/)).toBeNull();
+  update({});
+  expect(start()).toBeEnabled();
+  update({ variables: { ...server.variables, MODRINTH_VERSION: 'other001' } });
+  expect(screen.queryByText(/2 of 2 eligible|Check server mods/)).toBeNull();
+  update({ id: 'srv_2' });
+  expect(screen.queryByText('Check server mods')).toBeNull();
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+it('never checks oversized archives, legacy pins, unsupported states or missing rights', async () => {
+  const { lookup, post, update } = setup({ ...server, permissions: ['files.read'] });
+  await lookup();
+  expect(screen.queryByText('Check server mods')).toBeNull();
+  for (const status of ['suspended', 'starting', 'stopping', 'provisioning'] as const) {
+    update({ status });
+    expect(screen.queryByText('Check server mods')).toBeNull();
+  }
+  update({ variables: { ...server.variables, MODRINTH_VERSION: '1.2' } });
+  await lookup();
+  expect(await screen.findByText(/requires an exact pack version/)).toBeVisible();
+  expect(post).not.toHaveBeenCalled();
+});
+it('shows the transfer limit and makes no request for a release larger than 256 MiB', async () => {
+  const { post, lookup } = setup(server, {
+    ...detail,
+    current: { ...current, size: 256 * 1024 * 1024 + 1 },
+  });
+  await lookup();
+  expect(await screen.findByText(/archives up to 256 MiB/)).toBeVisible();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it('coalesces a rapid double activation into at most one outstanding transfer', async () => {
+  const { post, lookup } = setup();
+  post.mockReturnValue(new Promise(() => {}));
+  await lookup();
+  const action = start();
+  fireEvent.click(action);
+  fireEvent.click(action);
+  expect(post).toHaveBeenCalledOnce();
+});
+
+it('rejects a malformed file report and keeps permission and rate errors actionable', async () => {
+  const { user, post, lookup } = setup();
+  post
+    .mockResolvedValueOnce({
+      ...clean,
+      matched: 1,
+      changed: { count: 1, paths: ['../SECRET.jar'] },
+    })
+    .mockResolvedValueOnce({ ...clean, matched: 0 })
+    .mockRejectedValueOnce(new ApiError({ status: 403, code: 'forbidden', message: 'SECRET' }))
+    .mockRejectedValueOnce(new ApiError({ status: 429, code: 'rate_limited', message: 'SECRET' }));
+  await lookup();
+  await user.click(start());
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Could not verify/);
+  for (const message of [/Could not verify/, /permissions/, /Wait a minute/]) {
+    await user.click(button('Retry file check'));
+    expect(await screen.findByText(message)).toBeVisible();
+  }
+  expect(screen.queryByText(/eligible JARs matched|SECRET/)).toBeNull();
+  expect(post).toHaveBeenCalledTimes(4);
+});
+
+it('does not use catalog inference in place of the exact server configuration', async () => {
+  const { lookup, post } = setup({
+    ...server,
+    variables: { ...server.variables, VERSION: 'LATEST', MODRINTH_LOADER: '' },
+  });
+  await lookup();
+  expect(await screen.findByText(/requires an exact pack version/)).toBeVisible();
+  expect(screen.queryByText('Check server mods')).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});

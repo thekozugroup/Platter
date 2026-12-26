@@ -143,6 +143,35 @@ and loader changes visible when you collapse the list.
   it still shows the index and marks the override comparison unavailable.
   Check the release notes and back up important settings before proceeding.
 
+### Check the mods on disk
+
+After starting a new pack, open **Mods** and select **Check for pack
+updates**, then **Check server mods**. You can run the check even when the
+pack has no update. Confirm the configured version first. If you just
+changed the pin, the files may still belong to the previous release.
+
+Platter downloads the configured `.mrpack` archive and compares the required
+server JARs in its index with files directly inside `mods/`. The report shows
+how many matched, when Platter checked them and up to 30 paths per issue.
+
+| Finding           | How to interpret it                                                                                                                                                                                       |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Missing from disk | The installer [can exclude incompatible mods](https://github.com/itzg/docker-minecraft-server/blob/2026.8.0/files/modrinth-exclude-include.json). Check the console and pack notes before changing files. |
+| Changed           | The size or SHA-512 checksum differs. Check whether someone replaced the file or installed another version.                                                                                               |
+| Unsafe paths      | Platter could not safely read the file. Ask the host to check for links, mounts or unusual file types.                                                                                                    |
+| Unchecked         | The check reached its time limit. Try again when the disk is quieter.                                                                                                                                     |
+
+Open **Check details** to see exclusions. Optional and client-only files,
+other paths and extra local mods fall outside the check. Platter reports a
+partial result if a required JAR lacks a usable checksum, exceeds the file
+limits or has a bundled replacement. A match confirms the file's bytes at
+the time of the check. It cannot tell you whether the loader used the mod,
+whether the world opened or whether a mod is safe to run.
+
+The check reads up to 2,048 JARs totaling 4 GiB, with a limit of 256 MiB
+per file. On a busy host this can compete with game saves. Cancel a check
+to stop the work. The panel never uploads local files or installs missing mods.
+
 ## Recover from a broken update
 
 1. **Stop the server and back up its current files.** Keep a separate copy of
@@ -203,7 +232,14 @@ All paths below are under `/api/v1`. The interactive API reference is served at
 | GET    | `/servers/:serverId/modpack/update`                        | Get the pack name, configured version and suggested release for a list. |
 | GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.               |
 | POST   | `/servers/:serverId/modpack/compare`                       | Compare indexes, loader versions and bundled server overrides.          |
+| POST   | `/servers/:serverId/modpack/check-files`                   | Compare required JARs with the configured pack.                         |
 | POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                           |
+
+Checking installed files requires a signed-in session with `server.view` and
+`files.read`. Send `projectId`, `expectedVersion`, `gameVersion`, `loader` and
+`currentSize` in bytes from the configured release. The endpoint accepts no
+paths, digests or URLs. `complete` describes coverage. Check `matched` against
+`expected` and review all issue counts. An empty report gives no assurance.
 
 Comparing and staging require a signed-in user session with `server.view`,
 `server.update` and `files.write`. For a comparison, send `projectId`, the

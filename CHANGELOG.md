@@ -18,6 +18,9 @@ change behaviour — the entry will say so.
   discards a comparison if the configured pin changes during the transfer.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
+- Compare the configured Modrinth release with required JARs in the server's
+  mods directory. Review missing files and checksum differences without
+  stopping the game. The installer can omit some mods intentionally.
 - Use **Check storage** in Backups to find missing or unfinished files,
   archives without records and size mismatches. It works with the game online.
 - Choose **Verify archive** in Backups to check a copy without stopping

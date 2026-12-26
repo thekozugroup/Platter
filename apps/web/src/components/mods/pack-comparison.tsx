@@ -12,11 +12,15 @@ import { usePackComparison } from '@/hooks/use-modpacks';
 import { ApiError, errorMessage } from '@/lib/api-client';
 import { queryKeys } from '@/lib/query';
 
-function FileGroup({ label, group }: { label: string; group: ModpackComparison['added'] }) {
+export function FileGroup({ label, group }: { label: string; group: ModpackComparison['added'] }) {
+  const name = useId();
   if (!group.count) return null;
   return (
     <details className="border-t border-separator">
-      <summary className="min-h-11 cursor-pointer py-3 font-medium text-label focus-visible:outline-offset-2 focus-visible:outline-ring">
+      <summary
+        id={name}
+        className="min-h-11 cursor-pointer py-3 font-medium text-label focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
         {label} ({group.count.toLocaleString()})
       </summary>
       {group.paths.length < group.count ? (
@@ -25,11 +29,9 @@ function FileGroup({ label, group }: { label: string; group: ModpackComparison['
         </p>
       ) : null}
       <ul
-        aria-label={`${label} file paths`}
+        aria-labelledby={name}
         className="flex max-h-[min(45dvh,20rem)] min-w-0 flex-col gap-2 overflow-y-auto pb-3 font-mono text-caption text-label-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-        tabIndex={
-          group.paths.length > 5 || group.paths.some((path) => path.length > 64) ? 0 : undefined
-        }
+        tabIndex={0}
       >
         {group.paths.map((path) => (
           <li className="shrink-0 wrap-anywhere" key={path}>

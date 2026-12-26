@@ -15,6 +15,7 @@ import { Input } from '@/components/ui/input';
 import { backupPin, backupReview } from '@/components/servers/backup-pack';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction, pageActionClass } from '@/components/layout/page-header';
+import { PackFileCheck } from '@/components/mods/pack-file-check';
 import { PackComparison } from '@/components/mods/pack-comparison';
 import { ModIcon } from '@/components/mods/mod-card';
 import { packMemoryHint, packRuntime } from '@/components/mods/pack-runtime';
@@ -516,6 +517,14 @@ function ServerPackUpdates({ server }: { server: Server }) {
       >
         {lookupMessage()}
       </div>
+      {detail && !recovery && !pin.isPending && !pin.isError && !pin.isSuccess ? (
+        <PackFileCheck
+          server={server}
+          current={detail.current}
+          projectId={detail.project.id}
+          returnFocus={checkButton}
+        />
+      ) : null}
       {!recovery &&
       canPin &&
       !pin.isSuccess &&

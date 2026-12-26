@@ -1,0 +1,267 @@
+import { useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  checkModpackFilesRequestSchema,
+  formatBytes,
+  MAX_PACK_COMPARISON_BYTES,
+  modpackFileCheckSchema,
+  type CheckModpackFilesRequest,
+  type ModpackFileCheck,
+  type ModpackVersion,
+  type Server,
+} from '@platter/shared';
+import { PageAction } from '@/components/layout/page-header';
+import { api, ApiError } from '@/lib/api-client';
+import { queryKeys } from '@/lib/query';
+import { FileGroup } from './pack-comparison';
+import { packTarget } from './pack-version';
+
+type Trigger = RefObject<HTMLButtonElement | null>;
+
+export function PackFileCheck({
+  server,
+  current,
+  projectId,
+  returnFocus,
+}: {
+  server: Pick<Server, 'id' | 'status' | 'variables' | 'permissions'>;
+  current: ModpackVersion | null;
+  projectId: string;
+  returnFocus: Trigger;
+}) {
+  if (
+    !server.permissions.includes('server.view') ||
+    !server.permissions.includes('files.read') ||
+    !['offline', 'running', 'crashed', 'install_failed'].includes(server.status)
+  )
+    return null;
+
+  const { MODRINTH_VERSION, MODRINTH_LOADER, VERSION } = server.variables;
+  const { loader, gameVersion } = packTarget(current);
+  const input = checkModpackFilesRequestSchema.safeParse({
+    projectId,
+    expectedVersion: MODRINTH_VERSION,
+    loader: MODRINTH_LOADER,
+    gameVersion: VERSION,
+    currentSize: current?.size,
+  });
+  if (
+    !current ||
+    current.id !== MODRINTH_VERSION ||
+    !loader ||
+    loader !== MODRINTH_LOADER ||
+    !gameVersion ||
+    gameVersion !== VERSION ||
+    !input.success
+  )
+    return (
+      <p className="max-w-prose text-subhead text-label-secondary">
+        {current && current.size > MAX_PACK_COMPARISON_BYTES
+          ? 'Server mod checks support pack archives up to 256 MiB.'
+          : 'Checking server mods requires an exact pack version ID, Minecraft version and loader.'}
+      </p>
+    );
+
+  // Do not retain results across servers, restarts, permission changes or a new lookup.
+  return (
+    <Check
+      key={JSON.stringify([server.id, server.status, input.data])}
+      serverId={server.id}
+      input={input.data}
+      returnFocus={returnFocus}
+    />
+  );
+}
+
+function summary(data: ModpackFileCheck) {
+  if (!data.expected) return 'No eligible JARs to check.';
+  const counts = [
+    [data.missing.count, 'missing from disk'],
+    [data.changed.count, 'changed'],
+    [data.unsafe.count, 'unsafe'],
+    [data.unchecked.count, 'unchecked'],
+  ] as const;
+  const issues = counts
+    .filter(([count]) => count)
+    .map(([count, label]) => `${count} ${label}`)
+    .join(', ');
+  return `${data.matched} of ${data.expected} eligible JARs matched.${issues ? ' ' + issues + '.' : ''}${!data.complete ? ' Partial check.' : ''}`;
+}
+
+function Report({ data }: { data: ModpackFileCheck }) {
+  const excluded = [
+    [data.excluded.optional, 'optional'],
+    [data.excluded.clientOnly, 'client-only'],
+    [data.excluded.other, 'other files'],
+    [data.excluded.unverifiable, 'unverifiable'],
+    [data.excluded.overridden, 'overridden by the pack'],
+  ] as const;
+  const omitted = excluded.filter(([count]) => count).map(([count, label]) => `${count} ${label}`);
+  return (
+    <details open={!data.complete || !data.expected || data.matched !== data.expected}>
+      <summary className="min-h-11 cursor-pointer py-3 font-medium text-label focus-visible:outline-offset-2 focus-visible:outline-ring">
+        Check details
+      </summary>
+      <FileGroup group={data.missing} label="Missing from disk" />
+      <FileGroup group={data.changed} label="Changed" />
+      <FileGroup group={data.unsafe} label="Unsafe paths" />
+      <FileGroup group={data.unchecked} label="Unchecked" />
+      <div className="max-w-prose space-y-2 py-3">
+        <p>
+          Hashed {formatBytes(data.hashedBytes)} with SHA-512. Extra files and mod safety are
+          outside this check.
+        </p>
+        {omitted.length ? <p>Excluded {omitted.join(', ')}.</p> : null}
+        {data.changed.count ? <p>Changed files differ in size or SHA-512 hash.</p> : null}
+        {data.unsafe.count ? (
+          <p>Unsafe paths were skipped. Look for links or unexpected file types.</p>
+        ) : null}
+        {data.unchecked.count ? (
+          <p>The time limit was reached. Try again when the server is quieter.</p>
+        ) : null}
+      </div>
+    </details>
+  );
+}
+
+function problem(error: unknown) {
+  if (error instanceof ApiError) {
+    if (error.status === 401 || error.status === 403)
+      return 'File access is unavailable. Check your permissions.';
+    if (error.status === 429) return 'Too many checks. Wait a minute before trying again.';
+    if (error.status === 409 || error.status === 404)
+      return 'The server or pack may have changed. Check for pack updates again.';
+  }
+  return 'Could not verify server mods. Check the server and Modrinth connection, then retry.';
+}
+
+function Check({
+  serverId,
+  input,
+  returnFocus,
+}: {
+  serverId: string;
+  input: CheckModpackFilesRequest;
+  returnFocus: Trigger;
+}) {
+  const client = useQueryClient();
+  const key = [...queryKeys.servers.modpack(serverId), 'check-files', input] as const;
+  // Explicit POST only. Never poll, auto-retry or retain disk paths after leaving.
+  const check = useQuery({
+    queryKey: key,
+    enabled: false,
+    gcTime: 0,
+    retry: false,
+    networkMode: 'always',
+    queryFn: async ({ signal }) => {
+      const result = modpackFileCheckSchema.parse(
+        await api.post<unknown>(`/servers/${serverId}/modpack/check-files`, input, { signal }),
+      );
+      if (result.projectId !== input.projectId || result.versionId !== input.expectedVersion)
+        throw new Error('Unexpected pack release.');
+      const issues = [result.missing, result.changed, result.unsafe, result.unchecked];
+      if (
+        issues.reduce((sum, group) => sum + group.count, result.matched) !== result.expected ||
+        issues.some(
+          (group) =>
+            group.paths.length > group.count ||
+            group.paths.some((path) => !/^mods\/[^/\\]+\.jar$/i.test(path)),
+        )
+      ) {
+        throw new Error('Invalid mod file report.');
+      }
+      return result;
+    },
+  });
+  const [cancelled, setCancelled] = useState(false);
+  const description = useId();
+  const root = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const section = root.current,
+      trigger = returnFocus.current;
+    return () => {
+      if (section?.contains(document.activeElement)) trigger?.focus();
+    };
+  }, [returnFocus]);
+  const pending = check.isFetching;
+  const settled = !pending && !cancelled && check.isFetchedAfterMount;
+  const data = settled && check.isSuccess ? check.data : null;
+  const error = settled ? check.error : null;
+  const action = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const row = action.current;
+    if (!settled || !row?.contains(document.activeElement)) return;
+    const bounds = row.getBoundingClientRect();
+    if (bounds.bottom > 0 && bounds.top < window.innerHeight)
+      row.scrollIntoView?.({ block: 'nearest', behavior: 'instant' });
+  }, [settled]);
+  return (
+    <div
+      ref={root}
+      className="flex min-w-0 flex-col gap-1 text-subhead text-label-secondary wrap-anywhere"
+    >
+      <div ref={action} className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <PageAction
+          type="button"
+          variant="outline"
+          className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
+          aria-describedby={description}
+          onClick={() => {
+            setCancelled(pending);
+            if (pending) void client.cancelQueries({ queryKey: key, exact: true });
+            else void check.refetch({ cancelRefetch: false });
+          }}
+        >
+          {pending
+            ? 'Cancel file check'
+            : data
+              ? 'Check again'
+              : error
+                ? 'Retry file check'
+                : 'Check server mods'}
+        </PageAction>
+        <div className="min-w-0 flex-1 basis-64 max-w-prose">
+          <p role="status" aria-atomic="true" className="max-w-prose text-label empty:sr-only">
+            {pending ? (
+              'Verifying the pack and checking server files…'
+            ) : cancelled ? (
+              'File check cancelled.'
+            ) : data ? (
+              <>
+                {summary(data)}{' '}
+                <time className="text-label-secondary" dateTime={data.checkedAt}>
+                  Checked {new Date(data.checkedAt).toLocaleString()}.
+                </time>
+              </>
+            ) : null}
+          </p>
+          {error ? (
+            <p role="alert" className="max-w-prose text-danger">
+              {problem(error)}
+            </p>
+          ) : null}
+          <p id={description} className={pending || cancelled || settled ? 'sr-only' : undefined}>
+            Downloads {formatBytes(input.currentSize)} for the configured release (ID{' '}
+            <bdi>{input.expectedVersion}</bdi>). Checks required <code>mods/*.jar</code> files
+            without uploading or running them.
+          </p>
+        </div>
+      </div>
+      {data || error || cancelled ? (
+        <p className="max-w-prose">
+          Each check downloads {formatBytes(input.currentSize)} for release{' '}
+          <bdi>{input.expectedVersion}</bdi>.
+        </p>
+      ) : null}
+      {data ? (
+        <>
+          <p className="max-w-prose">
+            The server image may skip incompatible mods. This check cannot confirm that the pack
+            installed or started.
+          </p>
+          <Report data={data} />
+        </>
+      ) : null}
+    </div>
+  );
+}
