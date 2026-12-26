@@ -96,3 +96,38 @@ export const pinModpackRequestSchema = z.strictObject({
   loader: loaderSchema.optional(),
 });
 export type PinModpackRequest = z.infer<typeof pinModpackRequestSchema>;
+
+/** A comparison is optional. It never raises the limit on a normal catalogue lookup. */
+export const MAX_PACK_COMPARISON_BYTES = 256 * 1024 * 1024;
+const archiveSize = z.number().int().min(1).max(MAX_PACK_COMPARISON_BYTES);
+export const compareModpackRequestSchema = z.strictObject({
+  projectId: modpackProjectIdSchema,
+  expectedVersion: modpackVersionIdSchema,
+  versionId: modpackVersionIdSchema,
+  gameVersion: gameVersionSchema,
+  loader: loaderSchema,
+  // Confirm the transfer the operator saw, even if the catalogue has since changed.
+  currentSize: archiveSize,
+  targetSize: archiveSize,
+});
+export type CompareModpackRequest = z.infer<typeof compareModpackRequestSchema>;
+
+const fileCount = z.number().int().min(0).max(4096);
+const serverIndex = z.object({
+  required: fileCount,
+  optional: fileCount,
+  bytes: z.number().int().nonnegative(),
+});
+const fileChanges = z.object({
+  count: fileCount,
+  paths: z.array(z.string().min(1).max(1024)).max(30),
+});
+export const modpackComparisonSchema = z.object({
+  current: serverIndex,
+  target: serverIndex,
+  added: fileChanges,
+  removed: fileChanges,
+  changed: fileChanges,
+  unchanged: fileCount,
+});
+export type ModpackComparison = z.infer<typeof modpackComparisonSchema>;

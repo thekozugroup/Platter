@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
+import { storedZip } from '../../../../../scripts/fixtures/stored-zip.mjs';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_PREFIX, SERVER_PERMISSIONS, type ModpackDetail, type Server } from '@platter/shared';
 import { prisma } from '../../db.js';
+import { Deferred } from '../../lib/async.js';
 import { newId } from '../../lib/ids.js';
 import { generateApiKey } from '../../plugins/auth.js';
 import { resetModpackCache } from '../../services/modpacks.js';
@@ -510,5 +513,318 @@ describe('Modrinth version staging', () => {
       MODRINTH_MODPACK: project.id,
       MODRINTH_VERSION: next.id,
     });
+  });
+});
+
+// A minimal stored ZIP with one JSON entry. The native reader checks both
+// headers, CRC and SHA-512. No binary fixture or dependency files are needed.
+function indexArchive(files: unknown[]) {
+  const bytes = Buffer.from(
+    JSON.stringify({
+      formatVersion: 1,
+      game: 'minecraft',
+      name: 'Sky Isles',
+      versionId: 'test',
+      dependencies: { minecraft: '1.21.1', 'fabric-loader': '0.16.0' },
+      files,
+    }),
+  );
+  return storedZip('modrinth.index.json', bytes);
+}
+
+describe('Modrinth file comparison', () => {
+  const indexed = (path: string, server = 'required') => ({
+    path,
+    fileSize: 10,
+    hashes: { sha1: 'e'.repeat(40) },
+    env: { server },
+    downloads: ['https://example.invalid/not-a-download.jar'],
+  });
+  const shared = indexed('mods/shared.jar');
+  const client = indexed('client-only.jar', 'unsupported');
+  const current = indexArchive([shared, client, indexed('gone'), indexed('settings')]);
+  const proposed = indexArchive([shared, indexed('settings', 'optional'), indexed('added')]);
+  const review = {
+    ...target,
+    gameVersion: '1.21.1',
+    loader: 'fabric',
+    currentSize: current.length,
+    targetSize: proposed.length,
+  };
+  const published = (release: typeof old, bytes: Buffer) => ({
+    ...release,
+    files: [
+      {
+        ...release.files[0]!,
+        size: bytes.length,
+        hashes: { sha512: createHash('sha512').update(bytes).digest('hex') },
+      },
+    ],
+  });
+  const file = (bytes: Buffer) =>
+    new Response(new Uint8Array(bytes), { headers: { 'content-length': String(bytes.length) } });
+  let address = 0;
+  let downloads: Request[];
+  let fetchFile: (bytes: Buffer) => Response | Promise<Response>;
+  beforeEach(() => {
+    // The production route limits comparisons per client IP. Keep buckets
+    // independent while still exercising the limiter on repeated requests.
+    address++;
+    rows = [published(old, current), published(next, proposed)];
+    downloads = [];
+    fetchFile = file;
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === 'https://api.modrinth.com') return fetchRegistry(request.url);
+      downloads.push(request);
+      if (request.url === old.files[0]!.url) return fetchFile(current);
+      if (request.url === next.files[0]!.url) return fetchFile(proposed);
+      throw new Error('Unexpected external request');
+    });
+  });
+
+  async function compare(id: string, changes: Record<string, unknown> = {}, auth = headers) {
+    return app.inject({
+      method: 'POST',
+      url: servers + '/' + id + '/modpack/compare',
+      headers: auth,
+      remoteAddress: '192.0.2.' + address,
+      payload: { ...review, ...changes },
+    });
+  }
+
+  it('compares the two verified indexes online without changing settings, staging a pack or returning private data', async () => {
+    const { id } = await configured();
+    const before = await prisma.server.update({ where: { id }, data: { status: 'running' } });
+    // Missing Content-Length is allowed only when the stream itself is exact.
+    fetchFile = (bytes) => new Response(new Uint8Array(bytes));
+    const result = await compare(id);
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.json()).toEqual({
+      current: { required: 3, optional: 0, bytes: 30 },
+      target: { required: 2, optional: 1, bytes: 30 },
+      added: { count: 1, paths: ['added'] },
+      removed: { count: 1, paths: ['gone'] },
+      changed: { count: 1, paths: ['settings'] },
+      unchanged: 1,
+    });
+    expect(requests.map((url) => url.pathname).sort()).toEqual([
+      '/v2/project/Pack1234',
+      '/v2/project/Pack1234/version',
+    ]);
+    expect(downloads.map((r) => r.url)).toEqual([old.files[0]!.url, next.files[0]!.url]);
+    for (const request of downloads) {
+      expect(request.redirect).toBe('error');
+      expect(request.headers.get('accept-encoding')).toBe('identity');
+      for (const header of ['authorization', 'cookie', 'x-api-key'])
+        expect(request.headers.has(header)).toBe(false);
+    }
+    expect(await prisma.server.findUniqueOrThrow({ where: { id } })).toEqual(before);
+    expect(await prisma.auditLog.count({ where: { action: 'server.updated', targetId: id } })).toBe(
+      0,
+    );
+  });
+
+  it('requires an authenticated browser session and all three server permissions', async () => {
+    const { id } = await configured();
+    expect((await compare(id, {}, {})).statusCode).toBe(401);
+    expect((await compare(id, {}, await key(SERVER_PERMISSIONS))).statusCode).toBe(403);
+    const member = await createTestUser('member');
+    expect((await compare(id, {}, authHeaders(member))).statusCode).toBe(404);
+    expect(requests).toHaveLength(0);
+    expect(downloads).toHaveLength(0);
+  });
+
+  it('refuses each missing collaborator grant before any network work', async () => {
+    const { id } = await configured();
+    const member = await createTestUser('member');
+    const auth = authHeaders(member);
+    const grants = ['server.update', 'server.view', 'files.write'];
+    const sub = await prisma.serverSubuser.create({
+      data: { id: newId('sub'), serverId: id, userId: member.id, permissions: '[]' },
+    });
+    for (const missing of grants) {
+      await prisma.serverSubuser.update({
+        where: { id: sub.id },
+        data: { permissions: JSON.stringify(grants.filter((g) => g !== missing)) },
+      });
+      expect((await compare(id, {}, auth)).statusCode, missing).toBe(403);
+    }
+    expect(requests).toHaveLength(0);
+    expect(downloads).toHaveLength(0);
+    await prisma.serverSubuser.update({
+      where: { id: sub.id },
+      data: { permissions: JSON.stringify(grants) },
+    });
+    expect((await compare(id, {}, auth)).statusCode).toBe(200);
+  });
+
+  it('rejects extra controls, oversized transfers and non-ID pins before metadata lookup', async () => {
+    const { id } = await configured();
+    for (const bad of [
+      { url: old.files[0]!.url },
+      { targetSize: 256 * 1024 * 1024 + 1 },
+      { currentSize: 0 },
+      { expectedVersion: '1.0' },
+    ]) {
+      expect((await compare(id, bad)).statusCode).toBe(422);
+    }
+    expect(requests).toHaveLength(0);
+    expect(downloads).toHaveLength(0);
+  });
+
+  it('rejects stale, unchanged and suspended requests and throttles a fifth request', async () => {
+    const { id } = await configured();
+    expect((await compare(id, { expectedVersion: beta.id })).statusCode).toBe(409);
+    expect((await compare(id, { versionId: old.id })).statusCode).toBe(409);
+    await prisma.server.update({ where: { id }, data: { suspended: true } });
+    expect((await compare(id)).statusCode).toBe(409);
+    await prisma.server.update({
+      where: { id },
+      data: {
+        suspended: false,
+        variables: JSON.stringify({ TYPE: 'MODRINTH', MODRINTH_MODPACK: project.id }),
+      },
+    });
+    expect((await compare(id)).statusCode).toBe(409);
+    expect((await compare(id)).statusCode).toBe(429);
+    expect(requests).toHaveLength(0);
+    expect(downloads).toHaveLength(0);
+  });
+
+  it('checks both reviewed sizes and runtime constraints before downloading either archive', async () => {
+    const { id } = await configured();
+    for (const mismatch of [
+      { currentSize: current.length + 1 },
+      { targetSize: proposed.length + 1 },
+      { gameVersion: '1.20.1' },
+      { loader: 'forge' },
+    ]) {
+      const result = await compare(id, mismatch);
+      expect(result.statusCode, result.body).toBe(409);
+    }
+    expect(downloads).toHaveLength(0);
+  });
+
+  it('reports a stale review if a release vanishes or its runtime changes', async () => {
+    const { id } = await configured();
+    const a = published(old, current);
+    const b = published(next, proposed);
+    for (const changed of [
+      [a],
+      [b],
+      [a, { ...b, loaders: ['forge'] }],
+      [{ ...a, game_versions: ['1.20.1'] }, b],
+    ]) {
+      rows = changed;
+      const result = await compare(id);
+      expect(result.statusCode, result.body).toBe(409);
+    }
+    expect(downloads).toHaveLength(0);
+  });
+
+  it('requires both archive checksums and exact project and version CDN paths up front', async () => {
+    const { id } = await configured();
+    for (const missing of [old.id, next.id]) {
+      rows = [published(old, current), published(next, proposed)].map((release) =>
+        release.id === missing
+          ? { ...release, files: release.files.map((file) => ({ ...file, hashes: undefined })) }
+          : release,
+      );
+      const result = await compare(id);
+      expect(result.statusCode, result.body).toBe(503);
+    }
+    for (const wrong of [project.id, next.id]) {
+      const remote = published(next, proposed);
+      remote.files[0]!.url = remote.files[0]!.url.replace(wrong, 'Other123');
+      rows = [published(old, current), remote];
+      expect((await compare(id)).statusCode).toBe(503);
+    }
+    expect(downloads).toHaveLength(0);
+  });
+
+  it('refuses a different project, another Minecraft type and a different game', async () => {
+    const { id, variables } = await configured();
+    expect((await compare(id, { projectId: 'Other123' })).statusCode).toBe(409);
+    requests.length = 0;
+    await prisma.server.update({
+      where: { id },
+      data: { variables: JSON.stringify({ ...variables, TYPE: 'VANILLA' }) },
+    });
+    expect((await compare(id)).statusCode).toBe(400);
+    await prisma.server.update({
+      where: { id },
+      data: { blueprintKey: 'minecraft-bedrock', variables: JSON.stringify(variables) },
+    });
+    expect((await compare(id)).statusCode).toBe(400);
+    expect(requests).toHaveLength(0);
+    expect(downloads).toHaveLength(0);
+  });
+
+  it('rejects network failure, absent data and misleading lengths without starting the second download', async () => {
+    const { id } = await configured();
+    for (const fail of [
+      () => {
+        throw new Error('keep-private');
+      },
+      () => new Response(null),
+      () => new Response('keep-private', { status: 503 }),
+      () => new Response(new Uint8Array(current), { headers: { 'content-length': '4' } }),
+    ]) {
+      fetchFile = fail;
+      const result = await compare(id);
+      expect(result.statusCode, result.body).toBe(503);
+      expect(result.body).not.toContain('keep-private');
+    }
+    expect(downloads.map((r) => r.url)).toEqual(Array(4).fill(old.files[0]!.url));
+  });
+
+  it('checks actual body sizes, published SHA-512 and ZIP data without exposing bytes', async () => {
+    const { id } = await configured();
+    const damaged = Buffer.alloc(proposed.length, 'keep-private');
+    // A bad digest and an authentic, malformed ZIP are different failures.
+    for (const [bytes, publishedBytes] of [
+      [proposed.subarray(1), proposed],
+      [Buffer.concat([proposed, Buffer.of(0)]), proposed],
+      [damaged, proposed],
+      [damaged, damaged],
+    ] as const) {
+      rows = [published(old, current), published(next, publishedBytes)];
+      fetchFile = (body) =>
+        body === current ? file(current) : new Response(new Uint8Array(bytes));
+      const result = await compare(id);
+      expect(result.statusCode, result.body).toBe(503);
+      expect(result.body).not.toMatch(/keep-private|\.mrpack|sha512":/);
+    }
+    expect(downloads).toHaveLength(8);
+  });
+
+  it('allows one comparison per server, streams archives in order and releases failed jobs', async () => {
+    const { id } = await configured();
+    const held = new Deferred<void>();
+    fetchFile = (bytes) =>
+      new Response(
+        new ReadableStream({
+          async start(controller) {
+            controller.enqueue(bytes.subarray(0, 8));
+            await held.promise;
+            controller.close();
+          },
+        }),
+      );
+    const pending = compare(id);
+    try {
+      await vi.waitFor(() => expect(downloads).toHaveLength(1), { timeout: 5000 });
+      expect((await compare(id)).statusCode).toBe(429);
+      expect(downloads).toHaveLength(1);
+    } finally {
+      held.resolve();
+      const result = await pending;
+      expect(result.statusCode, result.body).toBe(503);
+    }
+    expect(downloads).toHaveLength(1);
+    fetchFile = file;
+    expect((await compare(id)).statusCode).toBe(200);
   });
 });

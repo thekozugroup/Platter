@@ -2,11 +2,13 @@ import {
   modpackVersionIdSchema,
   parseModrinthReference,
   type ModpackDetail,
+  type CompareModpackRequest,
   type PinModpackRequest,
 } from '@platter/shared';
 import type { FastifyBaseLogger } from 'fastify';
 import { badRequest, conflict, invalidState } from '../lib/errors.js';
 import { inspectModpack, resolveModpackPin, type PackSelection } from '../mods/modpack-catalog.js';
+import { compareIndexedFiles } from '../mods/pack-comparison.js';
 import type { ServerRecord } from '../plugins/auth.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import { stageModrinthPack, type ModrinthPackPin } from './servers.js';
@@ -68,6 +70,20 @@ export async function checkPackVersions(
   // The worker checks the exact release against the stored target before
   // trimming to 200 choices. A successful lookup puts it first for review.
   return inspectModpack({ ...pack, ...(requestedVersion && { requestedVersion }) }, signal);
+}
+
+export async function comparePackVersions(
+  server: ServerRecord,
+  input: CompareModpackRequest,
+  log: FastifyBaseLogger,
+  signal: AbortSignal,
+) {
+  if (server.suspended) throw invalidState('This server is suspended.');
+  const { pack, expected } = configuredPack(server, log);
+  if (input.expectedVersion !== expected || pack.currentVersion !== expected)
+    throw conflict('The configured pack changed. Check for updates again.');
+  if (input.versionId === expected) throw conflict('Select a different release to compare.');
+  return compareIndexedFiles(server.id, pack, input, signal);
 }
 
 export async function changePackVersion(

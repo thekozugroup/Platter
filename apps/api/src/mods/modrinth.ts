@@ -43,7 +43,7 @@ function defaultBaseUrl(): string {
  * key for this. `PLATTER_CONTACT` is the useful half: Modrinth asks for a way to reach the
  * operator of a busy client, and an install that sets it gets a warning instead of a block.
  */
-function defaultUserAgent(): string {
+export function modrinthUserAgent(): string {
   const contact = process.env['PLATTER_CONTACT']?.trim();
   const base = 'Platter/0.1.0 (+https://github.com/thekozugroup/Platter)';
   return contact && contact.length > 0 ? `${base} (${contact})` : base;
@@ -371,7 +371,7 @@ export class ModrinthClient {
   constructor(options: ModrinthOptions = {}) {
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.baseUrl = (options.baseUrl ?? defaultBaseUrl()).replace(/\/+$/, '');
-    this.userAgent = options.userAgent ?? defaultUserAgent();
+    this.userAgent = options.userAgent ?? modrinthUserAgent();
   }
 
   private noteHeaders(response: Response): void {

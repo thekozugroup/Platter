@@ -5,6 +5,7 @@ import {
   modpackSearchSchema,
   modpackVersionSchema,
   modrinthPackSchema,
+  type CompareModpackRequest,
   type ModpackDetail,
   type ModpackSearch,
   type ModpackSearchQuery,
@@ -21,6 +22,9 @@ let active = 0;
 const pinSchema = z.object({
   project: modrinthPackSchema,
   version: modpackVersionSchema,
+  archive: z
+    .object({ url: z.string().max(2048), sha512: z.string().regex(/^[a-f0-9]{128}$/i) })
+    .nullish(),
   variables: z.object({
     TYPE: z.literal('MODRINTH'),
     MODRINTH_MODPACK: modrinthPackSchema.shape.id,
@@ -38,16 +42,16 @@ export interface PackSelection {
   loader?: string;
 }
 
-type Job =
-  | { op: 'search'; query: ModpackSearchQuery }
-  | ({ op: 'detail' } & PackSelection)
-  | ({ op: 'pin'; versionId: string | null; legacy: boolean } & PackSelection);
+type Selection = PackSelection & { versionId: string | null; legacy: boolean };
 
 /**
  * Bound the whole operation, including concurrent project and version reads.
  * A per-user rate limit alone cannot cap memory held by many slow requests.
  */
-async function resolve<T>(job: Job, schema: z.ZodType<T>, signal?: AbortSignal): Promise<T> {
+async function withCatalog<T>(
+  signal: AbortSignal | undefined,
+  use: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   if (active >= CATALOG_LIMIT) {
     throw new PlatterError('rate_limited', 'The modpack catalogue is busy. Try again shortly.');
   }
@@ -56,47 +60,7 @@ async function resolve<T>(job: Job, schema: z.ZodType<T>, signal?: AbortSignal):
   const combined = AbortSignal.any([stop.signal, budget, ...(signal ? [signal] : [])]);
   active++;
   try {
-    const client = modrinthClient();
-    const parts: (string | Buffer)[] = [];
-    if (job.op === 'search') {
-      const { q, offset, limit } = job.query;
-      const params = new URLSearchParams({
-        facets: JSON.stringify([
-          ['project_type:modpack'],
-          ['server_side:required', 'server_side:optional'],
-        ]),
-        limit: String(limit),
-        offset: String(offset),
-      });
-      if (q) params.set('query', q);
-      const page = await client.getBytes('/search', params, 2 * MIB, combined);
-      parts.push('{"op":"search","requestedVersion":null,"response":', page, '}');
-    } else {
-      const project = modpackProjectRefSchema.safeParse(job.projectRef);
-      if (!project.success) throw badRequest('Choose a Modrinth pack ID or slug.');
-      const path = `/project/${encodeURIComponent(project.data)}`;
-      const [metadata, versions] = await Promise.all([
-        client.getBytes(path, null, 2 * MIB, combined),
-        client.getBytes(`${path}/version`, null, 8 * MIB, combined),
-      ]);
-      // Serialize all control fields separately. Rust rejects duplicate and
-      // unknown keys, and borrows the two raw JSON bodies without re-encoding.
-      const controls = JSON.stringify({
-        op: job.op,
-        projectRef: project.data,
-        currentVersion: job.currentVersion ?? null,
-        requestedVersion: job.requestedVersion ?? null,
-        gameVersion: job.gameVersion ?? null,
-        loader: job.loader ?? null,
-        versionId: job.op === 'pin' ? job.versionId : null,
-        legacy: job.op === 'pin' && job.legacy,
-      });
-      parts.push(controls.slice(0, -1), ',"project":', metadata, ',"versions":', versions, '}');
-    }
-    return await runNative('platter-modpacks', parts, schema, {
-      timeoutMs: 5_000,
-      signal: combined,
-    });
+    return await use(combined);
   } catch (error) {
     signal?.throwIfAborted();
     if (budget.aborted)
@@ -112,25 +76,76 @@ export function searchModpacks(
   query: ModpackSearchQuery,
   signal?: AbortSignal,
 ): Promise<ModpackSearch> {
-  return resolve({ op: 'search', query }, modpackSearchSchema, signal);
+  return withCatalog(signal, async (combined) => {
+    const { q, offset, limit } = query;
+    const params = new URLSearchParams({
+      facets: JSON.stringify([
+        ['project_type:modpack'],
+        ['server_side:required', 'server_side:optional'],
+      ]),
+      limit: String(limit),
+      offset: String(offset),
+    });
+    if (q) params.set('query', q);
+    const page = await modrinthClient().getBytes('/search', params, 2 * MIB, combined);
+    return runNative(
+      'platter-modpacks',
+      ['{"op":"search","requestedVersion":null,"response":', page, '}'],
+      modpackSearchSchema,
+      {
+        timeoutMs: 5_000,
+        signal: combined,
+      },
+    );
+  });
+}
+
+// Reuse one catalogue snapshot when verifying both sides of a comparison.
+async function loadProject(selection: PackSelection, signal: AbortSignal) {
+  const project = modpackProjectRefSchema.safeParse(selection.projectRef);
+  if (!project.success) throw badRequest('Choose a Modrinth pack ID or slug.');
+  const path = `/project/${encodeURIComponent(project.data)}`;
+  const client = modrinthClient();
+  const [metadata, versions] = await Promise.all([
+    client.getBytes(path, null, 2 * MIB, signal),
+    client.getBytes(`${path}/version`, null, 8 * MIB, signal),
+  ]);
+  return function run<T>(schema: z.ZodType<T>, pin?: Pick<Selection, 'versionId' | 'legacy'>) {
+    // Rust rejects duplicate or unknown control fields and borrows the two
+    // raw JSON bodies without making intermediate JS objects.
+    const controls = JSON.stringify({
+      op: pin ? 'pin' : 'detail',
+      projectRef: project.data,
+      currentVersion: selection.currentVersion ?? null,
+      requestedVersion: selection.requestedVersion ?? null,
+      gameVersion: selection.gameVersion ?? null,
+      loader: selection.loader ?? null,
+      versionId: pin?.versionId ?? null,
+      legacy: pin?.legacy ?? false,
+    });
+    return runNative(
+      'platter-modpacks',
+      [controls.slice(0, -1), ',"project":', metadata, ',"versions":', versions, '}'],
+      schema,
+      { timeoutMs: 5_000, signal },
+    );
+  };
 }
 
 export function inspectModpack(
   selection: PackSelection,
   signal?: AbortSignal,
 ): Promise<ModpackDetail> {
-  return resolve({ ...selection, op: 'detail' }, modpackDetailSchema, signal);
+  return withCatalog(signal, async (combined) => {
+    const read = await loadProject(selection, combined);
+    return read(modpackDetailSchema);
+  });
 }
 
-export async function resolveModpackPin(
-  selection: PackSelection & { versionId: string | null; legacy: boolean },
-  signal?: AbortSignal,
-) {
-  const { project, version, variables } = await resolve(
-    { ...selection, op: 'pin' },
-    pinSchema,
-    signal,
-  );
+type ReadProject = Awaited<ReturnType<typeof loadProject>>;
+
+async function verifyPin(read: ReadProject, selection: Pick<Selection, 'versionId' | 'legacy'>) {
+  const { project, version, variables, archive } = await read(pinSchema, selection);
   if (
     variables.MODRINTH_MODPACK !== project.id ||
     variables.MODRINTH_VERSION !== version.id ||
@@ -140,9 +155,62 @@ export async function resolveModpackPin(
   )
     throw conflict('Modrinth returned inconsistent version metadata. Review the pack again.');
   return {
+    archive,
+    size: version.size,
     projectId: project.id,
     versionId: version.id,
     gameVersion: variables.VERSION,
     loader: variables.MODRINTH_LOADER,
   };
+}
+
+export function resolveModpackPin(selection: Selection, signal?: AbortSignal) {
+  return withCatalog(signal, async (combined) => {
+    const read = await loadProject(selection, combined);
+    const { projectId, versionId, gameVersion, loader } = await verifyPin(read, selection);
+    return { projectId, versionId, gameVersion, loader };
+  });
+}
+
+export function resolveComparisonArchives(
+  selection: PackSelection,
+  input: CompareModpackRequest,
+  signal: AbortSignal,
+) {
+  return withCatalog(signal, async (combined) => {
+    const read = await loadProject(selection, combined);
+    async function archiveFor(versionId: string, expectedSize: number) {
+      const pin = await verifyPin(read, { versionId, legacy: false }).catch((error: unknown) => {
+        if (
+          error instanceof PlatterError &&
+          (error.code === 'bad_request' || error.code === 'not_found')
+        )
+          throw conflict(
+            'One of these releases is no longer compatible or available. Check for updates again.',
+          );
+        throw error;
+      });
+      if (
+        pin.projectId !== input.projectId ||
+        pin.gameVersion !== input.gameVersion ||
+        pin.loader !== input.loader ||
+        pin.size !== expectedSize
+      )
+        throw conflict('The pack details changed. Check for updates again.');
+      if (!pin.archive)
+        throw new PlatterError(
+          'service_unavailable',
+          'Both releases need a published SHA-512 checksum to compare their files.',
+        );
+      return {
+        ...pin.archive,
+        size: pin.size,
+        gameVersion: pin.gameVersion,
+        loader: pin.loader,
+      };
+    }
+    const current = await archiveFor(input.expectedVersion, input.currentSize);
+    const target = await archiveFor(input.versionId, input.targetSize);
+    return { current, target };
+  });
 }

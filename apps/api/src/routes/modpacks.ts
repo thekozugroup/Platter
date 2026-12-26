@@ -2,6 +2,8 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
+  compareModpackRequestSchema,
+  modpackComparisonSchema,
   modpackDetailSchema,
   modpackProjectRefSchema,
   modpackSearchQuerySchema,
@@ -17,7 +19,11 @@ import {
   requireServer,
 } from '../plugins/auth.js';
 import { recordAuditFromRequest } from '../services/audit.js';
-import { changePackVersion, checkPackVersions } from '../services/modpack-versions.js';
+import {
+  changePackVersion,
+  checkPackVersions,
+  comparePackVersions,
+} from '../services/modpack-versions.js';
 import { loadServerDto } from '../services/servers.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
 import { withProxiedIcon } from './mods.js';
@@ -99,6 +105,33 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         request.query.requestedVersion,
       );
       return { ...result, project: withProxiedIcon(server.id, result.project) };
+    },
+  );
+
+  app.post(
+    '/servers/:serverId/modpack/compare',
+    {
+      config: { rateLimit: { max: 4, timeWindow: '1 minute' } },
+      preHandler: app.requireServerAccess('server.update'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Compare indexed server files in two verified Modrinth releases',
+        params: serverParams,
+        body: compareModpackRequestSchema,
+        response: { 200: modpackComparisonSchema },
+      },
+    },
+    async (request, reply) => {
+      if (request.auth?.via !== 'jwt')
+        throw forbidden('Compare modpack releases from the Platter web interface.');
+      await assertServerPermission(request, 'files.write');
+      await assertServerPermission(request, 'server.view');
+      return comparePackVersions(
+        requireServer(request),
+        request.body,
+        request.log,
+        clientAbortSignal(reply),
+      );
     },
   );
 
