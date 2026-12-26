@@ -721,6 +721,48 @@ describe('restoring a backup', () => {
     }
   });
 
+  it('respects a lock committed after rotation selected an automatic snapshot', async () => {
+    await seedServer();
+    const { backupId: id } = await backups.createScheduledBackup(SERVER_ID, null, false);
+    const stale = await backups.getBackup(id);
+    expect(stale.status).toBe('completed');
+    expect(stale.locked).toBe(false);
+    const file = path.join(serverBackupDir(SERVER_ID), id + '.tar.gz');
+    const bytes = await readFile(file);
+    await prisma.backup.createMany({
+      data: Array.from({ length: 9 }, (_, i) => ({
+        id: 'bak_new' + i,
+        serverId: SERVER_ID,
+        name: 'newer',
+        automatic: true,
+        status: 'completed',
+        createdAt: new Date(stale.createdAt.getTime() + 1 + i),
+      })),
+    });
+    // Interleave the lock after SQLite selected the candidates but before
+    // the rotator claims the first row for deletion.
+    const find = prisma.backup.findMany.bind(prisma.backup);
+    const select = vi.spyOn(prisma.backup, 'findMany');
+    try {
+      select.mockImplementationOnce(async (options) => {
+        const selected = await find(options);
+        await backups.setBackupLocked(id, true);
+        return selected;
+      });
+      expect((await backups.createScheduledBackup(SERVER_ID, null, false)).error).toBeNull();
+      expect((await backups.getBackup(id)).locked).toBe(true);
+      expect(await readFile(file)).toEqual(bytes);
+
+      // Rotation wins once unlocked. A late lock cannot resurrect it.
+      await backups.setBackupLocked(id, false);
+      expect((await backups.createScheduledBackup(SERVER_ID, null, false)).error).toBeNull();
+      await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(backups.setBackupLocked(id, true)).rejects.toMatchObject({ code: 'not_found' });
+    } finally {
+      select.mockRestore();
+    }
+  });
+
   it('never unlinks a locked or busy backup and still allows a later delete', async () => {
     await seedServer();
     const row = await backups.createBackup(SERVER_ID, { locked: true });

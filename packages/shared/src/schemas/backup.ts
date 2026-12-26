@@ -76,7 +76,7 @@ export const scheduleSchema = z.object({
   /** Skip this run if the server is offline, instead of waking it. */
   onlyWhenOnline: z.boolean(),
   lastRunAt: isoDateSchema.nullable(),
-  lastRunStatus: z.enum(['success', 'failed', 'skipped']).nullable(),
+  lastRunStatus: z.enum(['running', 'success', 'failed', 'skipped']).nullable(),
   lastRunError: z.string().nullable(),
   nextRunAt: isoDateSchema.nullable(),
   createdAt: isoDateSchema,

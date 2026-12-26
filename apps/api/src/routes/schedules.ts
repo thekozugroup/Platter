@@ -15,10 +15,16 @@ import {
 } from '@platter/shared';
 import { prisma } from '../db.js';
 import { assertServerPermission, requireServer } from '../plugins/auth.js';
-import { badRequest, notFound } from '../lib/errors.js';
+import { badRequest, conflict, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { recordAuditFromRequest } from '../services/audit.js';
-import { computeNextRun, runScheduleNow } from '../services/scheduler.js';
+import {
+  computeNextRun,
+  isActiveRun,
+  runScheduleNow,
+  scheduleDefinition,
+  visibleRuns,
+} from '../services/scheduler.js';
 
 /**
  * Schedule CRUD lives here; the dispatcher that actually fires them lives in
@@ -29,7 +35,10 @@ import { computeNextRun, runScheduleNow } from '../services/scheduler.js';
 
 const serverIdParamSchema = z.object({ serverId: z.string().min(1).max(64) });
 const scheduleIdParamSchema = z.object({ serverId: z.string().min(1).max(64), id: idSchema });
-const listSchedulesResponseSchema = z.object({ data: z.array(scheduleSchema) });
+const listSchedulesResponseSchema = z.object({
+  data: z.array(scheduleSchema),
+  serverTime: z.string().datetime(),
+});
 
 function toScheduleAction(value: string): ScheduleAction {
   return (SCHEDULE_ACTIONS as readonly string[]).includes(value)
@@ -37,7 +46,8 @@ function toScheduleAction(value: string): ScheduleAction {
     : 'command';
 }
 
-function toLastRunStatus(value: string | null): 'success' | 'failed' | 'skipped' | null {
+function toLastRunStatus(value: string | null): Schedule['lastRunStatus'] {
+  if (isActiveRun(value)) return 'running';
   return value === 'success' || value === 'failed' || value === 'skipped' ? value : null;
 }
 
@@ -58,6 +68,11 @@ function toScheduleWire(row: ScheduleRow): Schedule {
     nextRunAt: row.nextRunAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
   };
+}
+
+async function singleSchedule(row: ScheduleRow): Promise<Schedule> {
+  const [current] = await visibleRuns([row]);
+  return toScheduleWire(current ?? row);
 }
 
 /** Every handler re-checks this: a schedule id alone would let one server's schedule be
@@ -99,12 +114,18 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: listSchedulesResponseSchema },
       },
     },
-    async (request) => {
+    async (request, reply) => {
+      reply.header('cache-control', 'no-store');
       const rows = await prisma.schedule.findMany({
         where: { serverId: request.params.serverId },
         orderBy: { createdAt: 'desc' },
       });
-      return { data: rows.map(toScheduleWire) };
+      // A workstation clock can be hours off. Use one response to anchor
+      // the panel's next refresh to the clock that drives the scheduler.
+      return {
+        data: (await visibleRuns(rows)).map(toScheduleWire),
+        serverTime: new Date().toISOString(),
+      };
     },
   );
 
@@ -153,7 +174,7 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       });
 
       reply.code(201);
-      return toScheduleWire(row);
+      return singleSchedule(row);
     },
   );
 
@@ -169,7 +190,7 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request) =>
-      toScheduleWire(await loadOwnedSchedule(request.params.serverId, request.params.id)),
+      singleSchedule(await loadOwnedSchedule(request.params.serverId, request.params.id)),
   );
 
   app.patch(
@@ -216,10 +237,23 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
         ? computeNextRun(merged.cron, merged.timezone, new Date())
         : null;
 
-      const row = await prisma.schedule.update({
-        where: { id: existing.id },
-        data: { ...merged, nextRunAt },
-      });
+      const row = await prisma.schedule
+        .update({
+          where: scheduleDefinition(existing),
+          data: {
+            ...merged,
+            nextRunAt,
+            // A result for a replaced action must never label the new one.
+            ...(merged.action !== existing.action || merged.payload !== existing.payload
+              ? { lastRunAt: null, lastRunStatus: null, lastRunError: null }
+              : {}),
+          },
+        })
+        .catch((error: unknown) => {
+          if (isPrismaKnownError(error) && error.code === 'P2025')
+            throw conflict('The schedule changed. Refresh it before saving.');
+          throw error;
+        });
 
       await recordAuditFromRequest(request, {
         action: 'schedule.updated',
@@ -229,7 +263,7 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
         metadata: { serverId: row.serverId },
       });
 
-      return toScheduleWire(row);
+      return singleSchedule(row);
     },
   );
 
@@ -274,7 +308,7 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       // The synchronous escalation primitive, if this is missing: no cron wait between
       // storing an action and having it performed.
       await assertMayScheduleAction(request, toScheduleAction(existing.action));
-      await runScheduleNow(existing.id, request.auth?.user.id ?? null);
+      await runScheduleNow(existing, request.auth?.user.id ?? null);
       reply.code(202);
       return { ok: true as const };
     },

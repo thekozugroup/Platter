@@ -1,5 +1,8 @@
 import type { FastifyInstance } from 'fastify';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Deferred, withTimeout } from '../../lib/async.js';
+import * as scheduler from '../../services/scheduler.js';
+import * as storage from '../../lib/storage.js';
 import { API_PREFIX, SERVER_PERMISSIONS } from '@platter/shared';
 import { prisma } from '../../db.js';
 import { newId } from '../../lib/ids.js';
@@ -440,6 +443,24 @@ describe('a schedule costs what its action costs', () => {
     }
   });
 
+  it('anchors the next refresh to the server clock for a read-only collaborator', async () => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    const reader = await addCollaborator(serverId, ['server.view', 'schedules.read']);
+    const before = Date.now();
+    const response = await app.inject({
+      method: 'GET',
+      url: `${BASE}/servers/${serverId}/schedules`,
+      headers: authHeaders(reader),
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    const { data, serverTime } = response.json<{ data: unknown[]; serverTime: string }>();
+    expect(data).toEqual([]);
+    expect(Date.parse(serverTime)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(serverTime)).toBeLessThanOrEqual(Date.now());
+  });
+
   it('allows the schedule once the matching permission is held', async () => {
     const owner = await createTestUser('owner');
     const serverId = await createServer(owner);
@@ -827,5 +848,162 @@ describe('a server says what the caller may do to it', () => {
 
     expect(response.statusCode).toBe(200);
     expect(response.json().permissions).toEqual(['server.view']);
+  });
+});
+
+describe('manual scheduler dispatch', () => {
+  afterEach(async () => {
+    await scheduler.drainScheduleRuns();
+    vi.restoreAllMocks();
+  });
+
+  async function fixture() {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    const url = `${BASE}/servers/${serverId}/schedules`;
+    const add = async (action: string) => {
+      const result = await app.inject({
+        method: 'POST',
+        url,
+        headers: authHeaders(owner),
+        payload: { name: 'Nightly', cron: '0 4 * * *', action, onlyWhenOnline: false },
+      });
+      expect(result.statusCode).toBe(201);
+      return result.json<{ id: string }>().id;
+    };
+    const run = (id: string) =>
+      app.inject({ method: 'POST', url: `${url}/${id}/run`, headers: authHeaders(owner) });
+    const read = (id: string) =>
+      app.inject({ method: 'GET', url: url + '/' + id, headers: authHeaders(owner) });
+    const edit = (id: string, action: string) =>
+      app.inject({
+        method: 'PATCH',
+        url: url + '/' + id,
+        headers: authHeaders(owner),
+        payload: { action },
+      });
+    const list = () => app.inject({ method: 'GET', url, headers: authHeaders(owner) });
+    return { add, run, read, edit, list };
+  }
+
+  it('rejects a changed schedule after the original action was authorized', async () => {
+    const { add, run } = await fixture();
+    const id = await add('backup');
+    const dispatch = scheduler.runScheduleNow;
+    vi.spyOn(scheduler, 'runScheduleNow').mockImplementationOnce(async (...args) => {
+      await prisma.schedule.update({ where: { id }, data: { action: 'stop' } });
+      return dispatch(...args);
+    });
+    expect((await run(id)).statusCode).toBe(409);
+    expect((await prisma.schedule.findUniqueOrThrow({ where: { id } })).lastRunAt).toBeNull();
+  });
+
+  it('reports an unrecorded outcome without writing, exposing a backup id or replaying the run', async () => {
+    const { add, run, read, list } = await fixture();
+    const id = await add('backup');
+    const update = prisma.schedule.updateMany.bind(prisma.schedule);
+    const attempts = vi.spyOn(prisma.schedule, 'updateMany').mockImplementation(async (args) => {
+      if (args.data.lastRunStatus === 'success') throw new Error('Unavailable');
+      return update(args);
+    });
+    expect((await run(id)).statusCode).toBe(202);
+    await scheduler.drainScheduleRuns();
+    const before = attempts.mock.calls.length;
+    const get = await read(id);
+    expect(get.json()).toMatchObject({
+      lastRunStatus: 'failed',
+      lastRunError: expect.stringContaining('without a confirmed result'),
+    });
+    expect(get.body).not.toContain('bak_');
+    expect((await list()).json()).toMatchObject({ data: [{ id, lastRunStatus: 'failed' }] });
+    expect(attempts).toHaveBeenCalledTimes(before);
+    const row = await prisma.schedule.findUniqueOrThrow({ where: { id } });
+    expect(row.lastRunStatus).toMatch(/^running-backup:bak_/);
+    expect(await prisma.backup.count({ where: { serverId: row.serverId } })).toBe(1);
+  });
+
+  it('rechecks detached markers once if a task finished after a list read', async () => {
+    const { add, list } = await fixture();
+    const id = await add('backup');
+    await prisma.schedule.update({
+      where: { id },
+      data: { lastRunStatus: 'running:old', lastRunAt: new Date() },
+    });
+    const find = prisma.schedule.findMany.bind(prisma.schedule);
+    const reads = vi.spyOn(prisma.schedule, 'findMany').mockImplementationOnce(async (args) => {
+      const stale = await find(args);
+      await prisma.schedule.update({ where: { id }, data: { lastRunStatus: 'success' } });
+      return stale;
+    });
+    expect((await list()).json()).toMatchObject({ data: [{ id, lastRunStatus: 'success' }] });
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not attach a late result when an action is changed and then changed back', async () => {
+    const { add, run, edit, read } = await fixture();
+    const id = await add('backup');
+    const entered = new Deferred<void>();
+    const release = new Deferred<void>();
+    const archive = storage.createServerArchive;
+    vi.spyOn(storage, 'createServerArchive').mockImplementationOnce(async (request) => {
+      entered.resolve(undefined);
+      await release.promise;
+      return archive(request);
+    });
+    try {
+      expect((await run(id)).statusCode).toBe(202);
+      await withTimeout(entered.promise, 5000, 'The backup worker did not start.');
+      expect((await edit(id, 'restart')).json()).toMatchObject({
+        action: 'restart',
+        lastRunStatus: null,
+      });
+      expect((await edit(id, 'backup')).json()).toMatchObject({
+        action: 'backup',
+        lastRunAt: null,
+      });
+    } finally {
+      release.resolve(undefined);
+      await scheduler.drainScheduleRuns();
+    }
+    expect((await read(id)).json()).toMatchObject({
+      lastRunAt: null,
+      lastRunStatus: null,
+      lastRunError: null,
+    });
+  });
+
+  it('accepts a manual backup asynchronously and refuses a second backup or restart before it completes', async () => {
+    const { add, run, read } = await fixture();
+    const backup = await add('backup');
+    const next = await add('backup');
+    const restart = await add('restart');
+    const entered = new Deferred<void>();
+    const release = new Deferred<void>();
+    const archive = storage.createServerArchive;
+    vi.spyOn(storage, 'createServerArchive').mockImplementationOnce(async (request) => {
+      entered.resolve(undefined);
+      await release.promise;
+      return archive(request);
+    });
+    const status = async () => prisma.schedule.findUniqueOrThrow({ where: { id: backup } });
+    try {
+      expect((await run(backup)).statusCode).toBe(202);
+      const response = await read(backup);
+      expect(response.json()).toMatchObject({ lastRunStatus: 'running', lastRunError: null });
+      expect(response.body).not.toContain('bak_');
+      await withTimeout(entered.promise, 5000, 'The backup worker did not start.');
+      expect((await run(restart)).statusCode).toBe(409);
+      expect((await run(next)).statusCode).toBe(409);
+      expect((await run(backup)).statusCode).toBe(409);
+      expect((await status()).lastRunStatus).toMatch(/^running-backup:bak_/);
+      const active = await read(backup);
+      expect(active.json()).toMatchObject({ lastRunStatus: 'running' });
+      expect(active.body).not.toContain('bak_');
+    } finally {
+      release.resolve(undefined);
+      await vi.waitFor(async () => expect((await status()).lastRunStatus).toBe('success'), {
+        timeout: 5000,
+      });
+    }
   });
 });

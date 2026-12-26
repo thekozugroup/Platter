@@ -335,6 +335,39 @@ The panel can recreate `metrics.db`. Losing it removes your chart history.
 
 ---
 
+## Running schedules
+
+Open **Schedules** on a server and choose an action and time zone. Check
+the next run in your local time, especially around a daylight saving change.
+**Run now** leaves the next scheduled time alone. The API returns `202`
+after recording the run. Use **Refresh** to check a run started from another
+browser. A backup stays in progress until the job finishes. After a start or
+restart, check the console to see when the game accepts players. A successful
+command means Platter sent it. Check the game for its effect.
+
+A schedule skips occurrences that fall during its previous run or while the
+panel was down. Leave time between backups and power actions on the same
+server. An overlapping manual request can return `409`. Refresh and check
+the active job before retrying. Independent console schedules can still run.
+
+After a panel restart, Platter checks interrupted backup runs against their
+saved results. If it cannot confirm an outcome, check **Backups** and the
+console before trying again. Platter never replays an interrupted command.
+
+### Automatic backup retention
+
+Each server keeps its 10 newest unlocked, completed automatic backups. Failed
+automatic attempts have their own 10-record history, so a failed job cannot
+rotate out a good copy. Lock a copy to keep it longer. Manual backups,
+including copies taken before a pack update, stay until you delete them.
+
+All records count toward the 50-backup limit per server. At the limit, a
+scheduled job can replace an unlocked failed automatic record. If there is
+no such record, free a slot before the next run. Download and verify copies
+you need before deleting them.
+
+---
+
 ## Backing up Platter itself
 
 **Server backups** cover the game files selected for that backup. Platter stores

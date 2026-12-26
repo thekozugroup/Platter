@@ -14,7 +14,7 @@ import {
 import { config } from '../config.js';
 import { prisma } from '../db.js';
 import { Deferred } from '../lib/async.js';
-import { conflict, internal, invalidState, notFound } from '../lib/errors.js';
+import { conflict, internal, invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import {
@@ -45,8 +45,8 @@ import { clearCrashRecord, sendCommand, stopServerHeldLock, withServerLock } fro
  * feed) for the status to move from `pending`/`running` to `completed`/`failed`.
  */
 
-/** Automatic backups beyond this many (per server, oldest first) are rotated away. Manual
- * backups are exempt — an operator who asked for one by hand did not ask for it to expire. */
+/** Keep separate histories of completed automatic snapshots and failed
+ * attempts. A failed job must never displace a recovery point. */
 const MAX_AUTOMATIC_BACKUPS_PER_SERVER = 10;
 
 /**
@@ -130,10 +130,46 @@ function gameCheck(
   };
 }
 
+export function backupInProgress(serverId: string) {
+  return backupsInFlight.has(serverId);
+}
+
 export async function createBackup(
   serverId: string,
   options: CreateBackupOptions = {},
 ): Promise<BackupRow> {
+  return (await beginBackup(serverId, options)).row;
+}
+
+export const BACKUP_RUN_PREFIX = 'running-backup:';
+interface ScheduleClaim {
+  id: string;
+  marker: string;
+}
+
+/** The scheduler needs the result of its own worker, not a queue receipt
+ * or a later lookup that can race rotation or another job on this server. */
+export async function createScheduledBackup(
+  serverId: string,
+  actorId: string | null,
+  onlyWhenOnline: boolean,
+  claim?: ScheduleClaim,
+) {
+  const { row, completion } = await beginBackup(
+    serverId,
+    { automatic: true, actorId },
+    onlyWhenOnline,
+    claim,
+  );
+  return { backupId: row.id, error: await completion };
+}
+
+async function beginBackup(
+  serverId: string,
+  options: CreateBackupOptions,
+  onlyWhenOnline = false,
+  claim?: ScheduleClaim,
+) {
   checkShutdown();
   if (backupsInFlight.has(serverId)) {
     throw conflict('A backup is already running for this server.');
@@ -158,6 +194,8 @@ export async function createBackup(
       },
     });
     if (!server) throw notFound('server');
+    if (onlyWhenOnline && (server.status !== 'running' || server.suspended))
+      throw invalidState('The server was offline.');
     if (server.status !== 'running' && !IDLE_STATUSES.includes(server.status)) {
       throw invalidState('Wait for the server operation to finish before taking a backup.');
     }
@@ -172,7 +210,7 @@ export async function createBackup(
     }
 
     checkShutdown();
-    const row = await prisma.$transaction(async (tx) => {
+    const { row, replaced } = await prisma.$transaction(async (tx) => {
       // A mount check can race a delete. Serialize this claim with the
       // lifecycle transition that refuses pending and active backups.
       const ready = await tx.server.findUnique({
@@ -181,13 +219,28 @@ export async function createBackup(
       });
       if (!ready) throw invalidState('The server changed. Refresh it before taking a backup.');
       const existing = await tx.backup.count({ where: { serverId } });
-      if (existing >= MAX_BACKUPS_PER_SERVER) {
+      // An older installation may already have filled every slot with
+      // failures. Replace one failed automatic record only, atomically.
+      // Such a row conveys no ownership of any file on disk.
+      const replaced =
+        options.automatic && existing === MAX_BACKUPS_PER_SERVER
+          ? await tx.backup.findFirst({
+              where: { serverId, automatic: true, locked: false, status: 'failed' },
+              orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+              select: { id: true, name: true },
+            })
+          : null;
+      if (replaced)
+        await tx.backup.delete({
+          where: { id: replaced.id, serverId, locked: false, automatic: true, status: 'failed' },
+        });
+      else if (existing >= MAX_BACKUPS_PER_SERVER) {
         throw conflict(
           `${server.name} already has ${MAX_BACKUPS_PER_SERVER} backups, which is the most Platter keeps. Delete one before making another.`,
         );
       }
       checkShutdown();
-      return tx.backup.create({
+      const row = await tx.backup.create({
         data: {
           id: newId('bak'),
           serverId,
@@ -198,8 +251,19 @@ export async function createBackup(
           createdById: options.actorId ?? null,
         },
       });
+      // A restart can recover this exact job, even if it completed before
+      // the scheduler wrote its result. Never attach a job to an edited action.
+      if (claim) {
+        const linked = await tx.schedule.updateMany({
+          where: { id: claim.id, serverId, action: 'backup', lastRunStatus: claim.marker },
+          data: { lastRunStatus: BACKUP_RUN_PREFIX + row.id },
+        });
+        if (linked.count !== 1) throw conflict('The schedule changed before the backup started.');
+      }
+      return { row, replaced };
     });
 
+    if (replaced) await auditRotation(serverId, replaced);
     await recordAudit({
       action: 'backup.created',
       targetType: 'backup',
@@ -210,8 +274,13 @@ export async function createBackup(
     });
 
     // Track the preflight and the background worker as one shutdown unit.
-    void runBackup(row, options.ignore ?? [], server).finally(release);
-    return row;
+    const completion = runBackup(row, options.ignore ?? [], server)
+      .catch((error: unknown) => {
+        process.stderr.write(`could not finish backup ${row.id}: ${String(error)}\n`);
+        return backupFailure(error);
+      })
+      .finally(release);
+    return { row, completion };
   } catch (error) {
     release();
     throw error;
@@ -470,7 +539,8 @@ async function runBackup(
   row: BackupRow,
   ignore: readonly string[],
   requested: BackupTarget,
-): Promise<void> {
+): Promise<string | null> {
+  let failure: string | null = null;
   try {
     await withArchiveSlot(() =>
       withServerLock(row.serverId, () =>
@@ -490,36 +560,38 @@ async function runBackup(
       .catch((updateError: unknown) => {
         process.stderr.write(`failed to record a failed backup: ${String(updateError)}\n`);
       });
-    return;
+    failure = message;
   }
   if (row.automatic)
-    await enforceRetention(row.serverId).catch((error: unknown) => {
+    await enforceRetention(row.serverId, failure === null).catch((error: unknown) => {
       process.stderr.write(`failed to rotate an old backup: ${String(error)}\n`);
     });
+  return failure;
 }
 
-async function enforceRetention(serverId: string): Promise<void> {
-  const eligible = await prisma.backup.findMany({
-    where: { serverId, automatic: true, locked: false, status: { in: ['completed', 'failed'] } },
-    orderBy: { createdAt: 'asc' },
-    select: { id: true, name: true, status: true },
-  });
-  const excess = eligible.length - MAX_AUTOMATIC_BACKUPS_PER_SERVER;
-  if (excess <= 0) return;
-
-  for (const old of eligible.slice(0, excess)) {
-    if (!(await removeArchive(serverId, old.id, old.status))) continue;
-    // Routine housekeeping, not a human decision — recorded as system-initiated, same as
-    // a schedule firing.
-    await recordAudit({
-      action: 'backup.deleted',
-      targetType: 'backup',
-      actorId: null,
-      targetId: old.id,
-      targetName: old.name,
-      metadata: { serverId, reason: 'retention' },
+async function enforceRetention(serverId: string, completed: boolean): Promise<void> {
+  for (const status of completed ? ['completed', 'failed'] : ['failed']) {
+    const excess = await prisma.backup.findMany({
+      where: { serverId, automatic: true, locked: false, status },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      skip: MAX_AUTOMATIC_BACKUPS_PER_SERVER,
+      select: { id: true, name: true },
     });
+    for (const old of excess.reverse()) {
+      if (await removeArchive(serverId, old.id, status)) await auditRotation(serverId, old);
+    }
   }
+}
+
+async function auditRotation(serverId: string, old: Pick<BackupRow, 'id' | 'name'>) {
+  await recordAudit({
+    action: 'backup.deleted',
+    targetType: 'backup',
+    actorId: null,
+    targetId: old.id,
+    targetName: old.name,
+    metadata: { serverId, reason: 'retention' },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -592,9 +664,14 @@ export function toBackupWire(row: BackupRow): Backup {
 // ---------------------------------------------------------------------------
 
 export async function setBackupLocked(id: string, locked: boolean): Promise<BackupRow> {
-  const row = await prisma.backup.findUnique({ where: { id } });
-  if (!row) throw notFound('backup');
-  return prisma.backup.update({ where: { id }, data: { locked } });
+  // The archive may rotate after the route verified ownership. Let the
+  // write itself decide which operation won without a second preflight.
+  try {
+    return await prisma.backup.update({ where: { id }, data: { locked } });
+  } catch (error) {
+    if (isPrismaKnownError(error) && error.code === 'P2025') throw notFound('backup');
+    throw error;
+  }
 }
 
 // Claim a deletable row before unlinking anything. A concurrent restore or

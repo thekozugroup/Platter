@@ -1,0 +1,333 @@
+import { QueryClientProvider } from '@tanstack/react-query';
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { Schedule } from '@platter/shared';
+import { MemoryRouter } from 'react-router';
+import { api, ApiError } from '@/lib/api-client';
+import { createQueryClient } from '@/lib/query';
+import { toast } from '@/components/ui/toast';
+import { scheduleRefreshDelay, useSchedules } from '@/hooks/use-schedules';
+import { SchedulesPage } from '@/pages/server/SchedulesPage';
+
+const scope = vi.hoisted(() => ({ server: { id: 'srv_a', permissions: [] as string[] } }));
+vi.mock('@/pages/server/ServerLayout', () => ({
+  SECTION_HEADING: '',
+  useServerScope: () => scope,
+}));
+vi.mock('@/hooks', () => import('@/hooks/use-schedules'));
+vi.mock('@/components/ui/toast', () => ({ toast: { create: vi.fn() } }));
+vi.mock('@/components/common/advanced-disclosure', () => ({ AdvancedOnly: () => null }));
+vi.mock('@/lib/advanced-mode', () => ({ useAdvancedMode: () => ({ advanced: false }) }));
+
+const read = 'schedules.read',
+  write = 'schedules.write';
+const grants = [read, write, 'power.restart', 'backups.create'];
+const moment = '2026-03-08T07:00:00.000Z';
+function job(patch: Partial<Schedule> = {}): Schedule {
+  return {
+    id: 'sch_1',
+    serverId: 'srv_a',
+    name: 'Nightly restart',
+    cron: '0 4 * * *',
+    timezone: 'America/New_York',
+    action: 'restart',
+    payload: null,
+    enabled: true,
+    onlyWhenOnline: true,
+    lastRunAt: moment,
+    lastRunStatus: 'success',
+    lastRunError: null,
+    nextRunAt: '2030-03-12T08:00:00.000Z',
+    createdAt: moment,
+    ...patch,
+  };
+}
+function setup(rows = [job()], access = grants) {
+  const client = createQueryClient(),
+    user = userEvent.setup();
+  const get = vi.spyOn(api, 'get').mockResolvedValue({ data: rows });
+  const post = vi.spyOn(api, 'post').mockResolvedValue({ ok: true });
+  const patch = vi.spyOn(api, 'patch').mockResolvedValue(job());
+  const remove = vi.spyOn(api, 'delete').mockResolvedValue({ ok: true });
+  scope.server = { id: 'srv_a', permissions: access };
+  const view = () => (
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <SchedulesPage />
+      </MemoryRouter>
+    </QueryClientProvider>
+  );
+  const rendered = render(view());
+  const update = (permissions: string[], id = 'srv_a') => {
+    scope.server = { id, permissions };
+    rendered.rerender(view());
+  };
+  return { client, user, get, post, patch, remove, update };
+}
+const actions = () =>
+  screen.findByRole('button', { name: 'Actions for Nightly restart' }, { timeout: 5000 });
+const refresh = () => screen.getByRole('button', { name: 'Refresh' });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+});
+
+it('wakes near the first due job and avoids idle, paused, overdue and distant timer loops', () => {
+  const now = Date.now();
+  const soon = job({ nextRunAt: new Date(now + 5000).toISOString() });
+  const paused = job({ enabled: false, nextRunAt: null });
+  expect(scheduleRefreshDelay([paused], now)).toBe(false);
+  expect(scheduleRefreshDelay([], now)).toBe(false);
+  expect(scheduleRefreshDelay([job({ nextRunAt: moment }), soon], now)).toBe(6000);
+  expect(scheduleRefreshDelay([job({ nextRunAt: new Date(now - 1).toISOString() })], now)).toBe(
+    30000,
+  );
+  expect(scheduleRefreshDelay([job({ nextRunAt: '2050-01-01T00:00:00Z' })], now)).toBe(2147483647);
+  expect(scheduleRefreshDelay([{ ...paused, lastRunStatus: 'running' }], now)).toBe(3000);
+});
+
+it('uses one visible timer across a due check, an active run, and a paused terminal result', async () => {
+  vi.useFakeTimers();
+  const client = createQueryClient();
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValueOnce({
+      data: [job({ nextRunAt: new Date(Date.now() + 4000).toISOString() })],
+    })
+    .mockResolvedValueOnce({
+      data: [job({ lastRunStatus: 'running', enabled: false, nextRunAt: null })],
+    })
+    .mockResolvedValue({
+      data: [job({ lastRunStatus: 'success', enabled: false, nextRunAt: null })],
+    });
+  const { unmount } = renderHook(() => useSchedules('srv_a'), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  const step = async (ms: number) => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  };
+  await step(4999);
+  expect(get).toHaveBeenCalledTimes(1);
+  await step(2);
+  expect(get).toHaveBeenCalledTimes(2);
+  await step(3000);
+  expect(get).toHaveBeenCalledTimes(3);
+  await step(90000);
+  expect(get).toHaveBeenCalledTimes(3);
+  unmount();
+});
+it('treats 202 as accepted, blocks duplicate submissions until the first read, then follows the terminal status', async () => {
+  const { user, get, post } = setup();
+  const trigger = await actions();
+  expect(screen.getByText('Run completed')).toBeVisible();
+  let accept!: (v: unknown) => void, reply!: (v: unknown) => void;
+  post.mockReturnValueOnce(
+    new Promise((done) => {
+      accept = done;
+    }),
+  );
+  get.mockReturnValueOnce(
+    new Promise((done) => {
+      reply = done;
+    }),
+  );
+  await user.click(trigger);
+  const run = await screen.findByRole('menuitem', { name: 'Run it now' });
+  fireEvent.click(run);
+  fireEvent.click(run);
+  await waitFor(() => expect(post).toHaveBeenCalledOnce());
+  expect(post).toHaveBeenCalledWith('/servers/srv_a/schedules/sch_1/run');
+  expect(await screen.findByText('Starting…')).toBeVisible();
+  expect(screen.queryByText('Run completed')).toBeNull();
+  accept({ ok: true });
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+  expect(await screen.findByText('Running')).toBeVisible();
+  expect(toast.create).not.toHaveBeenCalled();
+  await user.click(trigger);
+  const active = await screen.findByRole('menuitem', { name: 'Running' });
+  expect(active).toHaveAttribute('data-disabled');
+  fireEvent.click(active);
+  expect(post).toHaveBeenCalledOnce();
+  await user.keyboard('{Escape}');
+  reply({ data: [job({ lastRunStatus: 'running' })] });
+  expect(await screen.findByText(/Pausing only/)).toBeVisible();
+  get.mockResolvedValue({
+    data: [job({ lastRunStatus: 'skipped', lastRunError: 'The server was offline.' })],
+  });
+  await user.click(refresh());
+  expect(await screen.findByText('Skipped')).toBeVisible();
+  expect(screen.getByText('The server was offline.')).toBeVisible();
+  expect(screen.queryByText('Running')).toBeNull();
+});
+it('keeps access and action permissions separate, hides cached rows and aborts stale requests', async () => {
+  const { user, get, post, update } = setup([job()], []);
+  expect(get).not.toHaveBeenCalled();
+  update([read]);
+  expect(await screen.findByText('Run completed')).toBeVisible();
+  expect(screen.queryByRole('button', { name: /Actions for/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'New schedule' })).toBeNull();
+  update([read, write]);
+  const trigger = await actions();
+  await waitFor(() => expect(trigger).toBeEnabled());
+  await user.click(trigger);
+  expect(await screen.findByRole('menuitem', { name: 'Delete schedule' })).toBeVisible();
+  expect(screen.queryByRole('menuitem', { name: 'Run it now' })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull();
+  get.mockReturnValue(new Promise(() => {}));
+  update(grants, 'srv_b');
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith('/servers/srv_b/schedules', {
+      signal: expect.any(AbortSignal),
+    }),
+  );
+  expect(screen.queryByText('Run completed')).toBeNull();
+  const signal = get.mock.calls.at(-1)?.[1]?.signal;
+  update([]);
+  await waitFor(() => expect(signal?.aborted).toBe(true));
+  expect(post).not.toHaveBeenCalled();
+});
+it('preserves the last known status on transient failure but masks denied rows and private errors', async () => {
+  const { get, user } = setup([
+    job({ lastRunStatus: 'failed', lastRunError: 'SECRET engine output' }),
+  ]);
+  const trigger = await actions();
+  expect(screen.getByText('Failed')).toBeVisible();
+  expect(screen.queryByText(/SECRET/)).toBeNull();
+  get.mockRejectedValueOnce(new Error('SECRET'));
+  await user.click(refresh());
+  expect(await screen.findByRole('alert')).toHaveTextContent('last known results');
+  expect(trigger).toBeDisabled();
+  expect(screen.queryByText(/SECRET/)).toBeNull();
+  get.mockRejectedValueOnce(new ApiError({ status: 403, code: 'forbidden', message: 'SECRET' }));
+  await user.click(refresh());
+  await waitFor(() => expect(screen.queryByText('Failed')).toBeNull());
+  expect(screen.queryByText(/SECRET/)).toBeNull();
+  await user.click(refresh());
+  expect(await screen.findByText('Failed')).toBeVisible();
+});
+it('allows future runs to pause and explains editing or deleting during a run', async () => {
+  const { user, patch, get, remove, client } = setup([job({ lastRunStatus: 'running' })]);
+  const trigger = await actions();
+  const row = trigger.closest('li')!;
+  const control = within(row).getByLabelText('Pause Nightly restart');
+  get.mockResolvedValue({
+    data: [job({ lastRunStatus: 'running', enabled: false, nextRunAt: null })],
+  });
+  await user.click(control);
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith('/servers/srv_a/schedules/sch_1', { enabled: false }),
+  );
+  expect(await screen.findByText('Future runs paused')).toBeVisible();
+  await user.click(trigger);
+  await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog).toHaveTextContent('The current run will continue');
+  await user.keyboard('{Escape}');
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  await user.click(trigger);
+  await user.click(await screen.findByRole('menuitem', { name: 'Delete schedule' }));
+  expect(await screen.findByRole('alertdialog')).toHaveTextContent(
+    'already in progress will continue',
+  );
+  // jsdom has no measured tab order. Ark may focus the dialog container.
+  const cancel = screen.getByRole('button', { name: 'Keep it' });
+  expect(cancel).toBeEnabled();
+  const dialogRoot = screen.getByRole('alertdialog');
+  await waitFor(() => expect([cancel, dialogRoot]).toContain(document.activeElement));
+  expect(screen.getByRole('region', { name: 'Deletion details' })).toHaveAttribute('tabindex', '0');
+  get.mockResolvedValue({ data: [job({ name: 'Changed remotely' })] });
+  await act(() => client.invalidateQueries());
+  const confirmation = screen.getByRole('button', { name: 'Delete schedule' });
+  await waitFor(() => expect(confirmation).toBeDisabled());
+  await user.click(confirmation);
+  expect(remove).not.toHaveBeenCalled();
+});
+it('shows local dates, previews named timezone rules and returns keyboard focus after cancel', async () => {
+  const { user, post } = setup([job({ timezone: 'UTC' })]);
+  const trigger = await actions();
+  expect(trigger.closest('li')?.querySelector('time')).toHaveAttribute(
+    'datetime',
+    '2030-03-12T08:00:00.000Z',
+  );
+  const create = screen.getByRole('button', { name: 'New schedule' });
+  await user.click(create);
+  const input = screen.getByLabelText(/Name/);
+  expect(input).toHaveFocus();
+  expect(screen.getByText(/Clock changes can shift/)).toBeVisible();
+  await user.click(screen.getByRole('button', { name: 'Edit the timing' }));
+  await waitFor(() => expect(screen.getByLabelText('Cron expression')).toHaveFocus());
+  expect(screen.getByRole('option', { name: 'UTC' })).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  await waitFor(() =>
+    expect(
+      create.isConnected ? create : screen.getByRole('button', { name: 'New schedule' }),
+    ).toHaveFocus(),
+  );
+  expect(post).not.toHaveBeenCalled();
+});
+
+it('shows command acceptance, backup completion and a safe interruption message separately', async () => {
+  setup(
+    [
+      job({ action: 'command', payload: 'save-all' }),
+      job({ id: 'sch_2', name: 'Snapshot', action: 'backup' }),
+      job({
+        id: 'sch_3',
+        name: 'Recovery',
+        lastRunStatus: 'failed',
+        lastRunError:
+          'Run interrupted by a restart. The outcome is unknown. Check the server before retrying.',
+      }),
+    ],
+    [read],
+  );
+  expect(await screen.findByText('Command sent')).toBeVisible();
+  expect(screen.getByText('Backup complete')).toBeVisible();
+  expect(screen.getByText(/The outcome is unknown/)).toBeVisible();
+  expect(screen.queryByText('Run completed')).toBeNull();
+});
+it('allows permitted creation without fetching or exposing a schedule list', async () => {
+  const { get, post, user } = setup([job()], [write, 'backups.create']);
+  post.mockResolvedValueOnce(job({ action: 'backup', name: 'Daily' }));
+  await user.click(screen.getByRole('button', { name: 'New schedule' }));
+  expect(screen.queryByRole('button', { name: /Nightly restart/ })).toBeNull();
+  await user.type(screen.getByLabelText(/Name/), 'Daily');
+  await user.click(screen.getByRole('button', { name: 'Create schedule' }));
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/servers/srv_a/schedules',
+      expect.objectContaining({ name: 'Daily', action: 'backup' }),
+    ),
+  );
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Create schedule' })).toBeNull());
+  expect(screen.queryByText('Backup complete')).toBeNull();
+  expect(get).not.toHaveBeenCalled();
+});
+it('handles a rejected manual run without displaying raw runtime details or a success toast', async () => {
+  const { user, post, get } = setup([job({ lastRunStatus: null, lastRunAt: null })]);
+  post.mockRejectedValueOnce(new ApiError({ status: 409, code: 'conflict', message: 'SECRET' }));
+  await user.click(await actions());
+  await user.click(await screen.findByRole('menuitem', { name: 'Run it now' }));
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(toast.create).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'error', description: expect.stringContaining('Refresh') }),
+    ),
+  );
+  expect(JSON.stringify(vi.mocked(toast.create).mock.calls)).not.toContain('SECRET');
+  expect(screen.queryByText('Running')).toBeNull();
+});

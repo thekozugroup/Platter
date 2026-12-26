@@ -265,7 +265,7 @@ model Schedule {
   enabled        Boolean   @default(true)
   onlyWhenOnline Boolean   @default(true)
   lastRunAt      DateTime?
-  /// `success` | `failed` | `skipped`.
+  /// Private run or backup marker until completion, then `success`, `failed` or `skipped`.
   lastRunStatus  String?
   lastRunError   String?
   /// Denormalised so the dispatcher can select due schedules with one indexed query

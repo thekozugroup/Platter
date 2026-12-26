@@ -1,6 +1,10 @@
-import { rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Deferred, withTimeout } from '../../lib/async.js';
+import { serverBackupDir } from '../../lib/paths.js';
+import * as storage from '../../lib/storage.js';
+import * as backups from '../backups.js';
 import { testPaths } from '../../test/setup.js';
 import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
 import type * as Blueprints from '../blueprints.js';
@@ -134,7 +138,7 @@ async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 3000): Pro
 async function waitForLastRun(id: string, timeoutMs = 3000): Promise<void> {
   await waitFor(async () => {
     const row = await prisma.schedule.findUnique({ where: { id } });
-    return row?.lastRunAt !== null && row?.lastRunAt !== undefined;
+    return !!row?.lastRunAt && !scheduler.isActiveRun(row.lastRunStatus);
   }, timeoutMs);
 }
 
@@ -172,6 +176,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  scheduler.stopScheduler();
+  await scheduler.drainScheduleRuns();
   scheduler.resetSchedulerState();
   lifecycle.resetLifecycleState();
   resetLogHubs();
@@ -426,5 +432,434 @@ describe('runScheduleNow', () => {
     // Drains the first run so it cannot touch the database after the test (and the next
     // test's table cleanup) has moved on.
     await waitForLastRun(row.id);
+  });
+});
+
+describe('scheduled backup completion and retention', () => {
+  const storageReady = async () => {
+    await seedServer();
+    await lifecycle.installServer(SERVER_ID);
+    await writeFile(path.join(lifecycle.serverDataDir(SERVER_ID), 'save.dat'), 'A real save');
+    return seedSchedule({ action: 'backup', onlyWhenOnline: false });
+  };
+  const runStatus = (id: string) => prisma.schedule.findUniqueOrThrow({ where: { id } });
+  const archive = () =>
+    prisma.backup.findFirstOrThrow({
+      where: { serverId: SERVER_ID },
+      orderBy: { createdAt: 'desc' },
+    });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await backups.drainBackupJobs();
+    await backups.recoverInterruptedBackups({ warn: vi.fn() });
+    await rm(serverBackupDir(SERVER_ID), { recursive: true, force: true });
+  });
+
+  it('keeps a pending archive busy and publishes its actual failure without leaking diagnostics', async () => {
+    const schedule = await storageReady();
+    const gate = new Deferred<void>();
+    const entered = new Deferred<void>();
+    vi.spyOn(storage, 'createServerArchive').mockImplementationOnce(async () => {
+      entered.resolve(undefined);
+      await gate.promise;
+      throw new Error('private storage details');
+    });
+    await scheduler.runScheduleNow(schedule.id, OWNER_ID);
+    let before;
+    try {
+      await withTimeout(entered.promise, 5000, 'The backup worker did not start.');
+      before = await runStatus(schedule.id);
+    } finally {
+      gate.resolve(undefined);
+    }
+    await waitFor(async () => (await archive()).status === 'failed');
+    await waitForLastRun(schedule.id);
+    const row = await archive();
+    expect(before.lastRunStatus).toBe('running-backup:' + row.id);
+    expect(row.createdById).toBe(OWNER_ID);
+    expect(await runStatus(schedule.id)).toMatchObject({
+      lastRunStatus: 'failed',
+      lastRunError: row.error,
+    });
+    expect(row.error).not.toContain('private storage details');
+    await waitFor(
+      async () =>
+        (await prisma.auditLog.count({
+          where: { targetId: schedule.id, action: 'schedule.executed' },
+        })) === 1,
+    );
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { targetId: schedule.id, action: 'schedule.executed' },
+    });
+    expect(JSON.parse(audit.metadata)).toMatchObject({ status: 'failed', backupId: row.id });
+  });
+
+  it('tolerates a failed actor lookup and retries only the result of a manual run', async () => {
+    const schedule = await storageReady();
+    vi.spyOn(prisma.user, 'findUnique').mockRejectedValueOnce(
+      new Error('Actor lookup unavailable'),
+    );
+    const update = prisma.schedule.updateMany.bind(prisma.schedule);
+    let writes = 0;
+    vi.spyOn(prisma.schedule, 'updateMany').mockImplementation(async (args) => {
+      if (args.data.lastRunStatus === 'success' && ++writes < 3) throw new Error('Busy');
+      return update(args);
+    });
+    await scheduler.runScheduleNow(schedule.id, OWNER_ID);
+    await scheduler.drainScheduleRuns();
+    expect(writes).toBe(3);
+    expect((await runStatus(schedule.id)).lastRunStatus).toBe('success');
+    expect(await prisma.backup.count()).toBe(1);
+    expect(
+      await prisma.auditLog.count({
+        where: { targetId: schedule.id, action: 'schedule.executed', actorId: OWNER_ID },
+      }),
+    ).toBe(1);
+  });
+
+  it('never lets an automatic retry overwrite a newer result after an ambiguous commit', async () => {
+    const schedule = await storageReady();
+    await scheduler.startScheduler({ intervalMs: 30 });
+    const update = prisma.schedule.updateMany.bind(prisma.schedule);
+    let writes = 0;
+    vi.spyOn(prisma.schedule, 'updateMany').mockImplementation(async (args) => {
+      const result = await update(args);
+      if (args.data.lastRunStatus === 'success' && ++writes === 1) {
+        await prisma.schedule.update({
+          where: { id: schedule.id },
+          data: { lastRunStatus: 'failed', lastRunError: 'Later result' },
+        });
+        throw new Error('Lost acknowledgement');
+      }
+      return result;
+    });
+    await prisma.schedule.update({ where: { id: schedule.id }, data: { nextRunAt: new Date() } });
+    await waitFor(async () => writes === 2, 5000);
+    await scheduler.drainScheduleRuns();
+    expect(await runStatus(schedule.id)).toMatchObject({
+      lastRunStatus: 'failed',
+      lastRunError: 'Later result',
+    });
+    expect(await prisma.backup.count()).toBe(1);
+  });
+
+  it('recovers the exact committed archive after a lost result write without replaying it', async () => {
+    const schedule = await storageReady();
+    const update = prisma.schedule.updateMany.bind(prisma.schedule);
+    const failure = vi.spyOn(prisma.schedule, 'updateMany').mockImplementation(async (args) => {
+      if (args.data.lastRunStatus === 'success') throw new Error('Interrupted result write');
+      return update(args);
+    });
+    await scheduler.runScheduleNow(schedule.id);
+    await scheduler.drainScheduleRuns();
+    expect(
+      failure.mock.calls.filter(([args]) => args.data.lastRunStatus === 'success'),
+    ).toHaveLength(3);
+    failure.mockRestore();
+    const saved = await archive();
+    expect(saved.status).toBe('completed');
+    expect((await runStatus(schedule.id)).lastRunStatus).toBe('running-backup:' + saved.id);
+    // Reopen SQLite without any process-local run state. No audit records
+    // or inferred time windows are needed to identify the finished backup.
+    scheduler.resetSchedulerState();
+    await prisma.auditLog.deleteMany();
+    await prisma.$disconnect();
+    await backups.recoverInterruptedBackups({ warn: vi.fn() });
+    await scheduler.startScheduler();
+    expect(await runStatus(schedule.id)).toMatchObject({
+      lastRunStatus: 'success',
+      lastRunError: null,
+    });
+    expect(await prisma.backup.count()).toBe(1);
+    expect(await prisma.auditLog.count()).toBe(0);
+  });
+
+  it('marks interrupted and unprovable runs failed, including disabled schedules, without replay', async () => {
+    await seedServer({ status: 'offline' });
+    const source = await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } });
+    await prisma.server.create({ data: { ...source, id: 'srv_foreign' } });
+    const cases = ['running', 'manual', 'missing', 'unchecked', 'corrupt', 'foreign', 'command'];
+    const past = new Date(Date.now() - 60_000);
+    for (const kind of cases) {
+      const row = await seedSchedule({
+        id: 'sch_' + kind,
+        action: kind === 'command' ? 'command' : 'backup',
+        enabled: kind !== 'manual',
+        nextRunAt: past,
+      });
+      await prisma.schedule.update({
+        where: { id: row.id },
+        data: {
+          lastRunAt: past,
+          lastRunStatus: kind === 'command' ? 'running:abc' : 'running-backup:bak_' + kind,
+        },
+      });
+      if (kind !== 'missing' && kind !== 'command')
+        await prisma.backup.create({
+          data: {
+            id: 'bak_' + kind,
+            serverId: kind === 'foreign' ? 'srv_foreign' : SERVER_ID,
+            name: 'Nightly',
+            automatic: kind !== 'manual',
+            status: kind === 'running' ? 'running' : 'completed',
+            checksum: kind === 'unchecked' ? null : kind === 'corrupt' ? 'invalid' : 'a'.repeat(64),
+          },
+        });
+    }
+    const check = vi.spyOn(lifecycle, 'sendCommand');
+    await backups.recoverInterruptedBackups({ warn: vi.fn() });
+    await scheduler.startScheduler();
+    for (const kind of cases) {
+      const row = await runStatus('sch_' + kind);
+      expect(row).toMatchObject({ lastRunAt: past, lastRunStatus: 'failed' });
+      expect(row.lastRunError).toMatch(
+        kind === 'running' ? /check backups/i : /outcome is unknown/i,
+      );
+      if (row.enabled) expect(row.nextRunAt?.getTime()).toBeGreaterThan(Date.now());
+    }
+    expect(check).not.toHaveBeenCalled();
+    expect(await prisma.backup.count()).toBe(5);
+    expect((await backups.getBackup('bak_running')).status).toBe('failed');
+  });
+
+  it('discards a stale recovery result if another outcome already replaced the marker', async () => {
+    await seedServer({ status: 'offline' });
+    const row = await seedSchedule({ enabled: false });
+    await prisma.schedule.update({
+      where: { id: row.id },
+      data: { lastRunAt: new Date(), lastRunStatus: 'running:abc' },
+    });
+    const update = prisma.schedule.updateMany.bind(prisma.schedule);
+    vi.spyOn(prisma.schedule, 'updateMany').mockImplementationOnce(async (args) => {
+      await prisma.schedule.update({ where: { id: row.id }, data: { lastRunStatus: 'success' } });
+      return update(args);
+    });
+    await scheduler.startScheduler();
+    expect((await runStatus(row.id)).lastRunStatus).toBe('success');
+  });
+
+  it('rolls back the backup row when an action edit revoked its pending claim', async () => {
+    const row = await storageReady();
+    await prisma.schedule.update({
+      where: { id: row.id },
+      data: { action: 'command', payload: 'say hi' },
+    });
+    await expect(
+      backups.createScheduledBackup(SERVER_ID, null, false, { id: row.id, marker: 'running:gone' }),
+    ).rejects.toMatchObject({ code: 'conflict' });
+    expect(await prisma.backup.count()).toBe(0);
+  });
+
+  it('allows independent command timers and trims only failed attempts after an archive failure', async () => {
+    const schedule = await storageReady();
+    await lifecycle.startServer(SERVER_ID);
+    await prisma.backup.createMany({
+      data: Array.from({ length: 11 }, (_, index) => ({
+        id: 'bak_prior' + index,
+        serverId: SERVER_ID,
+        name: 'Prior',
+        automatic: true,
+        status: index === 0 ? 'completed' : 'failed',
+        createdAt: new Date(1_700_000_000_000 + index),
+      })),
+    });
+    const command = await seedSchedule({ action: 'command', payload: 'say Saving' });
+    const gate = new Deferred<void>();
+    const entered = new Deferred<void>();
+    vi.spyOn(storage, 'createServerArchive').mockImplementationOnce(async () => {
+      entered.resolve(undefined);
+      await gate.promise;
+      throw new PlatterError('insufficient_resources', 'Archive full.');
+    });
+    try {
+      await scheduler.runScheduleNow(schedule.id);
+      await withTimeout(entered.promise, 5000, 'The archive did not start.');
+      await scheduler.runScheduleNow(command.id);
+      await waitForLastRun(command.id);
+      expect((await runStatus(command.id)).lastRunStatus).toBe('success');
+    } finally {
+      gate.resolve(undefined);
+      await scheduler.drainScheduleRuns();
+    }
+    expect((await runStatus(schedule.id)).lastRunStatus).toBe('failed');
+    expect(await prisma.backup.count({ where: { serverId: SERVER_ID, status: 'failed' } })).toBe(
+      10,
+    );
+    expect(await prisma.backup.findUnique({ where: { id: 'bak_prior0' } })).toMatchObject({
+      status: 'completed',
+    });
+  });
+
+  it('never lets failed attempts rotate out recoverable snapshots', async () => {
+    const schedule = await storageReady();
+    const old = Array.from({ length: 22 }, (_, index) => ({
+      id: 'bak_old' + index,
+      serverId: SERVER_ID,
+      name: 'Historical',
+      status: index < 10 || index >= 20 ? 'completed' : 'failed',
+      automatic: index !== 20,
+      locked: index === 21,
+      createdAt: new Date(1_700_000_000_000 + index),
+    }));
+    await prisma.backup.createMany({ data: old });
+    await mkdir(serverBackupDir(SERVER_ID), { recursive: true });
+    for (const row of old)
+      if (row.status === 'completed')
+        await writeFile(path.join(serverBackupDir(SERVER_ID), row.id + '.tar.gz'), 'archive');
+    await scheduler.runScheduleNow(schedule.id);
+    await waitForLastRun(schedule.id);
+    await waitFor(async () => (await archive()).status === 'completed');
+    await backups.drainBackupJobs();
+    expect((await runStatus(schedule.id)).lastRunStatus).toBe('success');
+    expect((await archive()).status).toBe('completed');
+    const remaining = await prisma.backup.findMany({
+      where: { serverId: SERVER_ID, status: 'completed' },
+    });
+    expect(remaining).toHaveLength(12);
+    expect(remaining.map((row) => row.id)).toEqual(
+      expect.arrayContaining(['bak_old1', 'bak_old20', 'bak_old21']),
+    );
+    expect(await readFile(path.join(serverBackupDir(SERVER_ID), 'bak_old1.tar.gz'), 'utf8')).toBe(
+      'archive',
+    );
+  });
+
+  it('recovers a full automatic failure history and preserves locked and manual snapshots', async () => {
+    const schedule = await storageReady();
+    await prisma.backup.createMany({
+      data: Array.from({ length: 50 }, (_, index) => ({
+        id: 'bak_event' + index,
+        serverId: SERVER_ID,
+        name: 'Old',
+        automatic: index !== 0,
+        locked: index === 1,
+        status: 'failed',
+        createdAt: new Date(1_700_000_000_000 + index),
+      })),
+    });
+    await scheduler.runScheduleNow(schedule.id);
+    await waitForLastRun(schedule.id);
+    await backups.drainBackupJobs();
+    expect((await runStatus(schedule.id)).lastRunStatus).toBe('success');
+    expect(
+      await prisma.backup.count({
+        where: { serverId: SERVER_ID, automatic: true, locked: false, status: 'failed' },
+      }),
+    ).toBeLessThanOrEqual(10);
+    expect(await prisma.backup.count({ where: { id: { in: ['bak_event0', 'bak_event1'] } } })).toBe(
+      2,
+    );
+    expect((await archive()).status).toBe('completed');
+  });
+
+  it('advances an enabled schedule with no future time on startup without replaying it', async () => {
+    await seedServer();
+    const row = await seedSchedule({
+      timezone: 'America/New_York',
+      cron: '0 4 * * *',
+      nextRunAt: null,
+    });
+    const now = new Date();
+    await scheduler.startScheduler();
+    const current = await runStatus(row.id);
+    expect(current.lastRunAt).toBeNull();
+    expect(current.nextRunAt?.getTime()).toBeGreaterThan(now.getTime());
+  });
+});
+
+describe('scheduler ownership and drain', () => {
+  const read = (id: string) => prisma.schedule.findUniqueOrThrow({ where: { id } });
+  afterEach(async () => {
+    scheduler.stopScheduler();
+    await scheduler.drainScheduleRuns();
+    vi.restoreAllMocks();
+  });
+  it('does not dispatch a stale action when an edit keeps the same due time', async () => {
+    await seedServer();
+    await lifecycle.installServer(SERVER_ID);
+    await scheduler.startScheduler({ intervalMs: 40 });
+    const update = prisma.schedule.updateMany.bind(prisma.schedule);
+    vi.spyOn(prisma.schedule, 'updateMany').mockImplementationOnce(async (args) => {
+      await prisma.schedule.update({
+        where: { id: 'sch_changed' },
+        data: { action: 'command', payload: 'say hi', onlyWhenOnline: true },
+      });
+      return update(args);
+    });
+    const row = await seedSchedule({
+      id: 'sch_changed',
+      action: 'start',
+      nextRunAt: new Date(Date.now() - 500),
+    });
+    await waitForLastRun(row.id);
+    expect((await read(row.id)).lastRunStatus).toBe('skipped');
+    expect((await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } })).status).toBe(
+      'offline',
+    );
+  });
+
+  it('skips a colliding automatic restart, then drains the original restart before disconnect', async () => {
+    await seedServer();
+    await lifecycle.installServer(SERVER_ID);
+    await lifecycle.startServer(SERVER_ID);
+    await scheduler.startScheduler({ intervalMs: 40 });
+    const manual = await seedSchedule({ action: 'restart' });
+    const driver = await getDriver(NODE_ID);
+    const start = driver.start.bind(driver);
+    const gate = new Deferred<void>();
+    const entered = new Deferred<void>();
+    let starts = 0;
+    driver.start = async (id) => {
+      starts++;
+      entered.resolve(undefined);
+      await gate.promise;
+      return start(id);
+    };
+    try {
+      await scheduler.runScheduleNow(manual.id, OWNER_ID);
+      await withTimeout(entered.promise, 5000, 'Restart did not reach the driver.');
+      const sibling = await seedSchedule({
+        action: 'restart',
+        onlyWhenOnline: false,
+        nextRunAt: new Date(Date.now() - 500),
+      });
+      await waitForLastRun(sibling.id);
+      expect(await read(sibling.id)).toMatchObject({
+        lastRunStatus: 'skipped',
+        lastRunError: expect.stringContaining('already running'),
+      });
+      expect((await read(sibling.id)).nextRunAt?.getTime()).toBeGreaterThan(Date.now());
+      scheduler.stopScheduler();
+      await expect(scheduler.runScheduleNow(sibling.id)).rejects.toMatchObject({
+        code: 'conflict',
+      });
+      const drain = scheduler.drainScheduleRuns();
+      gate.resolve(undefined);
+      await drain;
+      expect((await read(manual.id)).lastRunStatus).toBe('success');
+      expect(starts).toBe(1);
+      expect(
+        await prisma.auditLog.count({
+          where: { action: 'schedule.executed', targetId: manual.id, actorId: OWNER_ID },
+        }),
+      ).toBe(1);
+    } finally {
+      gate.resolve(undefined);
+      driver.start = start;
+    }
+  });
+
+  it('records a missing server as a failed action', async () => {
+    await seedServer({ status: 'offline' });
+    const row = await seedSchedule({ action: 'backup', onlyWhenOnline: false });
+    vi.spyOn(prisma.server, 'findUnique').mockResolvedValueOnce(null);
+    await scheduler.runScheduleNow(row.id);
+    await scheduler.drainScheduleRuns();
+    expect(await read(row.id)).toMatchObject({
+      lastRunStatus: 'failed',
+      lastRunError: 'The server no longer exists.',
+    });
+    expect(await prisma.backup.count()).toBe(0);
   });
 });

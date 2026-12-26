@@ -12,10 +12,41 @@ import { queryKeys } from '@/lib/query.js';
 /** `updateScheduleRequestSchema` has no exported named type; inferred rather than hand-typed. */
 type UpdateScheduleRequest = z.infer<typeof updateScheduleRequestSchema>;
 
-export function useSchedules(serverId: string): UseQueryResult<{ data: Schedule[] }> {
+// One timer for the visible list. Re-renders must not postpone a due check,
+// so measure the wake-up from the response time, not each render's clock.
+export function scheduleRefreshDelay(
+  rows: readonly Schedule[],
+  receivedAt: number,
+): number | false {
+  let delay = Infinity;
+  for (const row of rows) {
+    if (row.lastRunStatus === 'running') return 3000;
+    if (!row.enabled || !row.nextRunAt) continue;
+    const due = Date.parse(row.nextRunAt) - receivedAt;
+    if (!Number.isFinite(due)) continue;
+    // Give the scheduler time to claim the job. An already overdue timestamp
+    // (including a clock difference) must never spin the browser in a tight loop.
+    delay = Math.min(delay, due > 0 ? due + 1000 : 30000);
+  }
+  return Number.isFinite(delay) ? Math.min(delay, 2147483647) : false;
+}
+
+export function useSchedules(
+  serverId: string,
+  enabled = true,
+): UseQueryResult<{ data: Schedule[] }> {
   return useQuery({
     queryKey: queryKeys.schedules.all(serverId),
-    queryFn: () => api.get<{ data: Schedule[] }>(`/servers/${serverId}/schedules`),
+    queryFn: ({ signal }) =>
+      api.get<{ data: Schedule[] }>(`/servers/${serverId}/schedules`, { signal }),
+    enabled,
+    staleTime: 0,
+    retry: false,
+    refetchInterval: ({ state }) =>
+      state.status === 'success' && state.data
+        ? scheduleRefreshDelay(state.data.data, state.dataUpdatedAt)
+        : false,
+    refetchIntervalInBackground: false,
   });
 }
 
@@ -70,63 +101,21 @@ export function useUpdateSchedule(
   });
 }
 
-interface ToggleContext {
-  previous: { data: Schedule[] } | undefined;
-}
-
 export interface ToggleScheduleInput {
   scheduleId: string;
   enabled: boolean;
 }
 
-/**
- * Optimistic, unlike the general update above: flipping `enabled` off always recomputes
- * `nextRunAt` to `null` and flipping it on recomputes it from the schedule's *existing*
- * cron — a value already sitting in cache — so the client can predict it exactly rather
- * than guess.
- */
+// A previous-list rollback can undo a running marker or a different row's
+// result. Let the server supply the switch state and recalculated next time.
 export function useToggleSchedule(
   serverId: string,
-): UseMutationResult<Schedule, Error, ToggleScheduleInput, ToggleContext> {
+): UseMutationResult<Schedule, Error, ToggleScheduleInput> {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ scheduleId, enabled }: ToggleScheduleInput) =>
       api.patch<Schedule>(`/servers/${serverId}/schedules/${scheduleId}`, { enabled }),
-    onMutate: async ({ scheduleId, enabled }) => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.schedules.all(serverId) });
-      const previous = queryClient.getQueryData<{ data: Schedule[] }>(
-        queryKeys.schedules.all(serverId),
-      );
-      queryClient.setQueryData<{ data: Schedule[] }>(
-        queryKeys.schedules.all(serverId),
-        (current) =>
-          current
-            ? {
-                data: current.data.map((row) =>
-                  row.id === scheduleId
-                    ? { ...row, enabled, nextRunAt: enabled ? row.nextRunAt : null }
-                    : row,
-                ),
-              }
-            : current,
-      );
-      return { previous };
-    },
-    onError: (_error, _input, context) => {
-      if (context?.previous)
-        queryClient.setQueryData(queryKeys.schedules.all(serverId), context.previous);
-    },
-    onSuccess: (schedule) => {
-      queryClient.setQueryData<{ data: Schedule[] }>(
-        queryKeys.schedules.all(serverId),
-        (current) =>
-          current
-            ? { data: current.data.map((row) => (row.id === schedule.id ? schedule : row)) }
-            : current,
-      );
-    },
-    onSettled: () =>
-      void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all(serverId) }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all(serverId) }),
   });
 }
 
@@ -149,16 +138,32 @@ export function useDeleteSchedule(
   });
 }
 
-/** Fires a schedule immediately; does not move its `nextRunAt`. Not optimistic — the run
- *  itself (and whether it succeeds) happens after this call returns. */
+// A 202 means that the running marker is committed. Retire any earlier
+// list response and keep the mutation pending through the first fresh read.
+// The job can already have finished by then. Only the GET reports its result.
 export function useRunScheduleNow(
   serverId: string,
 ): UseMutationResult<{ ok: true }, Error, string> {
   const queryClient = useQueryClient();
+  const queryKey = queryKeys.schedules.all(serverId);
   return useMutation({
+    mutationKey: [...queryKey, 'run'],
     mutationFn: (scheduleId: string) =>
       api.post<{ ok: true }>(`/servers/${serverId}/schedules/${scheduleId}/run`),
-    onSettled: () =>
-      void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all(serverId) }),
+    onSuccess: async (_, scheduleId) => {
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<{ data: Schedule[] }>(queryKey, (current) =>
+        current
+          ? {
+              data: current.data.map((row) =>
+                row.id === scheduleId
+                  ? { ...row, lastRunStatus: 'running', lastRunError: null, lastRunAt: null }
+                  : row,
+              ),
+            }
+          : current,
+      );
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey }),
   });
 }

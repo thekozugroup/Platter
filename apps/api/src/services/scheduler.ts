@@ -5,7 +5,9 @@ import { PlatterError, SCHEDULE_ACTIONS, type ScheduleAction } from '@platter/sh
 import { prisma } from '../db.js';
 import { badRequest, conflict, notFound } from '../lib/errors.js';
 import { redactCommand } from '../lib/redact.js';
-import { createBackup } from './backups.js';
+import { retry, withTimeout } from '../lib/async.js';
+import { newId } from '../lib/ids.js';
+import { BACKUP_RUN_PREFIX, backupInProgress, createScheduledBackup } from './backups.js';
 import { recordAudit } from './audit.js';
 import { schedulerRuns } from './metrics.js';
 import { restartServer, sendCommand, startServer, stopServer } from './lifecycle.js';
@@ -33,7 +35,9 @@ let timer: NodeJS.Timeout | null = null;
 
 /** Schedule ids currently executing in this process — the overlap guard. A manual "run
  * now" and the automatic tick both check and hold this before running anything. */
-const running = new Set<string>();
+const running = new Map<string, Promise<void>>();
+const busyServers = new Set<string>();
+let stopping = false;
 
 function report(level: 'warn' | 'error', context: Record<string, unknown>, message: string): void {
   if (logger) {
@@ -88,17 +92,37 @@ export function computeNextRun(cron: string, timezone: string, from: Date = new 
 // Persistence glue
 // ---------------------------------------------------------------------------
 
-/**
- * Recomputes and persists one schedule's `nextRunAt` from its own cron/timezone, as of
- * now. Used both for the startup catch-up below and by routes when re-enabling a schedule
- * whose `nextRunAt` went to `null` while it was off.
- */
+/** Advance only the occurrence we read. An edit may have replaced its
+ * action, command or online requirement without changing the fire time. */
+async function advance(row: ScheduleRow) {
+  const nextRunAt = row.enabled ? computeNextRun(row.cron, row.timezone) : null;
+  const claimed = await prisma.schedule.updateMany({
+    where: { ...scheduleDefinition(row), nextRunAt: row.nextRunAt },
+    data: { nextRunAt },
+  });
+  return claimed.count === 1 ? nextRunAt : null;
+}
+
 export async function recomputeNextRun(id: string): Promise<Date | null> {
   const row = await prisma.schedule.findUnique({ where: { id } });
   if (!row) throw notFound('schedule');
-  const nextRunAt = row.enabled ? computeNextRun(row.cron, row.timezone, new Date()) : null;
-  await prisma.schedule.update({ where: { id }, data: { nextRunAt } });
-  return nextRunAt;
+  return advance(row);
+}
+
+/** Only act on the schedule definition that was authorized or selected.
+ * Execution history and the independent automatic cursor are not edits. */
+export function scheduleDefinition({
+  id,
+  serverId,
+  action,
+  payload,
+  name,
+  enabled,
+  cron,
+  timezone,
+  onlyWhenOnline,
+}: ScheduleRow) {
+  return { id, serverId, action, payload, name, enabled, cron, timezone, onlyWhenOnline };
 }
 
 function isScheduleAction(value: string): value is ScheduleAction {
@@ -108,9 +132,14 @@ function isScheduleAction(value: string): value is ScheduleAction {
 interface ExecuteOutcome {
   status: 'success' | 'failed' | 'skipped';
   error: string | null;
+  backupId?: string;
 }
 
-async function executeAction(row: ScheduleRow): Promise<ExecuteOutcome> {
+async function executeAction(
+  row: ScheduleRow,
+  actorId: string | null,
+  marker: string,
+): Promise<ExecuteOutcome> {
   if (!isScheduleAction(row.action)) {
     return { status: 'failed', error: `Unknown schedule action "${row.action}".` };
   }
@@ -120,6 +149,7 @@ async function executeAction(row: ScheduleRow): Promise<ExecuteOutcome> {
     select: { status: true, suspended: true },
   });
   if (!server) return { status: 'failed', error: 'The server no longer exists.' };
+  if (stopping) return { status: 'skipped', error: 'Platter is shutting down.' };
 
   // `onlyWhenOnline` skips rather than waking a stopped server: the alternative — quietly
   // starting it just to run an unrelated action — is a surprise no schedule should spring
@@ -133,22 +163,28 @@ async function executeAction(row: ScheduleRow): Promise<ExecuteOutcome> {
   try {
     switch (row.action) {
       case 'start':
-        await startServer(row.serverId);
+        await startServer(row.serverId, actorId);
         break;
       case 'stop':
-        await stopServer(row.serverId);
+        await stopServer(row.serverId, actorId);
         break;
       case 'restart':
-        await restartServer(row.serverId);
+        await restartServer(row.serverId, actorId);
         break;
       case 'command':
         if (!row.payload)
           return { status: 'failed', error: 'This schedule has no command configured.' };
-        await sendCommand(row.serverId, row.payload);
+        await sendCommand(row.serverId, row.payload, actorId);
         break;
-      case 'backup':
-        await createBackup(row.serverId, { automatic: true });
-        break;
+      case 'backup': {
+        const { backupId, error } = await createScheduledBackup(
+          row.serverId,
+          actorId,
+          row.onlyWhenOnline,
+          { id: row.id, marker },
+        );
+        return { backupId, status: error === null ? 'success' : 'failed', error };
+      }
     }
     return { status: 'success', error: null };
   } catch (error) {
@@ -162,22 +198,43 @@ async function executeAction(row: ScheduleRow): Promise<ExecuteOutcome> {
   }
 }
 
-async function runOnce(row: ScheduleRow, actorId: string | null): Promise<void> {
-  const outcome = await executeAction(row);
-  schedulerRuns.inc({ action: row.action, outcome: outcome.status });
+async function runOnce(
+  row: ScheduleRow,
+  actorId: string | null,
+  marker: string,
+  skip?: string,
+): Promise<void> {
   // Resolved before the write so the entry still names whoever pressed "run now" after the
   // account is deleted — `recordAudit` cannot look it up later, and an entry that says
   // only `actorId=usr_…` is the least useful row in the log for the one action that is
   // hardest to attribute.
   const actorName = actorId === null ? null : await actorDisplayName(actorId);
-  await prisma.schedule
-    .update({
-      where: { id: row.id },
-      data: { lastRunAt: new Date(), lastRunStatus: outcome.status, lastRunError: outcome.error },
-    })
-    .catch((error: unknown) => {
-      report('error', { err: error, scheduleId: row.id }, 'could not record a schedule run');
-    });
+  const outcome: ExecuteOutcome = skip
+    ? { status: 'skipped', error: skip }
+    : await executeAction(row, actorId, marker).catch((error: unknown) => {
+        report('error', { err: error, scheduleId: row.id }, 'could not check the scheduled server');
+        return { status: 'failed' as const, error: 'Could not check the server before this run.' };
+      });
+  schedulerRuns.inc({ action: row.action, outcome: outcome.status });
+  // Only retry the idempotent result write. An ambiguous commit, edit or
+  // later run retires this marker, so an old retry cannot win over it.
+  const finished = new Date();
+  await retry(
+    () =>
+      prisma.schedule.updateMany({
+        where: {
+          id: row.id,
+          serverId: row.serverId,
+          action: row.action,
+          payload: row.payload,
+          lastRunStatus: outcome.backupId ? BACKUP_RUN_PREFIX + outcome.backupId : marker,
+        },
+        data: { lastRunAt: finished, lastRunStatus: outcome.status, lastRunError: outcome.error },
+      }),
+    { attempts: 3, baseMs: 50, maxMs: 100 },
+  ).catch((error: unknown) => {
+    report('error', { err: error, scheduleId: row.id }, 'could not record a schedule run');
+  });
 
   await recordAudit({
     action: 'schedule.executed',
@@ -189,6 +246,7 @@ async function runOnce(row: ScheduleRow, actorId: string | null): Promise<void> 
     metadata: {
       action: row.action,
       status: outcome.status,
+      ...(outcome.backupId ? { backupId: outcome.backupId } : {}),
       serverId: row.serverId,
       // What was actually run. Direct console input has always been recorded; the
       // scheduled path recorded only the action name, which made it the least audited way
@@ -211,56 +269,87 @@ async function actorDisplayName(actorId: string): Promise<string | null> {
 
 /** Triggered by a human, right now — used by the `/schedules/:id/run` route. Does not
  * touch `nextRunAt`: a one-off run must not disturb the schedule's own timing. */
-export async function runScheduleNow(id: string, actorId: string | null = null): Promise<void> {
-  const row = await prisma.schedule.findUnique({ where: { id } });
-  if (!row) throw notFound('schedule');
-  if (running.has(id)) throw conflict('This schedule is already running.');
-
-  running.add(id);
-  // Not awaited: a manual run can take as long as a backup does, and the caller — an HTTP
-  // request — must not block on it. The outcome lands in `lastRunAt`/`lastRunStatus` for a
-  // subsequent GET to see.
-  void runOnce(row, actorId)
-    .catch((error: unknown) => {
-      report('error', { err: error, scheduleId: id }, 'a manually triggered schedule run failed');
-    })
-    .finally(() => running.delete(id));
+export async function runScheduleNow(
+  selection: string | ScheduleRow,
+  actorId: string | null = null,
+): Promise<void> {
+  const where = typeof selection === 'string' ? { id: selection } : scheduleDefinition(selection);
+  const row = await prisma.schedule.findUnique({ where });
+  if (!row) {
+    if (typeof selection !== 'string')
+      throw conflict('The schedule changed. Refresh it before running it.');
+    throw notFound('schedule');
+  }
+  if (stopping) throw conflict('Platter is shutting down.');
+  if (running.has(row.id)) throw conflict('This schedule is already running.');
+  await dispatch(row, actorId, true);
 }
 
-/**
- * The automatic path: claims the row by advancing `nextRunAt` conditionally on the value
- * this tick read, then runs it. The conditional update is what makes "one schedule never
- * runs twice concurrently" true even for a run slow enough to still be going at the next
- * tick — a second tick's update matches zero rows and backs off instead of starting a
- * second one.
- */
-async function claimAndRun(row: ScheduleRow): Promise<void> {
-  let nextRunAt: Date;
-  try {
-    nextRunAt = computeNextRun(row.cron, row.timezone, new Date());
-  } catch (error) {
-    // A cron/timezone that no longer parses (tzdata dropped a zone, say) is disabled
-    // rather than retried every tick forever with nobody watching.
-    await prisma.schedule
-      .update({
-        where: { id: row.id },
-        data: {
-          enabled: false,
-          nextRunAt: null,
-          lastRunAt: new Date(),
-          lastRunStatus: 'failed',
-          lastRunError: messageOf(error),
-        },
-      })
-      .catch(() => undefined);
-    return;
-  }
+// A queued second restart or a restart during a queued snapshot can act
+// on a different game instance. Keep independent console timers available.
+function dispatch(row: ScheduleRow, actorId: string | null, manual: boolean) {
+  const exclusive = row.action !== 'command';
+  const busy = exclusive && (busyServers.has(row.serverId) || backupInProgress(row.serverId));
+  const message = 'A backup or scheduled power action is already running for this server.';
+  if (busy && manual) throw conflict(message);
+  const claimed = exclusive && !busy;
+  if (claimed) busyServers.add(row.serverId);
+  // Publish the run before acknowledging a manual request or executing a
+  // side effect. The private marker guards late completions and restarts.
+  const marker = RUN_PREFIX + newId('sch');
+  const accepted = prisma.schedule
+    .updateMany({
+      where: {
+        ...scheduleDefinition(row),
+        lastRunAt: row.lastRunAt,
+        lastRunStatus: row.lastRunStatus,
+      },
+      data: { lastRunAt: new Date(), lastRunStatus: marker, lastRunError: null },
+    })
+    .then(({ count }) => {
+      if (count !== 1) throw conflict('The schedule changed. Refresh it before running it.');
+    });
+  const task = accepted
+    .then(
+      () =>
+        runOnce(row, actorId, marker, busy ? message : undefined).catch((error: unknown) =>
+          report('error', { err: error, scheduleId: row.id }, 'a schedule run failed'),
+        ),
+      // The caller handles the rejected claim and no action is dispatched.
+      () => undefined,
+    )
+    .finally(() => {
+      running.delete(row.id);
+      if (claimed) busyServers.delete(row.serverId);
+    });
+  running.set(row.id, task);
+  return accepted;
+}
 
-  const claimed = await prisma.schedule.updateMany({
-    where: { id: row.id, nextRunAt: row.nextRunAt },
-    data: { nextRunAt },
-  });
-  if (claimed.count === 0) return;
+async function advanceEnabled(row: ScheduleRow) {
+  try {
+    return await advance(row);
+  } catch (error) {
+    if (!(error instanceof PlatterError && error.code === 'bad_request')) throw error;
+    // Bad cron or a retired timezone. Never disable a concurrent repair.
+    await prisma.schedule.updateMany({
+      where: { ...scheduleDefinition(row), nextRunAt: row.nextRunAt },
+      data: {
+        enabled: false,
+        nextRunAt: null,
+        lastRunAt: new Date(),
+        lastRunStatus: 'failed',
+        lastRunError: messageOf(error),
+      },
+    });
+    return null;
+  }
+}
+
+async function claimAndRun(row: ScheduleRow): Promise<void> {
+  if (!started) return;
+  const nextRunAt = await advanceEnabled(row);
+  if (!nextRunAt || !started) return;
 
   // The overlap check happens *after* the claim, not before it.
   //
@@ -278,15 +367,7 @@ async function claimAndRun(row: ScheduleRow): Promise<void> {
     return;
   }
 
-  running.add(row.id);
-  // Not awaited, mirroring `runScheduleNow`: a backup takes as long as a backup takes, and
-  // the dispatcher has to stay free to notice the next schedule. `running` is what keeps
-  // this schedule from overlapping itself; the caller awaits only as far as the claim.
-  void runOnce(row, null)
-    .catch((error: unknown) => {
-      report('error', { err: error, scheduleId: row.id }, 'a scheduled run failed');
-    })
-    .finally(() => running.delete(row.id));
+  await dispatch(row, null, false);
 }
 
 async function runDueSchedules(): Promise<void> {
@@ -324,6 +405,7 @@ async function armTimer(): Promise<void> {
     report('warn', { err: error }, 'could not plan the next scheduler wake; using the heartbeat');
   }
 
+  if (!started) return;
   if (timer) clearTimeout(timer);
   timer = setTimeout(() => void tick(), Math.min(delay, MAX_TIMER_MS));
   // A sleeping scheduler must not be the reason the process cannot exit.
@@ -343,6 +425,93 @@ async function tick(): Promise<void> {
   await armTimer();
 }
 
+const RUN_PREFIX = 'running:';
+
+export function isActiveRun(value: string | null): boolean {
+  return !!value && (value.startsWith(RUN_PREFIX) || value.startsWith(BACKUP_RUN_PREFIX));
+}
+
+// Only markers without a local worker need a second read. The task may have
+// finished after SELECT but before its result reached the route. Never write
+// here. Boot recovery still needs the durable marker to check a backup.
+export async function visibleRuns(rows: ScheduleRow[]): Promise<ScheduleRow[]> {
+  const detached = rows.filter((row) => isActiveRun(row.lastRunStatus) && !running.has(row.id));
+  if (!detached.length) return rows;
+  const fresh = new Map<string, ScheduleRow>();
+  for (let i = 0; i < detached.length; i += MAX_DUE_PER_TICK) {
+    const ids = detached.slice(i, i + MAX_DUE_PER_TICK).map((row) => row.id);
+    for (const row of await prisma.schedule.findMany({ where: { id: { in: ids } } }))
+      fresh.set(row.id, row);
+  }
+  return rows.map((row) => {
+    const current = fresh.get(row.id);
+    if (
+      !current ||
+      current.serverId !== row.serverId ||
+      current.action !== row.action ||
+      current.payload !== row.payload
+    )
+      return row;
+    if (current.lastRunStatus !== row.lastRunStatus) return current;
+    return {
+      ...current,
+      lastRunStatus: 'failed',
+      lastRunError: 'The run ended without a confirmed result. Check the server before retrying.',
+    };
+  });
+}
+
+// Boot runs after backup recovery. A completed worker may have committed
+// before the dispatcher saved its terminal outcome. No action is replayed.
+async function recoverInterruptedRuns() {
+  let after = '';
+  while (started) {
+    const rows = await prisma.schedule.findMany({
+      where: {
+        id: { gt: after },
+        OR: [
+          { lastRunStatus: { startsWith: RUN_PREFIX } },
+          { lastRunStatus: { startsWith: BACKUP_RUN_PREFIX } },
+        ],
+      },
+      orderBy: { id: 'asc' },
+      take: MAX_DUE_PER_TICK,
+      select: { id: true, serverId: true, action: true, lastRunStatus: true },
+    });
+    for (const row of rows) {
+      if (!started) return;
+      after = row.id;
+      const marker = row.lastRunStatus;
+      if (running.has(row.id) || !marker || !isActiveRun(marker)) continue;
+      const backup =
+        row.action === 'backup' && marker.startsWith(BACKUP_RUN_PREFIX)
+          ? await prisma.backup.findUnique({
+              where: {
+                id: marker.slice(BACKUP_RUN_PREFIX.length),
+                serverId: row.serverId,
+                automatic: true,
+              },
+              select: { status: true, checksum: true },
+            })
+          : null;
+      const confirmed =
+        backup?.status === 'completed' && /^[0-9a-f]{64}$/i.test(backup.checksum ?? '');
+      const error =
+        backup?.status === 'failed'
+          ? 'Backup failed before the scheduler recorded the result. Check Backups before retrying.'
+          : 'Run interrupted by a restart. The outcome is unknown. Check the server before retrying.';
+      await prisma.schedule.updateMany({
+        where: { id: row.id, serverId: row.serverId, action: row.action, lastRunStatus: marker },
+        data: {
+          lastRunStatus: confirmed ? 'success' : 'failed',
+          lastRunError: confirmed ? null : error,
+        },
+      });
+    }
+    if (rows.length < MAX_DUE_PER_TICK) return;
+  }
+}
+
 export interface StartSchedulerOptions {
   /** Overrides the heartbeat (default 30s) — tests use a short one so they don't wait. */
   intervalMs?: number;
@@ -352,25 +521,40 @@ export interface StartSchedulerOptions {
 export async function startScheduler(options: StartSchedulerOptions = {}): Promise<void> {
   if (started) return;
   started = true;
+  stopping = false;
   logger = options.logger ?? null;
   heartbeatMs = Math.max(1, options.intervalMs ?? HEARTBEAT_MS);
+
+  await recoverInterruptedRuns();
 
   // Missed runs while Platter was down are skipped, not stampeded: an overdue schedule is
   // fast-forwarded to its next future occurrence here, once, instead of being fired the
   // moment the loop starts — a daily schedule after a week of downtime gets one run
   // scheduled for tomorrow, not seven queued back to back today.
-  const overdue = await prisma.schedule.findMany({
-    where: { enabled: true, nextRunAt: { lte: new Date() } },
-    select: { id: true },
-  });
-  for (const row of overdue) {
-    await recomputeNextRun(row.id).catch((error: unknown) => {
-      report(
-        'warn',
-        { err: error, scheduleId: row.id },
-        'could not fast-forward an overdue schedule',
-      );
+  const cutoff = new Date();
+  let after = '';
+  while (started) {
+    const overdue = await prisma.schedule.findMany({
+      where: {
+        enabled: true,
+        id: { gt: after },
+        OR: [{ nextRunAt: null }, { nextRunAt: { lte: cutoff } }],
+      },
+      orderBy: { id: 'asc' },
+      take: MAX_DUE_PER_TICK,
     });
+    for (const row of overdue) {
+      if (!started) return;
+      after = row.id;
+      await advanceEnabled(row).catch((error: unknown) => {
+        report(
+          'warn',
+          { err: error, scheduleId: row.id },
+          'could not fast-forward an overdue schedule',
+        );
+      });
+    }
+    if (overdue.length < MAX_DUE_PER_TICK) break;
   }
 
   await armTimer();
@@ -378,9 +562,29 @@ export async function startScheduler(options: StartSchedulerOptions = {}): Promi
 
 export function stopScheduler(): void {
   started = false;
+  stopping = true;
   if (timer) {
     clearTimeout(timer);
     timer = null;
+  }
+}
+
+/** Backup workers drain separately. Give remaining power calls and final
+ * schedule/audit writes a bounded wait before the database disconnects. */
+export async function drainScheduleRuns(): Promise<void> {
+  if (!running.size) return;
+  try {
+    await withTimeout(
+      Promise.allSettled([...running.values()]),
+      5_000,
+      'Scheduled work is still running.',
+    );
+  } catch (error) {
+    report(
+      'warn',
+      { err: error, count: running.size },
+      'schedule results could not all be saved before shutdown',
+    );
   }
 }
 
@@ -389,6 +593,8 @@ export function stopScheduler(): void {
 export function resetSchedulerState(): void {
   stopScheduler();
   running.clear();
+  busyServers.clear();
+  stopping = false;
   logger = null;
   heartbeatMs = HEARTBEAT_MS;
 }

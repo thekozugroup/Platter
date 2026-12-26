@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { useMutationState } from '@tanstack/react-query';
+import { queryKeys } from '@/lib/query';
+import { StatusCapsule } from '@/components/common/status-pill';
 import type { CreateScheduleRequest, Schedule, ScheduleAction } from '@platter/shared';
-import { formatRelativeTime } from '@platter/shared';
+import { SCHEDULE_ACTION_PERMISSION, type ServerPermission } from '@platter/shared';
 import { Calendar } from 'pixelarticons/react/Calendar.js';
 import { ChevronDown } from 'pixelarticons/react/ChevronDown.js';
 import { Clock } from 'pixelarticons/react/Clock.js';
 import { MoreVertical } from 'pixelarticons/react/MoreVertical.js';
 import { Play } from 'pixelarticons/react/Play.js';
 import { EmptyState } from '@/components/common/empty-state';
-import { ErrorState } from '@/components/common/error-state';
 import { PageBody } from '@/components/layout/page-header';
 import {
   AlertDialog,
@@ -17,7 +19,6 @@ import {
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogFooter,
-  AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
@@ -44,7 +45,7 @@ import {
   useToggleSchedule,
   useUpdateSchedule,
 } from '@/hooks';
-import { errorMessage } from '@/lib/api-client.js';
+import { ApiError } from '@/lib/api-client.js';
 import { SECTION_HEADING, useServerScope } from './ServerLayout';
 import { AdvancedOnly } from '@/components/common/advanced-disclosure';
 import { useAdvancedMode } from '@/lib/advanced-mode';
@@ -65,7 +66,8 @@ import { cn } from '@/lib/utils';
  * the schedule exists, comes from the API and is shown beside it.
  */
 
-const ACTION = 'h-11 rounded-button px-4 text-subhead font-medium';
+const ACTION =
+  'h-auto min-h-11 max-w-full rounded-button px-4 text-subhead font-medium whitespace-normal wrap-anywhere';
 const FIELD = 'h-11';
 
 // =======================================================================================
@@ -237,7 +239,11 @@ export function describeCron(expression: string): string | null {
   } else if (minuteField.startsWith('*/') && plan.hourWildcard) {
     time = `Every ${minuteField.slice(2)} minutes`;
   } else if (plan.hourWildcard && plan.minutes.length === 1) {
-    time = `At ${ordinal(plan.minutes[0] ?? 0)} minute past every hour`;
+    const minute = plan.minutes[0] ?? 0;
+    time =
+      minute === 0
+        ? 'Every hour on the hour'
+        : `At ${minute} ${minute === 1 ? 'minute' : 'minutes'} past every hour`;
   } else if (hourField.startsWith('*/') && plan.minutes.length === 1) {
     time = `Every ${hourField.slice(2)} hours, at ${String(plan.minutes[0] ?? 0).padStart(2, '0')} minutes past`;
   } else {
@@ -443,22 +449,92 @@ const ACTION_LABELS: Record<ScheduleAction, string> = {
   command: 'Run a console command',
 };
 
-const LAST_RUN_TONE: Record<'success' | 'failed' | 'skipped', string> = {
-  success: 'text-success',
-  failed: 'text-danger',
-  skipped: 'text-label-tertiary',
-};
+const LAST_RUN = {
+  running: { label: 'Running', tone: 'warning' },
+  success: { label: 'Run completed', tone: 'success' },
+  failed: { label: 'Failed', tone: 'danger' },
+  skipped: { label: 'Skipped', tone: 'neutral' },
+} as const;
 
-const LAST_RUN_LABEL: Record<'success' | 'failed' | 'skipped', string> = {
-  success: 'Ran',
-  failed: 'Failed',
-  skipped: 'Skipped',
-};
+function runLabel(schedule: Schedule) {
+  const status = schedule.lastRunStatus;
+  if (!status) return null;
+  if (status === 'success') {
+    if (schedule.action === 'backup') return 'Backup complete';
+    if (schedule.action === 'command') return 'Command sent';
+  }
+  return LAST_RUN[status].label;
+}
+
+const BUSY = 'A backup or scheduled power action is already running for this server.';
+const INTERRUPTED =
+  'Run interrupted by a restart. The outcome is unknown. Check the server before retrying.';
+const UNCONFIRMED = 'The run ended without a confirmed result. Check the server before retrying.';
+const BACKUP_INTERRUPTED =
+  'Backup failed before the scheduler recorded the result. Check Backups before retrying.';
+
+function localDate(iso: string) {
+  return new Date(iso).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  });
+}
+
+// Do not echo runtime exceptions, paths or commands in operator-facing failures.
+function runHint(schedule: Schedule) {
+  if (schedule.lastRunStatus === 'skipped') {
+    if (schedule.lastRunError === BUSY) return 'A backup or power action was already running.';
+    if (schedule.lastRunError === 'The server was offline.') return 'The server was offline.';
+    if (schedule.lastRunError === 'Platter is shutting down.') return 'Platter was shutting down.';
+    return 'Check the server state before running this task again.';
+  }
+  if (schedule.lastRunStatus !== 'failed') return null;
+  if (schedule.lastRunError === INTERRUPTED) return INTERRUPTED;
+  if (schedule.lastRunError === UNCONFIRMED) return UNCONFIRMED;
+  if (schedule.lastRunError === BACKUP_INTERRUPTED)
+    return 'The backup failed. Check Backups before retrying.';
+  if (schedule.action === 'backup')
+    return 'Check backup storage and recent backups before retrying.';
+  if (schedule.action === 'command') return 'Check the command and server console before retrying.';
+  return 'Check the server status and console before retrying.';
+}
+
+function failureHint(cause: unknown) {
+  if (cause instanceof ApiError) {
+    if (cause.status === 409 && cause.message === BUSY)
+      return 'Wait for the current backup or power action to finish.';
+    if (cause.status === 409 && cause.message === 'This schedule is already running.')
+      return 'This schedule is already running.';
+    if (cause.status === 409 || cause.status === 404)
+      return 'The schedule may have changed. Refresh to check its current status.';
+    if (cause.status === 403) return 'Check your access to this action.';
+    if (cause.status === 400) return 'Check the action, timing and timezone.';
+  }
+  return 'Refresh to check the latest status before trying again.';
+}
+
+function unchanged(saved: Schedule, row: Schedule | undefined) {
+  return (
+    row &&
+    saved.id === row.id &&
+    saved.name === row.name &&
+    saved.enabled === row.enabled &&
+    saved.action === row.action &&
+    saved.payload === row.payload &&
+    saved.cron === row.cron &&
+    saved.timezone === row.timezone &&
+    saved.onlyWhenOnline === row.onlyWhenOnline
+  );
+}
 
 function timeZoneOptions(): string[] {
   const intl = Intl as typeof Intl & { supportedValuesOf?: (key: string) => string[] };
   const supported = intl.supportedValuesOf?.('timeZone');
-  if (supported && supported.length > 0) return supported;
+  if (supported && supported.length > 0) return [...new Set(['UTC', ...supported])];
   // Older engines: the browser's own zone plus UTC is enough to be useful.
   return [...new Set(['UTC', Intl.DateTimeFormat().resolvedOptions().timeZone])].filter(Boolean);
 }
@@ -529,7 +605,7 @@ function toRequest(form: FormState): CreateScheduleRequest {
     action: form.action,
     payload: form.action === 'command' ? form.payload.trim() : null,
     enabled: form.enabled,
-    onlyWhenOnline: form.onlyWhenOnline,
+    onlyWhenOnline: form.action === 'start' ? false : form.onlyWhenOnline,
   };
 }
 
@@ -537,20 +613,82 @@ function toRequest(form: FormState): CreateScheduleRequest {
 
 export function SchedulesPage() {
   const { server } = useServerScope();
+  if (
+    !server.permissions.includes('schedules.read') &&
+    !server.permissions.includes('schedules.write')
+  )
+    return (
+      <PageBody>
+        <p role="status">You need permission to view schedules.</p>
+      </PageBody>
+    );
+  return (
+    <ScheduleBoard
+      key={server.id + ':' + server.permissions.join(',')}
+      serverId={server.id}
+      permissions={server.permissions}
+    />
+  );
+}
 
-  const schedules = useSchedules(server.id);
-  const create = useCreateSchedule(server.id);
-  const update = useUpdateSchedule(server.id);
-  const toggle = useToggleSchedule(server.id);
-  const remove = useDeleteSchedule(server.id);
-  const runNow = useRunScheduleNow(server.id);
-
+// Console batches update the surrounding layout. Only schedule data and access
+// changes need to refresh this screen or its open form.
+const ScheduleBoard = memo(function ScheduleBoard({
+  serverId,
+  permissions,
+}: {
+  serverId: string;
+  permissions: readonly ServerPermission[];
+}) {
+  const canRead = permissions.includes('schedules.read');
+  const schedules = useSchedules(serverId, canRead);
+  const [refreshing, setRefreshing] = useState(false);
+  const create = useCreateSchedule(serverId);
+  const update = useUpdateSchedule(serverId);
+  const remove = useDeleteSchedule(serverId);
+  const canWrite = permissions.includes('schedules.write');
+  const allowed = (Object.keys(ACTION_LABELS) as ScheduleAction[]).filter(
+    (action) => canWrite && permissions.includes(SCHEDULE_ACTION_PERMISSION[action]),
+  );
+  const pending = useMutationState({
+    filters: { mutationKey: [...queryKeys.schedules.all(serverId), 'run'], status: 'pending' },
+    select: (m) => m.state.variables,
+  });
+  const stale =
+    canRead && (schedules.isError || schedules.isPaused || !schedules.isFetchedAfterMount);
+  const denied =
+    canRead &&
+    schedules.error instanceof ApiError &&
+    [401, 403, 404].includes(schedules.error.status);
+  const newButton = useRef<HTMLButtonElement>(null);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const keep = useRef<HTMLButtonElement>(null);
   const [form, setForm] = useState<FormState>(emptyForm);
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<Schedule | null>(null);
   const [deleting, setDeleting] = useState<Schedule | null>(null);
 
-  const rows = schedules.data?.data ?? [];
+  const rows =
+    !canRead || denied
+      ? []
+      : (schedules.data?.data ?? []).filter((row) => row.serverId === serverId);
+  useEffect(() => {
+    if (!denied) return;
+    setEditing(null);
+    setDeleting(null);
+    setShowForm(false);
+  }, [denied]);
+  const editRow = rows.find((row) => row.id === editing?.id);
+  const deleteRow = rows.find((row) => row.id === deleting?.id);
+  const editStale = stale || Boolean(editing && !unchanged(editing, editRow));
+  const deleteStale = stale || Boolean(deleting && !unchanged(deleting, deleteRow));
+  function closeForm() {
+    setShowForm(false);
+    requestAnimationFrame(() => newButton.current?.focus());
+  }
+  useEffect(() => {
+    if (showForm) nameInput.current?.focus();
+  }, [showForm]);
   const errors = formErrors(form);
   const valid = Object.keys(errors).length === 0;
 
@@ -558,43 +696,66 @@ export function SchedulesPage() {
     <PageBody className="flex flex-col gap-8">
       <section className="flex flex-col gap-4">
         <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="flex flex-col gap-1">
+          <div className="min-w-0 flex flex-1 basis-80 flex-col gap-1">
             <h2 className={SECTION_HEADING}>Schedules</h2>
             <p className="max-w-prose text-subhead text-label-secondary">
-              Recurring tasks Platter runs for you — restarts, backups, or any console command. The
-              clock runs on the Platter host, not inside the game.
+              Schedules use their own timezone. Run dates are in your local time. After a start or
+              restart, check server status before joining.
             </p>
           </div>
-          {!showForm ? (
-            <Button
-              className="h-11 rounded-button px-5 text-subhead font-medium"
-              onClick={() => {
-                setForm(emptyForm());
-                setShowForm(true);
-              }}
-              size="lg"
-            >
-              <Calendar aria-hidden />
-              New schedule
-            </Button>
-          ) : null}
+          <div className="flex max-w-full items-center gap-2 flex-wrap">
+            {canRead ? (
+              <Button
+                className={ACTION}
+                variant="outline"
+                isLoading={refreshing}
+                onClick={() => {
+                  if (refreshing) return;
+                  setRefreshing(true);
+                  void schedules
+                    .refetch({ cancelRefetch: false })
+                    .finally(() => setRefreshing(false));
+                }}
+              >
+                Refresh
+              </Button>
+            ) : null}
+            {!showForm && allowed.length > 0 ? (
+              <Button
+                className={ACTION}
+                ref={newButton}
+                disabled={stale}
+                onClick={() => {
+                  setForm({
+                    ...emptyForm(),
+                    action: allowed.includes('restart') ? 'restart' : (allowed[0] ?? 'restart'),
+                  });
+                  setShowForm(true);
+                }}
+                size="lg"
+              >
+                <Calendar aria-hidden />
+                New schedule
+              </Button>
+            ) : null}
+          </div>
         </div>
 
         {showForm ? (
           <form
-            className="flex flex-col gap-6 rounded-md border border-separator-strong p-4 sm:p-6"
+            className="min-w-0 flex flex-col gap-6 rounded-md border border-separator-strong py-4 px-[min(1rem,3vw)] sm:p-6 wrap-anywhere"
             noValidate
             onSubmit={(event) => {
               event.preventDefault();
-              if (!valid) return;
+              if (!valid || stale || create.isPending || !allowed.includes(form.action)) return;
               create.mutate(toRequest(form), {
                 onSuccess: (schedule) => {
-                  setShowForm(false);
+                  closeForm();
                   setForm(emptyForm());
                   toast.create({
                     title: `${schedule.name} scheduled`,
                     description: schedule.nextRunAt
-                      ? `First run ${formatRelativeTime(schedule.nextRunAt)}.`
+                      ? `First run ${localDate(schedule.nextRunAt)}.`
                       : 'Saved but disabled. It will not run until enabled.',
                     type: 'success',
                   });
@@ -602,19 +763,26 @@ export function SchedulesPage() {
                 onError: (cause: unknown) =>
                   toast.create({
                     title: 'Could not save the schedule',
-                    description: errorMessage(cause),
+                    description: failureHint(cause),
                     type: 'error',
                   }),
               });
             }}
           >
-            <ScheduleFields errors={errors} onChange={setForm} showPresets value={form} />
+            <ScheduleFields
+              allowed={allowed}
+              nameInput={nameInput}
+              errors={errors}
+              onChange={setForm}
+              showPresets
+              value={form}
+            />
 
             <div className="flex flex-wrap items-center gap-3">
               <Button
                 {...(valid ? {} : { 'aria-describedby': 'schedule-create-hint' })}
-                className="h-11 rounded-button px-5 text-subhead font-medium"
-                disabled={!valid}
+                className={ACTION}
+                disabled={!valid || stale || !allowed.includes(form.action)}
                 isLoading={create.isPending}
                 size="lg"
                 type="submit"
@@ -623,7 +791,8 @@ export function SchedulesPage() {
               </Button>
               <Button
                 className={ACTION}
-                onClick={() => setShowForm(false)}
+                disabled={create.isPending}
+                onClick={closeForm}
                 type="button"
                 variant="ghost"
               >
@@ -640,7 +809,12 @@ export function SchedulesPage() {
       </section>
 
       <section className="flex flex-col gap-3">
-        {schedules.isPending ? (
+        {!canRead ? (
+          <p role="status" className="text-subhead text-label-secondary">
+            You need permission to view existing schedules.
+          </p>
+        ) : null}
+        {canRead && schedules.isPending ? (
           <div className="flex flex-col gap-2">
             <Skeleton className="h-24 rounded-md" />
             <Skeleton className="h-24 rounded-md" />
@@ -650,37 +824,43 @@ export function SchedulesPage() {
           </div>
         ) : null}
 
-        {schedules.isError ? (
-          <ErrorState
-            error={schedules.error}
-            onRetry={() => void schedules.refetch()}
-            title="Could not list the schedules"
-            variant="inline"
-          />
+        {canRead && (schedules.isError || schedules.isPaused) ? (
+          <p role="alert" className="text-subhead text-label">
+            {denied
+              ? 'Schedules are unavailable. Check your access.'
+              : rows.length
+                ? 'Could not refresh schedules. These are the last known results. Refresh before making changes.'
+                : 'Could not load schedules. Check your connection and refresh.'}
+          </p>
         ) : null}
-
-        {schedules.isSuccess && rows.length === 0 && !showForm ? (
+        {canRead && schedules.isSuccess && rows.length === 0 && !showForm ? (
           <EmptyState
-            action={{
-              label: 'Add a nightly restart',
-              onClick: () => {
-                const preset = PRESETS[0];
-                if (!preset) return;
-                setForm({
-                  ...emptyForm(),
-                  name: preset.name,
-                  cron: preset.cron,
-                  action: preset.action,
-                  payload: preset.payload ?? '',
-                });
-                setShowForm(true);
-              },
-            }}
+            className="px-0 wrap-anywhere"
             description="Schedules run a restart, a backup, or a console command at times you choose."
             icon={<Clock />}
             size="sm"
             title="Nothing is scheduled"
-          />
+          >
+            {allowed.includes('restart') && !stale ? (
+              <Button
+                className={ACTION}
+                onClick={() => {
+                  const preset = PRESETS[0];
+                  if (!preset) return;
+                  setForm({
+                    ...emptyForm(),
+                    name: preset.name,
+                    cron: preset.cron,
+                    action: preset.action,
+                    payload: preset.payload ?? '',
+                  });
+                  setShowForm(true);
+                }}
+              >
+                Add a nightly restart
+              </Button>
+            ) : null}
+          </EmptyState>
         ) : null}
 
         {rows.length > 0 ? (
@@ -690,36 +870,11 @@ export function SchedulesPage() {
                 key={schedule.id}
                 onDelete={() => setDeleting(schedule)}
                 onEdit={() => setEditing(schedule)}
-                onRunNow={() =>
-                  runNow.mutate(schedule.id, {
-                    onSuccess: () =>
-                      toast.create({
-                        title: `Running ${schedule.name} now`,
-                        description: 'This does not move its next scheduled run.',
-                        type: 'success',
-                      }),
-                    onError: (cause: unknown) =>
-                      toast.create({
-                        title: 'Could not run the schedule',
-                        description: errorMessage(cause),
-                        type: 'error',
-                      }),
-                  })
-                }
-                onToggle={(enabled) =>
-                  toggle.mutate(
-                    { scheduleId: schedule.id, enabled },
-                    {
-                      onError: (cause: unknown) =>
-                        toast.create({
-                          title: 'Could not update the schedule',
-                          description: errorMessage(cause),
-                          type: 'error',
-                        }),
-                    },
-                  )
-                }
-                runPending={runNow.isPending && runNow.variables === schedule.id}
+                stale={stale}
+                canWrite={canWrite}
+                canRun={allowed.includes(schedule.action)}
+                canEdit={allowed.length > 0}
+                runPending={pending.includes(schedule.id)}
                 schedule={schedule}
               />
             ))}
@@ -728,10 +883,13 @@ export function SchedulesPage() {
       </section>
 
       <EditDialog
+        allowed={allowed}
+        active={editRow?.lastRunStatus === 'running' || pending.includes(editRow?.id)}
+        stale={editStale}
         isPending={update.isPending}
         onClose={() => setEditing(null)}
         onSave={(next) => {
-          if (!editing) return;
+          if (!editing || editStale || update.isPending || !allowed.includes(next.action)) return;
           update.mutate(
             { scheduleId: editing.id, patch: toRequest(next) },
             {
@@ -742,39 +900,54 @@ export function SchedulesPage() {
               onError: (cause: unknown) =>
                 toast.create({
                   title: 'Could not save the change',
-                  description: errorMessage(cause),
+                  description: failureHint(cause),
                   type: 'error',
                 }),
             },
           );
         }}
-        schedule={editing}
+        schedule={denied ? null : editing}
       />
 
       <AlertDialog
+        initialFocusEl={() => keep.current}
         onOpenChange={({ open }) => (open ? undefined : setDeleting(null))}
-        open={deleting !== null}
+        open={!denied && deleting !== null}
       >
         <AlertDialogContent size="sm">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="font-sans text-title-3 font-semibold">
-              Delete {deleting?.name}?
+          <AlertDialogBody
+            tabIndex={0}
+            role="region"
+            aria-label="Deletion details"
+            className="flex flex-col gap-3 text-subhead text-label-secondary wrap-anywhere focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
+          >
+            <AlertDialogTitle className="font-sans text-title-3 font-semibold text-label">
+              Delete schedule?
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              {deleting ? (describeCron(deleting.cron) ?? deleting.cron) : null}
+            <AlertDialogDescription className="text-subhead text-label-secondary">
+              {deleteStale
+                ? 'This schedule may have changed. Close this dialog and refresh.'
+                : 'This removes future runs and keeps existing backups. A run already in progress will continue.'}
             </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogBody className="text-subhead text-label-secondary">
-            It stops running immediately. Backups it already took are kept — deleting a schedule
-            never deletes what it produced.
+            <div>
+              <p className="font-medium text-label">{deleting?.name}</p>
+              {deleting ? (
+                <p>
+                  {describeCron(deleting.cron) ?? deleting.cron} {deleting.timezone}
+                </p>
+              ) : null}
+            </div>
           </AlertDialogBody>
           <AlertDialogFooter>
-            <AlertDialogCancel className={ACTION}>Keep it</AlertDialogCancel>
+            <AlertDialogCancel ref={keep} className={ACTION}>
+              Keep it
+            </AlertDialogCancel>
             <AlertDialogAction
               className={ACTION}
+              disabled={deleteStale}
               isLoading={remove.isPending}
               onClick={() => {
-                if (!deleting) return;
+                if (!deleting || deleteStale || remove.isPending) return;
                 remove.mutate(deleting.id, {
                   onSuccess: () => {
                     setDeleting(null);
@@ -783,7 +956,7 @@ export function SchedulesPage() {
                   onError: (cause: unknown) =>
                     toast.create({
                       title: 'Could not delete the schedule',
-                      description: errorMessage(cause),
+                      description: failureHint(cause),
                       type: 'error',
                     }),
                 });
@@ -797,24 +970,32 @@ export function SchedulesPage() {
       </AlertDialog>
     </PageBody>
   );
-}
+});
 
 // =======================================================================================
 
 function ScheduleFields({
+  allowed,
+  nameInput,
   value,
   onChange,
   errors,
   showPresets = false,
 }: {
+  allowed: ScheduleAction[];
+  nameInput?: React.RefObject<HTMLInputElement | null>;
   value: FormState;
   onChange: (next: FormState) => void;
   errors: Record<string, string>;
   showPresets?: boolean;
 }) {
+  const cron = useRef<HTMLInputElement>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const { advanced: advancedMode } = useAdvancedMode();
-  const zones = useMemo(timeZoneOptions, []);
+  const zones = useMemo(
+    () => [...new Set([...timeZoneOptions(), value.timezone])],
+    [value.timezone],
+  );
   // Global mode opens it; a cron error opens it whatever the mode, because an invalid
   // expression the user cannot see is a form they cannot submit and cannot debug.
   const advancedOpen = showAdvanced || advancedMode || Boolean(errors.cron);
@@ -825,11 +1006,11 @@ function ScheduleFields({
 
   return (
     <FieldGroup className="gap-6">
-      {showPresets ? (
-        <fieldset className="flex flex-col gap-3">
+      {showPresets && PRESETS.some((p) => allowed.includes(p.action)) ? (
+        <fieldset className="min-w-0 flex flex-col gap-3">
           <legend className="mb-2 text-subhead font-medium text-label">Start from a preset</legend>
           <div className="grid gap-2 sm:grid-cols-2">
-            {PRESETS.map((preset) => {
+            {PRESETS.filter((p) => allowed.includes(p.action)).map((preset) => {
               const selected = activePreset?.id === preset.id;
               return (
                 <button
@@ -872,6 +1053,7 @@ function ScheduleFields({
           className={cn(FIELD, 'max-w-sm')}
           maxLength={64}
           name="scheduleName"
+          ref={nameInput}
           onChange={(event) => onChange({ ...value, name: event.target.value })}
           placeholder="Nightly restart"
           value={value.name}
@@ -888,7 +1070,7 @@ function ScheduleFields({
           value={value.action}
         >
           {(Object.keys(ACTION_LABELS) as ScheduleAction[]).map((action) => (
-            <NativeSelectOption key={action} value={action}>
+            <NativeSelectOption disabled={!allowed.includes(action)} key={action} value={action}>
               {ACTION_LABELS[action]}
             </NativeSelectOption>
           ))}
@@ -922,8 +1104,11 @@ function ScheduleFields({
       {!advancedOpen ? (
         <Button
           aria-expanded={false}
-          className="h-11 w-fit rounded-button px-4 text-subhead font-medium text-label-secondary"
-          onClick={() => setShowAdvanced(true)}
+          className={cn(ACTION, 'w-fit text-label-secondary')}
+          onClick={() => {
+            setShowAdvanced(true);
+            requestAnimationFrame(() => cron.current?.focus());
+          }}
           type="button"
           variant="ghost"
         >
@@ -931,20 +1116,22 @@ function ScheduleFields({
           Edit the timing
         </Button>
       ) : (
-        <div className="flex flex-col gap-6 rounded-md border border-separator-strong p-4">
+        <div className="flex min-w-0 flex-col gap-6 border-t border-separator-strong pt-4 wrap-anywhere">
           <Field invalid={Boolean(errors.cron)} required>
             <FieldLabel>Cron expression</FieldLabel>
             <Input
-              className={cn(FIELD, 'max-w-xs font-mono')}
+              className={cn(FIELD, 'max-w-xs px-1.5 sm:px-3 font-mono')}
               name="scheduleCron"
+              maxLength={120}
+              ref={cron}
               onChange={(event) => onChange({ ...value, cron: event.target.value })}
               placeholder="0 4 * * *"
               spellCheck={false}
               value={value.cron}
             />
             <FieldHelper>
-              Five fields: minute, hour, day of month, month, day of week. `0 4 * * *` is 04:00
-              every day.
+              Enter the minute, hour, day of month, month and weekday. <code>0 4 * * *</code> means
+              04:00 every day.
             </FieldHelper>
             <FieldError>{errors.cron}</FieldError>
           </Field>
@@ -963,33 +1150,32 @@ function ScheduleFields({
                 </NativeSelectOption>
               ))}
             </NativeSelect>
-            <FieldHelper>
-              The clock the expression is read against. Daylight saving is handled by the API.
-            </FieldHelper>
+            <FieldHelper>Platter uses this timezone when clocks change.</FieldHelper>
           </Field>
 
-          <Field orientation="horizontal">
-            <div className="flex flex-1 flex-col gap-1">
-              <FieldLabel>Skip when the server is offline</FieldLabel>
-              <FieldHelper>
-                {value.onlyWhenOnline
-                  ? 'Runs are skipped instead of starting a stopped server.'
-                  : 'The task runs even when the server is off. Required for a start schedule.'}
-              </FieldHelper>
-            </div>
-            <Switch
-              checked={value.onlyWhenOnline}
-              className="hit-target"
-              onCheckedChange={({ checked }) =>
-                onChange({ ...value, onlyWhenOnline: checked === true })
-              }
-            />
-          </Field>
-
-          <Field orientation="horizontal">
-            <div className="flex flex-1 flex-col gap-1">
+          {value.action !== 'start' ? (
+            <Field orientation="horizontal" className="flex-wrap">
+              <div className="flex min-w-0 flex-1 basis-32 flex-col gap-1">
+                <FieldLabel>Skip when the server is offline</FieldLabel>
+                <FieldHelper>
+                  {value.onlyWhenOnline
+                    ? 'Runs are skipped instead of starting a stopped server.'
+                    : 'Platter will try this task even when the server is off.'}
+                </FieldHelper>
+              </div>
+              <Switch
+                checked={value.onlyWhenOnline}
+                className="hit-target"
+                onCheckedChange={({ checked }) =>
+                  onChange({ ...value, onlyWhenOnline: checked === true })
+                }
+              />
+            </Field>
+          ) : null}
+          <Field orientation="horizontal" className="flex-wrap">
+            <div className="flex min-w-0 flex-1 basis-32 flex-col gap-1">
               <FieldLabel>Enabled</FieldLabel>
-              <FieldHelper>Turn it off to keep the schedule without it firing.</FieldHelper>
+              <FieldHelper>Turn this off to pause future runs.</FieldHelper>
             </div>
             <Switch
               checked={value.enabled}
@@ -1011,7 +1197,7 @@ function CronPreview({ cron, timezone }: { cron: string; timezone: string }) {
   return (
     <div
       aria-live="polite"
-      className="flex flex-col gap-2 rounded-md bg-bg-sunken p-4"
+      className="flex min-w-0 flex-col gap-2 rounded-md bg-bg-sunken py-4 px-[min(1rem,3vw)] wrap-anywhere"
       role="status"
     >
       <p className="text-subhead font-medium text-label">
@@ -1024,12 +1210,15 @@ function CronPreview({ cron, timezone }: { cron: string; timezone: string }) {
         </p>
       ) : runs.length > 0 ? (
         <>
-          <p className="text-caption text-label-tertiary">Next runs, {timezone} time</p>
+          <p className="text-caption text-label-tertiary">Typical runs in {timezone}</p>
           <ul className="tabular flex flex-col gap-0.5 font-mono text-caption text-label-secondary">
             {runs.map((run) => (
               <li key={run.toISOString()}>{formatWallClock(run)}</li>
             ))}
           </ul>
+          <p className="text-caption text-label-secondary">
+            Clock changes can shift or skip a run. Check the exact next date after saving.
+          </p>
         </>
       ) : (
         <p className="text-caption text-label-secondary">
@@ -1046,37 +1235,64 @@ function CronPreview({ cron, timezone }: { cron: string; timezone: string }) {
 function ScheduleRow({
   schedule,
   runPending,
-  onToggle,
-  onRunNow,
+  stale,
+  canWrite,
+  canRun,
+  canEdit,
   onEdit,
   onDelete,
 }: {
   schedule: Schedule;
   runPending: boolean;
-  onToggle: (enabled: boolean) => void;
-  onRunNow: () => void;
+  stale: boolean;
+  canWrite: boolean;
+  canRun: boolean;
+  canEdit: boolean;
   onEdit: () => void;
   onDelete: () => void;
 }) {
   const description = describeCron(schedule.cron);
+  const run = useRunScheduleNow(schedule.serverId);
+  const toggle = useToggleSchedule(schedule.serverId);
+  const sent = useRef(false);
+  const running = schedule.lastRunStatus === 'running';
+  const starting = !running && (runPending || run.isPending);
+  const busy = starting || running;
+  const result = schedule.lastRunStatus ? LAST_RUN[schedule.lastRunStatus] : null;
+  const hint = runHint(schedule);
+  const blocked = stale || toggle.isPending;
+  function start() {
+    if (!canRun || blocked || busy || sent.current) return;
+    sent.current = true;
+    run.mutate(schedule.id, {
+      onError: (cause) =>
+        toast.create({
+          title: 'Could not confirm the run',
+          description: failureHint(cause),
+          type: 'error',
+        }),
+      onSettled: () => {
+        sent.current = false;
+      },
+    });
+  }
 
   return (
     <li className="flex flex-wrap items-start gap-x-4 gap-y-3 py-4">
-      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+      <div className="flex min-w-0 flex-1 basis-80 flex-col gap-1.5 wrap-anywhere">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="truncate text-subhead font-medium text-label">{schedule.name}</span>
-          <span className="rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption-2 font-medium text-label-secondary">
+          <h3 className="min-w-0 text-subhead font-medium text-label">{schedule.name}</h3>
+          <span className="text-caption text-label-secondary">
             {ACTION_LABELS[schedule.action]}
           </span>
           {!schedule.enabled ? (
-            <span className="rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption-2 font-medium text-label-tertiary">
-              Paused
+            <span className="text-caption text-label-secondary">
+              {busy ? 'Future runs paused' : 'Paused'}
             </span>
           ) : null}
         </div>
-
         <p className="text-caption text-label-secondary">
-          {description ?? <code className="font-mono">{schedule.cron}</code>}
+          {description ?? <code className="font-mono">{schedule.cron}</code>} {schedule.timezone}
           {schedule.action === 'command' && schedule.payload ? (
             <>
               {' '}
@@ -1084,95 +1300,137 @@ function ScheduleRow({
             </>
           ) : null}
         </p>
-
-        <p className="tabular flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-caption text-label-tertiary">
-          {/*
-            The English sentence directly above already says when this runs. The expression is
-            the same fact in a syntax the reader may not have, so it is advanced — but only
-            the expression: the timezone stays, because "every day at 4am" is ambiguous
-            without it and nothing else on the row carries it.
-          */}
+        {description ? (
           <AdvancedOnly>
-            <code>{schedule.cron}</code>
-            <span aria-hidden>·</span>
+            <code className="text-caption text-label-secondary">{schedule.cron}</code>
           </AdvancedOnly>
-          <span>{schedule.timezone}</span>
-          {schedule.enabled && schedule.nextRunAt ? (
-            <>
-              <span aria-hidden>·</span>
-              <span>
-                next {formatRelativeTime(schedule.nextRunAt)}
-                <span className="sr-only"> ({new Date(schedule.nextRunAt).toLocaleString()})</span>
-              </span>
-            </>
-          ) : null}
-          {schedule.lastRunAt && schedule.lastRunStatus ? (
-            <>
-              <span aria-hidden>·</span>
-              <span className={LAST_RUN_TONE[schedule.lastRunStatus]}>
-                {LAST_RUN_LABEL[schedule.lastRunStatus].toLowerCase()}{' '}
-                {formatRelativeTime(schedule.lastRunAt)}
-              </span>
-            </>
-          ) : null}
-        </p>
-
-        {schedule.lastRunStatus === 'failed' && schedule.lastRunError ? (
-          <p className="max-w-prose text-caption text-danger">{schedule.lastRunError}</p>
         ) : null}
-      </div>
-
-      <div className="flex shrink-0 items-center gap-3">
-        <div className="flex items-center gap-2">
-          <Switch
-            aria-label={`${schedule.enabled ? 'Pause' : 'Resume'} ${schedule.name}`}
-            checked={schedule.enabled}
-            className="hit-target"
-            onCheckedChange={({ checked }) => onToggle(checked === true)}
-          />
-          <span aria-hidden className="text-caption text-label-tertiary">
-            {schedule.enabled ? 'On' : 'Off'}
-          </span>
+        {schedule.enabled && schedule.nextRunAt ? (
+          <p className="text-caption text-label-secondary tabular">
+            Next run <time dateTime={schedule.nextRunAt}>{localDate(schedule.nextRunAt)}</time>
+          </p>
+        ) : null}
+        <div
+          role="status"
+          aria-atomic="true"
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-label-secondary"
+        >
+          {result || starting ? (
+            <>
+              <span className="sr-only">{schedule.name}. </span>
+              {stale ? <span>Last known</span> : null}
+              <StatusCapsule
+                tone={stale || starting ? 'neutral' : (result?.tone ?? 'neutral')}
+                className="h-auto min-h-6 max-w-full whitespace-normal wrap-anywhere"
+                pulse={!stale && busy}
+              >
+                {starting ? 'Starting…' : runLabel(schedule)}
+              </StatusCapsule>
+              {!starting && schedule.lastRunAt ? (
+                <span>
+                  {running ? 'Started ' : null}
+                  <time dateTime={schedule.lastRunAt}>{localDate(schedule.lastRunAt)}</time>
+                </span>
+              ) : null}
+              {!starting && hint ? <span className="basis-full">{hint}</span> : null}
+              {busy && schedule.enabled && canRun && !stale ? (
+                <span className="basis-full">Pausing only stops future runs.</span>
+              ) : null}
+            </>
+          ) : null}
         </div>
-
-        <Menu>
-          <MenuTrigger asChild>
-            <Button
-              aria-label={`Actions for ${schedule.name}`}
-              className="hit-target size-11 text-label-tertiary hover:text-label"
-              size="icon-lg"
-              variant="ghost"
-            >
-              <MoreVertical aria-hidden />
-            </Button>
-          </MenuTrigger>
-          <MenuContent className="w-56">
-            <MenuItem disabled={runPending} onClick={onRunNow} value="run">
-              <Play aria-hidden />
-              {runPending ? 'Starting…' : 'Run it now'}
-            </MenuItem>
-            <MenuItem onClick={onEdit} value="edit">
-              Edit
-            </MenuItem>
-            <MenuSeparator />
-            <MenuItem onClick={onDelete} value="delete" variant="destructive">
-              Delete schedule
-            </MenuItem>
-          </MenuContent>
-        </Menu>
       </div>
+      {canWrite ? (
+        <div className="flex flex-wrap max-w-full items-center gap-3">
+          {canRun ? (
+            <div className="flex items-center gap-2">
+              <Switch
+                aria-label={`${schedule.enabled ? 'Pause' : 'Resume'} ${schedule.name}`}
+                checked={schedule.enabled}
+                className="hit-target"
+                readOnly={blocked}
+                aria-disabled={blocked}
+                onCheckedChange={({ checked }) => {
+                  if (blocked) return;
+                  toggle.mutate(
+                    { scheduleId: schedule.id, enabled: checked === true },
+                    {
+                      onError: (cause) =>
+                        toast.create({
+                          title: 'Could not update the schedule',
+                          description: failureHint(cause),
+                          type: 'error',
+                        }),
+                    },
+                  );
+                }}
+              />
+              <span aria-hidden className="text-caption text-label-secondary">
+                {schedule.enabled ? 'On' : 'Off'}
+              </span>
+            </div>
+          ) : null}
+          <Menu>
+            <MenuTrigger asChild>
+              <Button
+                aria-label={`Actions for ${schedule.name}`}
+                className="hit-target size-11 text-label-secondary hover:text-label"
+                size="icon-lg"
+                variant="ghost"
+                disabled={stale}
+              >
+                <MoreVertical aria-hidden />
+              </Button>
+            </MenuTrigger>
+            <MenuContent className="w-56 max-w-[calc(100vw-2rem)] [&_[role=menuitem]]:min-h-11 [&_[role=menuitem]]:whitespace-normal [&_[role=menuitem]]:wrap-anywhere">
+              {canRun ? (
+                <MenuItem disabled={blocked || busy} onClick={start} value="run">
+                  <Play aria-hidden />
+                  {running ? 'Running' : starting ? 'Starting…' : 'Run it now'}
+                </MenuItem>
+              ) : null}
+              {canEdit ? (
+                <MenuItem
+                  disabled={blocked}
+                  onClick={() => {
+                    if (!blocked) onEdit();
+                  }}
+                  value="edit"
+                >
+                  Edit
+                </MenuItem>
+              ) : null}
+              {canRun || canEdit ? <MenuSeparator /> : null}
+              <MenuItem
+                disabled={blocked}
+                onClick={() => {
+                  if (!blocked) onDelete();
+                }}
+                value="delete"
+                variant="destructive"
+              >
+                Delete schedule
+              </MenuItem>
+            </MenuContent>
+          </Menu>
+        </div>
+      ) : null}
     </li>
   );
 }
 
-// =======================================================================================
-
 function EditDialog({
+  allowed,
+  stale,
+  active,
   schedule,
   isPending,
   onClose,
   onSave,
 }: {
+  allowed: ScheduleAction[];
+  stale: boolean;
+  active: boolean;
   schedule: Schedule | null;
   isPending: boolean;
   onClose: () => void;
@@ -1184,14 +1442,14 @@ function EditDialog({
   }, [schedule]);
 
   const errors = formErrors(form);
-  const valid = Object.keys(errors).length === 0;
+  const valid = !stale && allowed.includes(form.action) && Object.keys(errors).length === 0;
 
   return (
     <Dialog onOpenChange={({ open }) => (open ? undefined : onClose())} open={schedule !== null}>
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle className="font-sans text-title-3 font-semibold">
-            Edit {schedule?.name}
+          <DialogTitle className="font-sans text-title-3 font-semibold wrap-anywhere">
+            Edit schedule<span className="sr-only"> {schedule?.name}</span>
           </DialogTitle>
         </DialogHeader>
         <DialogBody>
@@ -1203,7 +1461,16 @@ function EditDialog({
               if (valid) onSave(form);
             }}
           >
-            <ScheduleFields errors={errors} onChange={setForm} value={form} />
+            <p role="status" className="mb-3 text-subhead text-label-secondary empty:hidden">
+              {stale
+                ? 'This schedule may have changed. Close this dialog and refresh.'
+                : active
+                  ? 'The current run will continue. Changes apply to future runs.'
+                  : !allowed.includes(form.action)
+                    ? 'Choose an action you can run.'
+                    : null}
+            </p>
+            <ScheduleFields allowed={allowed} errors={errors} onChange={setForm} value={form} />
           </form>
         </DialogBody>
         <DialogFooter>

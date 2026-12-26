@@ -16,7 +16,7 @@ import { ensureDefaultNode } from './nodes.js';
 import { reconcile, startCrashSupervisor, stopCrashSupervisor } from './lifecycle.js';
 import { startMetricsCollection, stopMetricsCollection } from './metrics.js';
 import { startPlayerTracking, stopPlayerTracking } from './players.js';
-import { startScheduler, stopScheduler } from './scheduler.js';
+import { drainScheduleRuns, startScheduler, stopScheduler } from './scheduler.js';
 import {
   closeTimeseriesDb,
   flushSamples,
@@ -113,6 +113,7 @@ export async function stopBackgroundServices(logger: FastifyBaseLogger): Promise
   stopTimeseriesMaintenance();
   stopHealthPolling();
   await drainBackupJobs();
+  await drainScheduleRuns();
 
   // After the collectors have stopped, so the last interval's readings are not lost — the
   // buffer is in memory and would otherwise die with the process.

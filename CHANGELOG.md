@@ -34,6 +34,10 @@ change behaviour — the entry will say so.
 
 ### Changed
 
+- Schedules now show backups in progress and report the outcome when the
+  job ends. After a restart, check any run with an unknown outcome before
+  retrying it. Failed automatic backups have a separate retention limit.
+
 - Server deletion now checks both storage directories before removing
   files. If cleanup fails, fix the storage issue and retry deletion. A
   separate copy is still essential for any world you want to keep.
