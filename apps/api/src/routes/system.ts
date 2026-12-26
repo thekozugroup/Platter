@@ -6,6 +6,7 @@ import { config } from '../config.js';
 import { availableModSources, modSourceSchema } from '../mods/registry.js';
 import { checkForUpdate, updateStatusSchema } from '../services/updates.js';
 import { prisma } from '../db.js';
+import type { OrchestrationDriver } from '../orchestration/driver.js';
 import { getDriverForNode } from '../orchestration/registry.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import { renderMetrics } from '../services/metrics.js';
@@ -47,27 +48,37 @@ async function checkDatabase(): Promise<ReadinessCheck> {
   }
 }
 
-/**
- * At least one node's driver must actually answer — not "the last background poll thought
- * so a while ago". `driver.health()` is contractually total (it never throws) and carries
- * its own timeout, so probing every node live here is bounded and safe to do on every
- * `docker healthcheck` tick.
- */
+// The public readiness route must not create a probe container on every
+// request when a mount is broken. Driver changes naturally reset this key.
+const failedMounts = new WeakMap<OrchestrationDriver, number>();
+
+async function checkNode(driver: OrchestrationDriver) {
+  if (!(await driver.health()).reachable) return 'offline';
+  if ((failedMounts.get(driver) ?? 0) > performance.now()) return 'storage';
+  try {
+    await driver.assertDataMount();
+    return 'ready';
+  } catch {
+    failedMounts.set(driver, performance.now() + 10_000);
+    return 'storage';
+  }
+}
+
 async function checkNodes(): Promise<ReadinessCheck> {
   try {
     const nodes = await prisma.node.findMany();
     if (nodes.length === 0) return { ok: false, error: 'No nodes are configured.' };
 
-    const results = await Promise.all(nodes.map((node) => getDriverForNode(node).health()));
-    const reachable = results.some((health) => health.reachable);
-    return reachable
-      ? { ok: true, error: null }
-      : { ok: false, error: 'No configured node is reachable.' };
-  } catch (error) {
+    const results = await Promise.all(nodes.map((node) => checkNode(getDriverForNode(node))));
+    if (results.includes('ready')) return { ok: true, error: null };
     return {
       ok: false,
-      error: error instanceof Error ? error.message : 'Could not check node health.',
+      error: results.includes('storage')
+        ? 'No reachable node could verify shared server storage. Check the Platter logs.'
+        : 'No configured node is reachable.',
     };
+  } catch {
+    return { ok: false, error: 'Could not check node health.' };
   }
 }
 
@@ -219,7 +230,7 @@ const systemRoutes: FastifyPluginAsync = async (fastify) => {
         tags: ['system'],
         summary: 'Readiness probe',
         description:
-          'The database and at least one node must both answer, or this returns 503 with a breakdown.',
+          'The database and at least one node with verified server storage must be available.',
         security: [],
         response: { 200: readinessSchema, 503: readinessSchema },
       },

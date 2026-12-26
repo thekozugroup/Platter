@@ -1,267 +1,150 @@
 # Deploying Platter
 
-This is the document for the person who has decided to run Platter and now needs to not get it
-wrong. It assumes you can use a terminal and have a machine with Docker on it. It does not
-assume you have run a game panel before.
+This guide uses one Linux host, a local Docker daemon, one Platter container and a
+directory on the host for SQLite, server files and backups. Each game runs in its own
+container. Run one Platter API process per installation. Its locks and job scheduler
+live in that process.
 
-Read [SECURITY.md](SECURITY.md) before you expose this to anything wider than your own LAN.
-The short version: **giving Platter the Docker socket is equivalent to giving it root on the
-host.** That is a real decision, and it is the first section of that document.
+> [!WARNING]
+> Access to a rootful Docker socket grants control of the host. Keep the panel on
+> loopback or a private network, claim the first account yourself and read the
+> [security guide](SECURITY.md) before exposing it. Give players the game port only.
 
-- [What a Platter install actually is](#what-a-platter-install-actually-is)
-- [Install with Docker Compose](#install-with-docker-compose)
-- [Install on bare Node](#install-on-bare-node)
+- [Install from a checkout](#install-from-a-checkout)
+- [Manage Compose yourself](#install-with-docker-compose)
+- [Run from source](#install-on-bare-node)
 - [Environment variables](#environment-variables)
-- [What lives in the data directory](#what-lives-in-the-data-directory)
-- [SQLite to Postgres](#sqlite-to-postgres)
-- [Backing up Platter itself](#backing-up-platter-itself)
-- [Upgrades and migrations](#upgrades-and-migrations)
+- [Find your files](#what-lives-in-the-data-directory)
+- [Back up and recover the installation](#backing-up-platter-itself)
+- [Upgrade](#upgrades-and-migrations)
 - [Reverse proxy and TLS](#reverse-proxy-and-tls)
-- [Ports, forwarding, and the reachability probe](#ports-forwarding-and-the-reachability-probe)
-- [mDNS on a network that blocks multicast](#mdns-on-a-network-that-blocks-multicast)
-- [Resource planning](#resource-planning)
+- [Game ports](#ports-forwarding-and-the-reachability-probe)
 - [Troubleshooting](#troubleshooting)
 
----
+## Install from a checkout
 
-## What a Platter install actually is
+Use a host with Git, recent Docker Engine including BuildKit, Docker Compose v2 and
+OpenSSL. Verify `docker info` and `docker compose version` work for the account
+running the installer. Reserve space for your games, backups and a second copy of
+the largest world you plan to restore. The default installation directory must be
+writable by this account. Choose a directory outside `/root` and `/app`.
 
-One container, one volume, and however many game containers you create.
-
-```
-┌─ host ─────────────────────────────────────────────────────┐
-│                                                            │
-│  platter  ── /var/run/docker.sock ──▶ dockerd               │
-│     :8080 (web UI + REST + WebSocket + MCP)                 │
-│     /data (SQLite, metrics, server files, backups)          │
-│                                          │                  │
-│                                          ▼                  │
-│  platter-survival-01J2…   :25000 ─▶ 25565/tcp   (sibling)   │
-│  platter-valheim-01J3…    :25003 ─▶ 2456/udp    (sibling)   │
-└────────────────────────────────────────────────────────────┘
+```sh
+git clone https://github.com/thekozugroup/Platter.git
+cd Platter
+sh ./install.sh --build --yes
 ```
 
-Game servers are **siblings**, not children. Platter asks the host's Docker daemon to create
-them, and the daemon publishes their ports on the host directly. Nothing is nested, and
-Platter's own network namespace is irrelevant to whether a player can connect.
+The build compiles Rust workers, the API and the dashboard. It needs network access
+to package registries. The installer writes `platter/.env` and
+`platter/docker-compose.yml` and keeps persistent state in `platter/data/`. The
+image tag is `platter:local`. The first launch can take a few minutes.
 
-Every container Platter creates is labelled `platter.managed=true` plus `platter.server.id`,
-`platter.server.name`, `platter.blueprint.key` and `platter.node.id`, and is named
-`platter-<slug>-<short id>`. That is how you find them by hand:
+Open [127.0.0.1:8080](http://127.0.0.1:8080) on the host and create your owner
+account. For a remote host, forward the panel to your laptop first.
 
-```bash
-docker ps --filter label=platter.managed=true
+```sh
+ssh -L 8080:127.0.0.1:8080 your-user@your-server
 ```
 
----
+Use `sh ./install.sh --help` for the complete flag list. To choose a separate
+directory and game address on a fresh install, run the following from the checkout
+in place of the default install command.
+
+```sh
+sh ./install.sh --build --yes --dir /srv/platter --public-host games.example.com
+```
+
+`--bind` and `--port` control access to the **panel**. `--public-host` sets the
+address advertised to **players** on the initial node. Forward the allocated game
+ports separately. For an existing node, edit its saved host and port range in the
+panel. Keep registration closed unless you intend to allow new accounts.
+
+### Check the installation
+
+From the directory containing the **generated** Compose file, run the following.
+Replace the port if you changed it.
+
+```sh
+docker compose ps
+docker compose logs --tail 80 platter
+curl -fsS http://127.0.0.1:8080/api/v1/system/ready
+docker compose exec -T platter sh -c 'printf "%s\n" "$DATA_DIR" "$BACKUP_DIR"'
+```
+
+A healthy setup returns `"ok":true`. Check the logs for a successful data mount
+check. If the panel answers but a game sees a different world, stop and verify the
+mounts before editing files, applying updates or making further backups.
 
 ## Install with Docker Compose
 
-This is the supported path and the one the [`docker-compose.yml`](../docker-compose.yml) in the
-repository describes.
+For manual control, work from a clean checkout and use the repository's
+[Compose file](../docker-compose.yml). Keep this workflow separate from the
+installer-managed directory above. Start with [.env.example](../.env.example) and
+save a private `.env` next to the Compose file. Avoid overwriting an existing one.
 
-```bash
-git clone https://github.com/thekozugroup/Platter.git
-cd Platter
-cp .env.example .env
+| Setting                 | Value to supply                                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------------------------------- |
+| `JWT_SECRET`            | A new secret from `openssl rand -hex 48`. Keep it across upgrades.                                      |
+| `PLATTER_DATA_DIR`      | An existing, absolute host directory writable by container UID 1001. Use a dedicated directory.         |
+| `PLATTER_DOCKER_SOCKET` | Local Unix socket for the same daemon that runs Compose. Defaults to `/var/run/docker.sock`.            |
+| `DOCKER_GID`            | required by Compose                                                                                     | Socket group for the container, set from the host.   |
+| `PLATTER_IMAGE`         | image in use                                                                                            | Local Platter image to run for storage verification. |
+| `PLATTER_IMAGE`         | `platter:local` for a checkout build, or the exact image reference you have provisioned on this daemon. |
+
+The Compose file mounts the data directory at **the same absolute path** on both
+sides. The Docker daemon resolves game bind mounts on the host. A named volume
+mounted only into the panel can leave games reading an entirely different
+directory. Rootless Docker may map container UID 1001 to a different host UID.
+Check that mapping before changing permissions on existing data.
+
+```sh
+chmod 600 .env
+docker compose config --quiet
+docker compose up -d --build
 ```
 
-Now fill in two values in `.env`:
-
-```bash
-openssl rand -base64 48              # → JWT_SECRET
-stat -c '%g' /var/run/docker.sock    # → DOCKER_GID
-```
-
-`DOCKER_GID` matters. The image runs as an unprivileged user (`uid 1001`), so it cannot open
-`/var/run/docker.sock` unless it is a member of the group that owns it. Compose adds that group
-with `group_add`. On Debian and Ubuntu the answer is usually `999`; on Fedora and on Docker
-Desktop for macOS it is often not. Read it, do not guess it.
-
-Set `PUBLIC_HOST` too. It is the address Platter prints as each server's address, and it
-defaults to `127.0.0.1`, which is correct only if you are the only player and you are sitting at
-this machine. Set it to the LAN address of the host, or to a DNS name that resolves to it.
-
-```bash
-docker compose up -d
-```
-
-Open <http://localhost:8080> — or `http://<PUBLIC_HOST>:8080` from another machine.
-
-**No account is created for you.** A fresh install reports `needsSetup: true` and serves first-run
-setup instead of a login form; the first account you create is always the `owner`, whatever
-`REGISTRATION_ENABLED` says. Verified against an empty database with registration closed:
-
-```
-$ curl -s localhost:8080/api/v1/system/info
-{"version":"0.1.0", … ,"needsSetup":true,"counts":{"users":0,"servers":0,"nodes":1},
- "features":{"ai":false,"metrics":true,"registrationEnabled":false}}
-
-$ curl -s -X POST localhost:8080/api/v1/auth/register -H 'content-type: application/json' \
-    -d '{"email":"you@example.com","username":"you","displayName":"You","password":"…"}'
-{"user":{ … ,"role":"owner"}, "accessToken":"eyJ…"}
-
-# and the second attempt, once an account exists:
-{"error":{"code":"forbidden","message":"Registration is closed. Ask an administrator for an invite."}}
-```
-
-Claim the instance as soon as it is up. Between `docker compose up -d` and your first account,
-anyone who can reach the port can take the owner account — which is one more reason not to expose
-port 8080 to the internet before you have read [SECURITY.md](SECURITY.md).
-
-### Checking it actually came up
-
-```bash
-curl -s localhost:8080/api/v1/system/health          # {"status":"ok"}
-curl -s localhost:8080/api/v1/system/ready | jq      # database + node checks
-curl -s localhost:8080/api/v1/system/info | jq
-```
-
-`/health` answers as soon as the process is serving HTTP. `/ready` is the real one: it returns
-503 unless the database answers _and_ at least one node's driver answers, with a breakdown of
-which failed. It is what the container healthcheck calls, so `docker ps` showing `(healthy)`
-means both of those passed within the last 30 seconds.
-
-```json
-{
-  "ok": true,
-  "checks": {
-    "database": { "ok": true, "error": null },
-    "nodes": { "ok": true, "error": null }
-  }
-}
-```
-
-### Published image or local build
-
-The compose file carries both `image:` and `build:` on purpose. `docker compose up -d` from a
-fresh clone builds the image when it is not already present, so the repository is deployable
-before anything has been published; once a release exists, `docker compose pull` fetches it
-instead of rebuilding.
-
-```bash
-docker compose pull && docker compose up -d     # take the published image
-docker compose build --no-cache && docker compose up -d   # force your checkout
-```
-
----
+Follow [the same checks](#check-the-installation) and claim the owner account before
+publishing the panel. An image with a verified tag or digest can instead be pulled
+and started with `docker compose up -d --no-build`. Verify availability of the
+specific image before relying on it.
 
 ## Install on bare Node
 
-You do not need Docker to run _Platter_; you need Docker to run _game servers_. Running the
-panel directly is useful for development, for a host where you would rather manage the Node
-process with systemd, and for anyone who wants to read what it is doing.
+Use the [development setup](../CONTRIBUTING.md) for local work. Production
+deployments are simplest with the packaged image. If you run Node directly, keep the
+complete built checkout with `target/release/platter-modpacks` and
+`target/release/platter-storage`, the generated Prisma client and the web build.
+Run the API under its own unprivileged account. This guide assumes Linux or macOS
+for the native storage worker.
 
-Requirements, from [`package.json`](../package.json): **Node ≥ 22** and **pnpm ≥ 10**
-(`packageManager` pins `pnpm@10.33.0`; `corepack enable` will honour it).
+Set `NODE_ENV=production`, a durable `JWT_SECRET`, an absolute `WEB_ROOT` pointing to
+`apps/web/dist`, an absolute `DATA_DIR` and `BACKUP_DIR`, and a SQLite URL such as
+`file:/srv/platter/data/platter.db`. Export the environment for both Prisma and the
+API. The service account must have access to the data directory and Docker socket.
+Set `DEFAULT_NODE_DRIVER=docker` and `PLATTER_IMAGE` to a Platter image available on
+the **same daemon** for the storage check. Use the same paths on the daemon host.
+Keep `HOST=127.0.0.1` when using a local reverse proxy.
 
-```bash
-pnpm install
-pnpm --filter @platter/shared build           # the API compiles against its dist
-pnpm --filter @platter/api exec prisma generate
-pnpm build                                    # shared + api + web
+```sh
+pnpm install --frozen-lockfile
+pnpm db:generate
+pnpm build
+pnpm --filter @platter/api exec prisma migrate deploy
+node apps/api/dist/main.js
 ```
 
-Then set the environment, migrate, and run:
-
-```bash
-cd apps/api
-
-export DATABASE_URL="file:/var/lib/platter/platter.db"
-export DATA_DIR=/var/lib/platter
-export BACKUP_DIR=/var/lib/platter/backups
-export JWT_SECRET="$(openssl rand -base64 48)"
-export PUBLIC_HOST=192.168.1.50
-export NODE_ENV=production
-export PORT=8080
-
-pnpm exec prisma migrate deploy
-node dist/main.js
-```
-
-Verified output of the migrate step on an empty database:
-
-```
-1 migration found in prisma/migrations
-Applying migration `00000000000000_init`
-All migrations have been successfully applied.
-```
-
-Then open the panel and create the first account, exactly as with compose. The default node is
-created automatically on first boot.
-
-Notes that will save you an hour:
-
-- **`prisma migrate deploy` must run from `apps/api`.** Prisma resolves a relative SQLite path
-  (`file:./data/platter.db`) against the _schema_ directory, not the current directory. Use an
-  absolute `file:/…` URL and the ambiguity disappears.
-- **There is a seed script, and it is a development convenience.** `pnpm --filter @platter/api db:seed`
-  runs `prisma/seed.ts` under `tsx`, creating the default node and — only if no owner exists at
-  all — an owner account, printing its generated password exactly once. It is idempotent: it
-  never overwrites an existing owner and never resets a password. `tsx` is a devDependency, so
-  this is not available in a `--prod` install or in the published image; first-run setup in the
-  web client is the real path to the first account.
-  ```
-  $ SEED_EMAIL=owner@example.com pnpm --filter @platter/api db:seed
-  Seeding Platter (development)
-    node      created "Local" (docker at /var/run/docker.sock)
-    owner     created owner@example.com
-  ```
-- **The web client is a separate build artefact.** `pnpm --filter @platter/web build` writes
-  `apps/web/dist`. See [the web UI 404s](#the-web-ui-404s-but-the-api-answers) for how it is
-  served.
-
-### A systemd unit
-
-```ini
-[Unit]
-Description=Platter
-After=network-online.target docker.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=platter
-SupplementaryGroups=docker
-WorkingDirectory=/opt/platter/apps/api
-EnvironmentFile=/etc/platter.env
-ExecStartPre=/usr/bin/pnpm exec prisma migrate deploy
-ExecStart=/usr/bin/node dist/main.js
-Restart=on-failure
-RestartSec=5
-# The process handles SIGTERM itself and drains for up to 20s before forcing an exit.
-TimeoutStopSec=30
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`SupplementaryGroups=docker` is the bare-metal equivalent of compose's `group_add`, and carries
-exactly the same consequence — see [SECURITY.md](SECURITY.md).
-
-The 20 seconds is not arbitrary: `main.ts` gives itself a `SHUTDOWN_TIMEOUT_MS` of 20 000 ms to
-stop background loops, drain in-flight requests and close the database, then forces an exit. A
-`TimeoutStopSec` below that turns every graceful stop into a SIGKILL.
-
----
+Use a process supervisor with a private environment file and an adequate shutdown
+grace period. Finish backup and restore jobs before restarting the process.
 
 ## Environment variables
 
-Everything is configured by environment variable. `apps/api/src/config.ts` parses them through a
-zod schema at startup; anything that does not validate **stops the process before it listens**,
-with the offending keys named:
-
-```
-Platter cannot start: the environment is not valid.
-  LOG_LEVEL: Invalid option: expected one of "fatal"|"error"|"warn"|"info"|"debug"|"trace"|"silent"
-
-See .env.example for every supported key.
-```
-
-A `.env` file in the process's working directory is loaded first, but **a real environment
-variable always wins** — the loader does not override. That is worth remembering when a value in
-`.env` appears to be ignored: something in the shell, the unit file or the compose file is
-setting it too.
+The repository's [.env.example](../.env.example) lists Compose inputs. The table
+below covers the API's environment. Compose passes only the keys in its
+`environment` block. To supply an optional API variable, add it under
+`services.platter.environment` using a Compose override file and recreate the service.
+Keep credentials out of version control. The API loads `.env` from its working
+directory. An exported environment variable takes precedence.
 
 ### Core
 
@@ -271,7 +154,7 @@ setting it too.
 | `NODE_ENV`     | `development`            | `production` enables HSTS, marks the refresh cookie `Secure`, and turns the missing-`JWT_SECRET` warning into a fatal error. Anything other than `development`/`test`/`production` fails validation.                                                                                                                                                                           |
 | `PORT`         | `8080`                   | Listen port. Non-numeric fails validation (`expected number, received NaN`).                                                                                                                                                                                                                                                                                                   |
 | `HOST`         | `0.0.0.0`                | Listen address. Set `127.0.0.1` when a reverse proxy on the same box is the only client.                                                                                                                                                                                                                                                                                       |
-| `DATABASE_URL` | `file:./data/platter.db` | Prisma connection string. See [SQLite to Postgres](#sqlite-to-postgres). A path Platter cannot write is a startup failure, not a runtime one — `connectDatabase()` runs before `listen()`.                                                                                                                                                                                     |
+| `DATABASE_URL` | `file:./data/platter.db` | SQLite. Prefer an absolute `file:/...` path. The Prisma schema and migrations here target SQLite.                                                                                                                                                                                                                                                                              |
 | `DATA_DIR`     | `./data`                 | Root of everything on disk. Resolved to an absolute path once, at boot; nothing in the app ever resolves against the current directory afterwards.                                                                                                                                                                                                                             |
 | `BACKUP_DIR`   | `./data/backups`         | Where backup archives are written. Can be a different filesystem — that is the point of it being separate.                                                                                                                                                                                                                                                                     |
 | `LOG_LEVEL`    | `info`                   | `fatal`/`error`/`warn`/`info`/`debug`/`trace`/`silent`. Anything else fails validation.                                                                                                                                                                                                                                                                                        |
@@ -309,7 +192,8 @@ setting it too.
 | --------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DOCKER_SOCKET`       | `/var/run/docker.sock` | Endpoint for the default node. Accepts a bare path, `unix:///path`, or `tcp://host:2375` — the last of which is how you point Platter at a [socket proxy](SECURITY.md#socket-proxy). Also first-boot only, for the same reason as above. |
 | `DEFAULT_NODE_DRIVER` | `docker`               | `docker` or `mock`. `mock` is a complete in-memory stand-in used by the entire test suite; it starts nothing real. Do not set it in production — you will get a panel full of servers that do not exist.                                 |
-| `DOCKER_GID`          | `999`                  | **Compose only**, not read by the application. Group id added to the container so it can open the socket. Wrong value and every Docker call fails with `EACCES`, which surfaces as an unreachable node in `/ready`.                      |
+| `DOCKER_GID`          | required by Compose    | Socket group for the container, set from the host.                                                                                                                                                                                       |
+| `PLATTER_IMAGE`       | image in use           | Local Platter image to run for storage verification.                                                                                                                                                                                     |
 
 ### Optional integrations
 
@@ -367,10 +251,11 @@ These four are not read by `config.ts`, and none of them is needed for an ordina
 
 ## What lives in the data directory
 
-With the defaults, `/data` inside the container (`platter-data` volume on the host):
+The checkout installer and Compose use the same absolute `PLATTER_DATA_DIR` on
+the host and inside Platter. Keep hidden files when copying or moving this tree.
 
 ```
-/data
+$PLATTER_DATA_DIR/
 ├── platter.db          SQLite: users, servers, sessions, API keys, audit log, settings,
 │                       allocations, schedules, backups, mod proposals
 ├── metrics.db          A separate SQLite file (node:sqlite) holding the time series.
@@ -391,197 +276,122 @@ pressure on the file holding your audit log. The retention ladder is fixed in
 for 48 hours, rolled into 5-minute buckets kept for 14 days, then deleted. Total footprint stays
 in the low tens of megabytes even with a few dozen servers.
 
-`metrics.db` is disposable. Losing it costs you charts, not state.
-
----
-
-## SQLite to Postgres
-
-Most self-hosters running a handful of servers should stay on SQLite. It is one file, it needs
-no operating, and an unnecessary database is an unnecessary outage. Move to Postgres when you
-have a reason: multiple Platter processes against one database, an existing backup and
-replication story you would rather use, or an ops policy that says so.
-
-**What you need to know before you start:**
-
-1. **The committed migration is SQLite DDL.** `prisma/migrations/00000000000000_init/migration.sql`
-   contains `DATETIME` columns and SQLite-flavoured table definitions. `prisma migrate deploy`
-   against Postgres will not apply it. You generate a fresh migration for the new provider, or
-   push the schema directly.
-2. **The schema itself is portable, and that is deliberate** — no SQLite-only expressions, no
-   native type attributes, closed sets stored as `String` and validated against the shared
-   unions. Verified:
-   ```
-   $ prisma validate --schema ./schema-postgres.prisma
-   The schema at ./schema-postgres.prisma is valid 🚀
-   ```
-3. **Nothing migrates your data.** There is no export/import tool. Treat this as a decision made
-   at install time, or accept starting from an empty database.
-4. **`metrics.db` stays SQLite regardless.** The time-series store uses `node:sqlite` directly
-   and does not read `DATABASE_URL`. Postgres does not change that.
-
-### The procedure
-
-Uncomment the `postgres` service and the `platter-postgres` volume already present in
-[`docker-compose.yml`](../docker-compose.yml), then set both variables in `.env`:
-
-```bash
-POSTGRES_PASSWORD=$(openssl rand -base64 32)
-DATABASE_URL=postgresql://platter:THAT_PASSWORD@postgres:5432/platter
-```
-
-Uncomment `DATABASE_URL` on the `platter` service too, and add a dependency so Platter does not
-race the database on boot:
-
-```yaml
-depends_on:
-  postgres:
-    condition: service_healthy
-```
-
-Change the datasource in [`apps/api/prisma/schema.prisma`](../apps/api/prisma/schema.prisma):
-
-```prisma
-datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
-}
-```
-
-Then, from a checkout with dev dependencies, against the empty Postgres database:
-
-```bash
-cd apps/api
-rm -rf prisma/migrations                    # the SQLite migration cannot apply here
-pnpm exec prisma migrate dev --name init    # generates Postgres DDL and applies it
-```
-
-Commit the new migration directory. From then on the ordinary
-[upgrade path](#upgrades-and-migrations) applies unchanged.
-
-If you would rather not carry migrations at all, `prisma db push` brings an empty database up to
-the schema without generating any — the entrypoint script already falls back to `db push` when
-`prisma/migrations` is missing or empty.
+The panel can recreate `metrics.db`. Losing it removes your chart history.
 
 ---
 
 ## Backing up Platter itself
 
-Platter backs up **game servers** for you: streamed `tar.gz`, SHA-256 recorded at write time and
-verified before any restore, retention rules, and a save-flush/resume pair around the archive so
-a world is not captured mid-write. That is the Backups tab, and it is not what this section is
-about.
+Server backups cover game files. They do **not** include panel accounts, permissions,
+schedules, allocations, secrets or the Modrinth version pinned in server settings.
+For disaster recovery, save the complete installation. Use a separate, access-controlled
+disk or host. The database and archived server properties contain credentials.
 
-This section is about the panel's own state — accounts, API keys, server definitions, port
-allocations, schedules, audit log, mod proposals — which nothing backs up for you.
+### Take a consistent copy
 
-### What to copy
+1. Finish in-flight installs, updates, backups and restores. Disable or pause schedules
+   that could restart a game. Stop each game in the panel and confirm it is offline.
+   Stopping the panel alone leaves game containers running.
+2. In the directory that owns your Compose configuration, inspect the mounted paths.
+   Confirm the actual source for `DATA_DIR` and that the database and backup directories
+   are inside it. If you use custom locations, include each one in the copy.
+3. Stop the panel. Copy the complete directory, including hidden files, any storage
+   marker, SQLite sidecars, `servers/`, `backups/` and `metrics.db`. Preserve ownership,
+   permissions and timestamps. Also copy the private `.env`, Compose files and any
+   additional configuration or certificates stored elsewhere.
+4. Verify the copy and keep the checksums with it. Restart the panel, check readiness,
+   and start the intended games. Restore the previous schedule settings.
 
-| Path               | Needed?   | Why                                                                                    |
-| ------------------ | --------- | -------------------------------------------------------------------------------------- |
-| `/data/platter.db` | **Yes**   | Everything Platter knows. Losing it means every server becomes an unmanaged container. |
-| `/data/servers/`   | **Yes**   | The worlds. Usually the largest thing by far.                                          |
-| `/data/backups/`   | Your call | Archives of the above. Skip if you have a separate retention story.                    |
-| `/data/metrics.db` | No        | Charts only. Regenerates itself.                                                       |
-| `.env`             | **Yes**   | Specifically `JWT_SECRET`. Restoring the database without it signs everyone out.       |
+This example assumes Linux, an installer-managed layout, a pre-mounted backup disk
+at `/mnt/backup` and an account able to read every file. Run one block at a time.
+The first block prints paths so you can confirm the source before stopping anything.
 
-### A backup that is actually consistent
-
-SQLite is a live file; `cp` while a write is in flight can capture a torn page. Use SQLite's own
-online backup, which is safe against a running process. There is no need to install `sqlite3`
-into the container — the image has Node 22, whose built-in `node:sqlite` can do it:
-
-```bash
-docker compose exec platter node -e \
-  "const{DatabaseSync}=require('node:sqlite');
-   const db=new DatabaseSync('/data/platter.db');
-   db.exec(\"VACUUM INTO '/data/platter-backup.db'\");
-   db.close();"
-
-docker compose cp platter:/data/platter-backup.db ./platter-$(date +%F).db
-docker compose exec platter rm /data/platter-backup.db
+```sh
+DATA=$(docker compose exec -T platter printenv DATA_DIR)
+printf 'Container data directory: %s\n' "$DATA"
+docker inspect --format '{{range .Mounts}}{{println .Type .Source .Destination}}{{end}}' "$(docker compose ps -q platter)"
 ```
 
-Verified against a running instance: the copy opened cleanly and carried the same row counts as
-the live database. `VACUUM INTO` also compacts, so the copy is usually smaller than the original.
+Verify the host source matches `$DATA`. Continue only if the backup disk is outside
+that tree and all games are stopped. The subshell exits on errors. If a copy fails
+after shutdown, check the failure before bringing the panel back up.
 
-If you would rather not touch the running container at all, stop it first — a stopped Platter is
-a consistent one, and the game containers keep running because they are siblings, not children:
+```sh
+(
+  set -eu
+  test -n "$DATA" && test "$DATA" != / && test -s "$DATA/platter.db" || exit 1
+  mountpoint -q /mnt/backup
+  umask 077
+  snapshot=$(mktemp -d /mnt/backup/platter.XXXXXXXX)
+  printf 'Saving to %s\n' "$snapshot"
+  docker compose stop platter
+  tar -C "$DATA" -cpf "$snapshot/data.tar" .
+  cp .env docker-compose.yml "$snapshot/"
+  cd "$snapshot"
+  sha256sum data.tar .env docker-compose.yml > SHA256SUMS
+  sha256sum -c SHA256SUMS
+  tar -tf data.tar >/dev/null
+)
+```
 
-```bash
-VOL=$(docker volume ls -q | grep platter-data)     # compose prefixes it with the project name
-
-docker compose stop platter
-docker run --rm -v "$VOL":/data -v "$PWD":/out alpine \
-  tar czf /out/platter-data-$(date +%F).tar.gz -C /data platter.db servers
+```sh
 docker compose start platter
+docker compose ps
 ```
 
-The volume lookup is not paranoia: compose names volumes `<project>_<volume>`, so a clone in a
-directory called `Platter` gives you `platter_platter-data`, not `platter-data`.
+Use a trusted channel to retain a copy of the checksums independently. A checksum
+next to a damaged archive can detect accidental corruption. It cannot establish who
+made that archive.
 
-Note the deliberate omission of `metrics.db` from that archive: it is large, it is worthless to
-a restore, and excluding it makes the backup meaningfully smaller.
+### Restore into a separate directory
 
-### Restoring
+1. Use a trusted backup. Check the saved hashes and list the archive before
+   extracting it. Prepare a clean, isolated host or keep the current deployment
+   stopped. Do not run two control planes against the same games.
+2. Extract into a **new empty directory** on the target filesystem. Keep the old
+   directory untouched. Preserve the container's ability to read and write the
+   restored files, accounting for any differences in UID mapping on the target.
+3. Check that the database is readable and the expected server directories are present.
+   For SQLite, use `sqlite3 /path/to/restored/platter.db 'PRAGMA integrity_check;'`
+   on the staged copy. The expected result is `ok`. Restore the matching configuration
+   and signing secret. Set `PLATTER_DATA_DIR` to the recovered absolute path. Review
+   `DATABASE_URL`, socket and group settings, and other absolute paths.
+4. Start the same Platter version that wrote the backup. Check logs, readiness,
+   accounts and the recorded server bindings. Verify any auto-start and schedule
+   settings before connecting the target to players. Keep the previous directory
+   until you have verified the worlds in game. If a stopped container still points to
+   a previous bind mount, resolve the binding before starting it.
 
-```bash
-VOL=$(docker volume ls -q | grep platter-data)
-
-docker compose down
-docker run --rm -v "$VOL":/data -v "$PWD":/in alpine \
-  sh -c 'rm -rf /data/platter.db /data/servers && tar xzf /in/platter-data-2026-08-01.tar.gz -C /data'
-docker compose up -d
-```
-
-On the next boot, `reconcile()` runs **before the port is bound** and compares every stored
-server status against what the runtime actually reports. A server the database thinks is running
-but whose container is gone is corrected to `offline` rather than being reported as healthy, and
-containers with Platter's labels that no database row claims are surfaced as orphans in the boot
-log:
-
-```
-reconciled servers against the runtime  checked=3 corrected=1 started=0 resumed=0 orphans=0
-```
-
----
+A server-level restore stages the replacement next to the live world, verifies the
+archive and swaps directories only after validation. The default merges unrelated
+files from the current world. Select full replacement only when you want to discard
+files absent from the backup. Ensure enough free space for staging and keep a copy
+of the existing world. The server stays stopped for inspection.
 
 ## Upgrades and migrations
 
-```bash
-cd Platter
-git pull                       # if you build locally
-docker compose pull            # if you use the published image
-docker compose up -d
+Back up the complete installation first. Keep the previous image or the exact source
+revision and its matching database. The container applies checked-in SQLite
+migrations at startup. Pointing older code at a migrated database is unsafe.
+
+For an installer-managed checkout build, update the source and rerun the original
+installer from the same checkout, with the same `--dir` if you specified one.
+
+```sh
+git pull --ff-only
+sh ./install.sh --build --yes
 ```
 
-Migrations run in [`docker/entrypoint.sh`](../docker/entrypoint.sh) before the API process
-starts, not from inside the app. That is deliberate: a container that cannot migrate fails
-immediately and visibly instead of starting up and throwing query errors on the first request.
+The installer keeps existing settings. Review local changes to generated Compose
+files before upgrading. For a manual build, run `docker compose up -d --build`
+in the directory where you maintain the repository Compose file. For a published
+image, change the pinned reference, pull it and recreate the service with
+`docker compose up -d --no-build`. Verify [readiness and logs](#check-the-installation)
+and confirm the expected servers are present before opening player access.
 
-```
-platter: applying database migrations
-1 migration found in prisma/migrations
-No pending migrations to apply.
-platter: starting
-```
-
-`prisma migrate deploy` only ever applies committed migrations. It never generates one, never
-resets, and never drops anything.
-
-**There is no down migration.** Prisma does not generate them and Platter does not hand-write
-them. Rolling back to an older image after a migration has applied means restoring the database
-from before the upgrade. So:
-
-1. Back up `platter.db` (above) **before** `docker compose up -d`.
-2. Watch the boot log once. If the entrypoint fails, the container exits before listening and
-   `docker compose logs platter` has the reason on the last line.
-3. Confirm `/api/v1/system/ready` returns 200 before you walk away.
-
-Game containers are untouched by a Platter upgrade. They keep running through it — the panel
-goes away for a few seconds and comes back, and `reconcile()` re-establishes the truth.
-
----
+**If an existing install shows first-run setup, stop.** Check the active Compose
+project, bind source, any missing disk mount, the storage marker and SQLite path.
+Creating another owner in a new empty database will not recover the original state.
 
 ## Reverse proxy and TLS
 
@@ -937,9 +747,19 @@ restarting is not enough.
 If you changed `DOCKER_SOCKET` after first boot, note that it is only read when the default node
 is created. Update the node's endpoint through the API or admin UI instead.
 
+### A reachable node cannot verify shared storage
+
+Check the bind source and destination under `docker inspect platter` and compare
+them with `DATA_DIR`. Ensure the matching local Platter image is present on the
+selected daemon, and its name matches `PLATTER_IMAGE`. The probe runs a short-lived
+container with networking disabled. A Docker proxy must permit the necessary
+create, start, wait and remove operations. A remote daemon also needs access to
+the same files at the same absolute paths. Resolve differences before attempting a
+new backup, restore or start.
+
 ### `/ready` returns 503 with `"The database is not reachable."`
 
-The volume is not writable, or `DATABASE_URL` points somewhere that does not exist. `db.ts`
+The database directory is not writable, or `DATABASE_URL` points somewhere that does not exist. `db.ts`
 creates `DATA_DIR`, `DATA_DIR/servers`, `BACKUP_DIR` and the SQLite file's parent directory on
 connect, so this usually means permissions rather than a missing directory. The image runs as
 uid 1001; a host bind-mount owned by root will fail.

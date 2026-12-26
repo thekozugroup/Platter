@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MockDriver } from '../../orchestration/mock.js';
 import { API_PREFIX } from '@platter/shared';
 import {
   authHeaders,
@@ -492,11 +493,29 @@ describe('error envelopes', () => {
     expect(missing.json().error.message).not.toBe('Something went wrong on our side.');
   });
 
-  it('keeps /system/ready readable even though it declares a 503 body', async () => {
-    const response = await app.inject({ method: 'GET', url: `${BASE}/system/ready` });
-    // Either the readiness report (200) or a proper envelope — never a serialisation 500.
-    expect([200, 503]).toContain(response.statusCode);
-    expect(response.statusCode).not.toBe(500);
+  it('requires shared storage for readiness and keeps daemon details private', async () => {
+    const ready = () => app.inject({ method: 'GET', url: `${BASE}/system/ready` });
+    expect((await ready()).statusCode).toBe(200);
+    const mount = vi
+      .spyOn(MockDriver.prototype, 'assertDataMount')
+      .mockRejectedValue(new Error('private directory /test/misconfigured-host'));
+    try {
+      for (let i = 0; i < 2; i++) {
+        const response = await ready();
+        expect(response.statusCode).toBe(503);
+        expect(response.json()).toMatchObject({
+          ok: false,
+          checks: {
+            database: { ok: true },
+            nodes: { ok: false, error: expect.stringContaining('storage') },
+          },
+        });
+        expect(response.body).not.toContain('misconfigured-host');
+      }
+      expect(mount).toHaveBeenCalledTimes(1);
+    } finally {
+      mount.mockRestore();
+    }
   });
 
   it('answers an unknown route with the standard envelope', async () => {
