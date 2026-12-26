@@ -269,6 +269,19 @@ because these get read off paper. When prompted for your authentication
 code at sign-in, choose **Use a recovery code**. Each code works once.
 Redemption and session creation commit together.
 
+A recovery-code sign-in leaves TOTP enabled. The panel has no administrator
+control to clear another user's second factor.
+
+[**Host access and offline owner recovery**](DEPLOYMENT.md#offline-owner-recovery)
+require a trusted, private terminal and an installation kept offline throughout.
+The tool can update only an existing, unsuspended owner. A password reset
+requires a fresh authenticator code if TOTP is on. Replacing an authenticator
+requires the current password, an unused recovery code and proof from the
+new device. Both operations revoke that owner's sessions and API keys and
+write an audit event in the same transaction. Keep replacement setup keys
+and recovery codes out of terminal recordings. Anyone able to write the
+installation's database already controls the panel.
+
 Requesting a TOTP code does reveal that the password was correct. That is unavoidable: a second
 factor cannot be requested without admitting the first one passed.
 

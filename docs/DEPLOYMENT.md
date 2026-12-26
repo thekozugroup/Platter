@@ -1449,40 +1449,92 @@ A 403, not a 429: the limiter has stopped counting and started refusing. Wait ou
 
 ### I lost the owner password
 
-Passwords are stored only as argon2id hashes and there is no reset-by-email flow. If another
-owner or admin account still works, change the password from the Users area. If nothing works,
-create a rescue owner directly against the database:
+There is no password reset by email. Another signed-in **owner** can reset
+your password under **Users**. An admin cannot reset an owner. A reset
+revokes your sessions and API keys and leaves active two-factor protection
+in place.
 
-```bash
-docker compose exec platter node -e "
-const { PrismaClient } = require('@prisma/client');
-const { hash } = require('@node-rs/argon2');
-const p = new PrismaClient();
-hash(process.argv[1], { algorithm: 2, memoryCost: 19456, timeCost: 2, parallelism: 1 })
-  .then(h => p.user.create({ data: {
-    id: 'usr_' + Date.now(), email: 'rescue@example.com', username: 'rescue',
-    displayName: 'Rescue', passwordHash: h, role: 'owner', avatarColor: '#5b8def' } }))
-  .then(u => console.log('created', u.email))
-  .finally(() => p.\$disconnect());
-" 'a-password-of-at-least-12-characters'
-```
-
-Then sign in, promote or delete accounts as needed, and delete the rescue account. Those argon2
-parameters are not decorative — they must match `lib/password.ts` or the hash will not verify.
+If you operate this installation and no other owner can help, use
+[offline owner recovery](#offline-owner-recovery) in `password` mode.
+Choose a new password of at least 12 characters. If two-factor authentication
+is on, you also need a fresh code from your existing authenticator.
 
 ### A user is locked out by TOTP
 
-Recovery codes are the intended route. Failing that, an owner or admin can clear the second
-factor from the Users area. Directly in the database:
+With the current password, choose **Use a recovery code** when signing in.
+One code gives one sign-in. It does not move the authenticator to another
+device. **Users** cannot turn off another person's second factor.
 
-```bash
-docker compose exec platter node -e "
-const { PrismaClient } = require('@prisma/client'); const p = new PrismaClient();
-p.user.update({ where: { email: 'them@example.com' },
-                data: { totpEnabled: false, totpSecret: null, lastTotpStep: null } })
- .then(() => console.log('cleared')).finally(() => p.\$disconnect());
-"
+An owner who has lost the device should reserve an **unused recovery code**
+for [offline owner recovery](#offline-owner-recovery) in `authenticator` mode.
+This requires the current password. Enter the displayed setup key into a
+new time-based authenticator entry, then prove it works with a six-digit
+code. Save the new recovery codes privately when shown. The old device
+and **all** previous recovery codes stop working when the change commits.
+
+If you have lost both your password and authenticator, or lack the required
+proof, stop here. Recover a known-good [offline copy](#backing-up-platter-itself)
+for which you still have the credentials. Restoring older data can roll back
+worlds and reactivate old credentials. Keep the installation private and
+review accounts, sessions and keys before reopening access.
+
+### Offline owner recovery
+
+Use this only on your own Linux host for an **existing, unsuspended owner**.
+You need the account's email and username. No other account can be changed.
+A successful operation revokes that owner's sessions and API keys and records
+a **Host recovery** event in the audit log.
+
+Use a private terminal without recording, screen sharing or shell tracing.
+Input is hidden. Never put credentials in command arguments, environment
+variables or scripts. Take a verified [offline backup](#backing-up-platter-itself)
+first. Keep the data mount and database untouched throughout recovery.
+
+For a custom or older deployment, verify the installed build includes this
+command before stopping it. The CLI requires Linux with `/proc`, the original
+absolute `DATA_DIR`, and a `DATABASE_URL` naming an existing regular SQLite
+file inside that directory. A custom filename is fine. Keep the original
+`PLATTER_STORAGE_ID` for a managed install. Leave it unset only on an
+unmanaged installation without a storage marker. If these settings differ,
+the image predates the tool, or you cannot identify the original database,
+skip this example. Keep the files intact and verify a separate offline copy
+before following the [upgrade procedure](#upgrades-and-migrations).
+Never point a different release at the only copy of the database.
+
+The example uses the standard Compose layout. Start in the original Compose
+directory with the panel running locally. Confirm the data directory is the
+existing bind mount and no other instance uses that database. The command
+reads the container's storage settings and image ID, stops Platter, then runs
+that same image without networking, Docker socket access or container logs.
+It leaves the panel stopped. Set `MODE=authenticator` instead for a lost device.
+
+```sh
+MODE=password
+(
+  set -eu
+  container=$(docker compose ps -q platter)
+  test -n "$container"
+  image=$(docker inspect --format '{{.Image}}' "$container")
+  data=$(docker compose exec -T platter printenv DATA_DIR)
+  database=$(docker compose exec -T platter printenv DATABASE_URL)
+  identity=$(docker compose exec -T platter printenv PLATTER_STORAGE_ID)
+  test -n "$data" && test "$data" != / && test -d "$data" || exit 1
+  docker compose stop platter
+  test "$(docker inspect --format '{{.State.Running}}' "$container")" = false
+  docker run --rm --pull never -it --network none --log-driver none --read-only \
+    --cap-drop ALL --security-opt no-new-privileges --user 1001:1001 \
+    --mount "type=bind,source=$data,target=$data" \
+    --env "DATA_DIR=$data" --env "DATABASE_URL=$database" \
+    --env "PLATTER_STORAGE_ID=$identity" --entrypoint node \
+    "$image" apps/api/dist/maintenance/recover-owner.js "$MODE"
+)
 ```
+
+If a check fails, verify the original mount and matching installed version
+before retrying. Never create a blank database or remove a storage marker.
+After success, run `docker compose start platter`. Wait for a fresh authenticator
+code before signing in. Verify the audit entry and replace revoked API keys
+only for integrations you still use.
 
 ### `That backup archive failed its checksum check and will not be restored.`
 

@@ -41,6 +41,11 @@ change behaviour — the entry will say so.
 
 ### Added
 
+- [Offline owner recovery](docs/DEPLOYMENT.md#offline-owner-recovery)
+  uses a private terminal on the Linux host. An existing owner can reset
+  a password or replace a lost authenticator with the required proof.
+  Both operations revoke that owner's sessions and API keys and record
+  the change in the audit log.
 - Choose a [local Counter-Strike 2 image](docs/DEPLOYMENT.md#counter-strike-2-with-a-dedicated-panel-user)
   built for the panel's UID and GID. Platter checks it before replacing an
   installed container.

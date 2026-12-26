@@ -59,7 +59,7 @@ install_panel() {
   echo 'Checking persisted storage and native workers'
   docker exec -i "$cid" node - "$1" "$work/data" <<'NODE'
 const fs = require('node:fs');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const [phase, data] = process.argv.slice(2);
 if (process.env.DATA_DIR !== data || !fs.statSync(data + '/platter.db').size) process.exit(1);
 if (process.env.PLATTER_CONTAINER_NETWORK !== 'bridge') process.exit(1);
@@ -81,6 +81,12 @@ if (phase === 'fresh') {
   fs.writeFileSync(root + '/marker', 'saved', { flag: 'wx' });
 }
 if (fs.readFileSync(root + '/marker', 'utf8') !== 'saved') process.exit(1);
+// A release image must contain the recovery entrypoint and its dependencies.
+// No mounted database path, credentials or interactive input are passed.
+const offline = spawnSync(process.execPath, ['apps/api/dist/maintenance/recover-owner.js', 'password'], {
+  input: '', env: {}, encoding: 'utf8', timeout: 10000, maxBuffer: 8192,
+});
+if (offline.status !== 1 || !offline.stderr.includes('private interactive terminal')) process.exit(1);
 function worker(name, request) {
   const result = JSON.parse(execFileSync('/app/target/release/platter-' + name, {
     input: JSON.stringify(request),
