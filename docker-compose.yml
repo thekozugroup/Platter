@@ -8,6 +8,7 @@ services:
       dockerfile: Dockerfile
     container_name: platter
     restart: unless-stopped
+    stop_grace_period: 25s
     # The first visitor can claim a new instance. Keep setup local by default.
     ports:
       - '${PLATTER_BIND:-127.0.0.1}:${PLATTER_PORT:-8080}:8080'

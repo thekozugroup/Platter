@@ -377,20 +377,14 @@ generate_secret() {
   return 1
 }
 
-# The GID that owns the Docker socket. Platter runs unprivileged inside the container, so it
-# needs this group added to reach the daemon. The usual advice is "it's 999" — it is 999 on
-# Debian and Ubuntu, 998 on Arch, 0 on some Docker Desktop setups, and whatever the sysadmin
-# chose everywhere else, so it is read rather than assumed.
+# The container can see a different group than the host on Docker Desktop,
+# rootless Docker and daemons with user namespace remapping. Measure it with
+# the image we are about to run, bypassing its normal entrypoint.
 detect_docker_gid() {
-  _sock=$PLATTER_DOCKER_SOCKET
-  # Rootless Docker maps the daemon user's primary group to container GID 0.
-  case "$(docker info --format '{{json .SecurityOptions}}')" in
-    *rootless*) printf '0\n'; return 0 ;;
-  esac
-  [ -S "$_sock" ] || return 1
-  stat -c '%g' "$_sock" 2>/dev/null && return 0 # GNU coreutils
-  stat -f '%g' "$_sock" 2>/dev/null && return 0 # BSD and macOS
-  return 1
+  docker run --rm --pull never --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --user 1001:1001 --entrypoint /usr/bin/stat \
+    --mount "type=bind,source=$PLATTER_DOCKER_SOCKET,target=/var/run/docker.sock,readonly" \
+    "$PLATTER_IMAGE" -Lc %g /var/run/docker.sock
 }
 
 # This host's address on the network, taken from the source address the kernel would put on a
@@ -617,11 +611,6 @@ validate_path "$PLATTER_DOCKER_SOCKET" PLATTER_DOCKER_SOCKET
 [ "$PLATTER_DOCKER_SOCKET" -ef "${_endpoint#unix://}" ] ||
   die "The configured Docker socket differs from the active Docker endpoint." \
     "Select the matching Docker context or correct PLATTER_DOCKER_SOCKET."
-DOCKER_GID=$(env_get DOCKER_GID || detect_docker_gid) || die "Could not determine the Docker socket group."
-case "$DOCKER_GID" in
-  ''|*[!0-9]*) die "Invalid Docker socket group. Check DOCKER_GID." ;;
-esac
-
 # A fixed container name and identical Compose project names must never
 # allow a second install directory to replace the first one on the same daemon.
 if _active=$(docker container inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$CONTAINER_NAME" 2>/dev/null); then
@@ -640,7 +629,7 @@ else
 fi
 info "image             $PLATTER_IMAGE"
 info "data directory    $PLATTER_DATA_DIR"
-info "Docker socket     $PLATTER_DOCKER_SOCKET (group $DOCKER_GID)"
+info "Docker socket     $PLATTER_DOCKER_SOCKET"
 info "web interface     $PLATTER_BIND:$PLATTER_PORT"
 note "Access to Docker gives Platter control of the daemon and its containers."
 case "$PLATTER_BIND" in
@@ -666,9 +655,16 @@ elif ! docker pull "$PLATTER_IMAGE"; then
   warn "Using the local copy of $PLATTER_IMAGE."
 fi
 
+DOCKER_GID=$(env_get DOCKER_GID || detect_docker_gid) ||
+  die "Could not determine the Docker socket group inside $PLATTER_IMAGE."
+case "$DOCKER_GID" in
+  ''|*[!0-9]*) die "Invalid Docker socket group. Check DOCKER_GID." ;;
+esac
+info "socket group      $DOCKER_GID"
+
 # Use the daemon's UID map, including rootless Docker. A private random marker
 # ties the one-time ownership change to the directory just created by mkdir.
-# No helper sees the Docker socket. Never chown existing files or directories.
+# Storage helpers have no socket access. Never chown an existing directory.
 umask 077
 mkdir -p "$DIR" || die "Cannot create $DIR."
 data_probe() {
@@ -789,6 +785,7 @@ services:
     image: ${PLATTER_IMAGE:-platter:local}
     container_name: platter
     restart: unless-stopped
+    stop_grace_period: 25s
     # The first visitor can claim a new instance. Keep setup local by default.
     ports:
       - '${PLATTER_BIND:-127.0.0.1}:${PLATTER_PORT:-8080}:8080'

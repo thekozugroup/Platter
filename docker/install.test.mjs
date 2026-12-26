@@ -64,7 +64,9 @@ async function fixture(t) {
     case "$*" in
       context*) echo "unix://$SOCKET" ;;
       "container inspect"*) [ -n "$ACTIVE" ] && echo "$ACTIVE" ;;
-      "info --format"*) echo "$SECURITY" ;;
+      "run "*"--entrypoint /usr/bin/stat "*)
+        [ "$FAIL" != stat ] || exit 1
+        echo "$SOCKET_GID" ;;
       "build "*) [ "$FAIL" != build ] ;;
       "run "*"--user 1001:1001"*)
         [ "$FAIL" != write ] || exit 1
@@ -101,6 +103,7 @@ async function fixture(t) {
           PATH: root + ':' + process.env.PATH,
           TRACE: trace,
           SOCKET: socket,
+          SOCKET_GID: '1000',
           ROOT: root,
           ...extra,
         },
@@ -131,7 +134,11 @@ test('checkout build uses a local tag, private settings, UID probe and loopback 
   assert.match(env, /^PLATTER_BIND=127\.0\.0\.1$/m);
   assert.ok(env.includes('PLATTER_DATA_DIR=' + f.data));
   assert.ok(env.includes('PLATTER_DOCKER_SOCKET=' + f.socket));
-  assert.ok(env.includes('DOCKER_GID=' + statSync(f.socket).gid));
+  assert.match(env, /^DOCKER_GID=1000$/m);
+  assert.match(
+    result.log,
+    /--user 1001:1001 --entrypoint \/usr\/bin\/stat .*docker\.sock,readonly platter:local -Lc %g/,
+  );
   assert.doesNotMatch(result.output, /JWT_SECRET/);
   assert.match(env, /^PLATTER_STORAGE_ID=\.platter-store\.[A-Za-z0-9]{12}$/m);
   const storage = JSON.parse(read(join(f.root, 'storage-request')));
@@ -161,7 +168,7 @@ test('rootless daemon, explicit IPv4 bind and saved release settings survive upg
     ['--image', 'example/platter:pin', '--bind', '192.0.2.7', '--port', '8090'],
     {
       DOCKER_HOST: 'unix://' + f.socket,
-      SECURITY: '["name=rootless"]',
+      SOCKET_GID: '0',
     },
   );
   assert.equal(result.status, 0, result.output);
@@ -175,10 +182,22 @@ test('rootless daemon, explicit IPv4 bind and saved release settings survive upg
   assert.equal(read(f.env), env);
   assert.match(upgrade.log, /docker pull example\/platter:pin/);
   assert.match(upgrade.log, /192\.0\.2\.7:8090/);
+  assert.doesNotMatch(upgrade.log, /--entrypoint \/usr\/bin\/stat/);
   const blocked = f.run(['--build']);
   assert.equal(blocked.status, 1);
   assert.doesNotMatch(blocked.log, /docker build|docker pull|docker run/);
   assert.equal(read(f.env), env);
+});
+
+test('a failed or malformed socket measurement stops before creating storage', async (t) => {
+  const f = await fixture(t);
+  for (const extra of [{ FAIL: 'stat' }, { SOCKET_GID: '' }, { SOCKET_GID: 'admin' }]) {
+    const result = f.run(['--build'], extra);
+    assert.equal(result.status, 1);
+    assert.match(result.output, /Docker socket group/);
+    assert.doesNotMatch(result.log, /--user 0:0| up /);
+    assert.equal(existsSync(f.dir), false);
+  }
 });
 
 test('unwritable existing directory fails without ownership changes, start or config writes', async (t) => {
@@ -421,6 +440,7 @@ test('checkout and standalone templates resolve identical binds, image and datab
   assert.equal(manual.build.context, repo);
   delete manual.build;
   assert.deepEqual(installed, manual);
+  assert.equal(manual.stop_grace_period, '25s');
   assert.equal(manual.ports[0].host_ip, '127.0.0.1');
   assert.equal(manual.environment.DATABASE_URL, 'file:' + f.data + '/platter.db');
   assert.equal(manual.environment.PLATTER_IMAGE, manual.image);

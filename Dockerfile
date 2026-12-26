@@ -1,10 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-# Platter ships as one image: the API serves the built SPA from the same origin, so a
-# deployment is a single container plus a volume — no reverse proxy, no CORS, no second
-# service to keep in sync. "Easily deployable" is the product promise; this file is where
-# it is either kept or broken.
-
+# Build Rust and TypeScript separately. The API serves the compiled dashboard.
 # Build for the target platform on the same libc as the runtime. Cargo and
 # registry sources stay in this layer, outside the deployed control panel.
 FROM rust:1.96-slim-bookworm AS native
@@ -52,8 +48,21 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
 # ---------------------------------------------------------------------------
 # Build — compiles shared, then the API against it, then the SPA
 # ---------------------------------------------------------------------------
+# Select the source files explicitly. A checkout may also contain operator
+# configuration and game worlds in a custom installer directory.
+FROM scratch AS sources
+COPY tsconfig.base.json /
+COPY packages/shared/tsconfig.json /packages/shared/
+COPY packages/shared/src /packages/shared/src
+COPY apps/api/tsconfig.json /apps/api/
+COPY apps/api/prisma /apps/api/prisma
+COPY apps/api/src /apps/api/src
+COPY apps/web/index.html apps/web/vite.config.ts apps/web/tsconfig.json /apps/web/
+COPY apps/web/public /apps/web/public
+COPY apps/web/src /apps/web/src
+
 FROM deps AS build
-COPY . .
+COPY --from=sources / ./
 # Order is not arbitrary: the API's tsc resolves `@platter/shared` through its built
 # `dist`, and both the API and the web typecheck against the generated Prisma types.
 RUN pnpm --filter @platter/shared build \
@@ -110,6 +119,22 @@ RUN case "$(uname -m)" in \
       exit 1; \
     fi
 
+# Collect the small changing files separately from the much larger, stable
+# pnpm dependency tree. Keep all three symlink roots in their original layout.
+FROM scratch AS runtime-deps
+COPY --from=prod-deps /app/apps/api/node_modules /apps/api/node_modules
+COPY --from=prod-deps /app/packages/shared/node_modules /packages/shared/node_modules
+COPY --from=prod-deps /app/node_modules /node_modules
+
+FROM scratch AS assets
+COPY package.json pnpm-workspace.yaml LICENSE /
+COPY --from=build /app/packages/shared/package.json /packages/shared/
+COPY --from=build /app/packages/shared/dist /packages/shared/dist
+COPY --from=build /app/apps/api/package.json /apps/api/
+COPY --from=build /app/apps/api/prisma /apps/api/prisma
+COPY --from=build /app/apps/api/dist /apps/api/dist
+COPY --from=build /app/apps/web/dist /web
+
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
@@ -135,31 +160,17 @@ RUN apt-get update \
 WORKDIR /app
 
 # Run unprivileged. The one caveat is the Docker socket: to manage containers, this user
-# must be in the group that owns /var/run/docker.sock on the host, which compose supplies
+# must be in the socket's group as seen inside the container, which Compose supplies
 # via `group_add: [${DOCKER_GID}]` — see the security note in docker-compose.yml.
 RUN groupadd --system --gid 1001 platter \
  && useradd --system --uid 1001 --gid platter --create-home platter
 
-# node_modules comes from prod-deps, application code from build. pnpm's per-package
-# `node_modules` are symlink farms pointing into the root `.pnpm` store, so every one of
-# them has to come across or the links dangle — `packages/shared` included, because its
-# compiled output imports zod and resolves it through its own directory.
-COPY --from=prod-deps --chown=platter:platter /app/node_modules ./node_modules
-COPY --from=prod-deps --chown=platter:platter /app/apps/api/node_modules ./apps/api/node_modules
-COPY --from=prod-deps --chown=platter:platter /app/packages/shared/node_modules ./packages/shared/node_modules
-COPY --from=build --chown=platter:platter /app/packages/shared/dist ./packages/shared/dist
-COPY --from=build --chown=platter:platter /app/packages/shared/package.json ./packages/shared/
-COPY --from=build --chown=platter:platter /app/apps/api/dist ./apps/api/dist
-COPY --from=build --chown=platter:platter /app/apps/api/prisma ./apps/api/prisma
-COPY --from=build --chown=platter:platter /app/apps/api/package.json ./apps/api/
-COPY --from=build --chown=platter:platter /app/apps/web/dist ./web
-COPY --from=native --chmod=755 /src/target/release/platter-modpacks ./target/release/platter-modpacks
-COPY --from=native --chmod=755 /src/target/release/platter-storage ./target/release/platter-storage
-COPY --chown=platter:platter package.json pnpm-workspace.yaml ./
-COPY --chown=platter:platter docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
-
 RUN mkdir -p /data/backups /data/servers && chown -R platter:platter /data
+COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+# Leave application code and dependencies read-only to the runtime user.
+COPY --from=runtime-deps / ./
+COPY --from=assets / ./
+COPY --from=native --chmod=755 /src/target/release/platter-modpacks /src/target/release/platter-storage ./target/release/
 VOLUME ["/data"]
 
 USER platter
