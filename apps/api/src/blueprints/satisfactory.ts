@@ -1,4 +1,33 @@
-import type { BlueprintDefinition } from './index.js';
+import { PlatterError } from '@platter/shared';
+import type { BlueprintDefinition, EnvironmentHook } from './index.js';
+
+// The v1.9.10 wrapper passes SERVERMESSAGINGPORT for both -ReliablePort
+// and -ExternalReliablePort. Its HTTP API shares the game port number.
+export const satisfactoryEnvironment: EnvironmentHook = ({ server }) => {
+  const game = server.allocations.find((row) => row.name === 'game');
+  const api = server.allocations.find((row) => row.name === 'api');
+  const messaging = server.allocations.find((row) => row.name === 'messaging');
+  if (
+    !game ||
+    !api ||
+    game.protocol !== 'udp' ||
+    api.protocol !== 'tcp' ||
+    game.hostPort !== api.hostPort ||
+    game.hostIp !== api.hostIp
+  ) {
+    throw new PlatterError(
+      'invalid_state',
+      'Satisfactory needs one game and API port. In Network, change the API port to match the game port, then start the server.',
+    );
+  }
+  if (!messaging || messaging.protocol !== 'tcp' || game.hostPort === messaging.hostPort) {
+    throw new PlatterError(
+      'invalid_state',
+      'In Network, choose a separate TCP port for Satisfactory reliable messaging.',
+    );
+  }
+  return { SERVERGAMEPORT: String(game.hostPort), SERVERMESSAGINGPORT: String(messaging.hostPort) };
+};
 
 /**
  * Satisfactory, on `wolveix/satisfactory-server`.
@@ -122,7 +151,7 @@ export const satisfactoryBlueprint: BlueprintDefinition = {
       advanced: true,
     },
 
-    // Fixed by the blueprint: these have to agree with `ports` above.
+    // Hidden defaults are replaced with the actual allocations on each start.
     { key: 'SERVERGAMEPORT', label: 'Game port', type: 'number', default: 7777, hidden: true },
     {
       key: 'SERVERMESSAGINGPORT',

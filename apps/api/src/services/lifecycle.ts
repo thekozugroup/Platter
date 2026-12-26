@@ -30,7 +30,7 @@ import type {
 } from '../orchestration/driver.js';
 import { dropLogHub, getLogHub } from '../orchestration/log-buffer.js';
 import { getDriver, getDriverForNode } from '../orchestration/registry.js';
-import { reconcileBindAddresses, releasePorts } from './allocations.js';
+import { reconcileBindAddresses, releasePorts, toServerAllocation } from './allocations.js';
 import { buildEnvironment, getBlueprint, renderFileTemplates } from './blueprints.js';
 import { advertiseServer, withdrawServer } from './network.js';
 import { forgetPlayerHistory } from './players.js';
@@ -225,17 +225,18 @@ export async function withIdleServerLock<T>(serverId: string, work: () => Promis
  * A server created without a first install is idle too. Creation holds this same lock
  * until it has either queued its first install or returned the uninstalled server.
  */
-export async function withStoppedServer(
+export async function withStoppedServer<T>(
   serverId: string,
-  stage: (server: ServerRow) => Promise<void>,
-): Promise<void> {
-  await withIdleServerLock(serverId, async () => {
+  stage: (server: ServerRow) => Promise<T>,
+  setting: 'modpack' | 'ports' = 'modpack',
+): Promise<T> {
+  return withIdleServerLock(serverId, async () => {
     const { server, driver } = await loadServer(serverId);
     if (server.suspended) {
-      throw invalidState('A suspended server cannot change its modpack.');
+      throw invalidState(`A suspended server cannot change its ${setting}.`);
     }
     if (!['offline', 'provisioning', 'install_failed', 'crashed'].includes(server.status)) {
-      throw invalidState('Stop the server before changing its modpack.');
+      throw invalidState(`Stop the server before changing its ${setting}.`);
     }
     // The database can lag the daemon, including after an out-of-band start.
     const state = await driver.inspect(serverId);
@@ -244,12 +245,13 @@ export async function withStoppedServer(
       state.restarting ||
       !['absent', 'created', 'exited'].includes(state.state)
     ) {
-      throw invalidState('The server container must be stopped before changing its modpack.');
+      throw invalidState(`The server container must be stopped before changing its ${setting}.`);
     }
-    await stage(server);
+    const result = await stage(server);
     // A pending crash retry would otherwise boot the new version without a human start.
     // Only cancel it once the write succeeds, while the supervisor is still excluded.
     if (server.status === 'crashed') clearCrashRecord(serverId);
+    return result;
   });
 }
 
@@ -406,31 +408,6 @@ async function writeBlueprintFiles(
       throw error;
     }
   }
-}
-
-/**
- * Allocation rows joined to the blueprint's port definitions. This is the shape the wire
- * uses and the shape blueprint hooks read, so the join happens once, here.
- */
-function toServerAllocations(
-  blueprint: Blueprint,
-  allocations: readonly Allocation[],
-): ServerAllocation[] {
-  const declared = new Map(blueprint.ports.map((port) => [port.name, port]));
-  return allocations.map((allocation) => {
-    const port = allocation.portName === null ? undefined : declared.get(allocation.portName);
-    return {
-      name: allocation.portName ?? 'game',
-      hostIp: allocation.hostIp,
-      hostPort: allocation.hostPort,
-      // A port the blueprint no longer declares is published straight through. It is the
-      // only mapping that cannot be wrong, and it keeps an old server reachable after a
-      // blueprint edit rather than silently unpublishing it.
-      containerPort: port?.containerPort ?? allocation.hostPort,
-      protocol: allocation.protocol === 'udp' ? 'udp' : 'tcp',
-      primary: allocation.primary,
-    };
-  });
 }
 
 function toPortBindings(allocations: readonly ServerAllocation[]): PortBinding[] {
@@ -728,7 +705,7 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     const dataDir = serverDataDir(serverId);
     await mkdir(dataDir, { recursive: true });
     const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
-    const allocations = toServerAllocations(blueprint, bound);
+    const allocations = bound.map((row) => toServerAllocation(row, blueprint));
     const env = buildEnv(server, blueprint, allocations);
     await writeBlueprintFiles(serverId, blueprint, env, { force: options.force });
     assertNotCancelled();
@@ -827,7 +804,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
   // Re-bound here, not only at provision time: a blueprint that has since marked a port
   // loopback-only must take effect on the next boot of servers that already exist.
   const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
-  const allocations = toServerAllocations(blueprint, bound);
+  const allocations = bound.map((row) => toServerAllocation(row, blueprint));
   const env = buildEnv(server, blueprint, allocations);
   await writeBlueprintFiles(serverId, blueprint, env);
 

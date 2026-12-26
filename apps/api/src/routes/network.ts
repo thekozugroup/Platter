@@ -53,6 +53,7 @@ const allocationsResponseSchema = z.object({ data: z.array(serverAllocationSchem
 const changePortRequestSchema = z.object({ hostPort: portSchema });
 const changePortResponseSchema = z.object({
   allocation: serverAllocationSchema,
+  pairedAllocation: serverAllocationSchema.optional(),
   requiresRestart: z.boolean(),
 });
 
@@ -144,11 +145,13 @@ const serverNetworkRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireServerAccess('settings.write'),
       schema: {
         tags: ['network'],
-        summary: 'Change the host port for one allocation',
+        summary: 'Change a server port',
         description:
           'Checked against every other allocation on the node and, for a local node, ' +
           "against the OS itself. Takes effect on the server's next start — a container " +
-          'already running keeps its current port mapping until then.',
+          'already running keeps its current port mapping until then. Stop Satisfactory ' +
+          'before editing ports. Its game (UDP) and API (TCP) share a number. Changing ' +
+          'either returns the other as pairedAllocation. Messaging uses a separate number.',
         params: portParamSchema,
         body: changePortRequestSchema,
         response: { 200: changePortResponseSchema },
@@ -164,7 +167,14 @@ const serverNetworkRoutes: FastifyPluginAsync = async (fastify) => {
         action: 'server.updated',
         targetType: 'server',
         targetId: request.params.serverId,
-        metadata: { portName: request.params.portName, hostPort: request.body.hostPort },
+        metadata: {
+          portName: request.params.portName,
+          hostPort: request.body.hostPort,
+          ...(result.pairedAllocation && {
+            pairedPortName: result.pairedAllocation.name,
+            pairedHostPort: result.pairedAllocation.hostPort,
+          }),
+        },
       });
       return result;
     },

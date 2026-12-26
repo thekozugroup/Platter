@@ -3,6 +3,7 @@ import type { Allocation, Node as NodeRow, Server as ServerRow } from '@prisma/c
 import type { FastifyBaseLogger } from 'fastify';
 import { LIMITS, PlatterError, type Blueprint, type ServerAllocation } from '@platter/shared';
 import { prisma } from '../db.js';
+import { toServerAllocation } from './allocations.js';
 import { badRequest, invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { parseDockerEndpoint } from '../orchestration/docker.js';
 import { assignHostnames, hostnameFor, isValidHostnameChain } from '../net/hostname.js';
@@ -92,24 +93,12 @@ function isLocalNode(node: NodeRow): boolean {
   }
 }
 
-function toWireAllocation(row: Allocation, blueprint: Blueprint | null): ServerAllocation {
-  const containerPort = blueprint?.ports.find((port) => port.name === row.portName)?.containerPort;
-  return {
-    name: row.portName ?? 'game',
-    hostIp: row.hostIp,
-    hostPort: row.hostPort,
-    containerPort: containerPort ?? row.hostPort,
-    protocol: row.protocol === 'udp' ? 'udp' : 'tcp',
-    primary: row.primary,
-  };
-}
-
 function toWireAllocations(
   rows: readonly Allocation[],
   blueprint: Blueprint | null,
 ): ServerAllocation[] {
   return rows
-    .map((row) => toWireAllocation(row, blueprint))
+    .map((row) => toServerAllocation(row, blueprint))
     .sort(
       (left, right) =>
         Number(right.primary) - Number(left.primary) || left.hostPort - right.hostPort,
@@ -437,6 +426,7 @@ export async function listServerAllocations(serverId: string): Promise<ServerAll
 
 export interface ChangePortResult {
   allocation: ServerAllocation;
+  pairedAllocation?: ServerAllocation;
   /** The container already exists with the old mapping baked in — Docker port bindings
    * are fixed at creation, so this only takes effect the next time the server starts. */
   requiresRestart: boolean;
@@ -468,35 +458,86 @@ export async function changeServerPort(
   if (!target) throw notFound('port');
 
   const blueprint = await findBlueprint(server.blueprintKey);
-  if (target.hostPort === hostPort) {
-    return { allocation: toWireAllocation(target, blueprint), requiresRestart: false };
+  const satisfactory = server.blueprintKey === 'satisfactory';
+  const moving = [target];
+  if (satisfactory && (portName === 'game' || portName === 'api')) {
+    const other = allocations.find(
+      (row) => row.portName === (portName === 'game' ? 'api' : 'game'),
+    );
+    if (!other || other.protocol === target.protocol || other.hostIp !== target.hostIp)
+      throw invalidState('Check the Satisfactory game and API bindings on this node.');
+    moving.push(other);
   }
 
-  const existing = await prisma.allocation.findFirst({
-    where: { nodeId: node.id, hostPort, protocol: target.protocol, id: { not: target.id } },
-    select: { id: true },
+  const result = (changed: boolean): ChangePortResult => ({
+    allocation: toServerAllocation({ ...target, hostPort }, blueprint),
+    ...(moving[1] && {
+      pairedAllocation: toServerAllocation({ ...moving[1], hostPort }, blueprint),
+    }),
+    requiresRestart: changed && !satisfactory && server.containerId !== null,
   });
-  if (existing) throw portConflict(hostPort, node);
+  if (moving.every((row) => row.hostPort === hostPort)) return result(false);
 
-  if (isLocalNode(node)) {
-    const free = await isPortFree(hostPort, target.protocol === 'udp' ? 'udp' : 'tcp');
-    if (!free) throw portConflict(hostPort, node);
-  }
+  const move = async () => {
+    if (isLocalNode(node)) {
+      for (const row of moving) {
+        if (!(await isPortFree(hostPort, row.protocol === 'udp' ? 'udp' : 'tcp')))
+          throw portConflict(hostPort, node);
+      }
+    }
+    try {
+      await prisma.$transaction(async (tx) => {
+        const existing = await tx.allocation.findMany({
+          where: { nodeId: node.id, hostPort, id: { notIn: moving.map((row) => row.id) } },
+        });
+        // A server may already use the other protocol for an unrelated
+        // purpose, but Satisfactory messaging must keep a separate number.
+        if (
+          existing.some(
+            (row) =>
+              row.serverId !== null &&
+              (satisfactory || row.serverId !== serverId || row.protocol === target.protocol),
+          )
+        )
+          throw portConflict(hostPort, node);
 
-  let updated: Allocation;
-  try {
-    updated = await prisma.allocation.update({ where: { id: target.id }, data: { hostPort } });
-  } catch (error) {
-    // The unique constraint on (nodeId, hostIp, hostPort, protocol) is the final word: a
-    // concurrent change that won the race here is not a bug, just the expected outcome.
-    if (isPrismaKnownError(error) && error.code === 'P2002') throw portConflict(hostPort, node);
-    throw error;
-  }
-
-  return {
-    allocation: toWireAllocation(updated, blueprint),
-    requiresRestart: server.containerId !== null,
+        for (const row of moving) {
+          const where = { id: row.id, serverId, hostPort: row.hostPort, portName: row.portName };
+          const recycled = existing.find(
+            (item) =>
+              item.serverId === null &&
+              item.protocol === row.protocol &&
+              item.hostIp === row.hostIp,
+          );
+          if (recycled) {
+            // Reuse a free row without overwriting a provision in progress.
+            if (recycled.portName !== null) throw portConflict(hostPort, node);
+            await tx.allocation.update({
+              where,
+              data: { serverId: null, portName: null, primary: false },
+            });
+            await tx.allocation.update({
+              where: { id: recycled.id, serverId: null, portName: null },
+              data: { serverId, portName: row.portName, primary: row.primary },
+            });
+          } else {
+            await tx.allocation.update({ where, data: { hostPort } });
+          }
+        }
+      });
+    } catch (error) {
+      if (isPrismaKnownError(error) && (error.code === 'P2002' || error.code === 'P2025'))
+        throw portConflict(hostPort, node);
+      throw error;
+    }
+    return result(true);
   };
+
+  if (!satisfactory) return move();
+  // Avoid a static cycle: lifecycle also calls network on startup. Never free
+  // a live game's old address or apply a stale edit after a queued restart.
+  const { withStoppedServer } = await import('./lifecycle.js');
+  return withStoppedServer(serverId, move, 'ports');
 }
 
 // ---------------------------------------------------------------------------

@@ -385,6 +385,64 @@ async function addCollaborator(
   return user;
 }
 
+describe('Satisfactory game and API ports', () => {
+  it('requires settings access and reports both changed bindings to the caller and the audit log', async () => {
+    const owner = await createTestUser('owner');
+    const created = await app.inject({
+      method: 'POST',
+      url: `${BASE}/servers`,
+      headers: authHeaders(owner),
+      payload: {
+        name: 'Factory',
+        blueprintKey: 'satisfactory',
+        nodeId,
+        limits: { memoryMb: 8192, diskMb: 25600 },
+        startOnCreate: false,
+        autoStart: false,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const serverId = created.json().id as string;
+    const viewer = await addCollaborator(serverId, ['server.view']);
+    const url = `${BASE}/servers/${serverId}/network/allocations`;
+    const bindings = await app.inject({ method: 'GET', url, headers: authHeaders(viewer) });
+    expect(bindings.statusCode).toBe(200);
+    const rows = bindings.json<{ data: { name: string; hostPort: number }[] }>().data;
+    const game = rows.find((row) => row.name === 'game')!;
+    expect(rows).toContainEqual(expect.objectContaining({ name: 'api', hostPort: game.hostPort }));
+    const hostPort = [27837, 27838, 27839].find((port) =>
+      rows.every((row) => port !== row.hostPort),
+    )!;
+    const edit = (actor: TestUser) =>
+      app.inject({
+        method: 'PATCH',
+        url: url + '/api',
+        headers: authHeaders(actor),
+        payload: { hostPort },
+      });
+    expect((await edit(viewer)).statusCode).toBe(403);
+    const where = { targetId: serverId, action: 'server.updated' };
+    expect(await prisma.auditLog.count({ where })).toBe(0);
+    expect(await prisma.allocation.count({ where: { serverId, hostPort: game.hostPort } })).toBe(2);
+
+    const result = await edit(owner);
+    expect(result.statusCode).toBe(200);
+    expect(result.json()).toMatchObject({
+      allocation: { name: 'api', protocol: 'tcp', hostPort, containerPort: hostPort },
+      pairedAllocation: { name: 'game', protocol: 'udp', hostPort, containerPort: hostPort },
+      requiresRestart: false,
+    });
+    expect(await prisma.allocation.count({ where: { serverId, hostPort } })).toBe(2);
+    const entry = await prisma.auditLog.findFirstOrThrow({ where });
+    expect(JSON.parse(entry.metadata)).toMatchObject({
+      portName: 'api',
+      hostPort,
+      pairedPortName: 'game',
+      pairedHostPort: hostPort,
+    });
+  });
+});
+
 describe('a schedule costs what its action costs', () => {
   /**
    * `schedules.write` gated create *and* "run now", and the dispatcher in

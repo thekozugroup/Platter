@@ -46,6 +46,7 @@ import { withDataEdit } from '../lib/restore-guard.js';
 import { getDriver } from '../orchestration/registry.js';
 import {
   allocatePorts,
+  toServerAllocation,
   claimAllocations,
   releasePorts,
   releaseReservations,
@@ -230,18 +231,8 @@ function toAllocations(
   rows: readonly Allocation[],
   blueprint: Blueprint | null,
 ): ServerAllocation[] {
-  const containerPorts = new Map(
-    blueprint?.ports.map((port) => [port.name, port.containerPort]) ?? [],
-  );
   return rows
-    .map((row) => ({
-      name: row.portName ?? 'game',
-      hostIp: row.hostIp,
-      hostPort: row.hostPort,
-      containerPort: containerPorts.get(row.portName ?? '') ?? row.hostPort,
-      protocol: row.protocol === 'udp' ? ('udp' as const) : ('tcp' as const),
-      primary: row.primary,
-    }))
+    .map((row) => toServerAllocation(row, blueprint))
     .sort(
       (left, right) =>
         Number(right.primary) - Number(left.primary) || left.hostPort - right.hostPort,
@@ -909,7 +900,7 @@ export async function createServer(
   // defers installation to prepare an existing world.
   await (await getDriver(node.id)).assertDataMount();
 
-  const allocations = await allocatePorts(node.id, input.ports, blueprint.ports);
+  const allocations = await allocatePorts(node.id, input.ports, blueprint.ports, blueprint.key);
 
   const serverId = newId('srv');
   // A provisioning row is visible to other requests before the first install is

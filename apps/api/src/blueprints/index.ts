@@ -9,7 +9,7 @@ import { minecraftJavaBlueprint, minecraftJavaEnvironment } from './minecraft-ja
 import { palworldBlueprint, palworldEnvironment } from './palworld.js';
 import { projectZomboidBlueprint, projectZomboidEnvironment } from './project-zomboid.js';
 import { rustBlueprint } from './rust.js';
-import { satisfactoryBlueprint } from './satisfactory.js';
+import { satisfactoryBlueprint, satisfactoryEnvironment } from './satisfactory.js';
 import { terrariaBlueprint } from './terraria.js';
 import { valheimBlueprint } from './valheim.js';
 
@@ -87,6 +87,7 @@ export const ENVIRONMENT_HOOKS: ReadonlyMap<string, EnvironmentHook> = new Map([
   ['minecraft-java', minecraftJavaEnvironment],
   ['project-zomboid', projectZomboidEnvironment],
   ['palworld', palworldEnvironment],
+  ['satisfactory', satisfactoryEnvironment],
 ]);
 
 // Minecraft is the product's first-class game, and the mods, players and AI services all need

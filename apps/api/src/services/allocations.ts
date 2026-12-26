@@ -1,7 +1,13 @@
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
 import type { Allocation, Node as NodeRow, Prisma } from '@prisma/client';
-import { LIMITS, PlatterError, type BlueprintPort } from '@platter/shared';
+import {
+  LIMITS,
+  PlatterError,
+  type Blueprint,
+  type ServerAllocation,
+  type BlueprintPort,
+} from '@platter/shared';
 import { prisma } from '../db.js';
 import { isPrismaKnownError, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
@@ -128,6 +134,21 @@ function binding({ id, nodeId, hostIp, hostPort, protocol, portName, primary }: 
 
 function protocolOf(port: BlueprintPort): Protocol {
   return port.protocol === 'udp' ? 'udp' : 'tcp';
+}
+
+// One mapping for the server DTO, Network page and actual container.
+// Satisfactory advertises the ports the process listens on to clients.
+export function toServerAllocation(row: Allocation, blueprint: Blueprint | null): ServerAllocation {
+  const declared = blueprint?.ports.find((port) => port.name === row.portName);
+  return {
+    name: row.portName ?? 'game',
+    hostIp: row.hostIp,
+    hostPort: row.hostPort,
+    containerPort:
+      blueprint?.key === 'satisfactory' ? row.hostPort : (declared?.containerPort ?? row.hostPort),
+    protocol: row.protocol === 'udp' ? 'udp' : 'tcp',
+    primary: row.primary,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -365,6 +386,7 @@ export async function allocatePorts(
   nodeId: string,
   requested: Record<string, number>,
   blueprintPorts: readonly BlueprintPort[],
+  blueprintKey?: string,
 ): Promise<Allocation[]> {
   const node = await prisma.node.findUnique({ where: { id: nodeId } });
   if (!node) throw notFound('node');
@@ -394,55 +416,77 @@ export async function allocatePorts(
   }
 
   const primaryName = (blueprintPorts.find((port) => port.primary) ?? blueprintPorts[0])?.name;
-  const assigned = new Set<number>();
   const claimed: Allocation[] = [];
 
+  // Satisfactory exposes one address through two transports. Claim both
+  // together and skip the whole candidate if either protocol is occupied.
+  // Do not infer a pair from matching container ports (e.g. CS2 RCON).
+  const api =
+    blueprintKey === 'satisfactory'
+      ? blueprintPorts.find((port) => port.name === 'api')
+      : undefined;
+  if (
+    api &&
+    requested.game !== undefined &&
+    requested.api !== undefined &&
+    requested.game !== requested.api
+  ) {
+    throw portRejected('api', 'Satisfactory needs the same port for game (UDP) and API (TCP).');
+  }
+
+  const local = isLocalNode(node);
   try {
-    for (const blueprintPort of blueprintPorts) {
-      const protocol = protocolOf(blueprintPort);
-      const primary = blueprintPort.name === primaryName;
-      const explicit = requested[blueprintPort.name];
-
-      if (explicit !== undefined) {
-        if (explicit < LIMITS.minPort || explicit > LIMITS.maxPort) {
-          throw portRejected(
-            blueprintPort.name,
-            `Choose a port between ${LIMITS.minPort} and ${LIMITS.maxPort}.`,
-          );
-        }
-        if (blocked.has(explicit) || assigned.has(explicit)) {
-          throw unavailable(blueprintPort.name, explicit);
-        }
-        if (isLocalNode(node) && !(await isBindable(explicit, protocol))) {
-          throw unavailable(blueprintPort.name, explicit);
-        }
-
-        const row = await claim({
-          nodeId,
-          hostIp: bindAddressFor(blueprintPort, node),
-          hostPort: explicit,
-          protocol,
-          portName: blueprintPort.name,
-          primary,
-          reusableId: reusable.get(`${protocol}/${explicit}`),
-        });
-        if (!row) throw unavailable(blueprintPort.name, explicit);
-
-        assigned.add(explicit);
-        claimed.push(row);
-        continue;
+    for (const port of blueprintPorts) {
+      if (port === api) continue;
+      const pair = api && port.name === 'game';
+      const group = pair ? [port, api] : [port];
+      const explicit = requested[port.name] ?? (pair ? requested.api : undefined);
+      if (explicit !== undefined && (explicit < LIMITS.minPort || explicit > LIMITS.maxPort)) {
+        throw portRejected(
+          port.name,
+          `Choose a port between ${LIMITS.minPort} and ${LIMITS.maxPort}.`,
+        );
       }
 
-      const row = await allocateFromRange(node, {
-        protocol,
-        hostIp: bindAddressFor(blueprintPort, node),
-        portName: blueprintPort.name,
-        primary,
-        skip: (candidate) => blocked.has(candidate) || assigned.has(candidate),
-        reusable,
-      });
-      assigned.add(row.hostPort);
-      claimed.push(row);
+      const start = explicit ?? Math.max(LIMITS.minPort, node.portRangeStart);
+      const end = explicit ?? Math.min(LIMITS.maxPort, node.portRangeEnd);
+      let found = false;
+      for (let candidate = start; candidate <= end; candidate += 1) {
+        if (blocked.has(candidate) || (pair && candidate === requested.messaging)) continue;
+        if (
+          local &&
+          !(await Promise.all(group.map((item) => isBindable(candidate, protocolOf(item))))).every(
+            Boolean,
+          )
+        )
+          continue;
+
+        const before = claimed.length;
+        for (const item of group) {
+          const protocol = protocolOf(item);
+          const row = await claim({
+            nodeId,
+            hostIp: bindAddressFor(item, node),
+            hostPort: candidate,
+            protocol,
+            portName: item.name,
+            primary: item.name === primaryName,
+            reusableId: reusable.get(`${protocol}/${candidate}`),
+          });
+          if (!row) break;
+          claimed.push(row);
+        }
+        if (claimed.length - before === group.length) {
+          blocked.add(candidate);
+          found = true;
+          break;
+        }
+        await releaseReservations(claimed.splice(before));
+      }
+      if (!found) {
+        if (explicit !== undefined) throw unavailable(port.name, explicit);
+        throw exhausted(node);
+      }
     }
 
     return claimed;
@@ -453,42 +497,6 @@ export async function allocatePorts(
     await releaseReservations(claimed);
     throw error;
   }
-}
-
-interface RangePick {
-  protocol: Protocol;
-  hostIp: string;
-  portName: string;
-  primary: boolean;
-  skip: (hostPort: number) => boolean;
-  /** `protocol/port` -> id of a free row that predates this call. */
-  reusable: Map<string, string>;
-}
-
-async function allocateFromRange(node: NodeRow, pick: RangePick): Promise<Allocation> {
-  const start = Math.max(LIMITS.minPort, node.portRangeStart);
-  const end = Math.min(LIMITS.maxPort, node.portRangeEnd);
-  const local = isLocalNode(node);
-
-  for (let candidate = start; candidate <= end; candidate += 1) {
-    if (pick.skip(candidate)) continue;
-    if (local && !(await isBindable(candidate, pick.protocol))) continue;
-
-    const row = await claim({
-      nodeId: node.id,
-      hostIp: pick.hostIp,
-      hostPort: candidate,
-      protocol: pick.protocol,
-      portName: pick.portName,
-      primary: pick.primary,
-      reusableId: pick.reusable.get(`${pick.protocol}/${candidate}`),
-    });
-    // null means another provision took this number while we were probing it. That is the
-    // expected outcome under concurrency, not a failure: try the next one.
-    if (row) return row;
-  }
-
-  throw exhausted(node);
 }
 
 /** The surrounding capacity transaction must roll back any partial claim. */
@@ -505,7 +513,21 @@ export async function claimAllocations(
     });
     // A long wait for SQLite can outlast a lease. Check again before
     // allowing the transaction to commit.
-    if (claimed.count === rows.length && rows.every(owns)) return;
+    // The SQL unique index is per protocol and interface. A concurrent
+    // claimant can still have taken the same number for a different server.
+    if (
+      claimed.count === rows.length &&
+      !(await tx.allocation.findFirst({
+        where: {
+          nodeId: rows[0]!.nodeId,
+          hostPort: { in: rows.map((row) => row.hostPort) },
+          serverId: { not: serverId },
+        },
+        select: { id: true },
+      })) &&
+      rows.every(owns)
+    )
+      return;
   }
   throw new PlatterError('no_allocation_available', 'The port reservation changed. Try again.', {
     retryable: true,
