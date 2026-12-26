@@ -662,6 +662,70 @@ describe('Modrinth pack lifecycle', () => {
 
   afterAll(() => app.close());
 
+  it('records readiness only on the right boot and resets it across restart and rollback', async () => {
+    const { id } = await create();
+    const saved = async () => JSON.parse((await row(id)).modpackBoot!);
+    expect(await saved()).toMatchObject({ state: 'staged' });
+    const driver = await driverFor();
+    driver.failNext('start');
+    await expect(lifecycle.startServer(id)).rejects.toThrow();
+    expect(await saved()).toMatchObject({ state: 'attempted' });
+    await lifecycle.startServer(id);
+    const first = await saved();
+    const state = await driver.inspect(id);
+    const boot = { id: state.id!, startedAt: state.startedAt! };
+    const hub = getLogHub(id);
+    const loader = '[main/INFO]: Loading Minecraft 1.21.1 with Fabric Loader 0.16.1';
+    hub.append({ stream: 'stdout', content: loader, boot });
+    expect(await saved()).toEqual(first);
+    hub.append({
+      stream: 'stdout',
+      content: '[Server thread/INFO]: Done (3.0s)! For help, type "help"',
+      boot,
+    });
+    await waitForStatus('running', id);
+    const ready = await saved();
+    expect(ready).toMatchObject({
+      state: 'ready',
+      loader: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    hub.append({ stream: 'stdout', content: loader.replace('0.16.1', '0.16.2'), boot });
+    expect(await saved()).toEqual(ready);
+    // Keep this a silent exit so only the supervisor owns the crash.
+    driver.crash(id, { exitCode: 1, message: 'Process exited' });
+    const now = Date.now();
+    await lifecycle.superviseOnce(now);
+    expect(await statusOf(id)).toBe('crashed');
+    expect(await saved()).toEqual(ready);
+    await lifecycle.superviseOnce(now + 6000);
+    expect(await statusOf(id)).toBe('starting');
+    expect(await saved()).toMatchObject({ state: 'attempted' });
+    expect((await saved()).container).not.toBe(first.container);
+    await lifecycle.killServer(id);
+    await stageModrinthPack(await row(id), next, app.log, OWNER_ID);
+    await stageModrinthPack(await row(id), pin, app.log, OWNER_ID);
+    expect(await saved()).toMatchObject({ state: 'staged' });
+  });
+
+  it('retains readiness across panel restarts only with a current Minecraft probe', async () => {
+    const { id } = await create();
+    await lifecycle.startServer(id);
+    const driver = await driverFor();
+    const state = await driver.inspect(id);
+    lifecycle.resetLifecycleState();
+    resetLogHubs();
+    vi.spyOn(driver, 'inspect').mockResolvedValue({
+      ...state,
+      minecraftResponding: true,
+      minecraftProbeSinceBoot: true,
+    });
+    await lifecycle.reconcile();
+    expect(JSON.parse((await row(id)).modpackBoot!)).toMatchObject({
+      state: 'ready',
+      loader: null,
+    });
+  });
+
   it('pauses on the third confirmed OOM during slow pack boots and permits a manual start', async () => {
     const { id } = await create();
     const driver = await driverFor();

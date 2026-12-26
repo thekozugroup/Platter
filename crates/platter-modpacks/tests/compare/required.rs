@@ -31,7 +31,7 @@ fn only_direct_required_mods_with_sha512_are_scheduled() {
     rows[3]["env"] = json!({"server":"unsupported"});
     let doc = index(rows).to_string();
     let expected = json!({"ok":true,"data":{
-        "entries":[
+        "loaderVersion":"0.16.4", "entries":[
             {"path":"mods/alpha.jar","expected":{"sizeBytes":32,"sha512":"ab".repeat(64)}},
             {"path":"mods/名.JAR","expected":{"sizeBytes":103,"sha512":"f".repeat(128)}}
         ],
@@ -52,6 +52,16 @@ fn only_direct_required_mods_with_sha512_are_scheduled() {
         );
         assert_eq!(plan(&zip), expected);
     }
+}
+
+#[test]
+fn exposes_only_a_displayable_loader_in_the_private_plan() {
+    let mut doc = index(json!([]));
+    doc["dependencies"]["fabric-loader"] = json!("https://invalid.example/untrusted");
+    let result = plan(&pack(&doc));
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["data"]["loaderVersion"], Value::Null);
+    assert!(!result.to_string().contains("untrusted"));
 }
 
 #[test]
@@ -78,7 +88,7 @@ fn counts_exclusions_and_never_claims_empty_is_verified() {
         assert_eq!(
             plan(bytes),
             json!({"ok":true,"data":{
-                "entries":[], "bytes":0,
+                "loaderVersion":"0.16.4", "entries":[], "bytes":0,
                 "excluded":{"optional":0,"clientOnly":0,"other":0,"unverifiable":n,"overridden":0}
             }})
         );

@@ -522,6 +522,11 @@ export class DockerDriver implements OrchestrationDriver {
       ...(satisfactoryHealth && { satisfactoryHealth }),
       running: info.State.Running,
       ...(minecraftResponding ? { minecraftResponding: true } : {}),
+      ...(minecraftResponding &&
+        probe?.Start &&
+        Date.parse(probe.Start) > Date.parse(info.State.StartedAt) && {
+          minecraftProbeSinceBoot: true as const,
+        }),
       state: info.State.Status,
       // Docker keeps the last exit code forever; it is only meaningful once stopped.
       exitCode: info.State.Running ? null : info.State.ExitCode,
@@ -897,7 +902,15 @@ export class DockerDriver implements OrchestrationDriver {
       if (!id) throw new PlatterError('not_found', 'That container no longer exists.');
       const container = this.docker.getContainer(id);
       const info = await container.inspect(signal ? { abortSignal: signal } : {});
-      const decoder = new LogDecoder(info.Config.Tty === true);
+      const boot =
+        info.Id === id &&
+        info.State?.Running &&
+        info.State.Status === 'running' &&
+        info.Config.Labels?.[DRIVER_LABELS.blueprint] === 'minecraft-java' &&
+        Date.parse(info.State.StartedAt) > 0
+          ? { id, startedAt: info.State.StartedAt }
+          : undefined;
+      const decoder = new LogDecoder(info.Config.Tty === true, boot);
 
       // dockerode's container.logs({ follow: false }) collects the entire
       // response before returning it. The same modem supports streaming

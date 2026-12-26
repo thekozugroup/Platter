@@ -997,6 +997,13 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
       // After dispatch the worker owns the exchange. Wait for its result even
       // if shutdown starts between staging the last file and publishing it.
       checkShutdown();
+      // A crash can interrupt us after publication and before bookkeeping.
+      // Forget the old checkpoint first. A failed copy can lose a hint, but
+      // restored files must never inherit a previous boot's readiness.
+      if (server.modpackBoot) {
+        await prisma.server.update({ where: { id: row.serverId }, data: { modpackBoot: null } });
+        checkShutdown();
+      }
       const restored = await restoreServerFiles({
         root,
         archive,

@@ -31,6 +31,7 @@ import {
   type UpdateServerRequest,
   type UserRole,
 } from '@platter/shared';
+import { stagedPack } from './modpack-boot.js';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
 import { valheimSchedule } from '../blueprints/valheim.js';
@@ -177,7 +178,7 @@ export async function assertPackAccess(
   required: readonly ServerPermission[],
   log: FastifyBaseLogger,
   db: Prisma.TransactionClient = prisma,
-): Promise<void> {
+): Promise<ReadonlySet<ServerPermission>> {
   const user = await db.user.findUnique({
     where: { id: actorId },
     select: { role: true, suspended: true },
@@ -187,6 +188,7 @@ export async function assertPackAccess(
   if (!user || user.suspended || !role) throw denied();
   const held = await serverPermissionsFor(server, { id: actorId, role }, log, db);
   if (!held || required.some((permission) => !held.has(permission))) throw denied();
+  return held;
 }
 
 /**
@@ -890,7 +892,7 @@ export async function stageModrinthPack(
           status: fresh.status,
           variables: fresh.variables,
         },
-        data: { variables: JSON.stringify(values) },
+        data: { variables: JSON.stringify(values), modpackBoot: stagedPack(values) },
       });
       if (result.count !== 1) throw changed();
     });
@@ -997,6 +999,7 @@ export async function createServer(
             swapMb: limits.swapMb,
             ioWeight: limits.ioWeight,
             variables: JSON.stringify(variables),
+            ...(isPack && { modpackBoot: stagedPack(variables) }),
             autoStart: input.autoStart,
             autoRestart: input.autoRestart,
           },

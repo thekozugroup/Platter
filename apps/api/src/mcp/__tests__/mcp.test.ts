@@ -139,6 +139,7 @@ async function seed(): Promise<void> {
     data: {
       id: SERVER_ID,
       name: 'Survival',
+      modpackBoot: 'private-boot-checkpoint',
       blueprintKey: 'minecraft-java',
       nodeId: NODE_ID,
       ownerId: OWNER_ID,
@@ -489,6 +490,7 @@ describe('authorisation', () => {
       const result = await call(session.client, 'get_server', { serverId: SERVER_ID });
       const server = result.structured['server'] as { variables: Record<string, string> };
       expect(server.variables['RCON_PASSWORD']).toBe('[redacted]');
+      expect(JSON.stringify(result.structured)).not.toMatch(/modpackBoot|private-boot-checkpoint/);
       expect(result.structured['redactedVariables']).toEqual(['RCON_PASSWORD']);
       expect(JSON.stringify(result.structured)).not.toContain('super-secret-value');
     } finally {
@@ -892,6 +894,7 @@ describe('resources', () => {
       });
       const text = String(config.contents[0]?.text);
       expect(text).not.toContain('super-secret-value');
+      expect(text).not.toMatch(/modpackBoot|private-boot-checkpoint/);
       expect(text).toContain('[redacted]');
     } finally {
       await session.close();

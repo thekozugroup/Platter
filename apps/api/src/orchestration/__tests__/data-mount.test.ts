@@ -110,6 +110,31 @@ describe('Minecraft readiness', () => {
   );
 });
 
+it('marks only pings started after the exact Docker boot for a pack checkpoint', async () => {
+  const ping = 'localhost:25565 : online=0 max=20 motd=private';
+  const StartedAt = '2026-01-01T00:00:10.100Z';
+  for (const Start of [
+    undefined,
+    'invalid',
+    StartedAt,
+    '2026-01-01T00:00:09Z',
+    '2026-01-01T00:00:11Z',
+  ]) {
+    engine.inspect.mockResolvedValue({
+      Id: 'ctr',
+      State: {
+        Running: true,
+        Status: 'running',
+        StartedAt,
+        Health: { Status: 'healthy', Log: [{ Start, ExitCode: 0, Output: ping }] },
+      },
+    });
+    const state = await driver().inspect(id);
+    expect(Boolean(state.minecraftProbeSinceBoot)).toBe(Start === '2026-01-01T00:00:11Z');
+    expect(JSON.stringify(state)).not.toContain('private');
+  }
+});
+
 describe('console deadlines', () => {
   it('does not send a stale pause after a timed out attach resolves', async () => {
     const timeout = expireCallers(5000);

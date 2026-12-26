@@ -4,6 +4,8 @@ import {
   modpackFileCheckSchema,
   type CheckModpackFilesRequest,
   type ModpackFileCheck,
+  type ModpackBoot,
+  type ServerPermission,
 } from '@platter/shared';
 import { nativeUnavailable, runNative } from '../lib/native.js';
 import { serverDataDir } from '../lib/paths.js';
@@ -30,6 +32,11 @@ const entry = z.object({
 const planSchema = z
   .object({
     entries: z.array(entry).max(MAX_JARS),
+    loaderVersion: z
+      .string()
+      .max(128)
+      .regex(/^[a-zA-Z0-9_.+-]+$/)
+      .nullish(),
     bytes: z.number().int().min(0).max(MAX_BYTES),
     excluded: excludedModpackFilesSchema,
   })
@@ -98,7 +105,8 @@ export function checkRequiredMods(
   selection: PackSelection,
   input: CheckModpackFilesRequest,
   signal: AbortSignal,
-  assertCurrent: (signal: AbortSignal) => Promise<void>,
+  assertCurrent: (signal: AbortSignal) => Promise<ReadonlySet<ServerPermission>>,
+  readBoot: (loaderVersion: string | null, readLogs: boolean) => Promise<ModpackBoot>,
 ): Promise<ModpackFileCheck> {
   return withRequiredJars(
     serverId,
@@ -108,9 +116,11 @@ export function checkRequiredMods(
     planSchema,
     async (plan, combined) => {
       // A slow download can outlive a pin change or a permission grant.
-      await assertCurrent(combined);
+      const before = await assertCurrent(combined);
       const disk = await scan(serverId, input.expectedVersion, plan, combined);
-      await assertCurrent(combined);
+      const boot = await readBoot(plan.loaderVersion ?? null, before.has('console.read'));
+      const after = await assertCurrent(combined);
+      if (!after.has('console.read')) boot.loader = 'unavailable';
       const issues = { missing: group(), changed: group(), unsafe: group(), unchecked: group() };
       let matched = 0;
       let hashed = 0;
@@ -135,6 +145,7 @@ export function checkRequiredMods(
         projectId: input.projectId,
         versionId: input.expectedVersion,
         installerRecord: disk.installerRecord,
+        boot,
         complete:
           plan.entries.length > 0 &&
           disk.complete &&

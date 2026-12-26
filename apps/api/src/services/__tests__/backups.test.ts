@@ -762,7 +762,11 @@ describe('restoring a backup', () => {
     expect(await measureDiskUsage(root)).toBe(7 + 5 + 9);
     expect((await backups.getBackup(row.id)).lastRestoredAt).toBeNull();
     const since = Date.now();
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { modpackBoot: 'previous' } });
     await backups.restoreBackup(row.id);
+    expect(
+      (await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } })).modpackBoot,
+    ).toBeNull();
     const merged = await backups.getBackup(row.id);
     expect(merged.lastRestoredAt?.getTime()).toBeGreaterThanOrEqual(since);
     expect(backups.toBackupWire(merged).lastRestoredAt).toBe(merged.lastRestoredAt?.toISOString());
@@ -795,9 +799,13 @@ describe('restoring a backup', () => {
     });
     await writeFile(file, 'after backup');
     for (const truncate of [false, true]) {
+      await prisma.server.update({ where: { id: SERVER_ID }, data: { modpackBoot: 'previous' } });
       await expect(backups.restoreBackup(row.id, { truncate })).rejects.toMatchObject({
         code: 'bad_request',
       });
+      expect(
+        (await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } })).modpackBoot,
+      ).toBeNull();
       expect(await readFile(file, 'utf8')).toBe('after backup');
       expect((await backups.getBackup(row.id)).status).toBe('completed');
       expect(
@@ -1175,6 +1183,23 @@ describe('restore shutdown and claim recovery', () => {
       hold.open();
       await Promise.allSettled([restore]);
     }
+  });
+
+  it('cancels before dispatch when shutdown starts while invalidating boot evidence', async () => {
+    const { id, live } = await prepared();
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { modpackBoot: 'previous' } });
+    const worker = vi.spyOn(storage, 'restoreServerFiles');
+    const save = prisma.server.update.bind(prisma.server);
+    let shutdown: Promise<void> | undefined;
+    vi.spyOn(prisma.server, 'update').mockImplementationOnce(async (args) => {
+      shutdown = backups.drainBackupJobs();
+      return save(args);
+    });
+    await expect(backups.restoreBackup(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    await shutdown;
+    expect(worker).not.toHaveBeenCalled();
+    expect((await backups.getBackup(id)).status).toBe('completed');
+    expect(await readFile(live, 'utf8')).toBe('changed');
   });
 
   it('drains a dispatched restore through publication and final claim release', async () => {

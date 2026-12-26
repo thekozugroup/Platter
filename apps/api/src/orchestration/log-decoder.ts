@@ -1,6 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
 import { LIMITS, PlatterError } from '@platter/shared';
-import type { DriverLogLine } from './driver.js';
+import type { DriverLogLine, LogBoot } from './driver.js';
 
 type Channel = DriverLogLine['stream'];
 const MAX_LINE = LIMITS.maxConsoleLineLength;
@@ -64,7 +64,13 @@ class TextChannel {
   private timestamp: Date | undefined;
   private wrapped = false;
 
-  constructor(private readonly stream: Channel) {}
+  private readonly startedAt: number;
+  constructor(
+    private readonly stream: Channel,
+    private readonly boot?: LogBoot,
+  ) {
+    this.startedAt = boot ? Date.parse(boot.startedAt) : NaN;
+  }
 
   *push(chunk: Buffer): Generator<DriverLogLine> {
     for (let offset = 0; offset < chunk.length; offset += DECODE_BYTES) {
@@ -84,11 +90,12 @@ class TextChannel {
 
   *flush(): Generator<DriverLogLine> {
     const tail = this.partial + this.utf8.end();
-    if (tail) yield* this.split(tail, true);
+    if (tail) yield* this.split(tail, true, false);
   }
 
-  private *split(text: string, complete: boolean): Generator<DriverLogLine> {
+  private *split(text: string, complete: boolean, terminated = true): Generator<DriverLogLine> {
     const stream = this.stream;
+    let boot: LogBoot | undefined;
     if (!this.timestamp) {
       // Date.parse also accepts plain numbers and English words. Only
       // Docker's complete RFC3339 prefix belongs to the transport.
@@ -96,6 +103,9 @@ class TextChannel {
       const time = match ? Date.parse(match[1]!) : NaN;
       if (match && Number.isFinite(time)) {
         this.timestamp = new Date(time);
+        // Fallback timestamps are useful for display only. Exclude even
+        // the shared millisecond at a boot boundary (Docker tracks nanos).
+        if (terminated && time > this.startedAt) boot = this.boot;
         text = text.slice(match[0].length);
       } else {
         this.timestamp = new Date();
@@ -115,7 +125,10 @@ class TextChannel {
     }
     this.partial = text.slice(start);
     if (complete) {
-      yield { stream, content: this.partial, timestamp, ...(this.wrapped && { wrapped: true }) };
+      const line: DriverLogLine = { stream, content: this.partial, timestamp };
+      if (this.wrapped) line.wrapped = true;
+      else if (boot) line.boot = boot;
+      yield line;
       this.wrapped = false;
       this.partial = '';
       this.timestamp = undefined;
@@ -126,10 +139,12 @@ class TextChannel {
 /** A TTY is raw stdout. Multiplexed stdout and stderr have independent UTF-8 state. */
 export class LogDecoder {
   private readonly frames: DockerFrames | undefined;
-  private readonly stdout = new TextChannel('stdout');
-  private readonly stderr = new TextChannel('stderr');
+  private readonly stdout: TextChannel;
+  private readonly stderr: TextChannel;
 
-  constructor(raw: boolean) {
+  constructor(raw: boolean, boot?: LogBoot) {
+    this.stdout = new TextChannel('stdout', boot);
+    this.stderr = new TextChannel('stderr', boot);
     if (!raw) this.frames = new DockerFrames();
   }
 

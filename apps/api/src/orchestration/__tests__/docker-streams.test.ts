@@ -2,6 +2,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Deferred } from '../../lib/async.js';
+import { DRIVER_LABELS } from '../driver.js';
 import { DockerDriver } from '../docker.js';
 
 const logs = '/containers/game/logs';
@@ -15,7 +16,11 @@ afterEach(async () => {
   servers.clear();
 });
 
-async function engine(handle: (url: URL, response: ServerResponse) => void, tty = false) {
+async function engine(
+  handle: (url: URL, response: ServerResponse) => void,
+  tty = false,
+  startedAt?: string,
+) {
   const calls: URL[] = [];
   const server = createServer((req, res) => {
     req.resume();
@@ -24,7 +29,13 @@ async function engine(handle: (url: URL, response: ServerResponse) => void, tty 
     res.setHeader('Content-Type', 'application/json');
     if (url.pathname === '/containers/json') res.end(JSON.stringify([{ Id: 'game' }]));
     else if (url.pathname === '/containers/game/json')
-      res.end(JSON.stringify({ Config: { Tty: tty } }));
+      res.end(
+        JSON.stringify({
+          Id: 'game',
+          Config: { Tty: tty, Labels: { [DRIVER_LABELS.blueprint]: 'minecraft-java' } },
+          State: { Running: true, Status: 'running', StartedAt: startedAt },
+        }),
+      );
     else handle(url, res);
   });
   server.listen(0, '127.0.0.1');
@@ -47,6 +58,24 @@ function stdout(text: string) {
 }
 
 describe('a Docker daemon streaming to Platter', () => {
+  it('attributes only complete current-boot messages to the inspected Docker container', async () => {
+    const startedAt = '2026-10-17T11:22:33.100000123Z';
+    const { driver } = await engine(
+      (_url, res) =>
+        res.end(
+          stdout(
+            '2026-10-17T11:20:33.123Z Previous boot\n' +
+              '2026-10-17T11:22:34.123Z Current boot\n' +
+              '2026-10-17T11:22:35.123Z Interrupted line',
+          ),
+        ),
+      false,
+      startedAt,
+    );
+    const rows = [];
+    for await (const line of driver.streamLogs('srv_pack', { tail: 100 })) rows.push(line.boot);
+    expect(rows).toEqual([undefined, { id: 'game', startedAt }, undefined]);
+  });
   it('streams even a finite history before its response ends', async () => {
     const response = new Deferred<ServerResponse>();
     const { driver, calls } = await engine((_url, res) => {

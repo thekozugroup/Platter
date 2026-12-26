@@ -156,6 +156,8 @@ model Server {
   lastCrashAt  DateTime?
   installedAt  DateTime?
   startedAt    DateTime?
+  /// Private JSON checkpoint for the most recent Modrinth boot. Never serialize directly.
+  modpackBoot  String?
   suspended    Boolean   @default(false)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt

@@ -272,7 +272,20 @@ export const excludedModpackFilesSchema = z.object({
   overridden: excludedCount,
 });
 
+/** The most recent panel boot recorded for this pin. Only the loader
+ * comparison refers to the currently running game. */
+export const modpackBootSchema = z.object({
+  state: z.enum(['staged', 'attempted', 'ready', 'unknown']),
+  attemptedAt: isoDateSchema.nullable(),
+  readyAt: isoDateSchema.nullable(),
+  /** Compared with the attempted Java choice, heap override and memory limit. */
+  settingsChanged: z.boolean().nullable(),
+  loader: z.enum(['same', 'different', 'unavailable']),
+});
+export type ModpackBoot = z.infer<typeof modpackBootSchema>;
+
 export const modpackFileCheckSchema = z.object({
+  boot: modpackBootSchema.optional(),
   projectId: modpackProjectIdSchema,
   versionId: modpackVersionIdSchema,
   checkedAt: isoDateSchema,

@@ -12,6 +12,8 @@ import {
   type ModpackFileCheck,
   type Server,
 } from '@platter/shared';
+import { getDriver } from '../../orchestration/registry.js';
+import { attemptedPack, PackStartup, readyPack } from '../../services/modpack-boot.js';
 import { prisma } from '../../db.js';
 import { Deferred } from '../../lib/async.js';
 import { newId } from '../../lib/ids.js';
@@ -1102,6 +1104,78 @@ describe('Modrinth file comparison', () => {
       expect(downloads.map((request) => request.url)).toEqual([old.files[0]!.url]);
       expect(await readFile(join(dir, 'edited.jar'), 'utf8')).toBe('other');
       expect(await prisma.server.findUnique({ where: { id } })).toEqual(before);
+    });
+    it('compares the same live loader only while console access is granted', async () => {
+      const { id } = await server();
+      const base = await prisma.server.findUniqueOrThrow({ where: { id } });
+      const boot = { id: 'private-container', startedAt: '2026-01-01T00:00:00.000000123Z' };
+      const startup = new PackStartup();
+      startup.observe(boot, '[main/INFO]: Loading Minecraft 1.21.1 with Fabric Loader 0.16.0');
+      const attempted = attemptedPack(
+        JSON.parse(base.variables),
+        base.memoryMb,
+        boot.id,
+        new Date('2026-01-01T00:00:00Z'),
+      );
+      const modpackBoot = readyPack(attempted, startup.ready(boot));
+      await prisma.server.update({
+        where: { id },
+        data: { modpackBoot, status: 'running', containerId: boot.id },
+      });
+      const dto = await app.inject({ url: servers + '/' + id, headers });
+      expect(dto.statusCode).toBe(200);
+      expect(dto.json()).not.toHaveProperty('modpackBoot');
+      const driver = await getDriver(nodeId);
+      const reader = await createTestUser('member');
+      const auth = authHeaders(reader);
+      const basic = ['server.view', 'files.read'];
+      const sub = await prisma.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: id,
+          userId: reader.id,
+          permissions: JSON.stringify(basic),
+        },
+      });
+      const active = {
+        ...(await driver.inspect(id)),
+        ...boot,
+        running: true,
+        state: 'running',
+        exists: true,
+      };
+      const inspect = vi.spyOn(driver, 'inspect').mockResolvedValue(active);
+      const grant = async (perms: string[]) =>
+        prisma.serverSubuser.update({
+          where: { id: sub.id },
+          data: { permissions: JSON.stringify(perms) },
+        });
+      try {
+        const restricted = await verify(id, {}, auth);
+        expect(restricted.json()).toMatchObject({
+          boot: { state: 'ready', loader: 'unavailable' },
+        });
+        expect(inspect).not.toHaveBeenCalled();
+        await grant([...basic, 'console.read']);
+        const report = await verify(id, {}, auth);
+        expect(report.json()).toMatchObject({
+          boot: { state: 'ready', settingsChanged: false, loader: 'same' },
+        });
+        expect(report.body).not.toMatch(/private-container|0\.16\.0|modpackBoot|[a-f0-9]{64}/);
+        inspect.mockResolvedValueOnce({ ...active, startedAt: '2026-01-01T00:00:00.000000124Z' });
+        expect((await verify(id, {}, auth)).json()).toMatchObject({
+          boot: { loader: 'unavailable' },
+        });
+        inspect.mockImplementationOnce(async () => {
+          await grant(basic);
+          return active;
+        });
+        expect((await verify(id, {}, auth)).json()).toMatchObject({
+          boot: { loader: 'unavailable' },
+        });
+      } finally {
+        inspect.mockRestore();
+      }
     });
     it('separates local installer evidence from identical JARs and keeps the record private', async () => {
       const single = indexArchive([row('match')]);

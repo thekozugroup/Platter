@@ -59,6 +59,8 @@ export interface ContainerState {
   running: boolean;
   /** The current Docker health probe received a Minecraft server list response. */
   minecraftResponding?: boolean;
+  /** Ignore a retained health result from before the current Docker boot. */
+  minecraftProbeSinceBoot?: true;
   /** Result of Satisfactory's dedicated HTTP HealthCheck, never raw probe output. */
   satisfactoryHealth?: 'ready' | 'pending' | 'unavailable';
   /** Docker's own status word: `created`, `running`, `exited`, `paused`, … */
@@ -112,8 +114,15 @@ export interface LogStreamOptions {
   signal?: AbortSignal;
 }
 
+// Private provenance, never part of the console ring or its public events.
+export interface LogBoot {
+  id: string;
+  startedAt: string;
+}
+
 /** One demultiplexed line of container output. */
 export interface DriverLogLine {
+  boot?: LogBoot;
   /** A fragment of an overlong line can be displayed but cannot prove a game event. */
   wrapped?: true;
   stream: 'stdout' | 'stderr';

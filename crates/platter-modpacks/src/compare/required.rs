@@ -47,7 +47,9 @@ struct Excluded {
 }
 
 #[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Plan {
+    loader_version: Option<String>,
     entries: Vec<Entry>,
     bytes: u64,
     excluded: Excluded,
@@ -67,7 +69,10 @@ pub fn required_jars(input: impl BufRead) -> Result<Vec<u8>> {
         }
     }
 
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        loader_version: pack.loader_version,
+        ..Plan::default()
+    };
     for (path, file) in pack.files {
         let excluded = &mut plan.excluded;
         let Some(name) = mod_name(&path) else {

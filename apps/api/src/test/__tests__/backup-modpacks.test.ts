@@ -49,6 +49,14 @@ it('upgrades preexisting SQLite archives without backfilling or losing metadata'
       ...interrupted,
       lastRestoredAt: null,
     });
+    // A previously installed container (even one running) is no evidence
+    // of a specific pin having reached Minecraft readiness.
+    db.exec(
+      `UPDATE "Server" SET status='running', startedAt=CURRENT_TIMESTAMP, containerId='fixture'`,
+    );
+    const server = db.prepare('SELECT * FROM "Server"').get();
+    migrate('20261226020000_modpack_boot');
+    expect(db.prepare('SELECT * FROM "Server"').get()).toEqual({ ...server, modpackBoot: null });
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   } finally {
     db.close();

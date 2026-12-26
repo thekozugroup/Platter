@@ -5,9 +5,11 @@ import {
   type CheckModpackFilesRequest,
   type CompareModpackRequest,
   type PinModpackRequest,
+  type ServerPermission,
 } from '@platter/shared';
 import type { Prisma } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
+import { describePackBoot } from './modpack-boot.js';
 import { prisma } from '../db.js';
 import { getDriver } from '../orchestration/registry.js';
 import { badRequest, conflict, invalidState } from '../lib/errors.js';
@@ -63,7 +65,7 @@ function configuredPack(server: ServerRecord, log: FastifyBaseLogger) {
   ) {
     throw badRequest('This server does not use a Modrinth modpack.');
   }
-  return { pack: selection(variables), expected: variables['MODRINTH_VERSION'] || null };
+  return { variables, pack: selection(variables), expected: variables['MODRINTH_VERSION'] || null };
 }
 
 async function assertPackUnchanged(server: ServerRecord, signal: AbortSignal): Promise<void> {
@@ -115,7 +117,7 @@ function assertReadableState(server: ServerRecord) {
 
 // A slow archive download can outlive a change in owner, access, pack,
 // lifecycle or storage. Check before reading disk and again before disclosure.
-type AccessCheck = (db?: Prisma.TransactionClient) => Promise<void>;
+type AccessCheck = (db?: Prisma.TransactionClient) => Promise<ReadonlySet<ServerPermission>>;
 
 function diskReviewGuard(server: ServerRecord, checkAccess: AccessCheck) {
   return async (signal: AbortSignal) => {
@@ -125,7 +127,7 @@ function diskReviewGuard(server: ServerRecord, checkAccess: AccessCheck) {
     const driver = await getDriver(server.nodeId);
     await driver.assertDataMount(server.id);
     signal.throwIfAborted();
-    await prisma.$transaction(async (tx) => {
+    const held = await prisma.$transaction(async (tx) => {
       const matches = await tx.server.findFirst({
         where: {
           id: server.id,
@@ -135,14 +137,17 @@ function diskReviewGuard(server: ServerRecord, checkAccess: AccessCheck) {
           blueprintKey: server.blueprintKey,
           variables: server.variables,
           status: server.status,
+          modpackBoot: server.modpackBoot,
+          memoryMb: server.memoryMb,
           suspended: false,
         },
         select: { id: true },
       });
       if (!matches) throw conflict('The server or pack changed. Check for updates again.');
-      await checkAccess(tx);
+      return checkAccess(tx);
     });
     signal.throwIfAborted();
+    return held;
   };
 }
 
@@ -163,13 +168,10 @@ export async function comparePackVersions(
     if (pack.gameVersion !== input.gameVersion || pack.loader !== input.loader)
       throw conflict('The configured pack changed. Check for updates again.');
   }
-  const report = await compareIndexedFiles(
-    server.id,
-    pack,
-    input,
-    signal,
-    diskReviewGuard(server, checkAccess),
-  );
+  const guard = diskReviewGuard(server, checkAccess);
+  const report = await compareIndexedFiles(server.id, pack, input, signal, async (signal) => {
+    await guard(signal);
+  });
   if (!input.checkLocalConfig) await checkAccess();
   await assertPackUnchanged(server, signal);
   return report;
@@ -183,7 +185,7 @@ export async function checkPackFiles(
   checkReadAccess: AccessCheck,
 ) {
   assertReadableState(server);
-  const { pack, expected } = configuredPack(server, log);
+  const { variables, pack, expected } = configuredPack(server, log);
   if (
     expected !== input.expectedVersion ||
     pack.currentVersion !== expected ||
@@ -198,6 +200,20 @@ export async function checkPackFiles(
     input,
     signal,
     diskReviewGuard(server, checkReadAccess),
+    (loaderVersion, readLogs) =>
+      describePackBoot(
+        server.modpackBoot,
+        variables,
+        server.memoryMb,
+        loaderVersion,
+        readLogs && server.status === 'running' && server.containerId
+          ? async () => {
+              const driver = await getDriver(server.nodeId);
+              const state = await driver.inspect(server.id);
+              return state.id === server.containerId ? state : null;
+            }
+          : undefined,
+      ),
   );
 }
 

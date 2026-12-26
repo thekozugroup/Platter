@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { LIMITS } from '@platter/shared';
 import type { BlueprintSignals, LogLine, ServerStatus } from '@platter/shared';
 import { sleep } from '../lib/async.js';
-import type { OrchestrationDriver } from './driver.js';
+import type { OrchestrationDriver, LogBoot } from './driver.js';
 
 /**
  * The in-memory console for one server: a bounded scrollback ring plus a fan-out point
@@ -71,16 +71,17 @@ export type LogStream = LogLine['stream'];
  * cannot silently miss one the way a forgotten `.on()` can.
  */
 export type LogHubEvent =
-  | { type: 'line'; line: LogLine; wrapped?: true }
+  | { type: 'line'; line: LogLine; wrapped?: true; boot?: LogBoot }
   | { type: 'status'; status: ServerStatus; exitCode: number | null }
   /** The blueprint's ready pattern matched — the game finished booting. */
-  | { type: 'ready'; line: LogLine }
+  | { type: 'ready'; line: LogLine; boot?: LogBoot }
   /** The blueprint's crash pattern matched. Not the same as the container exiting. */
   | { type: 'crash'; line: LogLine };
 
 export type LogHubListener = (event: LogHubEvent) => void;
 
 export interface AppendInput {
+  boot?: LogBoot;
   wrapped?: true;
   stream: LogStream;
   content: string;
@@ -185,8 +186,13 @@ export class LogHub {
     this.ring[(seq - 1) % CAPACITY] = line;
     if (input.timestamp && input.stream !== 'system') this.lastAt = input.timestamp;
     const wrapped = input.wrapped || input.content.length > MAX_LINE;
-    this.emit({ type: 'line', line, ...(wrapped && { wrapped: true }) });
-    if (!wrapped) this.matchSignals(line);
+    this.emit({
+      type: 'line',
+      line,
+      ...(wrapped && { wrapped: true }),
+      ...(input.boot && { boot: input.boot }),
+    });
+    if (!wrapped) this.matchSignals(line, input.boot);
     return line;
   }
 
@@ -449,14 +455,14 @@ export class LogHub {
     return latest;
   }
 
-  private matchSignals(line: LogLine): void {
+  private matchSignals(line: LogLine, boot?: LogBoot): void {
     // System lines are Platter's own words. Scanning them would let "server crashed" in a
     // status annotation re-trigger the crash signal that produced it.
     if (line.stream === 'system') return;
 
     if (!this.readySeen && this.readyPatterns.some((pattern) => pattern.test(line.content))) {
       this.readySeen = true;
-      this.emit({ type: 'ready', line });
+      this.emit({ type: 'ready', line, ...(boot && { boot }) });
     }
     if (this.crashPatterns.some((pattern) => pattern.test(line.content))) {
       this.emit({ type: 'crash', line });

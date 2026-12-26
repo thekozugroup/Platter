@@ -16,6 +16,7 @@ import {
   type ServerAllocation,
   type ServerStatus,
 } from '@platter/shared';
+import { PackStartup, attemptedPack, readyPack, pingBoot, type PackReady } from './modpack-boot.js';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
 import { sleep } from '../lib/async.js';
@@ -128,7 +129,7 @@ const runWatchers = new Map<
   string,
   {
     cleanup: () => void;
-    ready: () => Promise<void>;
+    ready: (state: ContainerState) => Promise<void>;
     unavailable?: () => void;
   }
 >();
@@ -540,6 +541,7 @@ function buildSpec(
 // ---------------------------------------------------------------------------
 
 export interface StatusUpdate {
+  modpackBoot?: string | null;
   /** Guard a delayed boot signal against a concurrent kill outside the lock. */
   expectedStatus?: ServerStatus;
   /** Recorded alongside the status; null clears it after a container is removed. */
@@ -568,6 +570,7 @@ export async function setStatus(
   if (update.containerId !== undefined) data.containerId = update.containerId;
   if (update.exitCode !== undefined) data.lastExitCode = update.exitCode;
   if (update.startedAt !== undefined) data.startedAt = update.startedAt;
+  if (update.modpackBoot !== undefined) data.modpackBoot = update.modpackBoot;
   if (update.installedAt !== undefined) data.installedAt = update.installedAt;
   if (update.crashedAt !== undefined) data.lastCrashAt = update.crashedAt;
 
@@ -750,7 +753,10 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
   cancelledInstalls.delete(serverId);
   if (cancelledOperations.has(serverId)) return;
   try {
-    await setStatus(serverId, 'installing', { message: `Installing ${blueprint.name}…` });
+    await setStatus(serverId, 'installing', {
+      ...(options.force && { modpackBoot: null }),
+      message: `Installing ${blueprint.name}…`,
+    });
 
     // A failed storage check must leave a retryable install_failed status.
     await driver.assertDataMount(serverId);
@@ -901,9 +907,13 @@ async function startInternal(serverId: string, message: string): Promise<void> {
     }
 
     const containerId = await driver.recreate(buildSpec(loaded, blueprint, allocations, env));
+    const startedAt = new Date();
     await setStatus(serverId, 'starting', {
       containerId,
-      startedAt: new Date(),
+      startedAt,
+      ...(isModrinth(server) && {
+        modpackBoot: attemptedPack(parseVariables(server), server.memoryMb, containerId, startedAt),
+      }),
       exitCode: null,
       message,
     });
@@ -987,6 +997,7 @@ async function armRunWatcher(
   let timer: NodeJS.Timeout | null = null;
   let unsubscribe: (() => void) | null = null;
   let booted = resumed;
+  const pack = mode === 'pack' ? new PackStartup() : undefined;
 
   const cleanup = (): void => {
     if (timer !== null) {
@@ -1000,11 +1011,11 @@ async function armRunWatcher(
     runWatchers.delete(serverId);
   };
 
-  const finishBoot = async (reason: 'ready' | 'timeout'): Promise<void> => {
+  const finishBoot = async (reason: 'ready' | 'timeout', evidence?: PackReady): Promise<void> => {
     if (booted) return;
     // Callers hold the server lock. Keep the next successful probe available
     // for a retry if this write fails.
-    await promote(serverId, reason);
+    await promote(serverId, reason, evidence);
     booted = true;
     if (timer !== null) {
       clearTimeout(timer);
@@ -1012,10 +1023,10 @@ async function armRunWatcher(
     }
   };
 
-  const finishBootDetached = (reason: 'ready' | 'timeout'): void => {
+  const finishBootDetached = (reason: 'ready' | 'timeout', evidence?: PackReady): void => {
     void withServerLock(serverId, async () => {
       if (runWatchers.get(serverId)?.cleanup !== cleanup) return;
-      await finishBoot(reason);
+      await finishBoot(reason, evidence);
     }).catch((error: unknown) => {
       report('warn', { err: error, serverId }, 'could not promote a server to running');
     });
@@ -1023,7 +1034,17 @@ async function armRunWatcher(
 
   unsubscribe = hub.subscribe((event) => {
     // An open HTTP listener does not imply that Satisfactory is accepting requests.
-    if (event.type === 'ready' && !booted && mode !== 'satisfactory') finishBootDetached('ready');
+    if (
+      event.type === 'line' &&
+      pack &&
+      !booted &&
+      event.boot &&
+      !event.wrapped &&
+      event.line.stream === 'stdout'
+    )
+      pack.observe(event.boot, event.line.content);
+    else if (event.type === 'ready' && !booted && mode !== 'satisfactory')
+      finishBootDetached('ready', event.boot ? pack?.ready(event.boot) : undefined);
     else if (event.type === 'crash') {
       void onCrashSignal(serverId, event.line, cleanup).catch((error: unknown) => {
         report('warn', { err: error, serverId }, 'could not record a log-detected crash');
@@ -1040,7 +1061,10 @@ async function armRunWatcher(
   };
   runWatchers.set(serverId, {
     cleanup,
-    ready: () => finishBoot('ready'),
+    ready: (state) => {
+      const boot = pingBoot(state);
+      return finishBoot('ready', boot ? pack?.ready(boot) : undefined);
+    },
     ...(mode === 'satisfactory' && { unavailable }),
   });
 
@@ -1122,10 +1146,14 @@ async function onCrashSignal(serverId: string, line: LogLine, watcher: () => voi
   });
 }
 
-async function promote(serverId: string, reason: 'ready' | 'timeout'): Promise<void> {
+async function promote(
+  serverId: string,
+  reason: 'ready' | 'timeout',
+  evidence?: PackReady,
+): Promise<void> {
   const row = await prisma.server.findUnique({
     where: { id: serverId },
-    select: { name: true, status: true },
+    select: { name: true, status: true, modpackBoot: true, containerId: true },
   });
   // Only a server still waiting on its boot may be promoted. A stop that landed first owns
   // the status now, and overwriting it would resurrect a server the operator turned off.
@@ -1133,6 +1161,8 @@ async function promote(serverId: string, reason: 'ready' | 'timeout'): Promise<v
 
   await setStatus(serverId, 'running', {
     expectedStatus: 'starting',
+    ...(evidence &&
+      row.containerId === evidence.id && { modpackBoot: readyPack(row.modpackBoot, evidence) }),
     message:
       reason === 'ready'
         ? `${row.name} is ready.`
@@ -1595,8 +1625,16 @@ async function reconcileServer(
   const statusChanged = derived !== server.status;
   if (statusChanged || containerId !== server.containerId) {
     if (statusChanged) result.corrected += 1;
+    const ping =
+      server.status === 'starting' && derived === 'running' && isModrinth(server)
+        ? pingBoot(state)
+        : undefined;
     await setStatus(server.id, derived, {
       containerId,
+      ...(ping &&
+        ping.id === server.containerId && {
+          modpackBoot: readyPack(server.modpackBoot, { ...ping, loader: null }),
+        }),
       ...(derived === 'crashed' ? { exitCode: state.exitCode, crashedAt: new Date() } : {}),
       ...(state.running ? {} : { startedAt: null }),
       ...(statusChanged
@@ -1761,7 +1799,7 @@ async function checkLiveness(server: ServerRow, now: number): Promise<void> {
         (factory && state.satisfactoryHealth === 'ready') ||
         (state.minecraftResponding && isModrinth(fresh))
       ) {
-        if (watcher) await watcher.ready();
+        if (watcher) await watcher.ready(state);
         else await promote(fresh.id, 'ready');
       }
     }
