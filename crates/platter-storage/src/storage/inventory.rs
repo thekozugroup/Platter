@@ -1,13 +1,11 @@
 //! Inspect one private, flat backup directory. No file payloads, arbitrary
 //! paths, recursive walks or authority to modify storage.
-use super::observation::{folder, regular, same};
+use super::observation::{Directory, folder, same};
 use super::{CHANGED, DIRECTORY, caller_connected, open_if_present, storage_id};
 use crate::{Error, Result};
-use rustix::fs::{self, AtFlags, Dir, Stat};
-use rustix::io::Errno;
+use rustix::fs::{Dir, Stat};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 // Normal installations have at most 50 rows. Bound work for older databases
@@ -53,7 +51,7 @@ struct Issue {
     expected_size_bytes: Option<u64>,
 }
 
-fn open(root: &Path, id: &str) -> Result<Option<File>> {
+fn open(root: &Path, id: &str) -> Result<Option<Directory>> {
     let Some(parent) = open_if_present(root, DIRECTORY)? else {
         return Ok(None);
     };
@@ -63,13 +61,13 @@ fn open(root: &Path, id: &str) -> Result<Option<File>> {
 #[derive(Default)]
 struct Scan {
     report: Report,
-    observed: Vec<(String, Stat)>,
+    observed: Vec<(String, Option<Stat>)>,
 }
 
 impl Scan {
     fn check(
         &mut self,
-        dir: Option<&File>,
+        dir: Option<&Directory>,
         id: &str,
         partial: bool,
         record: Option<&Record>,
@@ -82,15 +80,11 @@ impl Scan {
         } else {
             format!("{id}.tar.gz")
         };
-        let info = match dir.map(|d| fs::statat(d, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
-            Some(Ok(info)) => Some(info),
-            Some(Err(Errno::NOENT)) | None => None,
-            Some(Err(error)) => return Err(error.into()),
-        };
+        let info = dir.map(|d| d.stat(&name)).transpose()?.flatten();
         let reason = if let (Some(directory), Some(stat)) = (dir, info) {
-            let regular = regular(directory, &name, &stat)?;
+            let regular = directory.regular(&name, &stat)?;
             let bytes = u64::try_from(stat.st_size).ok();
-            self.observed.push((name, stat));
+            self.observed.push((name, Some(stat)));
             if !regular {
                 "unsafe"
             } else {
@@ -111,12 +105,17 @@ impl Scan {
                     return Ok(());
                 }
             }
-        } else if expected.is_some() {
-            "missing"
-        } else if record.is_none() {
-            return Err(CHANGED);
         } else {
-            return Ok(());
+            if record.is_none() {
+                return Err(CHANGED);
+            }
+            // Missing files and absent .part files matter too. A directory
+            // timestamp may not advance on every write on coarse filesystems.
+            self.observed.push((name, None));
+            if expected.is_none() {
+                return Ok(());
+            }
+            "missing"
         };
         if self.report.issues.len() < MAX_ISSUES {
             self.report.issues.push(Issue {
@@ -132,17 +131,22 @@ impl Scan {
         Ok(())
     }
 
-    fn extra(&mut self, dir: &File, known: &BTreeSet<&str>) -> Result<()> {
+    fn extra(&mut self, dir: &Directory, known: &BTreeSet<&str>) -> Result<()> {
         let mut extra = 0;
-        for (index, entry) in Dir::read_from(dir)?.enumerate() {
-            if index % 64 == 0 {
+        let mut index: usize = 0;
+        for entry in Dir::read_from(&dir.file)? {
+            let entry = entry?;
+            if matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if index.is_multiple_of(64) {
                 caller_connected()?;
             }
             if index == MAX_SCAN {
                 self.report.complete = false;
                 break;
             }
-            let entry = entry?;
+            index += 1;
             let Ok(name) = entry.file_name().to_str() else {
                 continue;
             };
@@ -160,6 +164,20 @@ impl Scan {
             }
             self.check(Some(dir), id, partial, None)?;
             extra += 1;
+        }
+        Ok(())
+    }
+
+    fn recheck(&self, dir: &Directory) -> Result<()> {
+        for (i, (name, before)) in self.observed.iter().enumerate() {
+            if i % 64 == 0 {
+                caller_connected()?;
+            }
+            match (before, dir.stat(name).map_err(|_| CHANGED)?) {
+                (None, None) => {}
+                (Some(old), Some(now)) if same(old, &now) => {}
+                _ => return Err(CHANGED),
+            }
         }
         Ok(())
     }
@@ -186,7 +204,6 @@ pub(crate) fn read(options: Options) -> Result<Report> {
 
     caller_connected()?;
     let dir = open(&root, &server_id)?;
-    let initial = dir.as_ref().map(fs::fstat).transpose()?;
     let mut scan = Scan::default();
     scan.report.complete = true;
     // Direct lookups for known records first. A truncated directory listing
@@ -201,23 +218,77 @@ pub(crate) fn read(options: Options) -> Result<Report> {
     }
     if let Some(directory) = &dir {
         scan.extra(directory, &known)?;
-        // Catch in-place changes that do not update the directory timestamp.
-        for (i, (name, stat)) in scan.observed.iter().enumerate() {
-            if i % 64 == 0 {
-                caller_connected()?;
-            }
-            let now = fs::statat(directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|_| CHANGED)?;
-            if !same(stat, &now) {
-                return Err(CHANGED);
-            }
-        }
+        scan.recheck(directory)?;
     }
-    match (initial, open(&root, &server_id)?) {
+    match (dir.as_ref(), open(&root, &server_id)?) {
         (None, None) => {}
-        (Some(before), Some(current)) if same(&before, &fs::fstat(&current)?) => {}
+        (Some(before), Some(current)) if same(&before.stamp, &current.stamp) => {}
         _ => return Err(CHANGED),
     }
     caller_connected()?;
     Ok(scan.report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn rechecks_missing_final_and_partial_names_and_same_size_replacements() {
+        for (partial, existed) in [(false, false), (true, false), (false, true)] {
+            let root = tempdir().unwrap();
+            let dir = root.path().join("srv_a");
+            fs::create_dir(&dir).unwrap();
+            let leaf = dir.join(if partial {
+                "bak_1.tar.gz.part"
+            } else {
+                "bak_1.tar.gz"
+            });
+            if existed {
+                fs::write(&leaf, b"old").unwrap();
+            }
+            let row = Record {
+                id: "bak_1".into(),
+                completed: true,
+                size_bytes: Some(3),
+            };
+            let folder = open(root.path(), "srv_a")
+                .unwrap_or_else(|e| panic!("{}", e.message))
+                .unwrap();
+            let mut scan = Scan::default();
+            scan.check(Some(&folder), &row.id, partial, Some(&row))
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert!(scan.recheck(&folder).is_ok());
+            let replacement = dir.join("other");
+            fs::write(&replacement, b"new").unwrap();
+            fs::rename(replacement, &leaf).unwrap();
+            // Independent of directory timestamps: the filesystem can round
+            // both changes to the same timestamp on a fast rename.
+            assert!(matches!(scan.recheck(&folder), Err(err) if err.code == "conflict"));
+        }
+    }
+
+    #[test]
+    fn listing_limit_counts_real_entries_only() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("srv_a");
+        fs::create_dir(&dir).unwrap();
+        let complete = || {
+            read(Options {
+                root: root.path().to_owned(),
+                server_id: "srv_a".into(),
+                records: vec![],
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .complete
+        };
+        for n in 0..MAX_SCAN {
+            fs::File::create(dir.join(n.to_string())).unwrap();
+        }
+        assert!(complete());
+        fs::File::create(dir.join("one more")).unwrap();
+        assert!(!complete());
+    }
 }

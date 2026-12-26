@@ -1,9 +1,9 @@
 //! Compare only the required direct mod JARs selected by platter-modpacks.
 //! No directory enumeration, optional artifacts, writes, or executable loading.
+use super::observation::Directory;
 use super::{CHANGED, REGULAR, browser, caller_connected, jar, observation, teardown};
 use crate::{Error, Result};
-use rustix::fs::{self, AtFlags, OFlags, Stat};
-use rustix::io::Errno;
+use rustix::fs::{self, OFlags, Stat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::collections::HashSet;
@@ -95,7 +95,7 @@ fn validate(entries: &[Entry]) -> Result<Vec<&str>> {
 
 // Only the configured servers directory may be a mount. Open its direct
 // child and mods/ with the same no-crossing guard as backup inventory.
-fn server_dir(root: &Path) -> Result<File> {
+fn server_dir(root: &Path) -> Result<Directory> {
     let (parent, name) = root
         .to_str()
         .and_then(|s| s.rsplit_once('/'))
@@ -107,14 +107,6 @@ fn server_dir(root: &Path) -> Result<File> {
     ))
 }
 
-fn stat(directory: &File, name: &str) -> Result<Option<Stat>> {
-    match fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => Ok(None),
-        Err(error) => Err(error.into()),
-        Ok(info) => Ok(Some(info)),
-    }
-}
-
 fn hash(
     dir: &File,
     name: &str,
@@ -122,6 +114,7 @@ fn hash(
     expected: &Expected,
     until: Instant,
     bytes: &mut u64,
+    buf: &mut [u8; 64 * 1024],
 ) -> Result<Status> {
     let name = CString::new(name).map_err(|_| Error::REQUEST)?;
     let Ok(fd) = teardown::checked_open(dir.as_fd(), &name, REGULAR | OFlags::NOCTTY) else {
@@ -135,9 +128,8 @@ fn hash(
     let mut file = File::from(fd);
     let mut hasher = Sha512::new();
     let mut remaining = expected.size_bytes;
-    let mut buf = [0; 64 * 1024];
     while remaining > 0 {
-        if (expected.size_bytes - remaining).is_multiple_of(1024 * 1024) {
+        if (expected.size_bytes - remaining).is_multiple_of(256 * 1024) {
             caller_connected()?;
             if Instant::now() >= until {
                 return Ok(Status::Unchecked);
@@ -178,9 +170,8 @@ fn check(root: &Path, entries: &[Entry], until: Instant, deadline: Instant) -> R
     let names = validate(entries)?;
     caller_connected()?;
     let server = server_dir(root)?;
-    let original = fs::fstat(&server)?;
-    let directory = observation::folder(&server, "mods")?;
-    let stamp = directory.as_ref().map(fs::fstat).transpose()?;
+    let directory = observation::folder(&server.file, "mods")?;
+    let stamp = directory.as_ref().map(|d| d.stamp);
     let mut results = vec![Status::Unchecked; entries.len()];
     let mut hashed_bytes = 0;
     let mut observations = Vec::with_capacity(entries.len());
@@ -192,10 +183,10 @@ fn check(root: &Path, entries: &[Entry], until: Instant, deadline: Instant) -> R
             if Instant::now() >= until {
                 break;
             }
-            let info = stat(dir, name)?;
+            let info = dir.stat(name)?;
             results[i] = match &info {
                 None => Status::Missing,
-                Some(s) if !observation::regular(dir, name, s)? => Status::Unsafe,
+                Some(s) if !dir.regular(name, s)? => Status::Unsafe,
                 Some(s) if !seen.insert((s.st_dev, s.st_ino)) => return Err(Error::REQUEST),
                 Some(s)
                     if u64::try_from(s.st_size).ok() != Some(entries[i].expected.size_bytes) =>
@@ -206,6 +197,7 @@ fn check(root: &Path, entries: &[Entry], until: Instant, deadline: Instant) -> R
             };
             observations.push((*name, info));
         }
+        let mut buf = [0; 64 * 1024];
         for (i, (name, info)) in observations.iter().enumerate() {
             if results[i] != Status::Unchecked {
                 continue;
@@ -215,12 +207,13 @@ fn check(root: &Path, entries: &[Entry], until: Instant, deadline: Instant) -> R
                 break;
             }
             results[i] = hash(
-                dir,
+                &dir.file,
                 name,
                 before,
                 &entries[i].expected,
                 until,
                 &mut hashed_bytes,
+                &mut buf,
             )?;
         }
     } else {
@@ -229,7 +222,7 @@ fn check(root: &Path, entries: &[Entry], until: Instant, deadline: Instant) -> R
 
     recheck(
         root,
-        &original,
+        &server.stamp,
         stamp,
         &observations,
         &mut results,
@@ -254,18 +247,18 @@ fn recheck(
     // edit or new file appearing at a previously missing name invalidates the
     // scan. No checksum is credited if there was no time to recheck the name.
     caller_connected()?;
-    let reopen = || -> Result<Option<File>> {
+    let reopen = || -> Result<Option<Directory>> {
         let current = server_dir(root).map_err(|_| CHANGED)?;
-        let now = fs::fstat(&current)?;
+        let now = current.stamp;
         if original.st_dev != now.st_dev || original.st_ino != now.st_ino {
             return Err(CHANGED);
         }
         match (
             stamp.as_ref(),
-            observation::folder(&current, "mods").map_err(|_| CHANGED)?,
+            observation::folder(&current.file, "mods").map_err(|_| CHANGED)?,
         ) {
             (None, None) => Ok(None),
-            (Some(old), Some(dir)) if observation::same(old, &fs::fstat(&dir)?) => Ok(Some(dir)),
+            (Some(old), Some(dir)) if observation::same(old, &dir.stamp) => Ok(Some(dir)),
             _ => Err(CHANGED),
         }
     };
@@ -276,11 +269,11 @@ fn recheck(
             results[i..].fill(Status::Unchecked);
             break;
         }
-        match (before, stat(&dir, name)?) {
+        match (before, dir.stat(name)?) {
             (None, None) => {}
             (Some(a), Some(b))
                 if observation::same(a, &b)
-                    && (results[i] == Status::Unsafe || observation::regular(&dir, name, &b)?) => {}
+                    && (results[i] == Status::Unsafe || dir.regular(name, &b)?) => {}
             _ => return Err(CHANGED),
         }
     }
@@ -369,5 +362,72 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(&path, b"edited").unwrap();
         check(old, original);
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn shared_buffer_hashes_only_the_current_jar_and_rejects_a_short_read() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = File::open(root.path()).unwrap();
+        let mut buffer = [0; 64 * 1024];
+        let mut total = 0;
+        let file = root.path().join("sample.jar");
+        for size in [256 * 1024 + 9, 1, 64 * 1024, 77] {
+            let bytes = vec![size as u8; size];
+            fs::write(&file, &bytes).unwrap();
+            let mut expected = Expected {
+                size_bytes: size as u64,
+                sha512: format!("{:x}", Sha512::digest(&bytes)),
+            };
+            let before = rustix::fs::stat(&file).unwrap();
+            let mut check = |expected: &Expected, until: Instant| {
+                hash(
+                    &dir,
+                    "sample.jar",
+                    &before,
+                    expected,
+                    until,
+                    &mut total,
+                    &mut buffer,
+                )
+            };
+            assert!(matches!(
+                check(&expected, Instant::now()),
+                Ok(Status::Unchecked)
+            ));
+            let until = Instant::now() + Duration::from_secs(5);
+            assert!(matches!(check(&expected, until), Ok(Status::Matched)));
+            // Simulate EOF before the advertised byte count, even when the
+            // available prefix has exactly the expected digest.
+            expected.size_bytes += 1;
+            assert!(matches!(check(&expected,until), Err(e) if e.code=="conflict"));
+        }
+    }
+
+    #[test]
+    fn same_size_replacement_invalidates_earlier_digest_even_with_stable_parent_stamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("mods");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("one.jar");
+        fs::write(&path, b"abc").unwrap();
+        let old = rustix::fs::stat(&path).unwrap();
+        let replacement = folder.join("incoming");
+        fs::write(&replacement, b"xyz").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let result = recheck(
+            temp.path(),
+            &rustix::fs::stat(temp.path()).unwrap(),
+            Some(rustix::fs::stat(&folder).unwrap()),
+            &[("one.jar", Some(old))],
+            &mut [Status::Matched],
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(result, Err(e) if e.code == "conflict"));
     }
 }

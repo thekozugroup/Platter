@@ -6,7 +6,14 @@ use rustix::io::Errno;
 use std::fs::File;
 use std::{ffi::CString, os::fd::AsFd};
 
-pub(super) fn folder(parent: &File, name: &str) -> Result<Option<File>> {
+// A directory descriptor pins its device and identity. Keep its verified
+// opening stamp rather than looking up the parent again for every child.
+pub(super) struct Directory {
+    pub(super) file: File,
+    pub(super) stamp: Stat,
+}
+
+pub(super) fn folder(parent: &File, name: &str) -> Result<Option<Directory>> {
     if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(Error::REQUEST);
     }
@@ -24,7 +31,10 @@ pub(super) fn folder(parent: &File, name: &str) -> Result<Option<File>> {
     if !same(&info, &fs::fstat(&fd)?) {
         return Err(CHANGED);
     }
-    Ok(Some(fd.into()))
+    Ok(Some(Directory {
+        file: fd.into(),
+        stamp: info,
+    }))
 }
 
 pub(super) fn same(a: &Stat, b: &Stat) -> bool {
@@ -39,28 +49,38 @@ pub(super) fn same(a: &Stat, b: &Stat) -> bool {
         && a.st_mtime_nsec == b.st_mtime_nsec
 }
 
-pub(super) fn regular(dir: &File, name: &str, stat: &Stat) -> Result<bool> {
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_nlink != 1
-        || stat.st_dev != fs::fstat(dir)?.st_dev
-    {
-        return Ok(false);
-    }
-    // statat alone cannot distinguish a bind mount of a file on the same
-    // device. O_PATH never opens its contents, even if the type changes.
-    #[cfg(target_os = "linux")]
-    {
-        use fs::OFlags;
-        let name = CString::new(name).map_err(|_| Error::REQUEST)?;
-        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let Ok(fd) = teardown::checked_open(dir.as_fd(), &name, flags) else {
-            return Ok(false);
-        };
-        if !same(stat, &fs::fstat(&fd)?) {
-            return Err(CHANGED);
+impl Directory {
+    pub(super) fn stat(&self, name: &str) -> Result<Option<Stat>> {
+        match fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(info) => Ok(Some(info)),
         }
     }
-    #[cfg(target_os = "macos")]
-    let _ = name;
-    Ok(true)
+
+    pub(super) fn regular(&self, name: &str, stat: &Stat) -> Result<bool> {
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_nlink != 1
+            || stat.st_dev != self.stamp.st_dev
+        {
+            return Ok(false);
+        }
+        // statat alone cannot distinguish a bind mount of a file on the same
+        // device. O_PATH never opens its contents, even if the type changes.
+        #[cfg(target_os = "linux")]
+        {
+            use fs::OFlags;
+            let name = CString::new(name).map_err(|_| Error::REQUEST)?;
+            let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let Ok(fd) = teardown::checked_open(self.file.as_fd(), &name, flags) else {
+                return Ok(false);
+            };
+            if !same(stat, &fs::fstat(&fd)?) {
+                return Err(CHANGED);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let _ = name;
+        Ok(true)
+    }
 }
