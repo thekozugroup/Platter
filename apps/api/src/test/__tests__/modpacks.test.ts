@@ -357,6 +357,53 @@ describe('Modrinth update summaries', () => {
     expect(requests).toHaveLength(2);
   });
 
+  for (const read of [check, summary]) {
+    describe(read === check ? 'server version history' : 'fleet update', () => {
+      it.each(['sign-out', 'key revocation', 'grant loss', 'changed settings'])(
+        'withholds a delayed pack lookup after %s',
+        async (change) => {
+          const { id } = await configured();
+          const member = await createTestUser('member');
+          const sub = await prisma.serverSubuser.create({
+            data: {
+              id: newId('sub'),
+              serverId: id,
+              userId: member.id,
+              permissions: JSON.stringify(['server.view']),
+            },
+          });
+          const auth =
+            change === 'key revocation' ? await key(['server.view']) : authHeaders(member);
+          vi.stubGlobal('fetch', async (url: string) => {
+            const reply = await fetchRegistry(url);
+            if (url.endsWith('/version')) {
+              if (change === 'sign-out') {
+                await prisma.session.updateMany({
+                  where: { userId: member.id },
+                  data: { revokedAt: new Date() },
+                });
+              } else if (change === 'key revocation') {
+                await prisma.apiKey.deleteMany({ where: { userId: owner.id } });
+              } else if (change === 'grant loss') {
+                await prisma.serverSubuser.delete({ where: { id: sub.id } });
+              } else {
+                await prisma.server.update({ where: { id }, data: { variables: '{}' } });
+              }
+            }
+            return reply;
+          });
+          const response = await read(id, auth);
+          expect(requests).toHaveLength(2);
+          expect(response.statusCode).toBe(
+            change === 'changed settings' ? 409 : change === 'grant loss' ? 403 : 401,
+          );
+          expect(response.body).not.toContain(project.title);
+          expect(response.body).not.toContain(old.id);
+        },
+      );
+    });
+  }
+
   it('rejects a check that crossed a pin and refreshes again after rollback', async () => {
     const { id } = await configured();
     const base = await prisma.server.findUniqueOrThrow({ where: { id } });

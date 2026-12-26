@@ -10,16 +10,21 @@ import {
 import type { Prisma } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import { describePackBoot } from './modpack-boot.js';
-import { prisma, writeTransaction } from '../db.js';
+import { writeTransaction } from '../db.js';
 import { getDriver } from '../orchestration/registry.js';
-import { badRequest, conflict, invalidState } from '../lib/errors.js';
+import { badRequest, conflict, forbidden, invalidState, unauthenticated } from '../lib/errors.js';
 import { inspectModpack, resolveModpackPin, type PackSelection } from '../mods/modpack-catalog.js';
 import { checkRequiredMods } from '../mods/pack-files.js';
 import { compareIndexedFiles } from '../mods/pack-comparison.js';
-import type { ServerRecord } from '../plugins/auth.js';
+import { assertScope, liveActor, type AuthContext, type ServerRecord } from '../plugins/auth.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import { invalidatePackSummaries, packSummary } from './pack-summaries.js';
-import { stageModrinthPack, type ModrinthPackPin, type PackActor } from './servers.js';
+import {
+  serverPermissionsFor,
+  stageModrinthPack,
+  type ModrinthPackPin,
+  type PackActor,
+} from './servers.js';
 
 function selection(variables: Record<string, string>): PackSelection {
   const reference = parseModrinthReference(variables['MODRINTH_MODPACK'] ?? '');
@@ -68,35 +73,57 @@ function configuredPack(server: ServerRecord, log: FastifyBaseLogger) {
   return { variables, pack: selection(variables), expected: variables['MODRINTH_VERSION'] || null };
 }
 
-async function assertPackUnchanged(server: ServerRecord, signal: AbortSignal): Promise<void> {
+/** Public releases are associated with a private server here. Authorize
+ * each caller separately, including those sharing a cached fleet lookup. */
+function reader(server: ServerRecord, auth: AuthContext | null, log: FastifyBaseLogger) {
+  return async (tx: Prisma.TransactionClient) => {
+    if (!auth) throw unauthenticated();
+    const active = await liveActor(tx, auth);
+    assertScope(active, 'server.view');
+    const held = await serverPermissionsFor(server, active.user, log, tx);
+    if (!held?.has('server.view')) throw forbidden('You can no longer view this server.');
+  };
+}
+
+async function assertPackUnchanged(
+  server: ServerRecord,
+  signal: AbortSignal,
+  check: (tx: Prisma.TransactionClient) => Promise<unknown>,
+): Promise<void> {
   signal.throwIfAborted();
-  // A pin can change during an upstream read. Check the authorized row
-  // again before reporting the previously saved release as current.
-  const matches = await prisma.server.findFirst({
-    where: {
-      id: server.id,
-      ownerId: server.ownerId,
-      blueprintKey: server.blueprintKey,
-      variables: server.variables,
-    },
-    select: { id: true },
+  // The pin and the caller's access must be valid in the same snapshot.
+  // No registry, Docker or file operations while holding the database lock.
+  await writeTransaction(async (tx) => {
+    const matches = await tx.server.findFirst({
+      where: {
+        id: server.id,
+        ownerId: server.ownerId,
+        blueprintKey: server.blueprintKey,
+        variables: server.variables,
+      },
+      select: { id: true },
+    });
+    if (!matches) throw conflict('The server settings changed. Check for pack updates again.');
+    await check(tx);
   });
-  if (!matches) throw conflict('The server settings changed. Check for pack updates again.');
+  signal.throwIfAborted();
 }
 
 export async function checkPackUpdate(
   server: ServerRecord,
+  auth: AuthContext | null,
   log: FastifyBaseLogger,
   signal: AbortSignal,
 ) {
   const { pack } = configuredPack(server, log);
   const summary = await packSummary(server.id, pack, signal);
-  await assertPackUnchanged(server, signal);
+  await assertPackUnchanged(server, signal, reader(server, auth, log));
   return summary;
 }
 
 export async function checkPackVersions(
   server: ServerRecord,
+  auth: AuthContext | null,
   log: FastifyBaseLogger,
   signal: AbortSignal,
   requestedVersion?: string,
@@ -104,7 +131,12 @@ export async function checkPackVersions(
   const { pack } = configuredPack(server, log);
   // The worker checks the exact release against the stored target before
   // trimming to 200 choices. A successful lookup puts it first for review.
-  return inspectModpack({ ...pack, ...(requestedVersion && { requestedVersion }) }, signal);
+  const detail = await inspectModpack(
+    { ...pack, ...(requestedVersion && { requestedVersion }) },
+    signal,
+  );
+  await assertPackUnchanged(server, signal, reader(server, auth, log));
+  return detail;
 }
 
 function assertReadableState(server: ServerRecord) {
@@ -172,8 +204,7 @@ export async function comparePackVersions(
   const report = await compareIndexedFiles(server.id, pack, input, signal, async (signal) => {
     await guard(signal);
   });
-  if (!input.checkLocalConfig) await checkAccess();
-  await assertPackUnchanged(server, signal);
+  await assertPackUnchanged(server, signal, checkAccess);
   return report;
 }
 

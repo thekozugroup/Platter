@@ -130,7 +130,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) =>
-      checkPackUpdate(requireServer(request), request.log, clientAbortSignal(reply)),
+      checkPackUpdate(requireServer(request), request.auth, request.log, clientAbortSignal(reply)),
   );
 
   app.get(
@@ -151,6 +151,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
       const server = requireServer(request);
       const result = await checkPackVersions(
         server,
+        request.auth,
         request.log,
         clientAbortSignal(reply),
         request.query.requestedVersion,
