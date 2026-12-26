@@ -343,3 +343,85 @@ it('keeps a live pre-upgrade server reachable when restart or reinstall needs in
     status: 'running',
   });
 });
+
+it('refuses a free row moved and released between the scan and the claim', async () => {
+  const id = 'alc_detached';
+  await prisma.allocation.create({
+    data: { id, nodeId: node.id, hostPort: 25044, protocol: 'udp' },
+  });
+  const list = prisma.allocation.findMany.bind(prisma.allocation);
+  vi.spyOn(prisma.allocation, 'findMany').mockImplementationOnce(async (args) => {
+    const rows = await list(args);
+    // Another operator has claimed, renumbered and released the same row.
+    await prisma.allocation.update({ where: { id }, data: { hostPort: 25045 } });
+    return rows;
+  });
+  await expect(create({ game: 25044 })).rejects.toMatchObject(failure);
+  expect(await prisma.server.count()).toBe(0);
+  expect(await prisma.allocation.findUniqueOrThrow({ where: { id } })).toMatchObject({
+    hostPort: 25045,
+    portName: null,
+    serverId: null,
+  });
+});
+
+it('honours a pending reservation across protocols until release', async () => {
+  const server = await create();
+  const port = {
+    name: 'other',
+    label: 'Other',
+    protocol: 'udp' as const,
+    primary: true,
+    bindLocal: true,
+    containerPort: 7777,
+  };
+  const rows = await allocations.allocatePorts(node.id, { other: 25066 }, [port]);
+  try {
+    await expect(changeServerPort(server.id, 'messaging', 25066)).rejects.toMatchObject(failure);
+    expect(await listServerAllocations(server.id)).toEqual(server.allocations);
+  } finally {
+    await allocations.releaseReservations(rows);
+  }
+  await expect(changeServerPort(server.id, 'messaging', 25066)).resolves.toMatchObject({
+    allocation: { hostPort: 25066 },
+  });
+});
+
+it('rolls back a delayed paired edit after another writer changes its peer binding', async () => {
+  const { id } = await create();
+  const driver = await getDriver(node.id);
+  const state = await driver.inspect(id);
+  vi.spyOn(driver, 'inspect').mockImplementationOnce(async () => {
+    await prisma.allocation.updateMany({
+      where: { serverId: id, portName: 'api' },
+      data: { hostIp: '127.0.0.1' },
+    });
+    return state;
+  });
+  await expect(changeServerPort(id, 'game', 25077)).rejects.toMatchObject(failure);
+  const rows = await listServerAllocations(id);
+  expect(rows.find((row) => row.name === 'game')).toMatchObject({
+    hostPort: 24000,
+    hostIp: '0.0.0.0',
+  });
+  expect(rows.find((row) => row.name === 'api')).toMatchObject({
+    hostPort: 24000,
+    hostIp: '127.0.0.1',
+  });
+});
+
+it('preserves a pending loopback allocation for the same TCP port', async () => {
+  const { id } = await create();
+  await prisma.allocation.create({
+    data: {
+      id: 'alc_pending',
+      nodeId: node.id,
+      hostIp: '127.0.0.1',
+      hostPort: 25088,
+      protocol: 'tcp',
+      portName: 'rcon',
+    },
+  });
+  await expect(changeServerPort(id, 'messaging', 25088)).rejects.toMatchObject(failure);
+  expect(await listServerAllocations(id)).toEqual(bindings(24000, 24001));
+});

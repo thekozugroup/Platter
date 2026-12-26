@@ -3,7 +3,7 @@ import type { Allocation, Node as NodeRow, Server as ServerRow } from '@prisma/c
 import type { FastifyBaseLogger } from 'fastify';
 import { LIMITS, PlatterError, type Blueprint, type ServerAllocation } from '@platter/shared';
 import { prisma } from '../db.js';
-import { toServerAllocation } from './allocations.js';
+import { allocationBinding, toServerAllocation } from './allocations.js';
 import { badRequest, invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { parseDockerEndpoint } from '../orchestration/docker.js';
 import { assignHostnames, hostnameFor, isValidHostnameChain } from '../net/hostname.js';
@@ -493,16 +493,16 @@ export async function changeServerPort(
         // A server may already use the other protocol for an unrelated
         // purpose, but Satisfactory messaging must keep a separate number.
         if (
-          existing.some(
-            (row) =>
-              row.serverId !== null &&
-              (satisfactory || row.serverId !== serverId || row.protocol === target.protocol),
+          existing.some((row) =>
+            row.serverId === null
+              ? row.portName !== null // Another provision has reserved this number.
+              : satisfactory || row.serverId !== serverId || row.protocol === target.protocol,
           )
         )
           throw portConflict(hostPort, node);
 
         for (const row of moving) {
-          const where = { id: row.id, serverId, hostPort: row.hostPort, portName: row.portName };
+          const where = { ...allocationBinding(row), serverId };
           const recycled = existing.find(
             (item) =>
               item.serverId === null &&
@@ -511,13 +511,12 @@ export async function changeServerPort(
           );
           if (recycled) {
             // Reuse a free row without overwriting a provision in progress.
-            if (recycled.portName !== null) throw portConflict(hostPort, node);
             await tx.allocation.update({
               where,
               data: { serverId: null, portName: null, primary: false },
             });
             await tx.allocation.update({
-              where: { id: recycled.id, serverId: null, portName: null },
+              where: { ...allocationBinding(recycled), serverId: null },
               data: { serverId, portName: row.portName, primary: row.primary },
             });
           } else {
@@ -526,8 +525,14 @@ export async function changeServerPort(
         }
       });
     } catch (error) {
-      if (isPrismaKnownError(error) && (error.code === 'P2002' || error.code === 'P2025'))
-        throw portConflict(hostPort, node);
+      if (isPrismaKnownError(error) && error.code === 'P2002') throw portConflict(hostPort, node);
+      if (isPrismaKnownError(error) && error.code === 'P2025') {
+        throw new PlatterError(
+          'no_allocation_available',
+          'The port bindings changed. Refresh Network and try again.',
+          { retryable: true },
+        );
+      }
       throw error;
     }
     return result(true);

@@ -128,7 +128,15 @@ function owns(row: Allocation): boolean {
 
 // Compare the provisional binding as well as local ownership. A different
 // process may have recycled an unowned row since our original read.
-function binding({ id, nodeId, hostIp, hostPort, protocol, portName, primary }: Allocation) {
+export function allocationBinding({
+  id,
+  nodeId,
+  hostIp,
+  hostPort,
+  protocol,
+  portName,
+  primary,
+}: Allocation) {
   return { id, nodeId, hostIp, hostPort, protocol, portName, primary };
 }
 
@@ -282,6 +290,15 @@ interface ClaimRequest {
 async function claim(request: ClaimRequest): Promise<Allocation | null> {
   if (request.reusableId !== undefined) {
     const existing = await prisma.allocation.findUnique({ where: { id: request.reusableId } });
+    // A detached row may have been claimed, renumbered and released
+    // between the pool scan and this read. Never take its new number.
+    if (
+      existing &&
+      (existing.nodeId !== request.nodeId ||
+        existing.hostPort !== request.hostPort ||
+        existing.protocol !== request.protocol)
+    )
+      return null;
     if (existing && existing.serverId === null) {
       // Two creates can both have listed this detached row as free.
       // Claim it here, before either can change the provisional label.
@@ -292,7 +309,7 @@ async function claim(request: ClaimRequest): Promise<Allocation | null> {
       // a recycled row may predate the blueprint marking this port loopback-only.
       try {
         const updated = await prisma.allocation.updateMany({
-          where: { ...binding(existing), serverId: null },
+          where: { ...allocationBinding(existing), serverId: null },
           data: { hostIp: request.hostIp, portName: request.portName, primary: request.primary },
         });
         if (updated.count === 0) {
@@ -508,7 +525,7 @@ export async function claimAllocations(
   if (!rows.length) return;
   if (rows.every(owns)) {
     const claimed = await tx.allocation.updateMany({
-      where: { serverId: null, OR: rows.map(binding) },
+      where: { serverId: null, OR: rows.map(allocationBinding) },
       data: { serverId },
     });
     // A long wait for SQLite can outlast a lease. Check again before
@@ -545,7 +562,7 @@ export async function releaseReservations(rows: readonly Allocation[]): Promise<
   }
   try {
     await prisma.allocation.updateMany({
-      where: { serverId: null, OR: current.map(binding) },
+      where: { serverId: null, OR: current.map(allocationBinding) },
       data: { portName: null, primary: false },
     });
   } finally {
