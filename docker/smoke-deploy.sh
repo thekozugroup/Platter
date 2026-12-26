@@ -2,7 +2,7 @@
 # CI only. The panel receives a Docker socket and controls the disposable runner.
 set -euo pipefail
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux ]] || exit 1
-unset DEFAULT_NODE_DRIVER JWT_SECRET DATABASE_URL PLATTER_BIND PLATTER_DATA_DIR
+unset DEFAULT_NODE_DRIVER JWT_SECRET DATABASE_URL PLATTER_BIND PLATTER_DATA_DIR PLATTER_STORAGE_ID
 umask 077
 work=$(mktemp -d "${RUNNER_TEMP:?}/platter-ci-XXXXXXXX")
 fixture=$(openssl rand -hex 8)
@@ -62,6 +62,16 @@ const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const [phase, data] = process.argv.slice(2);
 if (process.env.DATA_DIR !== data || !fs.statSync(data + '/platter.db').size) process.exit(1);
+const identity = process.env.PLATTER_STORAGE_ID;
+if (!/^\.platter-store\.[a-zA-Z0-9]{12}$/.test(identity)) process.exit(1);
+const marker = JSON.parse(fs.readFileSync(data + '/' + identity, 'utf8'));
+if (marker.id !== identity || marker.database !== 'platter.db' || marker.state !== 'active') process.exit(1);
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(data + '/platter.db', { readOnly: true });
+const columns = db.prepare('PRAGMA table_info("Backup")').all().map(column => column.name);
+db.close();
+for (const name of ['modrinthProjectId', 'modrinthVersionId', 'lastRestoredAt'])
+  if (!columns.includes(name)) process.exit(1);
 const root = data + '/ci-storage';
 if (phase === 'fresh') {
   fs.mkdirSync(root);

@@ -497,7 +497,8 @@ fi
 
 UPGRADE=no
 STORAGE_ID=''
-REQUIRE_DATABASE=no
+STORAGE_MODE=fresh
+DB_URL=
 if [ -e "$COMPOSE_FILE" ] && [ ! -e "$ENV_FILE" ]; then
   die "The managed install is missing $ENV_FILE." "Restore the original settings before upgrading."
 fi
@@ -512,20 +513,15 @@ if [ -e "$ENV_FILE" ]; then
     die "Restore PLATTER_DATA_DIR in $ENV_FILE." "Upgrades never select a new data directory automatically."
   [ -d "$PLATTER_DATA_DIR" ] || die "The configured data directory is missing." \
     "Check that the existing data is mounted at $PLATTER_DATA_DIR before upgrading."
-  if env_has PLATTER_STORAGE_ID; then
+  STORAGE_MODE=legacy
+  if [ -f "$COMPOSE_FILE" ] && grep -q '^# Managed storage identity required' "$COMPOSE_FILE"; then
+    STORAGE_MODE=existing
+  fi
+  if env_has PLATTER_STORAGE_ID || [ "$STORAGE_MODE" = existing ]; then
     STORAGE_ID=$(env_get PLATTER_STORAGE_ID || true)
     valid_storage_id "$STORAGE_ID" || die "Restore the original PLATTER_STORAGE_ID in $ENV_FILE."
-    REQUIRE_DATABASE=yes
-  elif [ -f "$COMPOSE_FILE" ] && ! grep -q '^# Storage identity is recorded after readiness' "$COMPOSE_FILE"; then
-    # Older managed installs predate the marker. Recognise their default
-    # SQLite database before migrating. A first boot that has not reached
-    # readiness yet can still be retried.
-    REQUIRE_DATABASE=yes
   fi
-  case "$(env_get DATABASE_URL || true)" in
-    ''|"file:$PLATTER_DATA_DIR/platter.db"|'file:${PLATTER_DATA_DIR}/platter.db') ;;
-    *) REQUIRE_DATABASE=no ;; # A custom database may live outside the bind.
-  esac
+  DB_URL=$(env_get DATABASE_URL || true)
   _secret=$(env_get JWT_SECRET || true)
   [ "${#_secret}" -ge 32 ] || die "Set JWT_SECRET in $ENV_FILE to at least 32 characters." \
     "Keep the original secret to preserve existing sessions."
@@ -556,6 +552,15 @@ validate_path() {
 }
 [ -n "$PLATTER_DATA_DIR" ] || PLATTER_DATA_DIR="$DIR/data"
 validate_path "$PLATTER_DATA_DIR" PLATTER_DATA_DIR
+case "$DB_URL" in
+  '') DB_URL="file:$PLATTER_DATA_DIR/platter.db" ;;
+  'file:${PLATTER_DATA_DIR}/'*) DB_URL="file:$PLATTER_DATA_DIR/${DB_URL#*/}" ;;
+esac
+case "$DB_URL" in
+  *[?#%]*) die "Use a plain SQLite file path for DATABASE_URL." ;;
+  "file:$PLATTER_DATA_DIR/"*) ;;
+  *) die "Use an absolute SQLite file inside PLATTER_DATA_DIR for a managed installation." ;;
+esac
 case "$DIR/" in
   "$PLATTER_DATA_DIR/"*) die "Keep the install settings outside the game data directory." ;;
 esac
@@ -641,6 +646,19 @@ if ! confirm "Continue?"; then
   exit 0
 fi
 
+# Resolve interactive settings before creating any new storage identity.
+if [ "$UPGRADE" = no ]; then
+  SECRET=$(generate_secret) || die "Install openssl to generate a signing secret."
+  [ "${#SECRET}" -ge 32 ] || die "Could not generate a secure signing secret."
+  PUBLIC_HOST=${PLATTER_PUBLIC_HOST:-}
+  if [ -z "$PUBLIC_HOST" ]; then
+    PUBLIC_HOST=$(ask "  Address players will use to reach your game servers" "$(detect_lan_ip || echo 127.0.0.1)")
+  fi
+  case "$PUBLIC_HOST" in
+    ''|*[!a-zA-Z0-9._:-]*) die "Use a hostname or IP address for --public-host." ;;
+  esac
+fi
+
 if [ "$BUILD" = yes ]; then
   step "Building $PLATTER_IMAGE from $SOURCE_DIR"
   DOCKER_BUILDKIT=1 docker build --tag "$PLATTER_IMAGE" "$SOURCE_DIR" ||
@@ -694,16 +712,6 @@ _probe_script=$(cat <<'PROBE'
     [ ! -L "$dir" ] || exit 1
     [ ! -e "$dir" ] || { test -d "$dir" && test -r "$dir" && test -w "$dir" && test -x "$dir"; } || exit 1
   done
-  [ ! -L platter.db ] || exit 1
-  [ ! -e platter.db ] || { test -f platter.db && test -r platter.db && test -w platter.db; } || exit 1
-  if [ -n "$2" ] && { [ -L "$2" ] || [ ! -f "$2" ]; }; then
-    echo "Storage identity mismatch. Mount the original Platter data directory before upgrading." >&2
-    exit 1
-  fi
-  if [ "$3" = yes ] && [ ! -s platter.db ]; then
-    echo "The existing platter.db is missing or empty. Check the data mount before upgrading." >&2
-    exit 1
-  fi
   # Run the actual binaries. File modes alone cannot catch missing runtime
   # libraries, incompatible architectures or a broken worker protocol.
   probe=$(mktemp -d .platter-write.XXXXXXXX)
@@ -718,27 +726,27 @@ _probe_script=$(cat <<'PROBE'
       process.exit(1)
     }
   ' "$storage" "$packs"
+  rmdir "$probe"
+  trap - EXIT
+  # Refuse an older entrypoint before it can run migrations instead of the probe.
+  grep -q -- --prepare-storage /usr/local/bin/entrypoint.sh || {
+    echo "This image cannot verify managed storage. Build or select a current Platter image." >&2
+    exit 1
+  }
+  DATA_DIR=$1 PLATTER_STORAGE_ID=$2 DATABASE_URL=$4 sh /usr/local/bin/entrypoint.sh --prepare-storage "$3"
 PROBE
 )
-data_probe "$PLATTER_DATA_DIR" --user 1001:1001 --group-add "$DOCKER_GID" "$PLATTER_IMAGE" \
-  -ec "$_probe_script" sh "$PLATTER_DATA_DIR" "$STORAGE_ID" "$REQUIRE_DATABASE" ||
+STORAGE_ID=$(data_probe "$PLATTER_DATA_DIR" --user 1001:1001 --group-add "$DOCKER_GID" "$PLATTER_IMAGE" \
+  -ec "$_probe_script" sh "$PLATTER_DATA_DIR" "$STORAGE_ID" "$STORAGE_MODE" "$DB_URL") ||
   die "Container UID 1001 could not verify storage and native workers." \
   "Check the existing mount at $PLATTER_DATA_DIR and use an image with both Platter workers." \
   "Grant container UID 1001 read/write access to this path, including any SQLite database, servers and backups." \
   "For rootless Docker, use its mapped UID. Existing data ownership was left untouched."
 
+valid_storage_id "$STORAGE_ID" || die "Unable to verify storage identity."
 step "Configuration"
 
 if [ "$UPGRADE" = no ]; then
-  SECRET=$(generate_secret) || die "Install openssl to generate a signing secret."
-  [ "${#SECRET}" -ge 32 ] || die "Could not generate a secure signing secret."
-  PUBLIC_HOST=${PLATTER_PUBLIC_HOST:-}
-  if [ -z "$PUBLIC_HOST" ]; then
-    PUBLIC_HOST=$(ask "  Address players will use to reach your game servers" "$(detect_lan_ip || echo 127.0.0.1)")
-  fi
-  case "$PUBLIC_HOST" in
-    ''|*[!a-zA-Z0-9._:-]*) die "Use a hostname or IP address for --public-host." ;;
-  esac
   _tmp=$(mktemp "$DIR/.platter-env.XXXXXXXX")
   cat >"$_tmp" <<EOF
 # Platter configuration. Run docker compose up -d after editing this file.
@@ -748,6 +756,7 @@ PLATTER_IMAGE=$PLATTER_IMAGE
 
 # This host directory holds SQLite, servers and backups.
 PLATTER_DATA_DIR=$PLATTER_DATA_DIR
+PLATTER_STORAGE_ID=$STORAGE_ID
 PLATTER_DOCKER_SOCKET=$PLATTER_DOCKER_SOCKET
 DOCKER_GID=$DOCKER_GID
 
@@ -768,6 +777,7 @@ else
   env_append PLATTER_PORT "$PLATTER_PORT"
   env_append PLATTER_BIND "$PLATTER_BIND"
   env_append PLATTER_DATA_DIR "$PLATTER_DATA_DIR"
+  env_append PLATTER_STORAGE_ID "$STORAGE_ID"
   env_append PUBLIC_HOST "$(detect_lan_ip || echo 127.0.0.1)"
   env_append DOCKER_GID "$DOCKER_GID"
   if [ "$PLATTER_DOCKER_SOCKET" != /var/run/docker.sock ]; then
@@ -779,7 +789,7 @@ fi
 _tmp=$(mktemp "$DIR/.platter-compose.XXXXXXXX")
 cat >"$_tmp" <<'COMPOSE'
 # Platter. Managed by install.sh — edit .env for configuration.
-# Storage identity is recorded after readiness on the first successful start.
+# Managed storage identity required before migrations, including on daemon restarts.
 services:
   platter:
     image: ${PLATTER_IMAGE:-platter:local}
@@ -798,6 +808,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATA_DIR: ${PLATTER_DATA_DIR:?set an absolute writable PLATTER_DATA_DIR in .env}
       BACKUP_DIR: ${PLATTER_DATA_DIR}/backups
+      PLATTER_STORAGE_ID: ${PLATTER_STORAGE_ID:?restore the original storage identity in .env}
       DATABASE_URL: ${DATABASE_URL:-file:${PLATTER_DATA_DIR}/platter.db}
       # The startup bind-mount probe needs the exact image present on this host.
       PLATTER_IMAGE: ${PLATTER_IMAGE:-platter:local}
@@ -833,7 +844,7 @@ cd "$DIR"
 # silently change an upgrade's bind, data directory or signing secret.
 compose() (
   unset JWT_SECRET PUBLIC_HOST PORT_RANGE_START PORT_RANGE_END REGISTRATION_ENABLED LOG_LEVEL DATABASE_URL
-  unset PLATTER_PORT PLATTER_BIND PLATTER_IMAGE PLATTER_DATA_DIR PLATTER_DOCKER_SOCKET DOCKER_GID
+  unset PLATTER_STORAGE_ID PLATTER_PORT PLATTER_BIND PLATTER_IMAGE PLATTER_DATA_DIR PLATTER_DOCKER_SOCKET DOCKER_GID
   docker compose --env-file .env -f docker-compose.yml "$@"
 )
 
@@ -881,16 +892,6 @@ fi
 # A green HTTP probe alone cannot prove the panel has permission to manage games.
 compose exec -T platter sh -ec 'test -S /var/run/docker.sock && test -w /var/run/docker.sock' ||
   die "Platter cannot access the Docker socket." "Check PLATTER_DOCKER_SOCKET and DOCKER_GID in $ENV_FILE."
-
-# The data root may only be readable by UID 1001. Tie this installation to
-# a private random marker created in the running panel's actual mount. The
-# marker travels with the data when an operator copies the entire directory.
-if [ -z "$STORAGE_ID" ]; then
-  STORAGE_ID=$(compose exec -T platter sh -ec 'cd "$DATA_DIR"; umask 077; mktemp .platter-store.XXXXXXXXXXXX') ||
-    die "Could not record the storage identity. Check permissions on $PLATTER_DATA_DIR."
-  valid_storage_id "$STORAGE_ID" || die "Could not read the storage identity from Platter."
-  env_append PLATTER_STORAGE_ID "$STORAGE_ID"
-fi
 
 say ''
 printf '%s  Platter is running.%s\n' "$GRN$B" "$R"

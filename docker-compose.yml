@@ -21,6 +21,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATA_DIR: ${PLATTER_DATA_DIR:?set an absolute writable PLATTER_DATA_DIR in .env}
       BACKUP_DIR: ${PLATTER_DATA_DIR}/backups
+      PLATTER_STORAGE_ID: ${PLATTER_STORAGE_ID:-}
       DATABASE_URL: ${DATABASE_URL:-file:${PLATTER_DATA_DIR}/platter.db}
       # The startup bind-mount probe needs the exact image present on this host.
       PLATTER_IMAGE: ${PLATTER_IMAGE:-platter:local}

@@ -8,8 +8,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import {
+  chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -24,6 +27,12 @@ import {
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (file) => readFileSync(file, 'utf8');
+
+function existingDatabase(file) {
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE "User" (id TEXT); INSERT INTO "User" VALUES ('owner')`);
+  db.close();
+}
 
 async function fixture(t) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'platter-install-'));
@@ -40,6 +49,29 @@ async function fixture(t) {
   script('ss', 'exit 0');
   script('df', 'printf "Filesystem\\nfake 0 0 20000000\\n"');
   script('curl', 'echo "curl $*" >>"$TRACE"');
+  // Run the production entrypoint in a private tree with a stand-in for
+  // Prisma. It records every migration attempt, including failed attempts.
+  const entry = join(root, 'entrypoint.sh');
+  writeFileSync(
+    entry,
+    read(join(repo, 'docker/entrypoint.sh')).replaceAll('cd /app', 'cd "$ROOT"'),
+  );
+  const api = join(root, 'apps/api');
+  mkdirSync(join(api, 'node_modules/prisma/build'), { recursive: true });
+  mkdirSync(join(api, 'prisma/migrations'), { recursive: true });
+  writeFileSync(join(api, 'prisma/migrations/fixture.sql'), '');
+  writeFileSync(
+    join(api, 'node_modules/prisma/build/index.js'),
+    `
+    const fs = require('node:fs');
+    const {DatabaseSync} = require('node:sqlite');
+    fs.appendFileSync(process.env.TRACE,'migrate\\n');
+    if (process.env.FAIL === 'migration') process.exit(1);
+    const db = new DatabaseSync(process.env.DATABASE_URL.slice(5));
+    db.exec('CREATE TABLE IF NOT EXISTS "User" (id TEXT)');
+    db.close();
+  `,
+  );
   // Run the installer’s actual UID probe against isolated stand-ins. Never
   // invoke the real Docker daemon or change any directory ownership here.
   script(
@@ -68,23 +100,31 @@ async function fixture(t) {
         [ "$FAIL" != stat ] || exit 1
         echo "$SOCKET_GID" ;;
       "build "*) [ "$FAIL" != build ] ;;
+      "run "*"--user 0:0"*)
+        for arg; do
+          case "$arg" in
+            type=bind,source=*) data=$(printf '%s' "$arg" | cut -d, -f2 | cut -d= -f2-) ;;
+            .platter-new.*) case "$data" in "$ROOT"/*) unlink "$data/$arg" ;; *) exit 12 ;; esac ;;
+          esac
+        done ;;
       "run "*"--user 1001:1001"*)
         [ "$FAIL" != write ] || exit 1
         while [ "$#" -gt 0 ] && [ "$1" != -ec ]; do shift; done
-        body=$(printf '%s' "$2" | sed "s|/app/target/release/|$ROOT/|g")
+        body=$(printf '%s' "$2" | sed "s|/app/target/release/|$ROOT/|g;s|/usr/local/bin/entrypoint.sh|$ROOT/entrypoint.sh|g")
         shift 2
         exec sh -ec "$body" "$@" ;;
       "compose --env-file "*)
-        test -z "$PLATTER_BIND$JWT_SECRET$PLATTER_DATA_DIR$PLATTER_IMAGE$DATABASE_URL" || exit 15
+        test -z "$PLATTER_BIND$JWT_SECRET$PLATTER_DATA_DIR$PLATTER_IMAGE$DATABASE_URL$PLATTER_STORAGE_ID" || exit 15
         data=$(sed -n 's/^PLATTER_DATA_DIR=//p' .env)
         case "$data" in "$ROOT"/*) ;; *) exit 16 ;; esac
         case "$*" in
           *" up "*)
             [ "$FAIL" != startup ] || exit 1
-            if ! grep -q '^DATABASE_URL=' .env && [ ! -e "$data/platter.db" ]; then
-              echo "fixture" > "$data/platter.db"
-            fi ;;
-          *" exec "*"mktemp .platter-store."*) (cd "$data" && mktemp .platter-store.XXXXXXXXXXXX) ;;
+            identity=$(sed -n 's/^PLATTER_STORAGE_ID=//p' .env)
+            database=$(sed -n 's/^DATABASE_URL=//p' .env)
+            [ -n "$identity" ] || exit 17
+            [ -n "$database" ] || database="file:$data/platter.db"
+            DATA_DIR="$data" DATABASE_URL="$database" PLATTER_STORAGE_ID="$identity" sh "$ROOT/entrypoint.sh" true ;;
           *" exec "*) [ "$FAIL" != socket ] ;;
         esac ;;
     esac
@@ -114,7 +154,29 @@ async function fixture(t) {
     assert.ifError(result.error);
     return { status: result.status, log: read(trace), output: result.stdout + result.stderr };
   };
-  return { run, socket, root, dir, env: join(dir, '.env'), data: join(dir, 'data') };
+  const data = join(dir, 'data');
+  const env = join(dir, '.env');
+  const identity = () => read(env).match(/^PLATTER_STORAGE_ID=(.*)$/m)[1];
+  const restart = (extra = {}) => {
+    writeFileSync(trace, '');
+    const result = spawnSync('sh', [entry, 'true'], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 10_000,
+      env: {
+        PATH: process.env.PATH,
+        TRACE: trace,
+        ROOT: root,
+        DATA_DIR: data,
+        DATABASE_URL: 'file:' + join(data, 'platter.db'),
+        PLATTER_STORAGE_ID: identity(),
+        ...extra,
+      },
+    });
+    assert.ifError(result.error);
+    return { status: result.status, output: result.stdout + result.stderr, log: read(trace) };
+  };
+  return { run, socket, root, dir, env, data, identity, restart };
 }
 
 test('checkout build uses a local tag, private settings, UID probe and loopback first claim', async (t) => {
@@ -155,6 +217,7 @@ test('checkout build uses a local tag, private settings, UID probe and loopback 
     PLATTER_DATA_DIR: '/tmp/unrelated',
     JWT_SECRET: 'wrong',
     DATABASE_URL: 'file:/other.db',
+    PLATTER_STORAGE_ID: 'wrong',
   });
   assert.equal(changed.status, 0, changed.output);
   assert.equal(read(f.env), env);
@@ -290,6 +353,12 @@ test('managed settings and the original storage identity are mandatory on upgrad
   assert.match(missing().output, /Storage identity mismatch/);
   renameSync(f.data, f.data + '-other');
   renameSync(f.data + '-moved', f.data);
+  writeFileSync(f.env, env.replace(/^PLATTER_STORAGE_ID=.*$/m, ''));
+  assert.match(missing().output, /Restore the original PLATTER_STORAGE_ID/);
+  existingDatabase(join(f.data, 'other.db'));
+  writeFileSync(f.env, env + '\nDATABASE_URL=file:' + f.data + '/other.db\n');
+  assert.match(missing().output, /Storage identity mismatch/);
+  writeFileSync(f.env, env);
   writeFileSync(join(f.data, 'platter.db'), '');
   assert.match(missing().output, /missing or empty/);
   assert.equal(read(f.env), env);
@@ -313,12 +382,13 @@ test('legacy managed storage is checked before adopting a marker and keeps exist
   assert.equal(missing.status, 1, missing.output);
   assert.match(missing.output, /missing or empty/);
   assert.equal(read(f.env), before);
-  writeFileSync(join(f.data, 'platter.db'), 'existing');
+  existingDatabase(join(f.data, 'platter.db'));
+  const database = readFileSync(join(f.data, 'platter.db'));
   const adopted = f.run(['--build']);
   assert.equal(adopted.status, 0, adopted.output);
   assert.ok(read(f.env).startsWith(before));
   assert.match(read(f.env), /^PLATTER_STORAGE_ID=/m);
-  assert.equal(read(join(f.data, 'platter.db')), 'existing');
+  assert.deepEqual(readFileSync(join(f.data, 'platter.db')), database);
   assert.doesNotMatch(adopted.log, /--user 0:0/);
 });
 
@@ -326,14 +396,173 @@ test('a failed first start can be retried without switching the secret or data p
   const f = await fixture(t);
   const failed = f.run(['--build'], { FAIL: 'startup' });
   assert.equal(failed.status, 1, failed.output);
-  assert.equal(existsSync(join(f.data, 'platter.db')), false);
+  assert.equal(statSync(join(f.data, 'platter.db')).size, 0);
   const settings = read(f.env);
-  assert.doesNotMatch(settings, /^PLATTER_STORAGE_ID=/m);
+  assert.match(settings, /^PLATTER_STORAGE_ID=/m);
   const retry = f.run(['--build']);
   assert.equal(retry.status, 0, retry.output);
   assert.ok(read(f.env).startsWith(settings));
   assert.match(read(f.env), /^PLATTER_STORAGE_ID=/m);
   assert.doesNotMatch(retry.log, /--user 0:0/);
+});
+
+test('entrypoint permits one bootstrap and refuses invalid storage before any migration', async (t) => {
+  const f = await fixture(t);
+  const failed = f.run(['--build'], { FAIL: 'migration' });
+  assert.equal(failed.status, 1);
+  assert.match(failed.log, /migrate\n/);
+  const marker = join(f.data, f.identity());
+  const file = join(f.data, 'platter.db');
+  const pending = read(marker);
+  assert.equal(JSON.parse(pending).state, 'pending');
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const retry = f.restart();
+  assert.equal(retry.status, 0, retry.output);
+  const active = read(marker);
+  assert.equal(JSON.parse(active).state, 'active');
+  const database = readFileSync(file);
+  const blocked = (extra = {}) => {
+    const attempt = f.restart(extra);
+    assert.equal(attempt.status, 1, attempt.output);
+    assert.equal(attempt.log, '', 'Prisma ran on unverified storage');
+  };
+  blocked({ PLATTER_STORAGE_ID: '../wrong' });
+  blocked({ PLATTER_STORAGE_ID: '.platter-store.000000000000' });
+  for (const text of ['', 'invalid', active + '\n', pending.replace(f.identity(), 'wrong')]) {
+    writeFileSync(marker, text);
+    blocked();
+  }
+  writeFileSync(marker, active);
+  for (const target of [marker, file]) {
+    const saved = target + '.saved';
+    renameSync(target, saved);
+    blocked();
+    assert.equal(existsSync(target), false);
+    symlinkSync(saved, target);
+    blocked();
+    unlinkSync(target);
+    linkSync(saved, target);
+    blocked();
+    unlinkSync(target);
+    mkdirSync(target);
+    blocked();
+    rmSync(target, { recursive: true });
+    renameSync(saved, target);
+  }
+  for (const content of ['', 'unrelated']) {
+    writeFileSync(file, content);
+    blocked();
+  }
+  unlinkSync(file);
+  const unrelated = new DatabaseSync(file);
+  unrelated.exec('CREATE TABLE Other (id TEXT)');
+  unrelated.close();
+  blocked();
+  writeFileSync(file, database);
+  assert.equal(f.restart().status, 0);
+  assert.equal(read(marker), active);
+  const migrations = join(f.root, 'apps/api/prisma/migrations');
+  renameSync(migrations, migrations + '.saved');
+  blocked();
+  renameSync(migrations + '.saved', migrations);
+  // A manual container without installer settings retains its normal boot.
+  const manual = join(f.root, 'operator.db');
+  assert.equal(f.restart({ PLATTER_STORAGE_ID: '', DATABASE_URL: 'file:' + manual }).status, 0);
+  assert.ok(statSync(manual).size);
+});
+
+test('can adopt an earlier empty marker only during an upgrade with its original database', async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.run(['--build']).status, 0);
+  const marker = join(f.data, f.identity());
+  writeFileSync(marker, '');
+  assert.equal(f.run(['--build']).status, 1);
+  writeFileSync(
+    join(f.dir, 'docker-compose.yml'),
+    '# Platter. Managed by install.sh\n# Storage identity is recorded after readiness\n',
+  );
+  const file = join(f.data, 'platter.db');
+  renameSync(file, file + '.saved');
+  assert.equal(f.run(['--build']).status, 1);
+  assert.equal(read(marker), '');
+  renameSync(file + '.saved', file);
+  const result = f.run(['--build']);
+  assert.equal(result.status, 0, result.output);
+  assert.equal(JSON.parse(read(marker)).state, 'active');
+});
+
+test('cannot adopt an unclaimed nonempty data directory as a fresh installation', async (t) => {
+  const f = await fixture(t);
+  mkdirSync(f.data, { recursive: true });
+  writeFileSync(join(f.data, 'existing-world'), 'existing');
+  const blocked = f.run(['--build']);
+  assert.equal(blocked.status, 1, blocked.output);
+  assert.doesNotMatch(blocked.log, / up /);
+  assert.equal(read(join(f.data, 'existing-world')), 'existing');
+  assert.equal(existsSync(join(f.data, 'platter.db')), false);
+});
+
+test('resumes only an isolated private pending pair interrupted before .env publication', async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.run(['--build'], { FAIL: 'startup' }).status, 1);
+  const id = f.identity();
+  const marker = join(f.data, id);
+  const pending = read(marker);
+  const file = join(f.data, 'platter.db');
+  const compose = join(f.dir, 'docker-compose.yml');
+  const blocked = () => {
+    const result = f.run(['--build']);
+    assert.equal(result.status, 1, result.output);
+    assert.doesNotMatch(result.log, / up |^migrate$/m);
+    assert.equal(existsSync(f.env), false);
+  };
+  // A saved managed Compose file without its .env needs explicit recovery.
+  unlinkSync(f.env);
+  blocked();
+  unlinkSync(compose);
+  for (const text of [
+    '',
+    'corrupt',
+    pending.replace('pending', 'active'),
+    pending.replace('platter.db', 'other.db'),
+    pending.replace(id, 'wrong'),
+  ]) {
+    writeFileSync(marker, text);
+    blocked();
+    assert.equal(read(marker), text);
+  }
+  writeFileSync(marker, pending);
+  for (const name of ['.platter-store.000000000001', 'world.dat', 'platter.db-wal']) {
+    const other = join(f.data, name);
+    writeFileSync(other, 'data');
+    blocked();
+    assert.equal(read(other), 'data');
+    unlinkSync(other);
+  }
+  for (const target of [marker, file]) {
+    chmodSync(target, 0o644);
+    blocked();
+    chmodSync(target, 0o600);
+    const saved = join(f.root, 'saved');
+    renameSync(target, saved);
+    blocked();
+    symlinkSync(saved, target);
+    blocked();
+    unlinkSync(target);
+    linkSync(saved, target);
+    blocked();
+    unlinkSync(target);
+    renameSync(saved, target);
+  }
+  writeFileSync(file, 'preserve me');
+  blocked();
+  assert.equal(read(file), 'preserve me');
+  writeFileSync(file, '');
+  const valid = f.run(['--build']);
+  assert.equal(valid.status, 0, valid.output);
+  assert.equal(f.identity(), id);
+  assert.equal(JSON.parse(read(marker)).state, 'active');
+  assert.ok(statSync(file).size > 0);
 });
 
 test('an existing custom database still requires a matching storage marker', async (t) => {
@@ -348,7 +577,8 @@ test('an existing custom database still requires a matching storage marker', asy
       'DATABASE_URL=file:' + f.data + '/custom.db',
     ].join('\n'),
   );
-  writeFileSync(join(f.data, 'custom.db'), 'existing');
+  existingDatabase(join(f.data, 'custom.db'));
+  const database = readFileSync(join(f.data, 'custom.db'));
   writeFileSync(join(f.dir, 'docker-compose.yml'), '# Platter. Managed by install.sh\n');
   for (let i = 0; i < 2; i++) {
     const result = f.run(['--build']);
@@ -362,7 +592,7 @@ test('an existing custom database still requires a matching storage marker', asy
   const blocked = f.run(['--build']);
   assert.equal(blocked.status, 1, blocked.output);
   assert.match(blocked.output, /Storage identity mismatch/);
-  assert.equal(read(join(f.data, 'custom.db')), 'existing');
+  assert.deepEqual(readFileSync(join(f.data, 'custom.db')), database);
 });
 
 test('refuses mismatched sockets and linked data parents while allowing the same socket alias', async (t) => {
@@ -407,7 +637,7 @@ test('checkout and standalone templates resolve identical binds, image and datab
   const f = await fixture(t);
   const result = f.run(['--build']);
   assert.equal(result.status, 0, result.output);
-  const config = (file) => {
+  const config = (file, expectMissingId = false) => {
     const parsed = spawnSync(
       'docker',
       [
@@ -432,6 +662,11 @@ test('checkout and standalone templates resolve identical binds, image and datab
         },
       },
     );
+    if (expectMissingId) {
+      assert.notEqual(parsed.status, 0);
+      assert.match(parsed.stderr, /PLATTER_STORAGE_ID/);
+      return;
+    }
     assert.equal(parsed.status, 0, parsed.stderr);
     return JSON.parse(parsed.stdout).services.platter;
   };
@@ -444,6 +679,7 @@ test('checkout and standalone templates resolve identical binds, image and datab
   assert.equal(manual.ports[0].host_ip, '127.0.0.1');
   assert.equal(manual.environment.DATABASE_URL, 'file:' + f.data + '/platter.db');
   assert.equal(manual.environment.PLATTER_IMAGE, manual.image);
+  assert.equal(manual.environment.PLATTER_STORAGE_ID, f.identity());
   assert.deepEqual(
     manual.volumes.map((v) => [v.source, v.target, Boolean(v.bind?.create_host_path)]),
     [
@@ -451,4 +687,7 @@ test('checkout and standalone templates resolve identical binds, image and datab
       [f.socket, '/var/run/docker.sock', false],
     ],
   );
+  writeFileSync(f.env, read(f.env).replace(/^PLATTER_STORAGE_ID=.*$/m, ''));
+  config(join(f.dir, 'docker-compose.yml'), true);
+  assert.equal(config(join(repo, 'docker-compose.yml')).environment.PLATTER_STORAGE_ID, '');
 });
