@@ -94,7 +94,7 @@ export interface DriverHealth {
 export interface LogStreamOptions {
   /** Number of historical lines to replay before switching to live output. */
   tail?: number;
-  /** Emit only lines after this timestamp. */
+  /** Replay from this timestamp, including a possible overlap at the boundary. */
   since?: Date;
   /**
    * Whether to keep the stream open after the history is exhausted. Defaults to true.
@@ -111,6 +111,8 @@ export interface LogStreamOptions {
 
 /** One demultiplexed line of container output. */
 export interface DriverLogLine {
+  /** A fragment of an overlong line can be displayed but cannot prove a game event. */
+  wrapped?: true;
   stream: 'stdout' | 'stderr';
   content: string;
   timestamp: Date;

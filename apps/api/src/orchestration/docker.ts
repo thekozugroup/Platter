@@ -3,9 +3,12 @@ import { isId } from '../lib/ids.js';
 import { measureDiskUsage } from '../lib/storage.js';
 import { serverDataDir } from '../lib/paths.js';
 import path from 'node:path';
+import { Socket } from 'node:net';
 import { Duplex, Readable } from 'node:stream';
 import Docker from 'dockerode';
-import { LIMITS, PlatterError } from '@platter/shared';
+import { PlatterError } from '@platter/shared';
+import { LogDecoder, collectExecOutput } from './log-decoder.js';
+import { ImagePulls } from './image-pull.js';
 import { withTimeout } from '../lib/async.js';
 import { DRIVER_LABELS, containerNameFor } from './driver.js';
 import { hostname } from 'node:os';
@@ -92,110 +95,6 @@ export function parseDockerEndpoint(endpoint: string): Docker.DockerOptions {
 }
 
 // ---------------------------------------------------------------------------
-// Log framing
-// ---------------------------------------------------------------------------
-
-const FRAME_HEADER_BYTES = 8;
-
-/**
- * Turns Docker's log wire format into whole lines.
- *
- * Without a TTY the stream is multiplexed: each payload is preceded by an 8-byte header
- * whose first byte is the stream (1 = stdout, 2 = stderr) and whose last four bytes are
- * the payload length, big-endian. Chunk boundaries fall wherever TCP decides, so a header
- * — or a payload — routinely arrives split across two reads; everything is therefore
- * buffered until a full frame is present rather than parsed per chunk.
- *
- * Lines are then split here rather than downstream because a single frame can hold many
- * lines or half of one, and the partial tail has to survive until the rest arrives.
- */
-class LogDecoder {
-  // Explicitly `Buffer` (i.e. `Buffer<ArrayBufferLike>`): dockerode hands us chunks whose
-  // backing store TypeScript widens to ArrayBufferLike, and `Buffer.alloc` infers the
-  // narrower `Buffer<ArrayBuffer>`, which the reassignment below would not satisfy.
-  private buffer: Buffer = Buffer.alloc(0);
-  private readonly partial = new Map<'stdout' | 'stderr', string>();
-
-  constructor(private readonly raw: boolean) {}
-
-  push(chunk: Buffer): DriverLogLine[] {
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
-    const lines: DriverLogLine[] = [];
-
-    if (this.raw) {
-      // A TTY container has no framing at all; everything is stdout.
-      const text = this.buffer.toString('utf8');
-      this.buffer = Buffer.alloc(0);
-      this.split('stdout', text, lines);
-      return lines;
-    }
-
-    for (;;) {
-      if (this.buffer.length < FRAME_HEADER_BYTES) break;
-      const length = this.buffer.readUInt32BE(4);
-      if (this.buffer.length < FRAME_HEADER_BYTES + length) break;
-
-      const type = this.buffer.readUInt8(0);
-      const payload = this.buffer.subarray(FRAME_HEADER_BYTES, FRAME_HEADER_BYTES + length);
-      this.buffer = this.buffer.subarray(FRAME_HEADER_BYTES + length);
-      this.split(type === 2 ? 'stderr' : 'stdout', payload.toString('utf8'), lines);
-    }
-
-    return lines;
-  }
-
-  /** Emits whatever is left when the stream ends, so a last line without `\n` is not lost. */
-  flush(): DriverLogLine[] {
-    const lines: DriverLogLine[] = [];
-    for (const [stream, text] of this.partial) {
-      if (text.length > 0) lines.push(decorate(stream, text));
-    }
-    this.partial.clear();
-    this.buffer = Buffer.alloc(0);
-    return lines;
-  }
-
-  /**
-   * The partial tail is bounded.
-   *
-   * A container that emits a long newline-free run — `\r` progress bars, a binary dump, a
-   * stack trace written without line breaks — would otherwise grow this string for as long
-   * as it kept talking, in a process that also holds the Docker socket. `LogHub`'s own
-   * clamp does not help: it only applies to a line that has already been emitted, and this
-   * one never is. Flushing at the same ceiling turns unbounded growth into a wrapped line.
-   */
-  private split(stream: 'stdout' | 'stderr', text: string, out: DriverLogLine[]): void {
-    const combined = (this.partial.get(stream) ?? '') + text;
-    const parts = combined.split('\n');
-    let tail = parts.pop() ?? '';
-    for (const part of parts) out.push(decorate(stream, part));
-
-    while (tail.length > LIMITS.maxConsoleLineLength) {
-      out.push(decorate(stream, tail.slice(0, LIMITS.maxConsoleLineLength)));
-      tail = tail.slice(LIMITS.maxConsoleLineLength);
-    }
-    this.partial.set(stream, tail);
-  }
-}
-
-/**
- * Splits Docker's `timestamps: true` prefix off the line. The prefix is RFC3339 with
- * nanoseconds, which `Date` truncates to milliseconds — close enough for a console, and
- * far better than stamping every replayed line with the time it was read.
- */
-function decorate(stream: 'stdout' | 'stderr', line: string): DriverLogLine {
-  const content = line.replace(/\r$/, '');
-  const space = content.indexOf(' ');
-  if (space > 0) {
-    const parsed = Date.parse(content.slice(0, space));
-    if (!Number.isNaN(parsed)) {
-      return { stream, content: content.slice(space + 1), timestamp: new Date(parsed) };
-    }
-  }
-  return { stream, content, timestamp: new Date() };
-}
-
-// ---------------------------------------------------------------------------
 // Stats
 // ---------------------------------------------------------------------------
 
@@ -266,6 +165,7 @@ export class DockerDriver implements OrchestrationDriver {
   private readonly local: boolean;
   /** serverId -> container id. Saves a list call per operation; refreshed on any 404. */
   private readonly idCache = new Map<string, string>();
+  private readonly imagePulls = new ImagePulls();
   private readonly diskCommands = new Map<string, Promise<number>>();
 
   constructor(options: DockerDriverOptions) {
@@ -406,81 +306,10 @@ export class DockerDriver implements OrchestrationDriver {
   }
 
   async pullImage(image: string, onProgress?: (progress: PullProgress) => void): Promise<void> {
-    let stream: NodeJS.ReadableStream;
     try {
-      // No registry auth is configured anywhere in Platter, so this is public images only.
-      stream = await this.docker.pull(image);
+      await this.imagePulls.pull(this.docker, image, onProgress);
     } catch (error) {
       throw this.wrap(error, 'pull');
-    }
-
-    const layers = new Map<string, { current: number; total: number }>();
-    let buffered = '';
-    let failed: string | null = null;
-
-    const handle = (raw: string): void => {
-      if (raw.trim().length === 0) return;
-      let event: unknown;
-      try {
-        event = JSON.parse(raw);
-      } catch {
-        return;
-      }
-      const errorText =
-        typeof event === 'object' && event !== null
-          ? (event as { error?: unknown }).error
-          : undefined;
-      if (typeof errorText === 'string') {
-        failed = errorText;
-        return;
-      }
-      if (!onProgress) return;
-
-      const status =
-        typeof event === 'object' && event !== null
-          ? (event as { status?: unknown }).status
-          : undefined;
-      const id =
-        typeof event === 'object' && event !== null ? (event as { id?: unknown }).id : undefined;
-      const detail =
-        typeof event === 'object' && event !== null
-          ? (event as { progressDetail?: unknown }).progressDetail
-          : undefined;
-
-      const current = numberAt(detail, 'current');
-      const total = numberAt(detail, 'total');
-      if (typeof id === 'string' && current !== null && total !== null && total > 0) {
-        layers.set(id, { current, total });
-      }
-
-      let done = 0;
-      let size = 0;
-      for (const layer of layers.values()) {
-        done += layer.current;
-        size += layer.total;
-      }
-      onProgress({
-        status: typeof status === 'string' ? status : 'Pulling',
-        progress: size > 0 ? Math.min(1, done / size) : null,
-      });
-    };
-
-    try {
-      for await (const chunk of stream as AsyncIterable<Buffer>) {
-        buffered += chunk.toString('utf8');
-        const parts = buffered.split('\n');
-        buffered = parts.pop() ?? '';
-        for (const part of parts) handle(part);
-      }
-      handle(buffered);
-    } catch (error) {
-      throw this.wrap(error, 'pull');
-    }
-
-    if (failed !== null) {
-      throw new PlatterError('driver_error', `The image could not be pulled: ${failed}`, {
-        retryable: true,
-      });
     }
   }
 
@@ -653,40 +482,48 @@ export class DockerDriver implements OrchestrationDriver {
     const { signal } = controller;
     // This also covers container discovery. A delayed lookup or attach must
     // never deliver a stale save-off command after a backup has unwound.
-    const send = this.withContainer(serverId, 'attach', async (container) => {
-      signal.throwIfAborted();
-      const stream = await container.attach({
-        stream: true,
-        stdin: true,
-        hijack: true,
-        abortSignal: signal,
-      });
-      const disconnect = () => {
-        if (stream instanceof Duplex) stream.destroy();
-        else stream.end();
-      };
-      if (signal.aborted) {
-        disconnect();
-        return false;
-      }
-      signal.addEventListener('abort', disconnect, { once: true });
-      try {
-        const payload = line.endsWith('\n') ? line : `${line}\n`;
-        await new Promise<void>((resolve, reject) => {
-          // Socket errors may be emitted after the write callback.
-          stream.once('error', reject);
-          stream.write(payload, (error) => {
-            if (error) reject(error);
-            else resolve();
-          });
+    const send = this.withContainer(
+      serverId,
+      'attach',
+      async (container) => {
+        signal.throwIfAborted();
+        const stream = await container.attach({
+          stream: true,
+          stdin: true,
+          hijack: true,
+          abortSignal: signal,
         });
-        return true;
-      } finally {
-        signal.removeEventListener('abort', disconnect);
-        // StdinOnce is false, so detaching leaves the game console open.
-        if (!signal.aborted) stream.end();
-      }
-    });
+        const disconnect = () => {
+          if (stream instanceof Duplex) stream.destroy();
+          else stream.end();
+        };
+        if (signal.aborted) {
+          disconnect();
+          return false;
+        }
+        signal.addEventListener('abort', disconnect, { once: true });
+        try {
+          const payload = line.endsWith('\n') ? line : `${line}\n`;
+          await new Promise<void>((resolve, reject) => {
+            // Socket errors may be emitted after the write callback.
+            stream.once('error', reject);
+            stream.write(payload, (error) => {
+              if (error) reject(error);
+              else resolve();
+            });
+          });
+          return true;
+        } finally {
+          signal.removeEventListener('abort', disconnect);
+          // StdinOnce is false, so detaching leaves the game console open.
+          if (!signal.aborted) {
+            if (stream instanceof Socket) stream.destroySoon();
+            else stream.end();
+          }
+        }
+      },
+      signal,
+    );
     try {
       const written = await withTimeout(
         send,
@@ -705,49 +542,60 @@ export class DockerDriver implements OrchestrationDriver {
     command: string[],
     options: { timeoutMs?: number } = {},
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-    const result = await this.withContainer(serverId, 'exec', async (container) => {
-      const handle = await container.exec({
-        Cmd: command,
-        AttachStdout: true,
-        AttachStderr: true,
-        Tty: false,
-      });
-      const stream = await handle.start({ hijack: true, stdin: false });
-      const decoder = new LogDecoder(false);
-      const stdout: string[] = [];
-      const stderr: string[] = [];
-
-      const collect = async (): Promise<void> => {
-        for await (const chunk of stream as AsyncIterable<Buffer>) {
-          for (const entry of decoder.push(chunk)) {
-            (entry.stream === 'stderr' ? stderr : stdout).push(entry.content);
-          }
-        }
-        for (const entry of decoder.flush()) {
-          (entry.stream === 'stderr' ? stderr : stdout).push(entry.content);
-        }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const run = async () => {
+      // Only discovery and exec creation may retry a stale container ID.
+      // A missing exit status must never replay an already issued command.
+      const handle = await this.withContainer(
+        serverId,
+        'exec',
+        (container) =>
+          container.exec({
+            Cmd: command,
+            AttachStdout: true,
+            AttachStderr: true,
+            Tty: false,
+            abortSignal: signal,
+          }),
+        signal,
+      );
+      if (!handle) throw new PlatterError('not_found', 'That container no longer exists.');
+      signal.throwIfAborted();
+      const stream = await handle.start({ hijack: true, stdin: false, abortSignal: signal });
+      // HTTP requests honor abortSignal. A hijacked socket needs an explicit close.
+      const disconnect = (): void => {
+        stream.destroy();
       };
-
+      signal.addEventListener('abort', disconnect, { once: true });
       try {
-        await withTimeout(
-          collect(),
-          options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
-          'The command took too long to finish.',
-        );
+        signal.throwIfAborted();
+        const output = await collectExecOutput(stream as AsyncIterable<Buffer>);
+        signal.throwIfAborted();
+        const info = await handle.inspect({ abortSignal: signal });
+        if (info.Running || info.ExitCode === null || info.ExitCode === undefined)
+          throw new PlatterError('driver_error', 'Docker did not report a command exit status.');
+        return { exitCode: info.ExitCode, ...output };
       } finally {
+        signal.removeEventListener('abort', disconnect);
         stream.destroy();
       }
-
-      const info = await handle.inspect();
-      return {
-        exitCode: info.ExitCode ?? 0,
-        stdout: stdout.join('\n'),
-        stderr: stderr.join('\n'),
-      };
-    });
-
-    if (!result) throw new PlatterError('not_found', 'That container no longer exists.');
-    return result;
+    };
+    try {
+      return await withTimeout(
+        run(),
+        options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
+        'The command took too long to finish.',
+      );
+    } catch (error) {
+      controller.abort();
+      if (statusOf(error) === 404)
+        throw new PlatterError(
+          'driver_error',
+          'Docker lost the command. Its exit status is unknown.',
+        );
+      throw this.wrap(error, 'exec');
+    }
   }
 
   async diskUsage(serverId: string): Promise<number> {
@@ -891,7 +739,11 @@ export class DockerDriver implements OrchestrationDriver {
     };
   }
 
-  private async resolveId(serverId: string, refresh = false): Promise<string | null> {
+  private async resolveId(
+    serverId: string,
+    refresh = false,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
     if (!refresh) {
       const cached = this.idCache.get(serverId);
       if (cached) return cached;
@@ -899,6 +751,7 @@ export class DockerDriver implements OrchestrationDriver {
     try {
       const containers = await this.docker.listContainers({
         all: true,
+        ...(signal && { abortSignal: signal }),
         filters: {
           label: [
             `${DRIVER_LABELS.serverId}=${serverId}`,
@@ -906,6 +759,7 @@ export class DockerDriver implements OrchestrationDriver {
           ],
         },
       });
+      signal?.throwIfAborted();
       const found = containers[0];
       if (!found) {
         this.idCache.delete(serverId);
@@ -923,9 +777,12 @@ export class DockerDriver implements OrchestrationDriver {
     serverId: string,
     action: string,
     fn: (container: Docker.Container) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T | null> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const id = await this.resolveId(serverId, attempt === 1);
+      signal?.throwIfAborted();
+      const id = await this.resolveId(serverId, attempt === 1, signal);
+      signal?.throwIfAborted();
       if (!id) return null;
       try {
         return await fn(this.docker.getContainer(id));
@@ -943,67 +800,60 @@ export class DockerDriver implements OrchestrationDriver {
     serverId: string,
     options: LogStreamOptions,
   ): AsyncGenerator<DriverLogLine> {
-    const id = await this.resolveId(serverId);
-    if (!id) throw new PlatterError('not_found', 'That container no longer exists.');
-    const container = this.docker.getContainer(id);
-
-    let raw = false;
+    const { signal } = options;
+    if (signal?.aborted) return;
     try {
-      const info = await container.inspect();
-      // An adopted container may have been created with a TTY, in which case there is no
-      // frame header to strip and stripping one would eat eight bytes of real output.
-      raw = info.Config.Tty === true;
-    } catch (error) {
-      throw this.wrap(error, 'inspect');
-    }
+      const id = await this.resolveId(serverId, false, signal);
+      if (!id) throw new PlatterError('not_found', 'That container no longer exists.');
+      const container = this.docker.getContainer(id);
+      const info = await container.inspect(signal ? { abortSignal: signal } : {});
+      const decoder = new LogDecoder(info.Config.Tty === true);
 
-    // Branched rather than parameterised because the two are different calls, not one call
-    // with a flag: dockerode hands back a live stream for `follow: true` and a single Buffer
-    // for `follow: false`, and its types overload on the literal.
-    let stream: NodeJS.ReadableStream;
-    const common = {
-      stdout: true,
-      stderr: true,
-      timestamps: true,
-      tail: options.tail ?? 100,
-      ...(options.since ? { since: Math.floor(options.since.getTime() / 1000) } : {}),
-    };
-    try {
-      if (options.follow === false) {
-        const body = await container.logs({ ...common, follow: false });
-        stream = Readable.from([body]);
-      } else {
-        stream = await container.logs({ ...common, follow: true });
-      }
-    } catch (error) {
-      throw this.wrap(error, 'logs');
-    }
-
-    const readable = stream instanceof Readable ? stream : Readable.from(stream);
-    const decoder = new LogDecoder(raw);
-    // Destroying the socket is the whole point of the abort path: a console tab that
-    // closes without it leaves a follow stream open on the daemon forever, and enough of
-    // those exhaust its connection limit.
-    const onAbort = (): void => {
-      readable.destroy();
-    };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-
-    try {
-      if (options.signal?.aborted) return;
-      for await (const chunk of readable as AsyncIterable<Buffer>) {
-        for (const line of decoder.push(chunk)) {
-          yield line;
-          if (options.signal?.aborted) return;
+      // dockerode's container.logs({ follow: false }) collects the entire
+      // response before returning it. The same modem supports streaming
+      // both responses, including a finite replay of very long log lines.
+      const readable = await new Promise<Readable>((resolve, reject) => {
+        this.docker.modem.dial(
+          {
+            path: `/containers/${encodeURIComponent(id)}/logs?`,
+            method: 'GET',
+            isStream: true,
+            ...(signal && { abortSignal: signal }),
+            options: {
+              stdout: true,
+              stderr: true,
+              timestamps: true,
+              follow: options.follow !== false,
+              // A reconnect requests everything since its cursor. Docker's
+              // default tail otherwise loses output during busy intervals.
+              tail: options.tail ?? (options.since ? 'all' : 100),
+              ...(options.since && { since: Math.floor(options.since.getTime() / 1000) }),
+            },
+            statusCodes: { 200: true, 404: 'no such container', 500: 'server error' },
+          },
+          (error, response) => {
+            if (error) reject(error);
+            else if (response instanceof Readable) resolve(response);
+            else reject(new Error('Docker did not provide a log stream.'));
+          },
+        );
+      });
+      try {
+        if (signal?.aborted) return;
+        for await (const chunk of readable as AsyncIterable<Buffer>) {
+          for (const line of decoder.push(chunk)) {
+            if (signal?.aborted) return;
+            yield line;
+          }
         }
+        if (!signal?.aborted) yield* decoder.flush();
+      } finally {
+        readable.destroy();
       }
-      for (const line of decoder.flush()) yield line;
     } catch (error) {
-      if (options.signal?.aborted) return;
+      if (signal?.aborted) return;
+      if (statusOf(error) === 404) this.idCache.delete(serverId);
       throw this.wrap(error, 'logs');
-    } finally {
-      options.signal?.removeEventListener('abort', onAbort);
-      readable.destroy();
     }
   }
 
