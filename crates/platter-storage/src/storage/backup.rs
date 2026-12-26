@@ -25,6 +25,10 @@ pub const LINK: Error = Error::new(
     "bad_request",
     "The server contains a link or special file. Exclude that path before trying again.",
 );
+pub(super) const SAVE_CHANGED: Error = Error::new(
+    "conflict",
+    "Server files changed while archiving. Stop the game and retry the archive.",
+);
 const EXISTS: Error = Error::new("conflict", "The destination backup already exists.");
 
 // On Linux, use an anonymous inode where supported. Even SIGKILL during a
@@ -232,8 +236,8 @@ impl Writer {
             since_poll: 0,
         };
         self.tar.append_data(&mut header, path, &mut source)?;
-        if source.reader.limit() != 0 {
-            return Err(CHANGED);
+        if source.reader.limit() != 0 || !walk::unchanged(source.reader.get_ref(), info)? {
+            return Err(SAVE_CHANGED);
         }
         Ok(())
     }
@@ -395,11 +399,67 @@ pub fn create(root: &Path, archive: &Path, patterns: Vec<String>, max_bytes: u64
     walk::visit(&live, walk::Task::Backup(&mut writer))?;
     let current = fs::symlink_metadata(root)?;
     if current.ino() != original.ino() || current.dev() != original.dev() {
-        return Err(CHANGED);
+        return Err(SAVE_CHANGED);
     }
     let (file, mut stats) = writer.finish()?;
     let staged = file.try_clone()?;
     temp.publish(file, archive)?;
     stats.receipt = Some(receipt(&fstat(staged)?));
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn archive_rechecks_open_sources_after_the_bounded_read() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("region");
+        for change in [
+            "stable",
+            "same length",
+            "growth",
+            "truncation",
+            "replacement",
+        ] {
+            fs::write(&path, b"old").unwrap();
+            let file = File::open(&path).unwrap();
+            file.set_times(
+                fs::FileTimes::new()
+                    .set_accessed(UNIX_EPOCH)
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_500_000_000)),
+            )
+            .unwrap();
+            let before = file.metadata().unwrap();
+            // Mutate after taking the same metadata used for the tar header.
+            match change {
+                "stable" => {}
+                "same length" => fs::write(&path, b"new").unwrap(),
+                "growth" => fs::write(&path, b"more").unwrap(),
+                "truncation" => fs::write(&path, b"").unwrap(),
+                _ => {
+                    let replacement = root.path().join("other");
+                    fs::write(&replacement, b"new").unwrap();
+                    fs::rename(replacement, &path).unwrap();
+                }
+            }
+            let mut writer = Writer::new(
+                tempfile::tempfile().unwrap(),
+                Ignore::new(vec![]).ok().unwrap(),
+                32,
+                root.path(),
+                false,
+            );
+            let written = writer.file(Path::new("region"), &before, file);
+            if change == "stable" {
+                assert!(written.is_ok());
+            } else {
+                let error = written.err().unwrap();
+                assert_eq!(error.code, "conflict");
+                assert!(error.message.contains("Stop the game"));
+            }
+        }
+    }
 }

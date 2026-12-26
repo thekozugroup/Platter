@@ -5,7 +5,7 @@ use super::{
 use crate::{Result, Stats};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode};
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -20,6 +20,19 @@ pub enum Task<'a> {
     Copy(&'a mut Stage),
     Delete { apply: bool },
     Backup(&'a mut backup::Writer),
+}
+
+// Sample the *same* open descriptor after a bounded read. Length alone
+// cannot detect a game rewriting a region in place. Ignore atime, which
+// the read itself can advance. No guarantee across different files.
+pub(super) fn unchanged(file: &File, before: &Metadata) -> Result<bool> {
+    let after = file.metadata()?;
+    Ok(after.nlink() == 1
+        && before.len() == after.len()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec())
 }
 
 // Bounded depth-first traversal. Do not queue a path for every child in a
@@ -201,9 +214,8 @@ fn walk(
                     return Err(CHANGED);
                 }
                 match task {
-                    Task::Copy(stage) => super::edit::copy_file(stage, &child, &file, &actual)?,
-                    Task::Merge(stage) => {
-                        stage.file(&child, size, actual.mode(), Some(actual.modified()?), file)?
+                    Task::Copy(stage) | Task::Merge(stage) => {
+                        super::edit::copy_file(stage, &child, &file, &actual)?
                     }
                     Task::Backup(writer) => writer.file(&child, &actual, file)?,
                     Task::Usage | Task::Validate | Task::PrepareCleanup | Task::Delete { .. } => {}
@@ -215,23 +227,31 @@ fn walk(
             _ => {}
         }
     }
-    if matches!(task, Task::Copy(_)) {
-        let after = fs::fstat(entries.fd()?)?;
-        if directory.st_mtime != after.st_mtime
-            || directory.st_mtime_nsec != after.st_mtime_nsec
-            || directory.st_ctime != after.st_ctime
-            || directory.st_ctime_nsec != after.st_ctime_nsec
-        {
-            return Err(CHANGED);
-        }
+    // A rename can swap a child or an entire subtree while its old
+    // descriptor remains readable. Check each parent as its walk ends.
+    if matches!(task, Task::Copy(_) | Task::Merge(_) | Task::Backup(_))
+        && !super::observation::same(&directory, &fs::fstat(entries.fd()?)?)
+    {
+        return Err(task.changed());
     }
     Ok(())
 }
 
 impl Task<'_> {
+    fn changed(&self) -> crate::Error {
+        if matches!(self, Self::Backup(_)) {
+            backup::SAVE_CHANGED
+        } else {
+            CHANGED
+        }
+    }
+
     fn observed<T>(&self, result: rustix::io::Result<T>) -> Result<Option<T>> {
         match result {
             Err(rustix::io::Errno::NOENT) if matches!(self, Self::Usage) => Ok(None),
+            Err(rustix::io::Errno::NOENT) if matches!(self, Self::Backup(_)) => {
+                Err(backup::SAVE_CHANGED)
+            }
             other => Ok(Some(other?)),
         }
     }

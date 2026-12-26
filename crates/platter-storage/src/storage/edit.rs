@@ -135,13 +135,7 @@ pub(super) fn copy_file(
         Some(before.modified()?),
         file,
     );
-    let after = file.metadata()?;
-    if before.len() != after.len()
-        || before.modified()? != after.modified()?
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-        || after.nlink() != 1
-    {
+    if !walk::unchanged(file, before)? {
         return Err(CHANGED);
     }
     result
@@ -308,13 +302,14 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn changing_a_source_size_cannot_silently_publish_a_prefix() {
+    fn copy_and_merge_refuse_changed_sources_even_at_the_same_length() {
         let root = tempfile::tempdir().unwrap();
         let original = root.path().join("live");
-        fs::write(&original, "old").unwrap();
-        let file = File::open(&original).unwrap();
-        let before = file.metadata().unwrap();
-        for text in ["longer", ""] {
+        for text in ["new", "longer", ""] {
+            fs::write(&original, "old").unwrap();
+            let file = File::open(&original).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            let before = file.metadata().unwrap();
             fs::write(&original, text).unwrap();
             let mut stage = Stage::new(root.path(), 32).ok().unwrap();
             let error = copy_file(&mut stage, Path::new("copy"), &file, &before)
