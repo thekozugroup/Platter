@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -876,6 +876,7 @@ describe('installModFile', () => {
   beforeEach(async () => {
     serveBytes.mockClear();
     await rm(serverDataDir(SERVER_ID), { recursive: true, force: true });
+    await mkdir(serverDataDir(SERVER_ID), { recursive: true });
   });
 
   it('verifies the published SHA-512 and renames into place', async () => {
@@ -1048,6 +1049,7 @@ describe('mod manifest', () => {
   });
 
   it('keeps exactly one row per project across an update', async () => {
+    await mkdir(serverDataDir(SERVER_ID), { recursive: true });
     await recordInstalledMod(SERVER_ID, record('lib', 'v1'));
     await recordInstalledMod(SERVER_ID, record('other', 'v1'));
     await recordInstalledMod(SERVER_ID, record('lib', 'v2'));
@@ -1058,6 +1060,7 @@ describe('mod manifest', () => {
   });
 
   it('serialises concurrent writes instead of losing one', async () => {
+    await mkdir(serverDataDir('srv_race'), { recursive: true });
     await Promise.all(
       Array.from({ length: 8 }, (_, index) =>
         recordInstalledMod('srv_race', record(`mod-${index}`, 'v1')),

@@ -28,16 +28,14 @@ import { getLogHub } from '../orchestration/log-buffer.js';
 import { withServerLock } from './lifecycle.js';
 import { badRequest, conflict, internal, notFound } from '../lib/errors.js';
 
-// The canonical parent is trusted operator configuration. Preserve the server
-// root's own name so a replacement symlink is never promoted to a trusted root.
+// Keep the configured path for the descriptor walk. Resolving a linked
+// parent here would turn its target into a trusted server directory.
 async function serverRoot(serverId: string): Promise<string> {
   const root = serverDataDir(serverId);
   try {
-    const parent = await fsRealpath(path.dirname(root));
-    const directory = path.join(parent, path.basename(root));
-    if (!(await lstat(directory)).isDirectory())
+    if (!(await lstat(path.dirname(root))).isDirectory() || !(await lstat(root)).isDirectory())
       throw badRequest('The server data directory is invalid.');
-    return directory;
+    return root;
   } catch (error) {
     throw pathError(error);
   }
@@ -69,12 +67,21 @@ function normalizedPath(value: string): string {
 // Every mutation instead uses the original, normalized name.
 async function resolveServerPath(serverId: string, relPath: string) {
   const root = await serverRoot(serverId);
-  const absolute = await fsRealpath(path.join(root, normalizedPath(relPath))).catch((error) => {
+  try {
+    // Compare canonical paths only to resolve in-tree read aliases, including
+    // the standard /private aliases on macOS. Never send that base to Rust.
+    const canonical = await fsRealpath(root);
+    const absolute = await fsRealpath(path.join(canonical, normalizedPath(relPath)));
+    if (absolute !== canonical && !absolute.startsWith(canonical + path.sep))
+      throw badRequest('That path is outside the server directory.');
+    return {
+      root,
+      absolute,
+      relative: path.relative(canonical, absolute).split(path.sep).join('/'),
+    };
+  } catch (error) {
     throw pathError(error);
-  });
-  if (absolute !== root && !absolute.startsWith(root + path.sep))
-    throw badRequest('That path is outside the server directory.');
-  return { root, absolute, relative: path.relative(root, absolute).split(path.sep).join('/') };
+  }
 }
 
 const TEXT_EXTENSIONS: Record<string, string> = {

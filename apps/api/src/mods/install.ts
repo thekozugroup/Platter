@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
@@ -13,9 +13,9 @@ import {
   writeNativeFile,
 } from '../lib/file-stream.js';
 import { runNative } from '../lib/native.js';
-import { invalidateDiskUsage } from '../lib/storage.js';
+import { invalidateDiskUsage, launchRoot } from '../lib/storage.js';
 import { workerPool } from '../lib/worker-pool.js';
-import { internal } from '../lib/errors.js';
+import { internal, invalidState } from '../lib/errors.js';
 import { serverDataDir } from '../lib/paths.js';
 import {
   hasJarPath,
@@ -261,9 +261,8 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
   ) {
     throw new PlatterError('conflict', 'Installation record does not own ' + relativePath + '.');
   }
-  // The API owns the server root. Child directories belong to the game
-  // and must be opened one component at a time by the worker.
-  await mkdir(root, { recursive: true });
+  // Provisioning owns the root. Create only the mod or plugin folder
+  // beneath it so a lost volume cannot turn into a new world.
   try {
     await runNative(
       'platter-storage',
@@ -526,7 +525,6 @@ async function writeModManifest(
   revision?: string,
 ): Promise<void> {
   const root = serverDataDir(serverId);
-  await mkdir(root, { recursive: true });
   const body = JSON.stringify({ version: MANIFEST_VERSION, mods }, null, 2);
   if (Buffer.byteLength(body) > MAX_MANIFEST_BYTES)
     throw new PlatterError('conflict', 'The mod manifest exceeds the 2 MiB limit.');
@@ -690,8 +688,22 @@ async function withJournal<T>(
   { serverId, before, after }: Journal,
   change: (directory: string, retain: () => void) => Promise<T>,
 ): Promise<T> {
-  const parent = path.dirname(serverDataDir(serverId));
-  await mkdir(parent, { recursive: true });
+  const root = serverDataDir(serverId);
+  // Even the recovery journal must not be created through a redirected
+  // parent. Deferred servers have a directory from provisioning too.
+  try {
+    await launchRoot(root);
+  } catch (error) {
+    if (
+      error instanceof PlatterError &&
+      ['bad_request', 'not_found', 'conflict'].includes(error.code)
+    )
+      throw invalidState(
+        'Game storage is missing or inaccessible. Check the mount or restore a backup before editing mods.',
+      );
+    throw error;
+  }
+  const parent = path.dirname(root);
   const directory = await mkdtemp(path.join(parent, '.platter-jar-'));
   let keep = false;
   const retain = () => {

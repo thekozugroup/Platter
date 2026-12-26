@@ -440,6 +440,34 @@ describe('directory pages', () => {
   });
 });
 
+describe('missing game storage', () => {
+  it.each(['missing', 'linked parent'])(
+    'blocks file creation, directories and uploads on %s storage',
+    async (kind) => {
+      const linked = kind === 'linked parent';
+      const entry = linked ? path.dirname(root()) : root();
+      const moved = entry + '-saved';
+      await rename(entry, moved);
+      if (linked) await symlink(moved, entry);
+      try {
+        const failure = { code: linked ? 'bad_request' : 'not_found' };
+        await expect(
+          files.writeServerFile(SERVER_ID, 'created.txt', 'text', true),
+        ).rejects.toMatchObject(failure);
+        await expect(files.createServerDirectory(SERVER_ID, 'new')).rejects.toMatchObject(failure);
+        await expect(
+          files.writeServerFileStream(SERVER_ID, 'upload.txt', Readable.from(['bytes'])),
+        ).rejects.toMatchObject(failure);
+        expect(await readdir(linked ? path.join(moved, SERVER_ID) : moved)).toEqual([]);
+        if (!linked) await expect(lstat(entry)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        if (linked) await rm(entry);
+        await rename(moved, entry);
+      }
+    },
+  );
+});
+
 describe('mutations', () => {
   it('publishes exactly one simultaneous exclusive creator and leaves no temporary file', async () => {
     const outcomes = await Promise.allSettled([

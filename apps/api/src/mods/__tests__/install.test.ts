@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   mkdtemp,
   readFile,
+  rename,
   rm,
   mkdir,
   readdir,
@@ -28,6 +29,7 @@ process.env['DATA_DIR'] = path.join(workdir, 'data');
 process.env['DATABASE_URL'] = `file:${path.join(workdir, 'unused.db')}`;
 process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
 
+const { serverDataDir } = await import('../../lib/paths.js');
 const streams = await import('../../lib/file-stream.js');
 const native = await import('../../lib/native.js');
 const {
@@ -90,13 +92,18 @@ function fakeFetch(
   };
 }
 
+async function provision(serverId: string) {
+  await mkdir(serverDataDir(serverId), { recursive: true });
+  return serverId;
+}
+
 describe('mod download redirects', () => {
   it('rejects a same-host redirect from an individual jar to a pack archive', async () => {
     const seen: string[] = [];
     const url = 'https://cdn.modrinth.com/data/AAAA/mod.jar';
     await expect(
       installModFile({
-        serverId: 'srv_pack_redirect',
+        serverId: await provision('srv_pack_redirect'),
         target: 'mods',
         source: 'modrinth',
         file: modFile(url),
@@ -108,7 +115,7 @@ describe('mod download redirects', () => {
 
   it('writes every streamed chunk in order before publishing the verified file', async () => {
     const installed = await installModFile({
-      serverId: 'srv_chunks',
+      serverId: await provision('srv_chunks'),
       target: 'mods',
       source: 'modrinth',
       file: modFile('https://cdn.modrinth.com/data/AAAA/mod.jar'),
@@ -137,7 +144,7 @@ describe('mod download redirects', () => {
 
     await expect(
       installModFile({
-        serverId: 'srv_redirect',
+        serverId: await provision('srv_redirect'),
         target: 'mods',
         source: 'modrinth',
         file: modFile('https://cdn.modrinth.com/data/AAAA/versions/1/example-1.0.0.jar'),
@@ -158,7 +165,7 @@ describe('mod download redirects', () => {
     );
 
     const installed = await installModFile({
-      serverId: 'srv_redirect_ok',
+      serverId: await provision('srv_redirect_ok'),
       target: 'mods',
       source: 'modrinth',
       file: modFile('https://cdn.modrinth.com/data/AAAA/versions/1/example-1.0.0.jar'),
@@ -175,7 +182,7 @@ describe('mod download redirects', () => {
 
     await expect(
       installModFile({
-        serverId: 'srv_redirect_loop',
+        serverId: await provision('srv_redirect_loop'),
         target: 'mods',
         source: 'modrinth',
         file: modFile('https://cdn.modrinth.com/data/AAAA/versions/1/example-1.0.0.jar'),
@@ -186,7 +193,6 @@ describe('mod download redirects', () => {
   });
 });
 
-const { serverDataDir } = await import('../../lib/paths.js');
 import type { InstalledMod } from '../resolve.js';
 
 const base = modFile('https://cdn.modrinth.com/data/project/file.jar');
@@ -231,9 +237,36 @@ async function fixture(server: string) {
   return { root, jar, backupNames };
 }
 
+describe('missing game storage', () => {
+  it('refuses to create server storage to install the first mod', async () => {
+    const initial = request(await provision('srv_missing_root'));
+    const root = serverDataDir(initial.serverId);
+    await rename(root, root + '-saved');
+    const fetch = vi.fn(initial.fetch);
+    const record = vi.fn(async () => oldJar());
+    await expect(installAndRecord({ ...initial, fetch }, record)).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    await expect(installModFile({ ...initial, fetch })).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+    await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('does not recreate an absent game directory when saving the manifest', async () => {
+    const id = await provision('srv_gone_manifest');
+    const root = serverDataDir(id);
+    await rename(root, root + '-saved');
+    await expect(recordInstalledMod(id, oldJar())).rejects.toMatchObject({ code: 'not_found' });
+    await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
 describe('verified native JAR installation', () => {
   it('requires every provided digest, matches declared sizes, and accepts missing provider sizes', async () => {
-    const initial = request('srv_jar_verify');
+    const initial = request(await provision('srv_jar_verify'));
     for (const bad of [
       { sizeBytes: BODY.length - 1 },
       { sizeBytes: BODY.length + 1 },
@@ -611,7 +644,7 @@ describe('recovery across JAR and manifest writes', () => {
   });
 
   it('does not replace another installation record added during a fetch', async () => {
-    const id = 'srv_jar_conflicting_record';
+    const id = await provision('srv_jar_conflicting_record');
     await recordInstalledMod(id, oldJar());
     for (const expected of [null, { ...oldJar(), versionId: 'another' }]) {
       await expect(recordInstalledMod(id, oldJar(), expected)).rejects.toMatchObject({

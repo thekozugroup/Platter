@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testPaths } from '../../test/setup.js';
@@ -234,6 +234,7 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', serveJar);
   await rm(path.join(testPaths.workdir, 'data', 'servers'), { recursive: true, force: true });
   await seedServer();
+  await mkdir(serverDataDir(SERVER_ID), { recursive: true });
 });
 
 afterAll(async () => {
