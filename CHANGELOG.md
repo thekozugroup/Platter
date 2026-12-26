@@ -21,6 +21,9 @@ change behaviour — the entry will say so.
 
 ### Added
 
+- Choose a [local Counter-Strike 2 image](docs/DEPLOYMENT.md#counter-strike-2-with-a-dedicated-panel-user)
+  built for the panel's UID and GID. Platter checks it before replacing an
+  installed container.
 - Use Minecraft Java player actions from the Compose panel with
   [private RCON](docs/DEPLOYMENT.md#private-rcon-in-docker). A small Rust
   helper connects inside the local game container's network namespace.

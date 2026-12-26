@@ -852,6 +852,15 @@ async function startInternal(serverId: string, message: string): Promise<void> {
   const env = buildEnv(server, blueprint, allocations);
   await writeBlueprintFiles(serverId, blueprint, env);
 
+  if (driver.kind === 'docker' && blueprint.key === 'counter-strike-2') {
+    const hub = getLogHub(serverId);
+    if (config.cs2ImageId) hub.system(`Using local CS2 image ${config.cs2ImageId}.`);
+    else if (process.getuid?.() !== 1000)
+      hub.system(
+        'The stock CS2 image runs as UID 1000. If Steam cannot write game files, ask the operator to configure PLATTER_CS2_IMAGE_ID for the panel UID.',
+      );
+  }
+
   const containerId = await driver.recreate(buildSpec(loaded, blueprint, allocations, env));
   await setStatus(serverId, 'starting', {
     containerId,

@@ -106,6 +106,14 @@ const envSchema = z
     BACKUP_DIR: z.string().min(1).default('./data/backups'),
 
     DOCKER_SOCKET: z.string().min(1).default('/var/run/docker.sock'),
+    // A local image ID, never a registry reference or a user-provided launch variable.
+    PLATTER_CS2_IMAGE_ID: z
+      .string()
+      .regex(
+        /^sha256:[a-f0-9]{64}$/,
+        'Expected a full local Docker image ID (sha256 and 64 lowercase hex digits).',
+      )
+      .optional(),
     DEFAULT_NODE_DRIVER: z.enum(NODE_DRIVERS).default('docker'),
     PUBLIC_HOST: z.string().min(1).default('127.0.0.1'),
     PORT_RANGE_START: portNumberSchema.default(25000),
@@ -216,6 +224,7 @@ export const config = Object.freeze({
   backupDir: path.resolve(process.cwd(), env.BACKUP_DIR),
 
   dockerSocket: env.DOCKER_SOCKET,
+  cs2ImageId: env.PLATTER_CS2_IMAGE_ID,
   defaultNodeDriver: env.DEFAULT_NODE_DRIVER,
   publicHost: env.PUBLIC_HOST,
   portRangeStart: env.PORT_RANGE_START,

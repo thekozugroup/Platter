@@ -114,7 +114,7 @@ async function fixture(t) {
         shift 2
         exec sh -ec "$body" "$@" ;;
       "compose --env-file "*)
-        test -z "$PLATTER_BIND$JWT_SECRET$PLATTER_DATA_DIR$PLATTER_IMAGE$DATABASE_URL$PLATTER_STORAGE_ID" || exit 15
+        test -z "$PLATTER_BIND$JWT_SECRET$PLATTER_DATA_DIR$PLATTER_IMAGE$DATABASE_URL$PLATTER_STORAGE_ID$PLATTER_CS2_IMAGE_ID" || exit 15
         data=$(sed -n 's/^PLATTER_DATA_DIR=//p' .env)
         case "$data" in "$ROOT"/*) ;; *) exit 16 ;; esac
         case "$*" in
@@ -214,6 +214,7 @@ test('checkout build uses a local tag, private settings, UID probe and loopback 
   const changed = f.run(['--build', '--port', '9000'], {
     PLATTER_BIND: '0.0.0.0',
     PLATTER_IMAGE: 'other:latest',
+    PLATTER_CS2_IMAGE_ID: 'discard-this-shell-override',
     PLATTER_DATA_DIR: '/tmp/unrelated',
     JWT_SECRET: 'wrong',
     DATABASE_URL: 'file:/other.db',
@@ -680,6 +681,12 @@ test('checkout and standalone templates resolve identical binds, image and datab
   assert.equal(manual.environment.DATABASE_URL, 'file:' + f.data + '/platter.db');
   assert.equal(manual.environment.PLATTER_IMAGE, manual.image);
   assert.equal(manual.environment.PLATTER_STORAGE_ID, f.identity());
+  assert.equal(manual.environment.PLATTER_CS2_IMAGE_ID, '');
+  const imageId = 'sha256:' + 'f'.repeat(64);
+  writeFileSync(f.env, read(f.env) + '\nPLATTER_CS2_IMAGE_ID=' + imageId + '\n');
+  for (const file of [join(repo, 'docker-compose.yml'), join(f.dir, 'docker-compose.yml')]) {
+    assert.equal(config(file).environment.PLATTER_CS2_IMAGE_ID, imageId);
+  }
   assert.deepEqual(
     manual.volumes.map((v) => [v.source, v.target, Boolean(v.bind?.create_host_path)]),
     [

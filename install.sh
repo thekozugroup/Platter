@@ -812,6 +812,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-file:${PLATTER_DATA_DIR}/platter.db}
       # The startup bind-mount probe needs the exact image present on this host.
       PLATTER_IMAGE: ${PLATTER_IMAGE:-platter:local}
+      PLATTER_CS2_IMAGE_ID: ${PLATTER_CS2_IMAGE_ID:-}
     volumes:
       # Platter asks the Docker daemon to bind each game server's directory. Both
       # must see the same absolute path, and neither should create a missing mount.
@@ -844,7 +845,7 @@ cd "$DIR"
 # silently change an upgrade's bind, data directory or signing secret.
 compose() (
   unset JWT_SECRET PUBLIC_HOST PORT_RANGE_START PORT_RANGE_END REGISTRATION_ENABLED LOG_LEVEL DATABASE_URL
-  unset PLATTER_STORAGE_ID PLATTER_PORT PLATTER_BIND PLATTER_IMAGE PLATTER_DATA_DIR PLATTER_DOCKER_SOCKET DOCKER_GID
+  unset PLATTER_CS2_IMAGE_ID PLATTER_STORAGE_ID PLATTER_PORT PLATTER_BIND PLATTER_IMAGE PLATTER_DATA_DIR PLATTER_DOCKER_SOCKET DOCKER_GID
   docker compose --env-file .env -f docker-compose.yml "$@"
 )
 

@@ -229,12 +229,13 @@ directory. An exported environment variable takes precedence.
 
 ### Docker access
 
-| Variable              | Default                | What it does, and what happens when it is wrong                                                                                                                                                                                          |
-| --------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DOCKER_SOCKET`       | `/var/run/docker.sock` | Endpoint for the default node. Accepts a bare path, `unix:///path`, or `tcp://host:2375` — the last of which is how you point Platter at a [socket proxy](SECURITY.md#socket-proxy). Also first-boot only, for the same reason as above. |
-| `DEFAULT_NODE_DRIVER` | `docker`               | `docker` or `mock`. `mock` is a complete in-memory stand-in used by the entire test suite; it starts nothing real. Do not set it in production — you will get a panel full of servers that do not exist.                                 |
-| `DOCKER_GID`          | required by Compose    | Socket group visible to the panel. Use the [container check](#install-with-docker-compose) for rootless or remapped daemons.                                                                                                             |
-| `PLATTER_IMAGE`       | image in use           | Local Platter image to run for storage verification.                                                                                                                                                                                     |
+| Variable               | Default                | What it does, and what happens when it is wrong                                                                                                                                                                                          |
+| ---------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DOCKER_SOCKET`        | `/var/run/docker.sock` | Endpoint for the default node. Accepts a bare path, `unix:///path`, or `tcp://host:2375` — the last of which is how you point Platter at a [socket proxy](SECURITY.md#socket-proxy). Also first-boot only, for the same reason as above. |
+| `DEFAULT_NODE_DRIVER`  | `docker`               | `docker` or `mock`. `mock` is a complete in-memory stand-in used by the entire test suite; it starts nothing real. Do not set it in production — you will get a panel full of servers that do not exist.                                 |
+| `DOCKER_GID`           | required by Compose    | Socket group visible to the panel. Use the [container check](#install-with-docker-compose) for rootless or remapped daemons.                                                                                                             |
+| `PLATTER_CS2_IMAGE_ID` | empty                  | Optional full local Docker image ID for [Counter-Strike 2](#counter-strike-2-with-a-dedicated-panel-user).                                                                                                                               |
+| `PLATTER_IMAGE`        | image in use           | Local Platter image to run for storage verification.                                                                                                                                                                                     |
 
 ### Optional integrations
 
@@ -905,6 +906,55 @@ status query for supported query ports. Other UDP ports return `null`.
 
 ---
 
+### Counter-Strike 2 with a dedicated panel user
+
+The [stock CS2 image](https://github.com/joedwards32/CS2/blob/v4.0.1/README.md#L27-L32)
+runs as UID 1000. The packaged panel runs as UID 1001. If SteamCMD can
+already write to the server directory, leave `PLATTER_CS2_IMAGE_ID` empty.
+If those different account IDs prevent writes, you can build a local CS2
+image with a matching Steam account.
+
+Review the [upstream Dockerfile](https://github.com/joedwards32/CS2/blob/922d7326934fed0fc8d63b65543ce01d834b8468/sniper/Dockerfile)
+first. It downloads a Steam runtime and SteamCMD. The pinned source commit
+doesn't pin those downloads. The [build](https://github.com/joedwards32/CS2/blob/922d7326934fed0fc8d63b65543ce01d834b8468/.github/workflows/docker-publish.yml#L83-L100)
+sets the user and group when it creates the Steam account.
+
+Use a Linux amd64 host with Docker Buildx. With the panel running, open a
+separate shell in the Compose directory on the Docker host. For a native
+installation, set `uid` and `gid` to the panel account's non-root IDs.
+
+```sh
+set -eu
+uid=$(docker compose exec -T platter id -u)
+gid=$(docker compose exec -T platter id -g)
+case "$uid:$gid" in *[!0-9:]*|0:*|*:0|:*|*:) echo "Check the panel UID and GID." >&2; exit 1 ;; esac
+tag="platter-cs2:4.0.1-u${uid}-g${gid}"
+docker build --load --platform linux/amd64 \
+  --build-arg PUID="$uid" --build-arg PGID="$gid" \
+  --tag "$tag" \
+  'https://github.com/joedwards32/CS2.git#922d7326934fed0fc8d63b65543ce01d834b8468:sniper'
+test "$(docker image inspect --format '{{.Config.User}}' "$tag")" = "$uid:$gid"
+docker image inspect --format 'PLATTER_CS2_IMAGE_ID={{.Id}}' "$tag"
+```
+
+1. Keep the image tagged. Load the same image ID on each node hosting CS2.
+2. Save the printed `PLATTER_CS2_IMAGE_ID=sha256:…` line in the panel's
+   `.env` or native service environment. Older Compose files may need
+   `PLATTER_CS2_IMAGE_ID: ${PLATTER_CS2_IMAGE_ID:-}` under `environment`.
+3. Let backups and other server operations finish. Recreate the panel with
+   `docker compose up -d --no-deps --no-build platter`. Every CS2 server
+   uses this selection on its next install or start. Running games keep
+   their existing containers.
+4. Check the ID in the blueprint and startup console. If Docker cannot
+   find the image, reload it or update the setting and recreate the panel.
+   Clearing the setting restores the stock image on the next launch.
+
+Platter checks the image's Docker metadata before replacing the game
+container. You still need to trust the image and check write access to
+existing files. Keep previous images and backups until you have tested the
+server. Avoid world-writable permissions or recursive ownership changes
+to the panel data directory.
+
 ## mDNS on a network that blocks multicast
 
 Platter advertises every running server as `<slug>.platter.local` over mDNS, plus a
@@ -999,8 +1049,9 @@ and how many host ports each one consumes:
 | `palworld`             | 8 GB    | 16 GB       | 16 GB    | 4     |
 | `enshrouded`           | 12 GB   | 16 GB       | 30 GB    | 1     |
 
-Read the disk column before you plan: Counter-Strike 2 wants 60 GB for the game files alone,
-before a single backup exists.
+Counter-Strike 2 needs 60 GB for game files before the first backup. [Check
+the Steam user's access](#counter-strike-2-with-a-dedicated-panel-user)
+before the first install.
 
 **Sizing rules that hold up:**
 

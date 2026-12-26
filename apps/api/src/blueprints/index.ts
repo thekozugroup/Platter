@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 import type { blueprintSchema, Blueprint, ServerAllocation } from '@platter/shared';
-import { counterStrike2Blueprint } from './counter-strike-2.js';
+import { counterStrike2Blueprint, counterStrike2Environment } from './counter-strike-2.js';
 import { dontStarveTogetherBlueprint } from './dont-starve-together.js';
 import { enshroudedBlueprint } from './enshrouded.js';
 import { factorioBlueprint } from './factorio.js';
@@ -84,6 +84,7 @@ export const BLUEPRINT_DEFINITIONS: readonly BlueprintDefinition[] = [
 
 /** Keyed by blueprint key; a hook for an unknown key is rejected at load. */
 export const ENVIRONMENT_HOOKS: ReadonlyMap<string, EnvironmentHook> = new Map([
+  ['counter-strike-2', counterStrike2Environment],
   ['minecraft-java', minecraftJavaEnvironment],
   ['project-zomboid', projectZomboidEnvironment],
   ['palworld', palworldEnvironment],

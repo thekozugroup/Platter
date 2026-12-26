@@ -25,6 +25,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-file:${PLATTER_DATA_DIR}/platter.db}
       # The startup bind-mount probe needs the exact image present on this host.
       PLATTER_IMAGE: ${PLATTER_IMAGE:-platter:local}
+      PLATTER_CS2_IMAGE_ID: ${PLATTER_CS2_IMAGE_ID:-}
     volumes:
       # Platter asks the Docker daemon to bind each game server's directory. Both
       # must see the same absolute path, and neither should create a missing mount.

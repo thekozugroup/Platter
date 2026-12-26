@@ -1,4 +1,14 @@
-import type { BlueprintDefinition } from './index.js';
+import { config } from '../config.js';
+import type { BlueprintDefinition, EnvironmentHook } from './index.js';
+
+// v4.0.1 checks STEAMAPPVALIDATE numerically and passes 0/1 to Source.
+// Preserve the common boolean representation in stored and API settings.
+export const counterStrike2Environment: EnvironmentHook = ({ blueprint, values }) =>
+  Object.fromEntries(
+    blueprint.variables
+      .filter((variable) => variable.type === 'boolean')
+      .map(({ key }) => [key, values[key] === 'true' || values[key] === '1' ? '1' : '0']),
+  );
 
 /**
  * Counter-Strike 2, on `joedwards32/cs2`.
@@ -19,11 +29,13 @@ export const counterStrike2Blueprint: BlueprintDefinition = {
     'at steamcommunity.com/dev/managegameservers for app 730 and paste it below; without it the',
     'server runs but only answers on the local network.',
     '',
-    'Administration is over RCON, which is also how Platter reads the player list. There is no',
-    'world to corrupt, so stopping is just a signal.',
+    'Administration uses RCON. Stopping sends a signal to the game.',
+    config.cs2ImageId
+      ? 'This installation uses a local CS2 image selected by the operator.'
+      : 'The stock image needs UID 1000 write access. Operators using a different UID can configure PLATTER_CS2_IMAGE_ID with a matching local build.',
   ].join(' '),
   category: 'shooter',
-  image: 'joedwards32/cs2:4.0.1',
+  image: config.cs2ImageId ?? 'joedwards32/cs2:4.0.1',
   icon: { monogram: 'CS', hue: 44, glyph: 'crosshair' },
   minMemoryMb: 2048,
   recommendedMemoryMb: 4096,

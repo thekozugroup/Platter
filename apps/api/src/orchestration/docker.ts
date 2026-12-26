@@ -1,4 +1,6 @@
 import { invalidState } from '../lib/errors.js';
+import { config } from '../config.js';
+import { checkCs2Spec, inspectCs2Image } from './cs2-image.js';
 import { isId } from '../lib/ids.js';
 import { measureDiskUsage } from '../lib/storage.js';
 import { serverDataDir } from '../lib/paths.js';
@@ -345,6 +347,7 @@ export class DockerDriver implements OrchestrationDriver {
   }
 
   async pullImage(image: string, onProgress?: (progress: PullProgress) => void): Promise<void> {
+    if (image === config.cs2ImageId) return inspectCs2Image(this.docker, image);
     try {
       await this.imagePulls.pull(this.docker, image, onProgress);
     } catch (error) {
@@ -367,7 +370,8 @@ export class DockerDriver implements OrchestrationDriver {
      * re-fetched, so a start does not depend on a registry being reachable.
      */
     checkDataSpec(spec);
-    await this.ensureImage(spec.image);
+    if (checkCs2Spec(spec, this.nodeId)) await inspectCs2Image(this.docker, spec.image);
+    else await this.ensureImage(spec.image);
 
     try {
       const container = await this.docker.createContainer(this.createOptions(spec));
@@ -394,6 +398,9 @@ export class DockerDriver implements OrchestrationDriver {
 
   async recreate(spec: ContainerSpec): Promise<string> {
     checkDataSpec(spec);
+    // Refuse a missing or incompatible local build before touching the
+    // installed container. Creation checks again in case of an image prune.
+    if (checkCs2Spec(spec, this.nodeId)) await inspectCs2Image(this.docker, spec.image);
     // Recheck the actual container being removed. An image-declared nested
     // volume can hide the only copy of a world from the host data directory.
     await this.withContainer(spec.serverId, 'replace', async (container) => {
