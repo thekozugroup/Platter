@@ -114,7 +114,8 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: readFileResponseSchema },
       },
     },
-    async (request) => readServerFile(request.params.serverId, request.query.path),
+    async (request, reply) =>
+      readServerFile(request.params.serverId, request.query.path, clientAbortSignal(reply)),
   );
 
   app.get(
@@ -129,7 +130,11 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      const file = await getServerFileForDownload(request.params.serverId, request.query.path);
+      const file = await getServerFileForDownload(
+        request.params.serverId,
+        request.query.path,
+        clientAbortSignal(reply),
+      );
       reply
         .header('content-type', file.mimeType ?? 'application/octet-stream')
         .header('content-length', file.sizeBytes)
@@ -150,13 +155,14 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: fileEntrySchema },
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const server = requireServer(request);
       const entry = await writeServerFile(
         server.id,
         request.body.path,
         request.body.content,
         request.body.createOnly,
+        clientAbortSignal(reply),
       );
       await recordAuditFromRequest(request, {
         action: 'file.written',
@@ -337,6 +343,7 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         targetPath,
         file.file,
         request.query.createOnly === 'true',
+        clientAbortSignal(reply),
       );
 
       await recordAuditFromRequest(request, {

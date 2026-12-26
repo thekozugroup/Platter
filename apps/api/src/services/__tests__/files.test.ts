@@ -1,5 +1,6 @@
 import { createWriteStream } from 'node:fs';
 import {
+  chmod,
   link,
   lstat,
   mkdir,
@@ -105,6 +106,103 @@ describe('restore exclusion', () => {
     ).rejects.toThrow('bad archive');
     await files.writeServerFile(SERVER_ID, 'config', 'valid');
     expect(await readdir(root())).toEqual(['config']);
+  });
+});
+
+describe('native file transfers', () => {
+  it('round trips arbitrary binary frames and preserves the mode on replacement', async () => {
+    const target = path.join(root(), 'sample.dat');
+    const data = Buffer.alloc(2 * 1024 * 1024 + 37, 0xff);
+    data.set([0, 10, 0, 0, 0, 0, 13, 123, 125]);
+    const entry = await files.writeServerFileStream(
+      SERVER_ID,
+      'sample.dat',
+      Readable.from([Buffer.alloc(0), data]),
+      true,
+    );
+    expect(entry).toMatchObject({ sizeBytes: data.length, editable: false, mode: '0600' });
+    const download = await files.getServerFileForDownload(SERVER_ID, 'sample.dat');
+    const chunks: Buffer[] = [];
+    for await (const chunk of download.stream) chunks.push(chunk as Buffer);
+    expect(Buffer.concat(chunks).equals(data)).toBe(true);
+    await chmod(target, 0o640);
+    expect(await files.writeServerFile(SERVER_ID, 'sample.dat', '')).toMatchObject({
+      mode: '0640',
+      sizeBytes: 0,
+    });
+    const empty = await files.getServerFileForDownload(SERVER_ID, 'sample.dat');
+    for await (const chunk of empty.stream) expect(chunk).toBeUndefined();
+    expect(empty.sizeBytes).toBe(0);
+  });
+
+  it('reports the worker refusal even if a multipart request has not ended yet', async () => {
+    const input = new PassThrough();
+    await writeFile(path.join(root(), 'reserved'), 'original');
+    try {
+      await expect(
+        files.writeServerFileStream(SERVER_ID, 'reserved', input, true),
+      ).rejects.toMatchObject({
+        code: 'already_exists',
+      });
+      expect(input.readableFlowing).toBe(true);
+      expect(await readFile(path.join(root(), 'reserved'), 'utf8')).toBe('original');
+    } finally {
+      input.end();
+    }
+  });
+
+  it('rejects an interrupted upload without publishing or leaving a pending edit', async () => {
+    const input = new PassThrough();
+    const controller = new AbortController();
+    const pathOnDisk = path.join(root(), 'active.txt');
+    await writeFile(pathOnDisk, 'original');
+    const writing = files.writeServerFileStream(
+      SERVER_ID,
+      'active.txt',
+      input,
+      false,
+      controller.signal,
+    );
+    const rejected = expect(writing).rejects.toMatchObject({ name: 'AbortError' });
+    input.write('partial');
+    try {
+      await vi.waitFor(async () => {
+        const siblings = await readdir(path.dirname(root()));
+        expect(siblings.some((name) => name.startsWith('.platter-write-'))).toBe(true);
+      });
+    } finally {
+      controller.abort();
+      input.end();
+    }
+    await rejected;
+    await withRestoreGuard(SERVER_ID, async () => {
+      expect(await readFile(pathOnDisk, 'utf8')).toBe('original');
+      expect(await readdir(path.dirname(root()))).toEqual([SERVER_ID]);
+    });
+  });
+
+  it('frees transfer slots even if a client never starts reading the body', async () => {
+    const data = Buffer.alloc(1024 * 1024, 7);
+    await writeFile(path.join(root(), 'large'), data);
+    for (let batch = 0; batch < 3; batch++) {
+      const requests = await Promise.all(
+        Array.from({ length: 8 }, () => files.getServerFileForDownload(SERVER_ID, 'large')),
+      );
+      for (const request of requests) request.stream.destroy();
+    }
+    const last = await files.readServerFile(SERVER_ID, 'large');
+    expect(last.content.length).toBe(data.length);
+  });
+
+  it('supports safe reads through aliases but refuses to publish through a link', async () => {
+    const original = path.join(root(), 'settings');
+    await writeFile(original, 'kept');
+    await symlink('settings', path.join(root(), 'pointer'));
+    expect((await files.readServerFile(SERVER_ID, 'pointer')).content).toBe('kept');
+    await expect(files.writeServerFile(SERVER_ID, 'pointer', 'changed')).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    expect(await readFile(original, 'utf8')).toBe('kept');
   });
 });
 

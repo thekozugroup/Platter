@@ -1,18 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import {
-  cp,
-  type FileHandle,
-  link,
-  lstat,
-  mkdir,
-  open,
-  realpath as fsRealpath,
-  rename,
-  rm,
-} from 'node:fs/promises';
+import { cp, lstat, mkdir, open, realpath as fsRealpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
+import { readNativeFile, writeNativeFile, type Upload } from '../lib/file-stream.js';
 import type { z } from 'zod';
 import {
   type FileArchive,
@@ -417,32 +407,34 @@ export async function listServerFiles(
  * routinely bigger than one Platter will let them save back through the editor. */
 const MAX_READ_BYTES = 8 * 1024 * 1024;
 
-export async function readServerFile(serverId: string, relPath: string): Promise<ReadFileResponse> {
+export async function readServerFile(
+  serverId: string,
+  relPath: string,
+  signal?: AbortSignal,
+): Promise<ReadFileResponse> {
   const resolved = await resolveServerPath(serverId, relPath);
   if (!resolved.exists) throw notFound('file');
-  const { handle, stat } = await openRegular(resolved.absolute);
-  try {
-    const toRead = Math.min(stat.size, MAX_READ_BYTES);
-    const buffer = Buffer.alloc(toRead);
-    let read = 0;
-    while (read < toRead) {
-      const { bytesRead } = await handle.read(buffer, read, toRead - read, read);
-      if (bytesRead === 0) break;
-      read += bytesRead;
-    }
-    return {
-      path: resolved.relative,
-      content: buffer.toString('utf8', 0, read),
-      sizeBytes: stat.size,
-      truncated: stat.size > MAX_READ_BYTES,
-      mimeType: mimeTypeOf(path.basename(resolved.absolute), 'file'),
-    };
-  } finally {
-    await handle.close();
+  const { sizeBytes, stream } = await readNativeFile(
+    resolved.root,
+    resolved.relative,
+    MAX_READ_BYTES,
+    signal,
+  );
+  const content = Buffer.alloc(Math.min(sizeBytes, MAX_READ_BYTES));
+  let read = 0;
+  for await (const chunk of stream) {
+    read += (chunk as Buffer).copy(content, read);
   }
+  signal?.throwIfAborted();
+  return {
+    path: resolved.relative,
+    content: content.toString('utf8', 0, read),
+    sizeBytes,
+    truncated: sizeBytes > read,
+    mimeType: mimeTypeOf(path.basename(resolved.absolute), 'file'),
+  };
 }
 
-/** For the download route: raw handle on the file plus enough metadata for the headers. */
 export interface DownloadableFile {
   stream: Readable;
   name: string;
@@ -453,15 +445,21 @@ export interface DownloadableFile {
 export async function getServerFileForDownload(
   serverId: string,
   relPath: string,
+  signal?: AbortSignal,
 ): Promise<DownloadableFile> {
   const resolved = await resolveServerPath(serverId, relPath);
   if (!resolved.exists) throw notFound('file');
-  const { handle, stat } = await openRegular(resolved.absolute);
+  const { sizeBytes, stream } = await readNativeFile(
+    resolved.root,
+    resolved.relative,
+    null,
+    signal,
+  );
   const name = path.basename(resolved.absolute);
   return {
-    stream: handle.createReadStream({ end: Math.max(stat.size - 1, 0) }),
+    stream,
     name,
-    sizeBytes: stat.size,
+    sizeBytes,
     mimeType: mimeTypeOf(name, 'file'),
   };
 }
@@ -477,90 +475,57 @@ function fileEdit<Args extends unknown[], Result>(
   return (serverId, ...args) => withDataEdit(serverId, () => edit(serverId, ...args));
 }
 
-async function atomicWrite(
-  targetAbsolute: string,
-  write: (file: FileHandle) => Promise<void>,
-  createOnly: boolean,
-): Promise<void> {
-  const temp = path.join(path.dirname(targetAbsolute), `.platter-tmp-${randomUUID()}`);
-  let owned = false;
-  try {
-    const file = await open(temp, 'wx', 0o600);
-    owned = true;
-    try {
-      await write(file);
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    // link is an exclusive, same-filesystem publish even if a game creates
-    // this name while the upload is in flight. Only an explicit save replaces it.
-    if (createOnly) await link(temp, targetAbsolute);
-    else {
-      await rename(temp, targetAbsolute);
-      owned = false;
-    }
-  } catch (error) {
-    throw translateFsError(error, 'Could not save that file.');
-  } finally {
-    if (owned) await rm(temp, { force: true }).catch(() => undefined);
-  }
-}
-
-async function assertWritableFileTarget(
-  resolved: ResolvedServerPath,
-  createOnly: boolean,
-): Promise<void> {
-  if (resolved.isRoot) throw badRequest('The server root cannot be written to as a file.');
-  if (resolved.exists) {
-    if (createOnly) throw alreadyExists('file or folder');
-    const stat = await lstat(resolved.absolute);
-    if (!stat.isFile() || stat.nlink !== 1)
-      throw conflict('Choose a regular file without hard links.');
-  } else if (resolved.missing.length > 1) {
-    throw notFound('folder');
-  }
-}
-
-export const writeServerFile = fileEdit(writeTextFile);
-async function writeTextFile(
+async function saveFile(
   serverId: string,
   relPath: string,
-  content: string,
-  createOnly = false,
+  content: string | Upload,
+  createOnly: boolean,
+  signal?: AbortSignal,
 ): Promise<FileEntry> {
-  const resolved = await resolveServerPath(serverId, relPath);
-  await assertWritableFileTarget(resolved, createOnly);
-  await atomicWrite(resolved.absolute, (file) => file.writeFile(content, 'utf8'), createOnly);
-  return buildEntry(resolved);
+  // Preserve the lexical leaf. Resolving a link first would silently edit or
+  // overwrite its target. Rust opens every component relative to a pinned root.
+  const relative = archivePath(relPath);
+  if (!relative) throw badRequest('The server root cannot be written to as a file.');
+  const root = await serverRoot(serverId);
+  const result = await writeNativeFile({ root, path: relative, createOnly }, content, signal);
+  invalidateDiskUsage(serverDataDir(serverId));
+  if (result.warning) getLogHub(serverId).system(result.warning);
+  const name = path.posix.basename(relative);
+  return {
+    name,
+    path: relative,
+    type: 'file',
+    sizeBytes: result.sizeBytes,
+    mode: result.mode,
+    modifiedAt: new Date(result.modifiedMs).toISOString(),
+    mimeType: mimeTypeOf(name, 'file'),
+    editable:
+      result.text &&
+      result.sizeBytes <= LIMITS.maxFileEditBytes &&
+      !Object.hasOwn(BINARY_EXTENSIONS, extensionOf(name)),
+  };
 }
 
-/**
- * The multipart upload path. `stream.truncated` is set by `@fastify/busboy` once the part
- * exceeds the configured `fileSize` limit — checked after the pipe finishes, per its own
- * docs, since it is only reliable once the stream has ended.
- */
+export const writeServerFile = fileEdit(
+  (
+    serverId: string,
+    relPath: string,
+    content: string,
+    createOnly: boolean = false,
+    signal?: AbortSignal,
+  ) => saveFile(serverId, relPath, content, createOnly, signal),
+);
+
 export async function writeServerFileStream(
   serverId: string,
   relPath: string,
-  stream: Readable & { truncated?: boolean },
+  stream: Upload,
   createOnly = false,
+  signal?: AbortSignal,
 ): Promise<FileEntry> {
-  return withDataEdit(serverId, async () => {
-    const resolved = await resolveServerPath(serverId, relPath);
-    await assertWritableFileTarget(resolved, createOnly);
-    await atomicWrite(
-      resolved.absolute,
-      async (file) => {
-        await file.writeFile(stream);
-        if (stream.truncated) {
-          throw new PlatterError('payload_too_large', 'That file is larger than the upload limit.');
-        }
-      },
-      createOnly,
-    );
-    return buildEntry(resolved);
-  }).catch((error: unknown) => {
+  return withDataEdit(serverId, () =>
+    saveFile(serverId, relPath, stream, createOnly, signal),
+  ).catch((error: unknown) => {
     // Multipart must consume the part even when the guard refused it before piping.
     if (!stream.destroyed) stream.resume();
     throw error;

@@ -1,0 +1,249 @@
+import { spawn } from 'node:child_process';
+import { PassThrough, Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { LIMITS, PlatterError } from '@platter/shared';
+import { z } from 'zod';
+import { nativeExecutable, nativeResult, nativeUnavailable } from './native.js';
+import { workerPool } from './worker-pool.js';
+
+// Keep interactive transfers separate from backups and the small writes needed
+// to start a game. Slow clients must never consume all of those slots.
+const reads = workerPool(8, 32, 'Too many file downloads are pending.');
+const uploads = workerPool(4, 12, 'Too many uploads are pending.');
+const configs = workerPool(2, 32, 'Too many server configurations are pending.');
+const MAX_HEADER = 16 * 1024;
+const MAX_FRAME = 1024 * 1024;
+const IDLE_MS = 120_000;
+const readSchema = z.object({
+  sizeBytes: z.number().int().nonnegative().safe(),
+  bytes: z.number().int().nonnegative().safe(),
+});
+export const writtenSchema = z.object({
+  sizeBytes: z.number().int().nonnegative().safe(),
+  mode: z.string().regex(/^[0-7]{4}$/),
+  modifiedMs: z.number().int().min(0).max(8_640_000_000_000_000),
+  text: z.boolean(),
+  warning: z.string().min(1).max(512).optional(),
+});
+
+function start(signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const child = spawn(nativeExecutable('platter-storage'), [], {
+    env: {},
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  let closed = false;
+  let failed = false;
+  let reap: NodeJS.Timeout | undefined;
+  const idle = setTimeout(stop, IDLE_MS).unref();
+  function stop() {
+    if (closed || reap) return;
+    failed = true;
+    // EOF without a commit marker lets an interrupted upload discard its
+    // private temporary file. A download notices the broken output pipe.
+    child.stdin.destroy();
+    child.stdout.destroy();
+    reap = setTimeout(() => child.kill('SIGKILL'), 5000).unref();
+  }
+  const done = new Promise<boolean>((resolve) => {
+    child.once('error', () => {
+      failed = true;
+    });
+    // A worker may refuse an existing destination before consuming any frames.
+    // Its structured response is more useful than a secondary broken pipe.
+    child.stdin.on('error', () => {});
+    child.stdout.on('error', () => {
+      failed = true;
+    });
+    child.once('close', (code) => {
+      closed = true;
+      clearTimeout(idle);
+      clearTimeout(reap);
+      signal?.removeEventListener('abort', stop);
+      resolve(code === 0 && !failed);
+    });
+  });
+  signal?.addEventListener('abort', stop, { once: true });
+  return {
+    child,
+    done,
+    stop,
+    progress() {
+      if (!closed && !reap) idle.refresh();
+    },
+  };
+}
+
+type Job = ReturnType<typeof start>;
+
+async function header<T>(chunks: AsyncIterator<Buffer>, schema: z.ZodType<T>) {
+  const parts: Buffer[] = [];
+  let size = 0;
+  for (;;) {
+    const result = await chunks.next();
+    if (result.done) throw nativeUnavailable();
+    const chunk = result.value;
+    const newline = chunk.indexOf(10);
+    const part = newline < 0 ? chunk : chunk.subarray(0, newline);
+    size += part.length;
+    if (size > MAX_HEADER) throw nativeUnavailable();
+    parts.push(part);
+    if (newline >= 0) {
+      const data = nativeResult(Buffer.concat(parts, size).toString('utf8'), schema);
+      return { data, rest: chunk.subarray(newline + 1) };
+    }
+  }
+}
+
+/** Only the protocol header crosses the JSON parser. The caller owns the
+ * returned stream and must consume or destroy it, including on disconnect. */
+export async function readNativeFile(
+  root: string,
+  path: string,
+  maxBytes: number | null,
+  signal?: AbortSignal,
+) {
+  const release = await reads.acquire(signal);
+  let job: Job;
+  try {
+    job = start(signal);
+  } catch (error) {
+    release();
+    throw error;
+  }
+  void job.done.then(release);
+  const { child, done, stop, progress } = job;
+  try {
+    child.stdin.end(JSON.stringify({ op: 'read', root, path, maxBytes }) + '\n');
+    const chunks: AsyncIterableIterator<Buffer> = child.stdout[Symbol.asyncIterator]();
+    const { data, rest } = await header(chunks, readSchema);
+    if (data.bytes !== Math.min(maxBytes ?? data.sizeBytes, data.sizeBytes))
+      throw nativeUnavailable();
+    signal?.throwIfAborted();
+
+    async function* body() {
+      let left = data.bytes;
+      try {
+        if (rest.length > left) throw nativeUnavailable();
+        if (rest.length) {
+          left -= rest.length;
+          yield rest;
+        }
+        for await (const chunk of chunks) {
+          progress();
+          if (chunk.length > left) throw nativeUnavailable();
+          left -= chunk.length;
+          yield chunk;
+        }
+        // A log may shrink during a preview. Downloads promised Content-Length
+        // and must fail rather than return a successful partial file.
+        if (!(await done) || (maxBytes === null && left)) throw nativeUnavailable();
+      } finally {
+        stop();
+      }
+    }
+
+    const stream = Readable.from(body(), { objectMode: false });
+    // An unopened generator has no finally block to run on destroy().
+    stream.once('close', stop);
+    return { sizeBytes: data.sizeBytes, stream };
+  } catch (error) {
+    stop();
+    await done;
+    signal?.throwIfAborted();
+    throw error instanceof PlatterError ? error : nativeUnavailable(error);
+  }
+}
+
+export type Upload = Readable & { truncated?: boolean };
+interface Destination {
+  root: string;
+  path: string;
+  createOnly: boolean;
+  blueprint?: boolean;
+}
+
+async function publish(job: Job, source: Upload, target: Destination, signal?: AbortSignal) {
+  const { child, stop, done, progress } = job;
+  // Isolate the multipart source from downstream teardown. On early refusal
+  // Fastify still needs the rest of the part to drain before it can reply.
+  const input = new PassThrough({ objectMode: source.readableObjectMode });
+  let sourceError: unknown;
+  function interrupted(error?: Error) {
+    if (source.readableEnded && !error) return;
+    sourceError = new PlatterError('bad_request', 'The file upload was interrupted.', {
+      cause: error,
+    });
+    input.destroy(error);
+  }
+  source.once('error', interrupted);
+  source.once('close', interrupted);
+  async function* frames(bytes: AsyncIterable<Buffer | string>) {
+    yield Buffer.from(
+      JSON.stringify({
+        op: 'write',
+        ...target,
+        blueprint: target.blueprint ?? false,
+        maxBytes: LIMITS.maxUploadBytes,
+      }) + '\n',
+    );
+    for await (const value of bytes) {
+      const data = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      for (let offset = 0; offset < data.length; offset += MAX_FRAME) {
+        progress();
+        const frame = data.subarray(offset, offset + MAX_FRAME);
+        const length = Buffer.alloc(4);
+        length.writeUInt32BE(frame.length);
+        yield length;
+        yield frame;
+      }
+    }
+    if (source.truncated) {
+      sourceError = new PlatterError(
+        'payload_too_large',
+        'That file is larger than the upload limit.',
+      );
+      throw sourceError;
+    }
+    signal?.throwIfAborted();
+    yield Buffer.alloc(4);
+  }
+  const sent = pipeline(input, frames, child.stdin).then(
+    () => true,
+    () => false,
+  );
+  source.pipe(input);
+  if (source.destroyed && !source.readableEnded) interrupted();
+  try {
+    const chunks: AsyncIterator<Buffer> = child.stdout[Symbol.asyncIterator]();
+    const { data, rest } = await header(chunks, writtenSchema);
+    if (rest.length || !(await chunks.next()).done || !(await done) || !(await sent))
+      throw nativeUnavailable();
+    return data;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (sourceError) throw sourceError;
+    throw error instanceof PlatterError ? error : nativeUnavailable(error);
+  } finally {
+    source.unpipe(input);
+    source.off('error', interrupted);
+    source.off('close', interrupted);
+    input.destroy();
+    stop();
+    // Keep the data-edit guard until this process can no longer publish.
+    await Promise.all([sent, done]);
+  }
+}
+
+export function writeNativeFile(
+  target: Destination,
+  content: string | Upload,
+  signal?: AbortSignal,
+) {
+  const pool = target.blueprint ? configs : uploads;
+  return pool(async () => {
+    const source = typeof content === 'string' ? Readable.from([Buffer.from(content)]) : content;
+    return publish(start(signal), source, target, signal);
+  }, signal);
+}

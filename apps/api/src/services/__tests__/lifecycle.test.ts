@@ -1,4 +1,4 @@
-import { readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
@@ -247,6 +247,23 @@ describe('installServer', () => {
     // …and one with no value and no default renders empty rather than as a placeholder.
     expect(rendered).toContain('rcon.password=\n');
   });
+
+  it.each(['symlink', 'hardlink'])(
+    'refuses an unsafe %s blueprint override before boot',
+    async (kind) => {
+      await seed({ autoStart: true });
+      const root = lifecycle.serverDataDir(SERVER_ID);
+      await mkdir(root, { recursive: true });
+      const original = path.join(dataDir, 'outside-' + kind);
+      await writeFile(original, 'kept');
+      const createLink = kind === 'symlink' ? symlink : link;
+      await createLink(original, path.join(root, 'server.properties'));
+      expect((await caught(lifecycle.installServer(SERVER_ID))).code).toBe('conflict');
+      expect(await statusOf()).toBe('install_failed');
+      expect((await (await driverFor()).inspect(SERVER_ID)).running).toBe(false);
+      expect(await readFile(original, 'utf8')).toBe('kept');
+    },
+  );
 
   it('starts the server afterwards when autoStart is on', async () => {
     await seed({ autoStart: true });

@@ -1,4 +1,5 @@
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
+import { writeNativeFile } from '../lib/file-stream.js';
 import path from 'node:path';
 import type { Allocation, Node as NodeRow, Prisma, Server as ServerRow } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
@@ -352,22 +353,6 @@ function buildEnv(
   return env;
 }
 
-function resolveInDataDir(dataDir: string, relative: string): string {
-  const resolved = path.resolve(dataDir, relative);
-  const prefix = path.resolve(dataDir) + path.sep;
-  if (!resolved.startsWith(prefix)) {
-    throw badRequest(`That blueprint writes ${relative}, which is outside the server directory.`);
-  }
-  return resolved;
-}
-
-async function exists(target: string): Promise<boolean> {
-  return stat(target).then(
-    () => true,
-    () => false,
-  );
-}
-
 /**
  * Writes the blueprint's rendered files into the data directory.
  *
@@ -377,16 +362,25 @@ async function exists(target: string): Promise<boolean> {
  * `force` is reinstall: the operator asked for the blueprint's version back.
  */
 async function writeBlueprintFiles(
-  dataDir: string,
+  serverId: string,
   blueprint: Blueprint,
   values: Record<string, string>,
   options: { force?: boolean } = {},
 ): Promise<void> {
   for (const file of renderFileTemplates(blueprint, values)) {
-    const target = resolveInDataDir(dataDir, file.path);
-    if (!file.overwrite && options.force !== true && (await exists(target))) continue;
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, file.content, 'utf8');
+    const createOnly = !file.overwrite && options.force !== true;
+    try {
+      const result = await writeNativeFile(
+        { root: serverDataDir(serverId), path: file.path, createOnly, blueprint: true },
+        file.content,
+      );
+      if (result.warning) getLogHub(serverId).system(result.warning);
+    } catch (error) {
+      // An override must be a regular file. Links and directories are errors,
+      // even for a template the operator can normally keep unchanged.
+      if (createOnly && error instanceof PlatterError && error.code === 'already_exists') continue;
+      throw error;
+    }
   }
 }
 
@@ -695,7 +689,7 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
     const allocations = toServerAllocations(blueprint, bound);
     const env = buildEnv(server, blueprint, allocations);
-    await writeBlueprintFiles(dataDir, blueprint, env, { force: options.force });
+    await writeBlueprintFiles(serverId, blueprint, env, { force: options.force });
     assertNotCancelled();
 
     // recreate, not create: a container left behind by an interrupted install is replaced
@@ -792,7 +786,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
   const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
   const allocations = toServerAllocations(blueprint, bound);
   const env = buildEnv(server, blueprint, allocations);
-  await writeBlueprintFiles(dataDir, blueprint, env);
+  await writeBlueprintFiles(serverId, blueprint, env);
 
   const containerId = await driver.recreate(buildSpec(loaded, blueprint, allocations, env));
   await setStatus(serverId, 'starting', {

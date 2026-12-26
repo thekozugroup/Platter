@@ -1,5 +1,6 @@
 import { PlatterError } from '@platter/shared';
 import { z } from 'zod';
+import { workerPool } from './worker-pool.js';
 import { runNative } from './native.js';
 
 const statsSchema = z.object({
@@ -28,42 +29,6 @@ export async function createServerArchive(input: ArchivePaths & { ignore: readon
     archiveStatsSchema,
     { timeoutMs: 0 },
   );
-}
-
-// Hold a slot across all I/O, including preflight and publication. A queue entry
-// never pauses saving, stops the game, or locks another server's live files.
-function workerPool(limit: number, backlog: number, message: string) {
-  const waiting: (() => void)[] = [];
-  let active = 0;
-  return async function run<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    signal?.throwIfAborted();
-    if (active < limit) active++;
-    else {
-      if (waiting.length >= backlog)
-        throw new PlatterError('rate_limited', message, { retryable: true });
-      await new Promise<void>((resolve, reject) => {
-        function resume() {
-          signal?.removeEventListener('abort', cancel);
-          resolve();
-        }
-        function cancel() {
-          const index = waiting.indexOf(resume);
-          if (index >= 0) waiting.splice(index, 1);
-          reject(new DOMException('Request cancelled', 'AbortError'));
-        }
-        waiting.push(resume);
-        signal?.addEventListener('abort', cancel, { once: true });
-      });
-    }
-    try {
-      signal?.throwIfAborted();
-      return await work();
-    } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else active--;
-    }
-  };
 }
 
 // Interactive listings have their own budget, independent of archive and
