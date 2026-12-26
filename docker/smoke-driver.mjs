@@ -1,12 +1,20 @@
 // Fed to Node over stdin by smoke-deploy.sh inside the freshly installed panel.
 // Only static phase names go to CI. Never print daemon responses or server logs.
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import Docker from 'dockerode';
 import { filterLogs } from './dist/mcp/log-filter.js';
 import { DockerDriver } from './dist/orchestration/docker.js';
-import { serverDataDir } from './dist/lib/paths.js';
+import { serverBackupDir, serverDataDir } from './dist/lib/paths.js';
+import {
+  createServerArchive,
+  finishServerArchive,
+  removeServerStorage,
+  restoreServerFiles,
+  verifyServerArchive,
+} from './dist/lib/storage.js';
 
 const fixture = process.argv[2];
 assert.match(fixture, /^[0-9a-f]{16}$/);
@@ -14,6 +22,7 @@ const serverId = 'srv_' + fixture;
 const nodeId = 'nod_' + fixture;
 const endpoint = '/var/run/docker.sock';
 const root = serverDataDir(serverId);
+const backupRoot = serverBackupDir(serverId);
 const docker = new Docker({ socketPath: endpoint });
 const driver = new DockerDriver({ endpoint, nodeId });
 // If the local image is missing, fail before the driver's normal registry fallback.
@@ -104,6 +113,30 @@ try {
     await expectLog('stderr', 'saved ' + line);
   }
   await stop('seedAB!');
+
+  // Use the installed binaries, mounted storage and runtime UID. The
+  // original container must see the restored tree when started again.
+  process.stdout.write(
+    'Checking backup publication, verification and restore on the live bind mount\n',
+  );
+  const id = 'bak_' + fixture;
+  const archive = backupRoot + '/' + id + '.tar.gz';
+  const maxBytes = 1024 * 1024;
+  const staged = await createServerArchive({
+    root,
+    archive: archive + '.part',
+    ignore: [],
+    maxBytes,
+  });
+  const published = await finishServerArchive(backupRoot, id, staged.receipt, true);
+  assert.equal(published.warning, undefined);
+  const input = { root, archive, maxBytes, checksum: staged.checksum };
+  const verified = await verifyServerArchive({ ...input, sizeBytes: staged.bytes });
+  assert.equal(verified.bytes, 7);
+  assert.equal(verified.entries, 1);
+  await writeFile(root + '/world', 'changed after snapshot');
+  const restored = await restoreServerFiles({ ...input, truncate: true });
+  assert.equal(restored.warning, undefined);
   await start(first, 'first seedAB!');
   await stop('seedAB!!');
   assert.equal(await driver.diskUsage(serverId), 8);
@@ -119,3 +152,10 @@ try {
 }
 assert.equal((await driver.inspect(serverId)).exists, false);
 assert.equal(await readFile(root + '/world', 'utf8'), 'seedAB!!');
+
+process.stdout.write('Checking server and backup cleanup on the installed filesystem\n');
+for (let attempt = 0; attempt < 2; attempt++) {
+  await removeServerStorage(dirname(root), dirname(backupRoot), serverId);
+  await assert.rejects(access(root), { code: 'ENOENT' });
+  await assert.rejects(access(backupRoot), { code: 'ENOENT' });
+}
