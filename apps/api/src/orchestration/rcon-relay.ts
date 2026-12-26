@@ -29,7 +29,7 @@ function running(info: Docker.ContainerInspectInfo) {
   );
 }
 
-async function verifyPanel(docker: Docker, signal: AbortSignal): Promise<void> {
+async function verifyPanel(docker: Docker, signal: AbortSignal): Promise<string> {
   const prefix = hostname();
   if (!/^[0-9a-f]{12}$/.test(prefix) || (process.env.HOSTNAME && process.env.HOSTNAME !== prefix))
     throw unavailable();
@@ -44,6 +44,7 @@ async function verifyPanel(docker: Docker, signal: AbortSignal): Promise<void> {
     self.Config.Labels?.[DRIVER_LABELS.managed] === 'true'
   )
     throw unavailable();
+  return self.Id;
 }
 
 async function gameBoot(
@@ -102,16 +103,160 @@ function options(id: string, token: string): Docker.ContainerCreateOptions {
   };
 }
 
-// Only reap an instance bearing our unpredictable launch token. Always
-// remove by the inspected immutable ID, even when recovering a lost create.
-async function reap(docker: Docker, container: Docker.Container, token: string) {
+// A create may finish after its acknowledgement and the initial reap were
+// both lost. Retain only our own launch identities, never a stream, Docker
+// response, request, settings or credentials. Never discover targets by list.
+type Launch = { panel: string; game: string; token: string; id?: string };
+type Claim = Launch & { due: number; retries: number };
+type Recovery = { queue: Claim[]; active?: AbortController };
+const recovery = new WeakMap<Docker, Recovery>();
+const retired = new WeakSet<Docker>();
+const MIN_AGE = 5 * 60_000;
+const RETRY_DELAYS = [MIN_AGE, 15 * 60_000, 60 * 60_000] as const;
+let nextNotice = 0;
+function warnCleanup() {
+  if (Date.now() < nextNotice) return;
+  nextNotice = Date.now() + 300_000;
+  process.stderr.write(
+    'Platter could not confirm private RCON cleanup. Inspect Docker containers labeled sh.platter.rcon-relay. Remove only confirmed old, never-started Platter helpers by full ID.\n',
+  );
+}
+
+function defer(docker: Docker, launch: Launch) {
+  const pending = recovery.get(docker) ?? { queue: [] };
+  if (retired.has(docker) || pending.queue.length >= 16) return warnCleanup();
+  pending.queue.push({ ...launch, due: Date.now() + MIN_AGE, retries: 0 });
+  recovery.set(docker, pending);
+}
+
+export function stopRelayCleanup(docker: Docker): void {
+  retired.add(docker);
+  const pending = recovery.get(docker);
+  if (!pending) return;
+  recovery.delete(docker);
+  pending.active?.abort();
+  if (pending.queue.length) warnCleanup();
+}
+
+function owned(info: Docker.ContainerInspectInfo, launch: Launch) {
+  return (
+    ID.test(info.Id) &&
+    info.Id !== launch.game &&
+    info.Id !== launch.panel &&
+    (!launch.id || info.Id === launch.id) &&
+    info.Config.Labels?.[TOKEN] === launch.token
+  );
+}
+
+// When Docker never acknowledged the create, the name is only a lookup
+// hint. Nobody here started this helper. Refuse any sign of use or drift.
+function unstarted(info: Docker.ContainerInspectInfo, launch: Launch) {
+  const { Config: config, HostConfig: host, State: state } = info;
+  return (
+    owned(info, launch) &&
+    info.Name === '/platter-rcon-' + launch.token &&
+    relayImage.recognizes(info.Image) &&
+    state.Status === 'created' &&
+    state.Running === false &&
+    state.Restarting === false &&
+    state.Paused === false &&
+    state.Pid === 0 &&
+    state.StartedAt === '0001-01-01T00:00:00Z' &&
+    config.Labels?.['sh.platter.component'] === 'private-rcon' &&
+    !config.Labels[DRIVER_LABELS.managed] &&
+    config.User === '1001:1001' &&
+    config.Entrypoint?.length === 1 &&
+    config.Entrypoint[0] === '/app/target/release/platter-net' &&
+    config.Cmd?.length === 1 &&
+    config.Cmd[0] === 'rcon' &&
+    config.Tty === false &&
+    host.NetworkMode === 'container:' + launch.game &&
+    host.AutoRemove === true &&
+    host.ReadonlyRootfs === true &&
+    host.Privileged === false &&
+    host.LogConfig?.Type === 'none' &&
+    host.CapDrop?.includes('ALL') &&
+    host.SecurityOpt?.some(
+      (opt: string) => opt === 'no-new-privileges' || opt === 'no-new-privileges:true',
+    ) &&
+    info.Mounts.length === 0
+  );
+}
+
+function missing(error: unknown): boolean {
+  return !!error && typeof error === 'object' && 'statusCode' in error && error.statusCode === 404;
+}
+
+async function reap(docker: Docker, launch: Launch) {
   const abortSignal = AbortSignal.timeout(5000);
   try {
-    const info = await container.inspect({ abortSignal });
-    if (ID.test(info.Id) && info.Config.Labels?.[TOKEN] === token)
-      await docker.getContainer(info.Id).remove({ force: true, v: true, abortSignal });
+    const info = await docker
+      .getContainer(launch.id ?? 'platter-rcon-' + launch.token)
+      .inspect({ abortSignal });
+    if (!owned(info, launch)) return;
+    // Only our acknowledged helper can need stopping after an attach/start
+    // failure. No force or volume deletion when recovering a lost create.
+    const acknowledged = Boolean(launch.id);
+    if (!acknowledged && !unstarted(info, launch)) return warnCleanup();
+    launch.id = info.Id; // Pin the observed ID even if removal fails.
+    await docker
+      .getContainer(info.Id)
+      .remove({ ...(acknowledged && { force: true }), abortSignal });
+  } catch (error) {
+    // AutoRemove often wins on a known helper. A missing name on an
+    // unacknowledged create may mean the daemon is still creating it.
+    if (!launch.id || !missing(error)) defer(docker, launch);
+  }
+}
+
+// One due item per background poll. Calls from unrelated HTTP status
+// requests never touch this queue. No timers or persistent credentials.
+export async function retryRelayCleanup(docker: Docker, reachable: boolean): Promise<void> {
+  const pending = recovery.get(docker);
+  if (!pending || pending.active) return;
+  const claim = pending.queue.find((entry) => entry.due <= Date.now());
+  if (!claim) return;
+  const controller = new AbortController();
+  pending.active = controller;
+  const abortSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+  let retry = !reachable;
+  try {
+    if (!reachable) return;
+    if ((await verifyPanel(docker, abortSignal)) !== claim.panel) return warnCleanup();
+    abortSignal.throwIfAborted();
+    try {
+      const info = await docker
+        .getContainer(claim.id ?? 'platter-rcon-' + claim.token)
+        .inspect({ abortSignal });
+      if (!unstarted(info, claim)) return warnCleanup();
+      claim.id = info.Id;
+      // Docker emits UTC RFC3339. Date.parse also accepts bare numbers.
+      if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(info.Created))
+        return warnCleanup();
+      const born = Date.parse(info.Created);
+      if (!Number.isFinite(born) || born <= 0) return warnCleanup();
+      if (Date.now() - born < MIN_AGE) {
+        retry = true;
+        return;
+      }
+      abortSignal.throwIfAborted();
+      await docker.getContainer(info.Id).remove({ abortSignal });
+    } catch (error) {
+      retry = !missing(error);
+    }
   } catch {
-    // AutoRemove usually wins. A started helper also has its own idle guard.
+    retry = true;
+  } finally {
+    pending.active = undefined;
+    pending.queue.splice(pending.queue.indexOf(claim), 1);
+    if (retry && !controller.signal.aborted) {
+      const wait = RETRY_DELAYS[++claim.retries];
+      if (wait === undefined) warnCleanup();
+      else {
+        claim.due = Date.now() + wait;
+        pending.queue.push(claim);
+      }
+    }
   }
 }
 
@@ -164,7 +309,7 @@ async function launch(
   signal: AbortSignal,
 ) {
   const game = docker.getContainer(id);
-  const [, boot] = await Promise.all([
+  const [panel, boot] = await Promise.all([
     verifyPanel(docker, signal),
     gameBoot(game, nodeId, serverId, id, signal),
   ]);
@@ -250,7 +395,7 @@ async function launch(
   } catch {
     signal.removeEventListener('abort', cancel);
     cancel();
-    await reap(docker, helper ?? docker.getContainer('platter-rcon-' + token), token);
+    await reap(docker, { panel, game: id, token, id: helper?.id });
     throw unavailable();
   }
 }

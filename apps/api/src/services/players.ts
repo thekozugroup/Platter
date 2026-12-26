@@ -493,7 +493,7 @@ function configuredRcon(context: ServerContext): RconResolution {
           'Platter cannot open a private RCON connection to this game container. Check the game and Docker connection.',
       };
     }
-    endpoint.relay = { containerId, open: (signal) => open(id, containerId, signal) };
+    endpoint.relay = { containerId, driver, open: (signal) => open(id, containerId, signal) };
   } else if (panelOnlyAddress(node, host)) {
     return {
       ok: false,

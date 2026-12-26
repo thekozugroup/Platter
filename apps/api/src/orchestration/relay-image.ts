@@ -46,6 +46,12 @@ export class RelayImage {
 
   constructor(private readonly root: URL) {}
 
+  /** Check a late create acknowledgement against the same trusted local build. */
+  recognizes(id: string): boolean {
+    const info = this.metadata;
+    return !!info && (id === info.image || id === info.manifest || id === info.index);
+  }
+
   private async load(docker: Docker, info: z.infer<typeof record>) {
     const bytes = await readFile(new URL('platter-net.tar', this.root), info.bytes);
     if (

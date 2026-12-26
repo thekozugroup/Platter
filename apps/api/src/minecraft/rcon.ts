@@ -210,6 +210,8 @@ export class RconPacketReader {
 export interface RconRelay {
   /** The exact game container. A replacement must retire any pooled stream. */
   containerId: string;
+  /** The registry reuses this identity only while the daemon endpoint is unchanged. */
+  driver?: object;
   open: (signal: AbortSignal) => Promise<Duplex>;
 }
 
@@ -357,7 +359,8 @@ export class RconConnection {
       endpoint.host === this.#endpoint.host &&
       endpoint.port === this.#endpoint.port &&
       endpoint.password === this.#endpoint.password &&
-      endpoint.relay?.containerId === this.#endpoint.relay?.containerId
+      endpoint.relay?.containerId === this.#endpoint.relay?.containerId &&
+      endpoint.relay?.driver === this.#endpoint.relay?.driver
     );
   }
 

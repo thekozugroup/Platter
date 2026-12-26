@@ -65,6 +65,8 @@ describe('bundled private relay', () => {
       const e = engine(id);
       const first = await e.run();
       expect(first.ids.has(id)).toBe(true);
+      expect(manager.recognizes(id)).toBe(true);
+      expect(manager.recognizes('sha256:' + 'a'.repeat(64))).toBe(false);
       expect(e.loadImage).toHaveBeenCalledTimes(1);
       expect(e.createContainer.mock.calls.every(([o]) => first.ids.has(o.Image!))).toBe(true);
       e.createContainer.mockClear();

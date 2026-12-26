@@ -104,9 +104,10 @@ function instrument(driver: OrchestrationDriver, kind: DriverKind): Orchestratio
   });
 }
 
-/** Mock drivers own a timer; dropping one without disposing it leaks that timer. */
+/** Stop mock timers and private relay work before dropping a driver. */
 function release(driver: OrchestrationDriver): void {
   if (isMockDriver(driver)) driver.dispose();
+  else if (driver instanceof DockerDriver) driver.retireRcon();
 }
 
 /**
@@ -163,7 +164,9 @@ async function probe(node: NodeRow): Promise<void> {
   let reachable = false;
 
   try {
-    const health = await getDriverForNode(node).health();
+    const driver = getDriverForNode(node);
+    const health = await driver.health();
+    if (driver instanceof DockerDriver) driver.retryRconCleanup(health.reachable);
     reachable = health.reachable;
     version = health.version;
     // A driver that answers *and* reports a problem is degraded rather than online: the

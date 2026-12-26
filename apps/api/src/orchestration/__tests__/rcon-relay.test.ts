@@ -9,7 +9,7 @@ import { RconConnection, RCON_TYPE, encodeRconPacket } from '../../minecraft/rco
 import { DRIVER_LABELS } from '../driver.js';
 import { DockerDriver } from '../docker.js';
 import { relayImage } from '../relay-image.js';
-import { openRconRelay } from '../rcon-relay.js';
+import { openRconRelay, retryRelayCleanup, stopRelayCleanup } from '../rcon-relay.js';
 
 vi.mock('node:os', async (importOriginal) => ({
   ...(await importOriginal<typeof os>()),
@@ -24,6 +24,7 @@ const node = 'nod_test',
   server = 'srv_local';
 beforeEach(() => {
   vi.stubEnv('HOSTNAME', panel.slice(0, 12));
+  vi.spyOn(relayImage, 'recognizes').mockImplementation((id) => id === image);
   vi.spyOn(relayImage, 'create').mockImplementation(async (docker, opts, signal) => {
     signal.throwIfAborted();
     return {
@@ -115,6 +116,7 @@ function engine() {
     openRconRelay(docker, node, server, id, signal);
   return {
     launch,
+    docker,
     abort,
     writes,
     raw,
@@ -129,6 +131,47 @@ function engine() {
 }
 
 const unavailable = { code: 'service_unavailable' };
+const minute = 60_000;
+function lostCreate() {
+  const e = engine();
+  const create = e.create.getMockImplementation()!;
+  e.create.mockImplementation(async (spec) => {
+    await create(spec);
+    throw Error('private engine detail');
+  });
+  const original = e.relay.inspect.getMockImplementation()!;
+  const created = new Date().toISOString();
+  const inspect = async () => {
+    const info = await original();
+    return {
+      ...info,
+      Name: '/' + e.options().name,
+      Created: created,
+      State: {
+        ...info.State,
+        Running: false,
+        Status: 'created',
+        Pid: 0,
+        StartedAt: '0001-01-01T00:00:00Z',
+      },
+      Config: {
+        ...info.Config,
+        Labels: { ...info.Config.Labels, 'sh.platter.component': 'private-rcon' },
+      },
+      HostConfig: { ...info.HostConfig, Privileged: false },
+    };
+  };
+  e.relay.inspect.mockImplementation(inspect);
+  return { ...e, unstarted: inspect };
+}
+async function orphan() {
+  const e = lostCreate();
+  e.relay.inspect.mockRejectedValueOnce(new Error('private engine unavailable'));
+  await expect(e.launch()).rejects.toMatchObject(unavailable);
+  expect(e.relay.remove).not.toHaveBeenCalled();
+  return e;
+}
+
 describe('Private Minecraft relay', () => {
   it('pins the verified relay image and the identified game network, never an image tag or admin port', async () => {
     const e = engine();
@@ -164,6 +207,23 @@ describe('Private Minecraft relay', () => {
     } finally {
       channel.destroy();
     }
+  });
+
+  it('retires an open private channel and rejects stale connectors before daemon access', async () => {
+    const e = engine();
+    const driver = new DockerDriver({ nodeId: node, endpoint: '/tmp/unused-fixture.sock' });
+    Object.assign(driver, { docker: e.docker });
+    const open = () => driver.openRcon(server, game, e.abort.signal);
+    const channel = await open();
+    const closed = new Promise<void>((resolve) => channel.once('close', resolve));
+    driver.retireRcon();
+    await closed;
+    expect(e.raw.destroyed).toBe(true);
+    e.get.mockClear();
+    await expect(open()).rejects.toMatchObject(unavailable);
+    expect(e.get).not.toHaveBeenCalled();
+    expect(e.create).toHaveBeenCalledTimes(1);
+    expect(e.writes).toEqual([]);
   });
 
   it('never opens on a remote engine, guessed ID, mismatched hostname or cancelled request', async () => {
@@ -389,15 +449,11 @@ describe('Private Minecraft relay', () => {
   });
 
   it('sanitizes private Docker failures and recovers an ambiguous create only by its token', async () => {
-    const e = engine();
-    const create = e.create.getMockImplementation()!;
-    e.create.mockImplementation(async (spec) => {
-      await create(spec);
-      throw new Error('private engine message');
-    });
+    const e = lostCreate();
     const failure = await e.launch().catch((err: unknown) => err);
     expect(failure).toMatchObject(unavailable);
-    expect(String(failure)).not.toContain('engine message');
+    expect(String(failure)).not.toContain('private engine detail');
+    expect(e.relay.remove).toHaveBeenCalledWith({ abortSignal: expect.any(AbortSignal) });
     expect(e.get).toHaveBeenCalledWith(e.options().name);
     expect(e.relay.remove).toHaveBeenCalledTimes(1);
     expect(e.relay.start).not.toHaveBeenCalled();
@@ -439,5 +495,171 @@ describe('Private Minecraft relay', () => {
     expect(e.raw.destroyed).toBe(true);
     await tick();
     expect(e.relay.remove).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('unacknowledged RCON creates', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-23T00:00:00Z'));
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  });
+  const later = (minutes: number) => vi.setSystemTime(Date.now() + minutes * minute);
+
+  it('rechecks only our cold, unused name after an outage and removes only by the verified ID', async () => {
+    const e = await orphan();
+    const other = engine();
+    later(4);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.relay.inspect).toHaveBeenCalledTimes(1);
+    later(1);
+    await retryRelayCleanup(other.docker, true);
+    expect(other.get).not.toHaveBeenCalled();
+    await retryRelayCleanup(e.docker, false);
+    expect(e.relay.inspect).toHaveBeenCalledTimes(1);
+    later(15);
+    await Promise.all([retryRelayCleanup(e.docker, true), retryRelayCleanup(e.docker, true)]);
+    expect(e.relay.inspect).toHaveBeenCalledTimes(2);
+    expect(e.get.mock.calls.at(-1)).toEqual([helper]);
+    expect(e.relay.remove).toHaveBeenCalledExactlyOnceWith({
+      abortSignal: expect.any(AbortSignal),
+    });
+    expect(e.relay.start).not.toHaveBeenCalled();
+    expect(e.relay.attach).not.toHaveBeenCalled();
+    expect(e.writes).toEqual([]);
+    later(90);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.relay.inspect).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives the daemon time to finish a create after a transient missing name', async () => {
+    const e = lostCreate();
+    e.relay.inspect.mockRejectedValueOnce({ statusCode: 404 });
+    await expect(e.launch()).rejects.toMatchObject(unavailable);
+    later(6);
+    const recent = await e.unstarted();
+    recent.Created = new Date().toISOString();
+    e.relay.inspect.mockResolvedValueOnce(recent);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.relay.remove).not.toHaveBeenCalled();
+    later(15);
+    e.relay.remove.mockRejectedValueOnce(new Error('private engine detail'));
+    await retryRelayCleanup(e.docker, true);
+    later(60);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.relay.remove).toHaveBeenCalledTimes(2);
+    expect(e.relay.inspect).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([
+    ['wrong helper', (row) => (row.Id = game)],
+    ['wrong token', (row) => (row.Config.Labels = {} as typeof row.Config.Labels)],
+    ['wrong component', (row) => (row.Config.Labels['sh.platter.component'] = 'other')],
+    ['renamed', (row) => (row.Name += '.other')],
+    ['other image', (row) => (row.Image = 'sha256:' + 'f'.repeat(64))],
+    ['other network', (row) => (row.HostConfig.NetworkMode = 'host')],
+    ['altered command', (row) => (row.Config.Cmd = ['other'])],
+    ['running', (row) => (row.State.Running = true)],
+    ['exited', (row) => (row.State.Status = 'exited')],
+    ['started once', (row) => (row.State.StartedAt = '2026-09-01T00:00:00Z')],
+    ['mounted', (row) => row.Mounts.push({ Type: 'bind', Destination: '/private' })],
+    ['privileged', (row) => (row.HostConfig.Privileged = true)],
+    ['no age', (row) => (row.Created = 'invalid')],
+    ['invalid date', (row) => (row.Created = '1')],
+  ] satisfies [
+    string,
+    (row: Awaited<ReturnType<ReturnType<typeof lostCreate>['unstarted']>>) => unknown,
+  ][])('skips a %s candidate', async (_what, mutate) => {
+    const e = await orphan();
+    const info = await e.unstarted();
+    mutate(info);
+    e.relay.inspect.mockResolvedValueOnce(info);
+    later(10);
+    await retryRelayCleanup(e.docker, true);
+    later(90);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.relay.remove).not.toHaveBeenCalled();
+  });
+  it('does not follow a changed daemon or a changed ID on a known create', async () => {
+    const e = await orphan();
+    e.self.Id = panel.slice(0, 12) + '0'.repeat(52);
+    later(10);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.relay.inspect).toHaveBeenCalledTimes(1);
+    const known = engine();
+    known.relay.attach.mockRejectedValueOnce(new Error('before start'));
+    known.relay.inspect.mockRejectedValueOnce(new Error('unavailable'));
+    await expect(known.launch()).rejects.toMatchObject(unavailable);
+    const info = await known.relay.inspect();
+    info.Id = 'e'.repeat(64);
+    known.relay.inspect.mockResolvedValueOnce(info);
+    later(10);
+    await retryRelayCleanup(known.docker, true);
+    expect(known.relay.remove).not.toHaveBeenCalled();
+  });
+  it('pins a recovered ID across failures and never follows its replacement', async () => {
+    const e = lostCreate();
+    e.relay.remove.mockRejectedValueOnce(new Error('lost removal'));
+    await expect(e.launch()).rejects.toMatchObject(unavailable);
+    const replacement = await e.unstarted();
+    replacement.Id = 'f'.repeat(64);
+    e.relay.inspect.mockResolvedValueOnce(replacement);
+    later(10);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.get.mock.calls.at(-1)).toEqual([helper]);
+    expect(e.relay.remove).toHaveBeenCalledTimes(1);
+  });
+  it('bounds a burst of lost creates without discovering unrelated containers', async () => {
+    const e = lostCreate();
+    for (let i = 0; i < 20; i++) {
+      e.relay.inspect.mockRejectedValueOnce(new Error('lost'));
+      await expect(e.launch()).rejects.toMatchObject(unavailable);
+    }
+    later(6);
+    const get = e.get.getMockImplementation()!;
+    e.get
+      .mockClear()
+      .mockImplementation((id) => (id.startsWith('platter-rcon-') ? e.relay : get(id)));
+    const lookups = e.relay.inspect.mock.calls.length;
+    for (let i = 0; i < 20; i++) await retryRelayCleanup(e.docker, true);
+    expect(e.relay.inspect.mock.calls.length - lookups).toBe(16);
+    const requested = e.get.mock.calls
+      .map(([id]) => id)
+      .filter((id) => id.startsWith('platter-rcon-'));
+    expect(requested).toEqual(e.create.mock.calls.slice(0, 16).map(([opts]) => opts.name));
+    expect(e.relay.remove).not.toHaveBeenCalled();
+  });
+  it('aborts a pending maintenance inspection on shutdown and never dispatches a later removal', async () => {
+    const e = await orphan();
+    later(7);
+    const pending = new Deferred<Awaited<ReturnType<typeof e.relay.inspect>>>();
+    e.relay.inspect.mockReturnValueOnce(pending.promise);
+    const cleanup = retryRelayCleanup(e.docker, true);
+    await tick();
+    const opts = e.relay.inspect.mock.calls.at(-1) as unknown as [{ abortSignal: AbortSignal }];
+    stopRelayCleanup(e.docker);
+    expect(opts[0].abortSignal.aborted).toBe(true);
+    pending.resolve(await e.unstarted());
+    await cleanup;
+    later(120);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.relay.remove).not.toHaveBeenCalled();
+  });
+  it('retires unresolved candidates and reports a private, actionable warning just once', async () => {
+    later(300);
+    const e = await orphan();
+    for (const minutes of [5, 15, 60]) {
+      later(minutes);
+      e.relay.inspect.mockRejectedValueOnce(new Error('private engine detail'));
+      await retryRelayCleanup(e.docker, true);
+    }
+    const calls = vi.mocked(process.stderr.write).mock.calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toContain('Inspect Docker containers labeled sh.platter.rcon-relay');
+    expect(calls[0]![0]).not.toContain('private engine detail');
+    expect(calls[0]![0]).not.toContain(e.options().name);
+    later(100);
+    await retryRelayCleanup(e.docker, true);
+    expect(e.relay.inspect).toHaveBeenCalledTimes(4);
   });
 });

@@ -10,7 +10,7 @@ import { Duplex, Readable } from 'node:stream';
 import Docker from 'dockerode';
 import { PlatterError } from '@platter/shared';
 import { LogDecoder, collectExecOutput } from './log-decoder.js';
-import { openRconRelay } from './rcon-relay.js';
+import { openRconRelay, retryRelayCleanup, stopRelayCleanup } from './rcon-relay.js';
 import { ImagePulls } from './image-pull.js';
 import { withTimeout } from '../lib/async.js';
 import { DRIVER_LABELS, containerNameFor } from './driver.js';
@@ -213,6 +213,7 @@ export class DockerDriver implements OrchestrationDriver {
 
   private readonly docker: Docker;
   private readonly local: boolean;
+  private readonly relayLifetime = new AbortController();
   /** serverId -> container id. Saves a list call per operation; refreshed on any 404. */
   private readonly idCache = new Map<string, string>();
   private readonly imagePulls = new ImagePulls();
@@ -537,9 +538,26 @@ export class DockerDriver implements OrchestrationDriver {
     };
   }
 
+  // Only the registry's background poll may revisit failed launches.
+  retryRconCleanup(reachable: boolean): void {
+    if (this.local) void retryRelayCleanup(this.docker, reachable);
+  }
+
+  /** Neither an open attachment nor a previously captured connector may outlive its driver. */
+  retireRcon(): void {
+    this.relayLifetime.abort();
+    if (this.local) stopRelayCleanup(this.docker);
+  }
+
   async openRcon(serverId: string, containerId: string, signal: AbortSignal): Promise<Duplex> {
     if (!this.local) throw invalidState('A private RCON connection needs a local Docker socket.');
-    return openRconRelay(this.docker, this.nodeId, serverId, containerId, signal);
+    return openRconRelay(
+      this.docker,
+      this.nodeId,
+      serverId,
+      containerId,
+      AbortSignal.any([signal, this.relayLifetime.signal]),
+    );
   }
 
   async usage(serverId: string): Promise<ContainerUsage | null> {

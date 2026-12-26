@@ -170,9 +170,7 @@ async function bridgedGame() {
   return { containerId, variables };
 }
 
-it('reaches the exact Modrinth game over one private stream without sharing credentials in launch arguments', async () => {
-  const { containerId, variables } = await bridgedGame();
-  const driver = await getDriver('nod_roster');
+function privateGame(password: string) {
   const frames = new RconPacketReader();
   const received: string[] = [];
   const privateStream = new Duplex({
@@ -182,7 +180,7 @@ it('reaches the exact Modrinth game over one private stream without sharing cred
         if (packet.type === RCON_TYPE.auth) {
           this.push(
             encodeRconPacket({
-              id: packet.body === variables.RCON_PASSWORD ? packet.id : -1,
+              id: packet.body === password ? packet.id : -1,
               type: RCON_TYPE.command,
               body: '',
             }),
@@ -196,6 +194,13 @@ it('reaches the exact Modrinth game over one private stream without sharing cred
     },
   });
   const open = vi.fn(async (_id: string, _target: string, _signal: AbortSignal) => privateStream);
+  return { privateStream, received, open };
+}
+
+it('reaches the exact Modrinth game over one private stream without sharing credentials in launch arguments', async () => {
+  const { containerId, variables } = await bridgedGame();
+  const driver = await getDriver('nod_roster');
+  const { privateStream, received, open } = privateGame(variables.RCON_PASSWORD);
   driver.openRcon = open;
   try {
     await expect(sendRconCommand(id, 'list')).resolves.toBe('done');
@@ -208,6 +213,35 @@ it('reaches the exact Modrinth game over one private stream without sharing cred
     expect(privateStream.destroyed).toBe(true);
   } finally {
     delete driver.openRcon;
+  }
+});
+
+it('routes a new command to a replacement driver even when the game ID and port stay the same', async () => {
+  const { variables } = await bridgedGame();
+  const nodeId = 'nod_roster';
+  const first = privateGame(variables.RCON_PASSWORD);
+  const next = privateGame(variables.RCON_PASSWORD);
+  const select = async (endpoint: string) => {
+    await prisma.node.update({ where: { id: nodeId }, data: { endpoint } });
+    return getDriver(nodeId);
+  };
+  const original = await getDriver(nodeId);
+  original.openRcon = first.open;
+  try {
+    await sendRconCommand(id, 'list');
+    const replacement = await select('mock://other');
+    replacement.openRcon = next.open;
+    await sendRconCommand(id, 'list uuids');
+    await sendRconCommand(id, 'list');
+    expect(first.privateStream.destroyed).toBe(true);
+    expect(first.received).toEqual(['list']);
+    expect(next.received).toEqual(['list uuids', 'list']);
+    expect(first.open).toHaveBeenCalledTimes(1);
+    expect(next.open).toHaveBeenCalledTimes(1);
+  } finally {
+    closeRcon(id);
+    delete original.openRcon;
+    await select('mock://local');
   }
 });
 
