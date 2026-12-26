@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useLocation } from 'react-router';
 import {
   canPerformPowerAction,
   parseModrinthReference,
@@ -8,6 +8,7 @@ import {
 } from '@platter/shared';
 import { Field, FieldLabel, FieldHelper, FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import { backupReview } from '@/components/servers/backup-pack';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction, pageActionClass } from '@/components/layout/page-header';
 import { ModIcon } from '@/components/mods/mod-card';
@@ -207,6 +208,9 @@ export function PackUpdates({ server }: { server: Server }) {
 }
 
 function ServerPackUpdates({ server }: { server: Server }) {
+  const location = useLocation();
+  const [request, setRequest] = useState(() => backupReview(server, location.state));
+  const recovery = backupReview(server, request);
   const artwork = useServerModpack(server.id);
   const check = useModpackVersions(server);
   const pin = usePinModpack(server);
@@ -215,6 +219,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
   const [review, setReview] = useState(false);
   const backup = useReviewBackup(server, review);
   const checkButton = useRef<HTMLButtonElement>(null);
+  const lookupStatus = useRef<HTMLDivElement>(null);
   const backupStatus = useRef<HTMLParagraphElement>(null);
   // Focus after the mutation has rendered its status and disabled the launch button.
   useEffect(() => {
@@ -222,7 +227,20 @@ function ServerPackUpdates({ server }: { server: Server }) {
   }, [backup.starting]);
 
   const { MODRINTH_MODPACK, MODRINTH_VERSION, VERSION, MODRINTH_LOADER } = server.variables;
-  const detail = check.isSuccess && !check.isFetching ? check.data : null;
+  const result = check.isSuccess && !check.isFetching ? check.data : null;
+  const found = packTarget(result?.versions[0] ?? null);
+  // A backup records only the configured IDs. Recheck the exact release against
+  // this server. Never offer a recommended release in place of a missing one.
+  const mismatch =
+    recovery &&
+    result &&
+    (result.project.id !== recovery.project ||
+      (result.current && result.current.id !== recovery.expectedVersion) ||
+      found.version?.id !== recovery.version ||
+      found.gameVersion !== VERSION ||
+      found.loader !== MODRINTH_LOADER);
+  const expired = !!request && !recovery && !pin.isSuccess;
+  const detail = mismatch || expired ? null : result;
   const project = detail?.project ?? artwork.data?.modpack;
   const ref = parseModrinthReference(MODRINTH_MODPACK ?? '');
   const pinLabel = MODRINTH_VERSION?.trim() || ref?.version;
@@ -232,7 +250,10 @@ function ServerPackUpdates({ server }: { server: Server }) {
     server.permissions.includes('server.update') && server.permissions.includes('files.write');
   const idle = canPerformPowerAction(server.status, 'start');
   const alternatives =
-    detail?.versions.filter((item) => item.id !== (detail.current?.id ?? pinLabel)) ?? [];
+    detail?.versions.filter(
+      (item) =>
+        item.id !== (detail.current?.id ?? pinLabel) && (!recovery || item.id === recovery.version),
+    ) ?? [];
   // An exact lookup puts its result first. Verify it before allowing review:
   // an older API could ignore the query and return its usual recommendations.
   const wanted = check.requestedVersion;
@@ -277,16 +298,40 @@ function ServerPackUpdates({ server }: { server: Server }) {
     if (isSuccess && !idle) reset();
   }, [idle, isSuccess, reset]);
 
+  function lookupMessage() {
+    if (expired) return 'The server settings or your access changed. Check for pack updates again.';
+    if (check.isFetching) return 'Checking Modrinth for compatible versions…';
+    if (check.isError)
+      return wanted
+        ? 'Check the version ID or return to recent versions.'
+        : 'No versions to review. Check Modrinth again.';
+    if (mismatch)
+      return 'Could not verify the backup version for this pack, Minecraft version and loader. Check again or try recent versions.';
+    if (pin.isSuccess && idle && pin.variables.versionId === MODRINTH_VERSION)
+      return 'Version pinned. Start the server to apply it, then check the console for installation progress.';
+    if (!detail) return null;
+    if (!wanted || targetId !== null) return comparison(detail, !!pinLabel);
+    if (exactCurrent) return 'This version is already configured.';
+    if (!match) return 'That release was not found. Check the version ID or try recent versions.';
+    return `Found ${match.versionNumber} · ID ${match.id}. Review it before changing the server.`;
+  }
+
   function refresh() {
     if (check.isFetching || pin.isPending) return;
     setReview(false);
     backup.resetFinished();
     pin.reset();
-    check.run(check.requestedVersion);
+    checkButton.current?.focus();
+    if (expired) setRequest(null);
+    check.run(expired ? undefined : (recovery?.version ?? check.requestedVersion));
   }
 
   function findVersion(requested?: string) {
     if (check.isFetching || pin.isPending || !canPin) return;
+    // The form can disappear during lookup. Keep focus on the stable result
+    // region so Enter and Recent versions both announce what happened.
+    lookupStatus.current?.focus();
+    setRequest(null);
     if (detail) setLookupProject(detail.project);
     setTargetId(null);
     setReview(false);
@@ -302,6 +347,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
       { projectId: detail.project.id, versionId: version.id, gameVersion, loader },
       {
         onSuccess: () => {
+          setRequest(null);
           setTargetId(null);
           backup.reset();
         },
@@ -341,25 +387,38 @@ function ServerPackUpdates({ server }: { server: Server }) {
           variant="outline"
           onClick={refresh}
         >
-          Check for pack updates
+          {recovery ? 'Check backup version' : 'Check for pack updates'}
         </PageAction>
       </div>
-      <div role="status" className="max-w-prose text-subhead text-label-secondary">
-        {check.isFetching
-          ? 'Checking Modrinth for compatible versions…'
-          : pin.isSuccess && idle && pin.variables.versionId === MODRINTH_VERSION
-            ? 'Version pinned. Start the server to apply it, then check the console for installation progress.'
-            : detail && wanted && targetId === null
-              ? exactCurrent
-                ? 'This version is already configured.'
-                : match
-                  ? `Found ${match.versionNumber} · ID ${match.id}. Review it before changing the server.`
-                  : 'That release was not found. Check the version ID or try recent versions.'
-              : detail
-                ? comparison(detail, !!pinLabel)
-                : null}
+      {recovery ? (
+        <div className="flex flex-wrap items-center gap-x-4 text-subhead text-label-secondary">
+          <p className="max-w-prose">
+            Version <strong className="font-mono font-medium text-label">{recovery.version}</strong>{' '}
+            was configured at backup time. The installed version may differ.
+          </p>
+          <PageAction
+            variant="ghost"
+            className="h-auto min-h-11 max-w-full px-0 py-2 whitespace-normal underline underline-offset-4"
+            disabled={check.isFetching || pin.isPending}
+            onClick={() => findVersion()}
+          >
+            Recent versions
+          </PageAction>
+        </div>
+      ) : null}
+      <div
+        role="status"
+        ref={lookupStatus}
+        tabIndex={-1}
+        className="max-w-prose text-subhead text-label-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
+        {lookupMessage()}
       </div>
-      {canPin && !pin.isSuccess && !pin.isError && (detail || (wanted && lookupProject)) ? (
+      {!recovery &&
+      canPin &&
+      !pin.isSuccess &&
+      !pin.isError &&
+      (detail || (wanted && lookupProject)) ? (
         <ExactPackVersion
           project={detail?.project ?? lookupProject!}
           pending={check.isFetching || pin.isPending}
@@ -494,8 +553,9 @@ function ServerPackUpdates({ server }: { server: Server }) {
                         </div>
                         <div className="flex flex-col items-start gap-2">
                           <p>
-                            Backups save files only. To roll back, restore the backup and pin the
-                            previous pack version before starting the server.
+                            {recovery
+                              ? 'Check that this version matches your restored files. Pinning it does not restore any files.'
+                              : 'Backups save files only. To roll back, restore the backup and pin the previous pack version before starting the server.'}
                           </p>
                           <p
                             id="backup-status"

@@ -64,7 +64,8 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
       VERSION: '26.1.1',
       JAVA_VERSION: '25',
     };
-    expect((await platter.server(id)).variables).toMatchObject(pin);
+    const initialVariables = (await platter.server(id)).variables;
+    expect(initialVariables).toMatchObject(pin);
 
     await activate(page.getByRole('tab', { name: 'Mods' }));
     const check = button('Check for pack updates');
@@ -127,23 +128,62 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
       await expect(page.getByRole('combobox', { name: /Java version|Server type/ })).toHaveCount(0);
       await page.getByRole('link', { name: 'Manage pack versions in Mods' }).click();
       await expect(check).toBeVisible();
-
-      // File recovery must not silently change the configured pack or restart the game.
-      await platter.writeNote(id, 'After the upgrade');
-      await page.getByRole('tab', { name: 'Backups' }).click();
-      await button('Restore').click();
-      const restoreDialog = page.getByRole('alertdialog');
-      await expect(restoreDialog).toContainText('pack version');
-      const result = page.waitForResponse(
-        (response) =>
-          response.request().method() === 'POST' &&
-          response.url().endsWith('/backups/' + backupId + '/restore'),
-      );
-      await restoreDialog.getByRole('button', { name: 'Stop the server and restore' }).click();
-      expect(await (await result).json()).toMatchObject({ ok: true, stoppedServer: true });
-      expect(await platter.readNote(id)).toBe('Before the upgrade');
-      expect(await platter.server(id)).toMatchObject({ status: 'offline', variables: updated });
     }
+
+    // Restoring files must not change any setting or restart the server.
+    const beforeRestore = (await platter.server(id)).variables;
+    await platter.writeNote(id, 'After the upgrade');
+    const backups = page.getByRole('tab', { name: 'Backups' });
+    await activate(backups);
+    const recovery = page.getByRole('link', { name: 'Review pack version' });
+    const metadata = page.getByText(/Configured at backup/);
+    await expect(metadata).toContainText(/PltrPack.*Trail100/);
+    await expect(recovery).toBeVisible();
+    await fits(recovery);
+    await activate(button('Restore'));
+    await expect(dialog).toContainText('pack version unchanged');
+    await expect(dialog).toContainText(/PltrPack.*Trail100.*installed version may differ/);
+    await fits(dialog);
+    const result = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        response.url().endsWith('/backups/' + backupId + '/restore'),
+    );
+    await activate(dialog.getByRole('button', { name: 'Stop the server and restore' }));
+    expect(await (await result).json()).toMatchObject({ ok: true, stoppedServer: true });
+    await expect(dialog).toBeHidden();
+    expect(await platter.readNote(id)).toBe('Before the upgrade');
+    const restored = await platter.server(id);
+    expect(restored.status).toBe('offline');
+    expect(restored.variables).toEqual(beforeRestore);
+
+    // The review link is a local hint. Checking and pinning are explicit actions.
+    await activate(recovery);
+    await expect(picker).toContainText(/Trail100.*configured at backup time/);
+    await expect(target).toHaveCount(0);
+    await fits(picker);
+    const lookup = page.waitForRequest((request) => request.url().includes('/modpack/versions'));
+    await activate(button('Check backup version'));
+    expect(new URL((await lookup).url()).searchParams.get('requestedVersion')).toBe('Trail100');
+    await expect(target).toHaveValue('Trail100');
+    await fits(picker);
+    await activate(button('Review change'));
+    await expect(dialog).toContainText('Alpine Trails · 1.1.0 → 1.0.0');
+    await expect(dialog).toContainText('older build');
+    await expect(dialog).toContainText('ID Trail100');
+    await fits(dialog);
+    expect((await platter.server(id)).variables).toEqual(beforeRestore);
+    await expect(pinButton).toBeEnabled();
+    await activate(pinButton);
+    await expect(dialog).toBeHidden();
+    await expect(picker).toContainText('Version pinned. Start the server to apply it');
+    const recovered = await platter.server(id);
+    expect(recovered.status).toBe('offline');
+    expect(recovered.variables).toEqual(initialVariables);
+    expect(await platter.readNote(id)).toBe('Before the upgrade');
+    await activate(backups);
+    await expect(metadata).toContainText('Trail100');
+    await expect(recovery).toHaveCount(0);
   } finally {
     await platter.deleteServer(id);
   }

@@ -2,11 +2,12 @@ import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Backup, ModpackDetail, ModpackVersion, Server } from '@platter/shared';
 import { PackPicker, type PackChoice } from '@/components/mods/pack-picker';
 import { PackUpdates } from '@/components/mods/pack-updates';
+import { BackupPack, backupReview } from '@/components/servers/backup-pack';
 import { api, ApiError } from '@/lib/api-client';
 import { createQueryClient, queryKeys } from '@/lib/query';
 
@@ -319,7 +320,7 @@ describe('Modrinth version review', () => {
     };
     get.mockResolvedValueOnce({ ...detail, versions: [old, ...detail.versions] });
     await user.keyboard('{Enter}');
-    expect(await screen.findByText(/Found 0\.9\+build/)).toBeVisible();
+    expect(await screen.findByText(/Found 0\.9\+build/)).toHaveFocus();
     expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', {
       query: { requestedVersion: old.id },
       signal: expect.any(AbortSignal),
@@ -333,6 +334,7 @@ describe('Modrinth version review', () => {
     await user.keyboard('{Escape}');
     await user.click(screen.getByRole('button', { name: 'Recent versions' }));
     expect(await screen.findByRole('combobox', { name: 'Target version' })).toHaveValue(update.id);
+    expect(screen.getByText(/A newer stable release/)).toHaveFocus();
   });
 
   it('never substitutes the newest release for a missing or already configured ID', async () => {
@@ -353,6 +355,7 @@ describe('Modrinth version review', () => {
     get.mockRejectedValueOnce(new Error('Removed from Modrinth'));
     await user.type(input, '0.9+build{Enter}');
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not find this version');
+    expect(screen.getByText(/Check the version ID or return/)).toHaveFocus();
     expect(screen.queryByRole('button', { name: 'Review update' })).toBeNull();
     expect(post).not.toHaveBeenCalled();
   });
@@ -512,6 +515,147 @@ describe('Backups during a pack review', () => {
     createdAt: current.datePublished,
     completedAt: null,
   } satisfies Backup;
+  const upgraded: Server = {
+    ...server,
+    variables: { ...server.variables, TYPE: 'MODRINTH', MODRINTH_VERSION: update.id },
+    permissions: [...server.permissions, 'backups.read', 'backups.restore', 'server.view'],
+  };
+  const pinAtBackup = { project: detail.project.id, version: current.id };
+  const completed: Backup = { ...archive, status: 'completed', configuredModpack: pinAtBackup };
+  const olderDetail = { ...detail, current: update, update: null, versions: [current, update] };
+  const openRecovery = async (result: ModpackDetail = olderDetail) => {
+    const harness = renderWithApi(
+      <Routes>
+        <Route
+          path="/"
+          element={<BackupPack server={upgraded} backup={completed} busy={false} />}
+        />
+        <Route path="/servers/srv_1/mods" element={<LiveReview initial={upgraded} />} />
+      </Routes>,
+      result,
+    );
+    expect(screen.getByText(/Configured at backup/)).toHaveTextContent(/ArcadiaX.*old00001/);
+    await harness.user.click(screen.getByRole('link', { name: 'Review pack version' }));
+    expect(screen.getByText(/was configured at backup time/)).toHaveTextContent(/old00001/);
+    expect(harness.get.mock.calls.some(([path]) => path.endsWith('/versions'))).toBe(false);
+    await harness.user.click(screen.getByRole('button', { name: 'Check backup version' }));
+    return harness;
+  };
+
+  it('checks the exact backup ID on demand, then requires a separate pin confirmation', async () => {
+    const { user, get, post } = await openRecovery();
+    expect(await screen.findByRole('combobox', { name: 'Target version' })).toHaveValue(current.id);
+    expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', {
+      query: { requestedVersion: current.id },
+      signal: expect.any(AbortSignal),
+    });
+    await user.click(screen.getByRole('button', { name: 'Review change' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent('Arcadia · 1.3 → 1.2');
+    expect(dialog).toHaveTextContent('Pinning it does not restore any files');
+    expect(post).not.toHaveBeenCalled();
+    post.mockResolvedValueOnce({
+      ...upgraded,
+      variables: { ...upgraded.variables, MODRINTH_VERSION: current.id },
+    });
+    await user.click(within(dialog).getByRole('button', { name: 'Pin version' }));
+    await screen.findByText(/Version pinned/);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith('/servers/srv_1/modpack/version', {
+      projectId: detail.project.id,
+      versionId: current.id,
+      expectedVersion: update.id,
+      loader: 'fabric',
+      gameVersion: '1.21.1',
+    });
+    expect(screen.queryByText('Check backup version')).toBeNull();
+  });
+
+  it.each([
+    { project: { ...detail.project, id: 'another1' } },
+    { versions: [preview, current] },
+    { versions: [{ ...current, loaders: ['forge'] as const }] },
+    { versions: [{ ...current, gameVersions: ['1.20.1'] }] },
+    { current: preview },
+  ] satisfies Partial<ModpackDetail>[])(
+    'rejects a conflicting response and only browses on demand %#',
+    async (conflict) => {
+      const { user, get, post } = await openRecovery({ ...olderDetail, ...conflict });
+      await screen.findByText(/Could not verify the backup version/);
+      expect(screen.queryByRole('combobox')).toBeNull();
+      expect(screen.queryByRole('button', { name: /^Review/ })).toBeNull();
+      get.mockResolvedValueOnce(olderDetail);
+      await user.click(screen.getByRole('button', { name: 'Recent versions' }));
+      expect(await screen.findByRole('combobox', { name: 'Target version' })).toHaveValue('');
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
+  it('withdraws an open recovery review if backup access changes', async () => {
+    const { user, client, post } = await openRecovery();
+    await user.click(await screen.findByRole('button', { name: 'Review change' }));
+    await screen.findByRole('alertdialog');
+    client.setQueryData(queryKeys.servers.detail(upgraded.id), {
+      ...upgraded,
+      permissions: upgraded.permissions.filter((value) => value !== 'backups.restore'),
+    });
+    await screen.findByText(/settings or your access changed/);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale, malformed and unrelated navigation state', () => {
+    const state = { ...pinAtBackup, expectedVersion: update.id, serverId: upgraded.id };
+    for (const invalid of [
+      null,
+      'https://example.com',
+      { ...state, project: 'another1' },
+      { ...state, version: update.id },
+      { ...state, version: 'snapshot' },
+      { ...state, version: 'https://example.com/path?secret' },
+      { ...state, expectedVersion: preview.id },
+      { ...state, serverId: 'srv_2' },
+    ])
+      expect(backupReview(upgraded, invalid)).toBeNull();
+    for (const missing of upgraded.permissions) {
+      const permissions = upgraded.permissions.filter((permission) => permission !== missing);
+      expect(backupReview({ ...upgraded, permissions }, state)).toBeNull();
+    }
+  });
+
+  it('hides untrusted metadata and only links completed, different versions of this pack', () => {
+    renderWithApi(
+      <>
+        <BackupPack server={upgraded} busy={false} backup={archive} />
+        <BackupPack
+          server={upgraded}
+          busy={false}
+          backup={{ ...completed, configuredModpack: null }}
+        />
+        <BackupPack
+          server={upgraded}
+          busy={false}
+          backup={{ ...completed, configuredModpack: { ...pinAtBackup, version: 'bad?secret' } }}
+        />
+        <BackupPack
+          server={upgraded}
+          busy={false}
+          backup={{ ...completed, configuredModpack: { ...pinAtBackup, project: 'another1' } }}
+        />
+        <BackupPack
+          server={upgraded}
+          busy={false}
+          backup={{ ...completed, configuredModpack: { ...pinAtBackup, version: update.id } }}
+        />
+        <BackupPack server={upgraded} busy backup={completed} />
+      </>,
+    );
+    expect(screen.queryByText(/secret/)).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.getAllByText(/Configured at backup/)).toHaveLength(3);
+  });
+
   const route = '/servers/srv_1/backups';
   const review = () => screen.findByRole('button', { name: 'Review update' });
   const take = () => screen.findByRole('button', { name: 'Take a backup' });

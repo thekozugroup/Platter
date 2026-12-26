@@ -8,6 +8,7 @@ import { Lock } from 'pixelarticons/react/Lock.js';
 import { MoreVertical } from 'pixelarticons/react/MoreVertical.js';
 import { Reload } from 'pixelarticons/react/Reload.js';
 import { Unlock } from 'pixelarticons/react/Unlock.js';
+import { BackupPack, backupPin } from '@/components/servers/backup-pack';
 import { EmptyState } from '@/components/common/empty-state';
 import { ErrorState } from '@/components/common/error-state';
 import { PageBody } from '@/components/layout/page-header';
@@ -195,7 +196,7 @@ export function BackupsPage() {
             );
           }}
         >
-          <Field className="max-w-xs flex-1">
+          <Field className="max-w-xs flex-1 basis-56">
             <FieldLabel>Name</FieldLabel>
             <Input
               className="h-11"
@@ -290,6 +291,7 @@ export function BackupsPage() {
                     )
                   }
                   serverBusy={server.status === 'deleting'}
+                  restoring={restore.isPending || active.some((row) => row.status === 'restoring')}
                 />
               ))}
             </ul>
@@ -320,9 +322,11 @@ export function BackupsPage() {
                   title: `Restored ${restoring.name}`,
                   description:
                     result.warning ??
-                    (result.stoppedServer
-                      ? 'The server was stopped for the restore. Start it again manually.'
-                      : 'Check the restored files before starting the server.'),
+                    (backupPin(restoring)
+                      ? 'Review the configured pack version and restored files before starting the server.'
+                      : result.stoppedServer
+                        ? 'The server was stopped for the restore. Start it again manually.'
+                        : 'Check the restored files before starting the server.'),
                   type: result.warning ? 'warning' : 'success',
                 });
               },
@@ -368,6 +372,7 @@ export function BackupsPage() {
 interface BackupRowProps {
   backup: Backup;
   serverBusy: boolean;
+  restoring: boolean;
   lockPending: boolean;
   downloadPending: boolean;
   onToggleLock: () => void;
@@ -379,6 +384,7 @@ interface BackupRowProps {
 function BackupRow({
   backup,
   serverBusy,
+  restoring,
   lockPending,
   downloadPending,
   onToggleLock,
@@ -386,6 +392,7 @@ function BackupRow({
   onRestore,
   onDelete,
 }: BackupRowProps) {
+  const { server } = useServerScope();
   const inFlight = IN_FLIGHT.includes(backup.status);
   const elapsed = useElapsedSeconds(backup.createdAt, inFlight);
   const copy = STATUS_COPY[backup.status];
@@ -402,7 +409,7 @@ function BackupRow({
 
   return (
     <li className="flex flex-wrap items-start gap-x-4 gap-y-3 py-4">
-      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+      <div className="flex min-w-0 flex-1 basis-64 flex-col gap-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span
             className="min-w-0 truncate text-subhead font-medium text-label"
@@ -444,6 +451,8 @@ function BackupRow({
             </>
           ) : null}
         </p>
+
+        <BackupPack server={server} backup={backup} busy={restoring} />
 
         {inFlight ? (
           <div className="flex max-w-md flex-col gap-1.5">
@@ -580,14 +589,19 @@ function RestoreDialog({
   onConfirm: (truncate: boolean) => void;
 }) {
   const [truncate, setTruncate] = useState(false);
+  const { server } = useServerScope();
+  const pin =
+    server.permissions.includes('backups.read') && server.id === backup?.serverId
+      ? backupPin(backup)
+      : null;
   useEffect(() => setTruncate(false), [backup]);
 
   return (
     <AlertDialog onOpenChange={({ open }) => (open ? undefined : onClose())} open={backup !== null}>
       <AlertDialogContent size="md">
         <AlertDialogHeader>
-          <AlertDialogTitle className="font-sans text-title-3 font-semibold">
-            Restore {backup?.name} onto {serverName}?
+          <AlertDialogTitle className="font-sans text-title-3 font-semibold wrap-anywhere">
+            Restore “{backup?.name}” to {serverName}?
           </AlertDialogTitle>
           <AlertDialogDescription>
             {backup ? (
@@ -599,7 +613,12 @@ function RestoreDialog({
           </AlertDialogDescription>
         </AlertDialogHeader>
 
-        <AlertDialogBody className="flex flex-col gap-4 text-subhead text-label-secondary">
+        <AlertDialogBody
+          tabIndex={0}
+          role="region"
+          aria-label="Restore details"
+          className="flex flex-col gap-4 text-subhead text-label-secondary wrap-anywhere focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
+        >
           <ol className="flex list-decimal flex-col gap-2 ps-5">
             <li>
               <strong className="font-medium text-label">{serverName} is stopped</strong> if it is
@@ -611,10 +630,19 @@ function RestoreDialog({
               the restore finishes.
             </li>
             <li>
-              The server stays stopped. Check the files and the configured pack version before
-              starting it. Restoring files leaves the version pin unchanged.
+              The server stays stopped. Restoring files leaves the configured pack version
+              unchanged. Check it before starting the server.
             </li>
           </ol>
+
+          {pin ? (
+            <p>
+              At backup time, Modrinth <span className="font-mono">{pin.project}</span> was
+              configured for version{' '}
+              <strong className="font-mono font-medium text-label">{pin.version}</strong>. The
+              installed version may differ.
+            </p>
+          ) : null}
 
           <div className="flex flex-col gap-3 rounded-md border border-separator-strong p-3">
             <div className="flex items-start gap-3">
@@ -652,7 +680,7 @@ function RestoreDialog({
         <AlertDialogFooter>
           <AlertDialogCancel className={ACTION}>Cancel</AlertDialogCancel>
           <AlertDialogAction
-            className={ACTION}
+            className={cn(ACTION, 'h-auto min-h-11 py-2 whitespace-normal')}
             isLoading={isPending}
             onClick={() => onConfirm(truncate)}
             variant="destructive"
