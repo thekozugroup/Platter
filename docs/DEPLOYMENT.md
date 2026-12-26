@@ -908,6 +908,55 @@ status query for supported query ports. Other UDP ports return `null`.
 
 ## Game container settings
 
+### Minecraft Bedrock worlds and add-ons
+
+Bedrock uses its own world format, behavior packs and resource packs.
+For a new world upload, turn off **Start after creating**. Before changing
+an existing world, stop the server and make a backup. Keep a copy of your
+settings too. Restoring a backup changes files but leaves settings in place.
+
+1. Open **Files** and create `worlds` if it is missing. Open that folder,
+   upload a trusted `.mcworld` archive and select **Extract…**. Choose a
+   new subfolder, for example `Family world`. Check that its `level.dat` and
+   `db` directory are directly inside that subfolder.
+2. In **Settings**, set **World name** to the exact folder name, without
+   the `worlds/` prefix. Choose up to 64 characters from A–Z, a–z, digits,
+   spaces, dots, underscores and hyphens, without surrounding spaces.
+   A different spelling can start a new world.
+   Start the server and check the world before inviting players. To switch
+   back, stop the server and select the original folder name.
+3. Share the published UDP port and server address. Some console clients
+   restrict custom servers.
+
+For an add-on, stop the server first. You can extract ZIP-based `.mcpack`,
+`.mcaddon` and `.mctemplate` uploads into a new folder for inspection.
+Extraction does not activate packs or import a template. Extract any nested
+archives separately. Only install packs from sources you trust.
+
+Place each pack folder, with its own `manifest.json`, under `behavior_packs`
+or `resource_packs` at the server root as directed by the pack author.
+In the chosen world's `world_behavior_packs.json` or
+`world_resource_packs.json`, preserve existing entries and add the pack's
+`header.uuid` as `pack_id` and its `header.version` as `version`. Check
+the [image's add-on guide](https://github.com/itzg/docker-minecraft-bedrock-server/blob/2026.8.0/README.md#mods-addons)
+for an example. Start the server and confirm that the pack loads.
+
+**Access settings**
+
+- Turn on **Allow list only** to restrict access. Use **Allowed players**
+  for a comma-separated list of gamertags or provide every entry as
+  `gamertag:XUID`. A nonempty list replaces `allowlist.json` and forces
+  restricted access on startup, including for older settings that show
+  the toggle off. Clear the field and turn off the toggle to open access.
+- A nonempty **Operators** field replaces `permissions.json` at startup,
+  including other roles. Use full numeric XUIDs from the join log to
+  avoid sending gamertags to the image's lookup service, mcprofile.io.
+  To manage roles directly, clear **Operators** and save the settings. While stopped,
+  edit `permissions.json` in **Files** to revoke old grants.
+- Clearing either field by itself leaves the corresponding file in place.
+  Verify both files after restoring a backup. Keep **Default permission
+  level** at **Member** for ordinary players.
+
 ### Factorio saves
 
 1. Stop the server and make a backup. For a new server, turn off

@@ -247,7 +247,7 @@ describe('Folder pages', () => {
     });
   });
 
-  it.each(['world.jar', 'world.tar.bz2', 'world.txz', 'world.zip.part'])(
+  it.each(['world.jar', 'world.tar.bz2', 'world.txz', 'world.zip.part', 'world.mcpack.part'])(
     'does not offer to extract %s',
     async (name) => {
       const { user, post } = setup(() => listing([name]));
@@ -260,40 +260,49 @@ describe('Folder pages', () => {
     },
   );
 
-  it.each(['world.tar.gz', 'world.ZIP'])(
-    'requires a separate decision before extracting %s into the current folder',
-    async (name) => {
-      const { user, post } = setup(() => listing([name]));
-      const actions = await screen.findByRole('button', { name: 'Actions for ' + name });
-      await user.click(actions);
-      await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
-      const dialog = await screen.findByRole('alertdialog');
-      // jsdom has no layout, so the focus trap can fall back to the dialog body.
-      await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
-      expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-      expect(
-        within(dialog).getByRole('button', { name: /Replace file|Extract/ }),
-      ).not.toHaveFocus();
-      expect(post).not.toHaveBeenCalled();
-      await user.keyboard('{Escape}');
-      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-      expect(post).not.toHaveBeenCalled();
-      await user.click(actions);
-      await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
-      const folder = within(await screen.findByRole('alertdialog')).getByRole('textbox', {
-        name: /Subfolder/,
-      });
-      expect(folder).toHaveValue('world');
-      await user.clear(folder);
-      await user.click(
-        within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Extract' }),
+  it.each([
+    'world.tar.gz',
+    'world.ZIP',
+    'world.mcworld',
+    'world.McPack',
+    'world.mcaddon',
+    'world.MCTEMPLATE',
+  ])('requires a separate decision before extracting %s into the current folder', async (name) => {
+    const { user, post } = setup(() => listing([name]));
+    const actions = await screen.findByRole('button', { name: 'Actions for ' + name });
+    await user.click(actions);
+    await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
+    const dialog = await screen.findByRole('alertdialog');
+    if (name.toLowerCase().includes('.mc')) {
+      expect(dialog).toHaveTextContent(
+        'Review the extracted files before selecting a world or enabling a Bedrock pack.',
       );
-      expect(post).toHaveBeenCalledExactlyOnceWith('/servers/srv_1/files/extract', {
-        path: 'world/' + name,
-        destination: 'world',
-      });
-    },
-  );
+    } else {
+      expect(dialog).not.toHaveTextContent('Bedrock');
+    }
+    // jsdom has no layout, so the focus trap can fall back to the dialog body.
+    await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    expect(within(dialog).getByRole('button', { name: /Replace file|Extract/ })).not.toHaveFocus();
+    expect(post).not.toHaveBeenCalled();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(post).not.toHaveBeenCalled();
+    await user.click(actions);
+    await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
+    const folder = within(await screen.findByRole('alertdialog')).getByRole('textbox', {
+      name: /Subfolder/,
+    });
+    expect(folder).toHaveValue('world');
+    await user.clear(folder);
+    await user.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Extract' }),
+    );
+    expect(post).toHaveBeenCalledExactlyOnceWith('/servers/srv_1/files/extract', {
+      path: 'world/' + name,
+      destination: 'world',
+    });
+  });
 
   it('validates one suggested extraction subfolder and keeps a server collision recoverable', async () => {
     const { user, post } = setup(

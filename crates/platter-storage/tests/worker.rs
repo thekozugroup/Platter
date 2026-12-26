@@ -1638,6 +1638,44 @@ mod zip {
     }
 
     #[test]
+    fn bedrock_exports_use_zip_checks_and_preserve_existing_data() {
+        let pack = build(&[("manifest.json", b"{}")], false);
+        for (name, member, data) in [
+            ("world.mcworld", "level.dat", &b"new"[..]),
+            ("tree.McPack", "manifest.json", &b"{}"[..]),
+            ("tree.mcaddon", "tree.mcpack", pack.as_slice()),
+            ("world.MCTEMPLATE", "level.dat", &b"data"[..]),
+        ] {
+            let f = Fixture::new();
+            let zip = build(&[(member, data)], true);
+            fs::write(f.root.join(name), &zip).unwrap();
+            fs::write(f.root.join("permissions.json"), b"original").unwrap();
+            assert_eq!(
+                f.unpack(name, "stage", data.len() as u64 - 1)["code"],
+                "insufficient_resources"
+            );
+            assert!(!f.root.join("stage").exists());
+            let result = f.unpack(name, "stage", data.len() as u64);
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(fs::read(f.root.join("stage").join(member)).unwrap(), data);
+            assert_eq!(f.unpack(name, "stage", 1 << 20)["code"], "conflict");
+            assert_eq!(fs::read(f.root.join(name)).unwrap(), zip);
+            assert_eq!(
+                fs::read(f.root.join("permissions.json")).unwrap(),
+                b"original"
+            );
+            assert_eq!(fs::read(f.root.join("world/level.dat")).unwrap(), b"old");
+            if name.ends_with("mcaddon") {
+                assert!(!f.root.join("stage/manifest.json").exists());
+            }
+            fs::write(f.root.join(name), &zip[..zip.len() - 1]).unwrap();
+            assert_eq!(f.unpack(name, "partial", 1 << 20)["ok"], false);
+            assert!(!f.root.join("partial").exists());
+            f.no_staging();
+        }
+    }
+
+    #[test]
     fn stored_and_deflated_directories_empty_files_unicode_and_executable_modes() {
         for compress in [false, true] {
             let f = Fixture::new();

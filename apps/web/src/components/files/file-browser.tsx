@@ -120,7 +120,7 @@ const BULK_ACTION =
 const ACTION = 'h-11 rounded-button px-4 text-subhead font-medium';
 
 /** Archives the API can actually extract. Anything else gets a disabled item with a reason. */
-export const ARCHIVE_PATTERN = /\.(tar|tar\.gz|tgz|zip)$/i;
+export const ARCHIVE_PATTERN = /\.(tar|tar\.gz|tgz|zip|mcworld|mcpack|mcaddon|mctemplate)$/i;
 const IMAGE_PATTERN = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
 const AUDIO_PATTERN = /\.(mp3|ogg|wav|flac|m4a)$/i;
 const VIDEO_PATTERN = /\.(mp4|webm|mkv|mov)$/i;
@@ -2085,6 +2085,10 @@ function FileReviewDialog({
             {replace
               ? `Uploading ${name} again will replace the file with that name in this folder. Back up anything you need to keep.`
               : `Extracting ${name} stops if a file would be overwritten.`}
+            {!replace &&
+              name &&
+              /\.mc(?:world|pack|addon|template)$/i.test(name) &&
+              ' Choose a new folder. Review the extracted files before selecting a world or enabling a Bedrock pack.'}
           </AlertDialogDescription>
           {children}
         </AlertDialogBody>

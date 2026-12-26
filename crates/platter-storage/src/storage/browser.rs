@@ -379,10 +379,13 @@ pub(super) fn extract(
     }
     let before = fs::fstat(&file)?;
     let mut stage = Stage::new(root.parent().ok_or(Error::REQUEST)?, max_bytes)?;
-    if archive
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-    {
+    // Bedrock exports are ZIP archives. Use the same bounded, staged
+    // extraction as .zip. Never recursively unpack or activate add-ons.
+    if archive.extension().is_some_and(|ext| {
+        ["zip", "mcworld", "mcpack", "mcaddon", "mctemplate"]
+            .into_iter()
+            .any(|format| ext.eq_ignore_ascii_case(format))
+    }) {
         super::zip::extract(file.try_clone()?, destination, &mut stage)?;
     } else {
         archive::extract(
