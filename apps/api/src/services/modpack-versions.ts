@@ -2,6 +2,7 @@ import {
   modpackVersionIdSchema,
   parseModrinthReference,
   type ModpackDetail,
+  type CheckModpackFilesRequest,
   type CompareModpackRequest,
   type PinModpackRequest,
 } from '@platter/shared';
@@ -9,6 +10,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import { prisma } from '../db.js';
 import { badRequest, conflict, invalidState } from '../lib/errors.js';
 import { inspectModpack, resolveModpackPin, type PackSelection } from '../mods/modpack-catalog.js';
+import { checkRequiredMods } from '../mods/pack-files.js';
 import { compareIndexedFiles } from '../mods/pack-comparison.js';
 import type { ServerRecord } from '../plugins/auth.js';
 import { parseServerVariables } from '../lib/server-variables.js';
@@ -110,6 +112,46 @@ export async function comparePackVersions(
   const report = await compareIndexedFiles(server.id, pack, input, signal);
   await assertPackUnchanged(server, signal);
   return report;
+}
+
+export async function checkPackFiles(
+  server: ServerRecord,
+  input: CheckModpackFilesRequest,
+  log: FastifyBaseLogger,
+  signal: AbortSignal,
+  checkReadAccess: () => Promise<void>,
+) {
+  if (
+    server.suspended ||
+    !['running', 'offline', 'crashed', 'install_failed'].includes(server.status)
+  )
+    throw invalidState('Check server mods when the server is running or stopped.');
+  const { pack, expected } = configuredPack(server, log);
+  if (
+    expected !== input.expectedVersion ||
+    pack.currentVersion !== expected ||
+    pack.gameVersion !== input.gameVersion ||
+    pack.loader !== input.loader
+  )
+    throw conflict('The configured pack changed. Check for updates again.');
+
+  return checkRequiredMods(server.id, pack, input, signal, async (combined) => {
+    combined.throwIfAborted();
+    const matches = await prisma.server.findFirst({
+      where: {
+        id: server.id,
+        ownerId: server.ownerId,
+        blueprintKey: server.blueprintKey,
+        variables: server.variables,
+        status: server.status,
+        suspended: false,
+      },
+      select: { id: true },
+    });
+    if (!matches) throw conflict('The server or pack changed. Check for updates again.');
+    await checkReadAccess();
+    combined.throwIfAborted();
+  });
 }
 
 export async function changePackVersion(

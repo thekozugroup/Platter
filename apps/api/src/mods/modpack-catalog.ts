@@ -5,6 +5,7 @@ import {
   modpackSearchSchema,
   modpackVersionSchema,
   modrinthPackSchema,
+  type CheckModpackFilesRequest,
   type CompareModpackRequest,
   type ModpackDetail,
   type ModpackSearch,
@@ -165,6 +166,47 @@ export function resolveModpackPin(selection: Selection, signal?: AbortSignal) {
   });
 }
 
+async function archiveFor(
+  read: ReadProject,
+  input: CheckModpackFilesRequest,
+  versionId = input.expectedVersion,
+  expectedSize = input.currentSize,
+) {
+  const pin = await verifyPin(read, { versionId, legacy: false }).catch((error: unknown) => {
+    if (
+      error instanceof PlatterError &&
+      (error.code === 'bad_request' || error.code === 'not_found')
+    )
+      throw conflict(
+        'A requested release is no longer compatible or available. Check for updates again.',
+      );
+    throw error;
+  });
+  if (
+    pin.projectId !== input.projectId ||
+    pin.gameVersion !== input.gameVersion ||
+    pin.loader !== input.loader ||
+    pin.size !== expectedSize
+  )
+    throw conflict('The pack details changed. Check for updates again.');
+  if (!pin.archive)
+    throw new PlatterError(
+      'service_unavailable',
+      'This release needs a published SHA-512 checksum to check its files.',
+    );
+  return { ...pin.archive, size: pin.size, gameVersion: pin.gameVersion, loader: pin.loader };
+}
+
+export function resolveCurrentArchive(
+  selection: PackSelection,
+  input: CheckModpackFilesRequest,
+  signal: AbortSignal,
+) {
+  return withCatalog(signal, async (combined) =>
+    archiveFor(await loadProject(selection, combined), input),
+  );
+}
+
 export function resolveComparisonArchives(
   selection: PackSelection,
   input: CompareModpackRequest,
@@ -172,38 +214,8 @@ export function resolveComparisonArchives(
 ) {
   return withCatalog(signal, async (combined) => {
     const read = await loadProject(selection, combined);
-    async function archiveFor(versionId: string, expectedSize: number) {
-      const pin = await verifyPin(read, { versionId, legacy: false }).catch((error: unknown) => {
-        if (
-          error instanceof PlatterError &&
-          (error.code === 'bad_request' || error.code === 'not_found')
-        )
-          throw conflict(
-            'One of these releases is no longer compatible or available. Check for updates again.',
-          );
-        throw error;
-      });
-      if (
-        pin.projectId !== input.projectId ||
-        pin.gameVersion !== input.gameVersion ||
-        pin.loader !== input.loader ||
-        pin.size !== expectedSize
-      )
-        throw conflict('The pack details changed. Check for updates again.');
-      if (!pin.archive)
-        throw new PlatterError(
-          'service_unavailable',
-          'Both releases need a published SHA-512 checksum to compare their files.',
-        );
-      return {
-        ...pin.archive,
-        size: pin.size,
-        gameVersion: pin.gameVersion,
-        loader: pin.loader,
-      };
-    }
-    const current = await archiveFor(input.expectedVersion, input.currentSize);
-    const target = await archiveFor(input.versionId, input.targetSize);
+    const current = await archiveFor(read, input);
+    const target = await archiveFor(read, input, input.versionId, input.targetSize);
     return { current, target };
   });
 }

@@ -1,8 +1,17 @@
 import { createHash } from 'node:crypto';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { serverDataDir } from '../../lib/paths.js';
 import { storedZip } from '../../../../../scripts/fixtures/stored-zip.mjs';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { API_PREFIX, SERVER_PERMISSIONS, type ModpackDetail, type Server } from '@platter/shared';
+import {
+  API_PREFIX,
+  SERVER_PERMISSIONS,
+  type ModpackDetail,
+  type ModpackFileCheck,
+  type Server,
+} from '@platter/shared';
 import { prisma } from '../../db.js';
 import { Deferred } from '../../lib/async.js';
 import { newId } from '../../lib/ids.js';
@@ -751,6 +760,194 @@ describe('Modrinth file comparison', () => {
       payload: { ...review, ...changes },
     });
   }
+
+  describe('checking required JARs on disk', () => {
+    const content = Buffer.from('match');
+    const sha512 = createHash('sha512').update(content).digest('hex');
+    const row = (name: string, side = 'required') => ({
+      ...indexed('mods/' + name + '.jar', side),
+      fileSize: content.length,
+      hashes: { sha512 },
+    });
+    const fixture = indexArchive(
+      [
+        row('match'),
+        row('absent'),
+        row('short'),
+        row('edited'),
+        row('link'),
+        row('client', 'unsupported'),
+        row('optional', 'optional'),
+        row('bundled'),
+        indexed('config/game.json'),
+        indexed('mods/unhashed.jar'),
+      ],
+      [['server-overrides/mods/bundled.jar', content]],
+    );
+    async function server(bytes = fixture) {
+      const { id } = await configured();
+      await prisma.server.update({ where: { id }, data: { status: 'offline' } });
+      const dir = join(serverDataDir(id), 'mods');
+      await mkdir(dir, { recursive: true });
+      rows = [published(old, bytes), published(next, proposed)];
+      fetchFile = () => file(bytes);
+      return { id, dir };
+    }
+    function verify(id: string, changes: Record<string, unknown> = {}, auth = headers) {
+      return app.inject({
+        method: 'POST',
+        url: servers + '/' + id + '/modpack/check-files',
+        headers: auth,
+        remoteAddress: '198.51.100.' + address,
+        payload: {
+          projectId: review.projectId,
+          expectedVersion: old.id,
+          gameVersion: review.gameVersion,
+          loader: review.loader,
+          currentSize: fixture.length,
+          ...changes,
+        },
+      });
+    }
+    it('reports only required indexed JARs, does not follow links or change the running server', async () => {
+      const { id, dir } = await server();
+      const before = await prisma.server.update({ where: { id }, data: { status: 'running' } });
+      await Promise.all([
+        writeFile(join(dir, 'match.jar'), content),
+        writeFile(join(dir, 'short.jar'), 'a'),
+        writeFile(join(dir, 'edited.jar'), 'other'),
+        writeFile(join(dir, 'local-extra.jar'), 'private'),
+        symlink('match.jar', join(dir, 'link.jar')),
+      ]);
+      const result = await verify(id);
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.headers['cache-control']).toBe('no-store');
+      expect(result.json()).toMatchObject({
+        versionId: old.id,
+        projectId: project.id,
+        expected: 5,
+        matched: 1,
+        complete: false,
+        hashedBytes: 10,
+        missing: { count: 1, paths: ['mods/absent.jar'] },
+        changed: { count: 2, paths: ['mods/edited.jar', 'mods/short.jar'] },
+        unsafe: { count: 1, paths: ['mods/link.jar'] },
+        unchecked: { count: 0, paths: [] },
+        excluded: { optional: 1, clientOnly: 1, other: 1, unverifiable: 1, overridden: 1 },
+      });
+      expect(result.body).not.toMatch(
+        /local-extra|private|https:|sha512|bundled\.jar|match\.jar|\.json/,
+      );
+      expect(result.body).not.toContain(sha512);
+      expect(downloads.map((request) => request.url)).toEqual([old.files[0]!.url]);
+      expect(await readFile(join(dir, 'edited.jar'), 'utf8')).toBe('other');
+      expect(await prisma.server.findUnique({ where: { id } })).toEqual(before);
+    });
+    it('distinguishes a clean hash check from an empty or partial index and caps previews', async () => {
+      const single = indexArchive([row('match')]);
+      const { id, dir } = await server(single);
+      await writeFile(join(dir, 'match.jar'), content);
+      const run = async (bytes: Buffer) => {
+        rows = [published(old, bytes)];
+        fetchFile = () => file(bytes);
+        const result = await verify(id, { currentSize: bytes.length });
+        expect(result.statusCode, result.body).toBe(200);
+        return result.json<ModpackFileCheck>();
+      };
+      expect(await run(single)).toMatchObject({
+        complete: true,
+        expected: 1,
+        matched: 1,
+        hashedBytes: 5,
+      });
+      expect(await run(indexArchive([row('client', 'unsupported')]))).toMatchObject({
+        complete: false,
+        expected: 0,
+        matched: 0,
+        hashedBytes: 0,
+        excluded: { clientOnly: 1 },
+      });
+      const many = await run(
+        indexArchive(Array.from({ length: 55 }, (_, i) => row('missing-' + i))),
+      );
+      expect(many.missing.count).toBe(55);
+      expect(many.missing.paths).toHaveLength(30);
+    });
+    it('accepts a reader, rejects keys, checks both grants and accepts no path or hash input', async () => {
+      const { id } = await server();
+      const reader = await createTestUser('member');
+      const auth = authHeaders(reader);
+      const sub = await prisma.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: id,
+          userId: reader.id,
+          permissions: JSON.stringify(['server.view']),
+        },
+      });
+      expect((await verify(id, {}, auth)).statusCode).toBe(403);
+      expect((await verify(id, {}, await key(['server.view', 'files.read']))).statusCode).toBe(403);
+      expect((await verify(id, { path: 'mods/test.jar', sha512 })).statusCode).toBe(422);
+      expect(downloads).toHaveLength(0);
+      expect(requests).toHaveLength(0);
+      await prisma.serverSubuser.update({
+        where: { id: sub.id },
+        data: { permissions: JSON.stringify(['server.view', 'files.read']) },
+      });
+      expect((await verify(id, {}, auth)).statusCode).toBe(200);
+    });
+    it('rejects a stale pin, runtime or size and refuses a suspended server before transfer', async () => {
+      const { id } = await server();
+      for (const change of [
+        { expectedVersion: next.id },
+        { loader: 'forge' },
+        { currentSize: fixture.length + 1 },
+      ]) {
+        expect((await verify(id, change)).statusCode).toBe(409);
+      }
+      await prisma.server.update({ where: { id }, data: { suspended: true } });
+      expect((await verify(id)).statusCode).toBe(409);
+      expect(downloads).toHaveLength(0);
+    });
+    it('holds the per-server comparison slot and discards a check if the owner repins during download', async () => {
+      const { id } = await server();
+      const resume = new Deferred<void>();
+      fetchFile = async () => {
+        await resume.promise;
+        return file(fixture);
+      };
+      const pending = verify(id);
+      try {
+        await vi.waitFor(() => expect(downloads).toHaveLength(1), { timeout: 5000 });
+        expect((await compare(id)).statusCode).toBe(429);
+        await prisma.server.update({ where: { id }, data: { variables: '{}' } });
+      } finally {
+        resume.resolve();
+      }
+      expect((await pending).statusCode).toBe(409);
+    });
+    it('withholds results if the reader loses file access during the transfer', async () => {
+      const { id } = await server();
+      const reader = await createTestUser('member');
+      const sub = await prisma.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: id,
+          userId: reader.id,
+          permissions: JSON.stringify(['server.view', 'files.read']),
+        },
+      });
+      fetchFile = async () => {
+        await prisma.serverSubuser.update({
+          where: { id: sub.id },
+          data: { permissions: JSON.stringify(['server.view']) },
+        });
+        return file(fixture);
+      };
+      expect((await verify(id, {}, authHeaders(reader))).statusCode).toBe(403);
+      expect(downloads).toHaveLength(1);
+    });
+  });
 
   it('compares the two verified indexes online without changing settings, staging a pack or returning private data', async () => {
     const { id } = await configured();

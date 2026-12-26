@@ -163,3 +163,37 @@ export const modpackComparisonSchema = z.object({
     .optional(),
 });
 export type ModpackComparison = z.infer<typeof modpackComparisonSchema>;
+
+/** Compare only the configured release. Request paths always come from its verified index. */
+export const checkModpackFilesRequestSchema = compareModpackRequestSchema.omit({
+  versionId: true,
+  targetSize: true,
+});
+export type CheckModpackFilesRequest = z.infer<typeof checkModpackFilesRequestSchema>;
+
+const excludedCount = z.number().int().min(0).max(8192);
+export const excludedModpackFilesSchema = z.object({
+  optional: excludedCount,
+  clientOnly: excludedCount,
+  other: excludedCount,
+  unverifiable: excludedCount,
+  overridden: excludedCount,
+});
+
+export const modpackFileCheckSchema = z.object({
+  projectId: modpackProjectIdSchema,
+  versionId: modpackVersionIdSchema,
+  checkedAt: isoDateSchema,
+  /** All eligible required JARs were inspected and none had to be excluded. */
+  complete: z.boolean(),
+  /** Required direct JARs eligible for an exact hash check, excluding the categories below. */
+  expected: fileCount,
+  matched: fileCount,
+  hashedBytes: z.number().int().nonnegative().safe(),
+  missing: fileChanges,
+  changed: fileChanges,
+  unsafe: fileChanges,
+  unchecked: fileChanges,
+  excluded: excludedModpackFilesSchema,
+});
+export type ModpackFileCheck = z.infer<typeof modpackFileCheckSchema>;

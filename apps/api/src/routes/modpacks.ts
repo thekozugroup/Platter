@@ -2,6 +2,8 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
+  checkModpackFilesRequestSchema,
+  modpackFileCheckSchema,
   compareModpackRequestSchema,
   modpackComparisonSchema,
   modpackDetailSchema,
@@ -22,6 +24,7 @@ import {
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
   changePackVersion,
+  checkPackFiles,
   checkPackVersions,
   checkPackUpdate,
   comparePackVersions,
@@ -126,6 +129,38 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         request.query.requestedVersion,
       );
       return { ...result, project: withProxiedIcon(server.id, result.project) };
+    },
+  );
+
+  app.post(
+    '/servers/:serverId/modpack/check-files',
+    {
+      config: { rateLimit: { max: 4, timeWindow: '1 minute' } },
+      preHandler: app.requireServerAccess('server.view'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Check required server JARs against the configured Modrinth release',
+        params: serverParams,
+        body: checkModpackFilesRequestSchema,
+        response: { 200: modpackFileCheckSchema },
+      },
+    },
+    async (request, reply) => {
+      if (request.auth?.via !== 'jwt')
+        throw forbidden('Check server mods from the Platter web interface.');
+      const checkReadAccess = async () => {
+        await assertServerPermission(request, 'files.read');
+        await assertServerPermission(request, 'server.view');
+      };
+      await assertServerPermission(request, 'files.read');
+      reply.header('Cache-Control', 'no-store');
+      return checkPackFiles(
+        requireServer(request),
+        request.body,
+        request.log,
+        clientAbortSignal(reply),
+        checkReadAccess,
+      );
     },
   );
 

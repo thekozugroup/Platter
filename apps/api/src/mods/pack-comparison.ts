@@ -1,15 +1,21 @@
+import type { z } from 'zod';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
   PlatterError,
   modpackComparisonSchema,
+  type CheckModpackFilesRequest,
   type CompareModpackRequest,
   type ModpackComparison,
 } from '@platter/shared';
 import { config } from '../config.js';
 import { nativeExecutable, nativeResult, nativeUnavailable } from '../lib/native.js';
-import { resolveComparisonArchives, type PackSelection } from './modpack-catalog.js';
+import {
+  resolveComparisonArchives,
+  resolveCurrentArchive,
+  type PackSelection,
+} from './modpack-catalog.js';
 import { modrinthUserAgent } from './modrinth.js';
 
 type Pair = Awaited<ReturnType<typeof resolveComparisonArchives>>;
@@ -17,7 +23,8 @@ type Archive = Pair['current'];
 
 const active = new Set<string>();
 const TIMEOUT_MS = 180_000;
-const MAX_REPORT = 512 * 1024;
+const COMPARISON_LIMIT = 512 * 1024;
+const JAR_PLAN_LIMIT = 2 * 1024 * 1024;
 
 function unavailable(message: string) {
   return new PlatterError('service_unavailable', message);
@@ -71,7 +78,7 @@ async function* download({ url, size }: Archive, signal: AbortSignal) {
   if (bytes !== size) throw unavailable('A pack archive was shorter than its published size.');
 }
 
-async function* request({ current, target }: Pair, signal: AbortSignal) {
+async function* request(source: Pair | Archive, signal: AbortSignal) {
   // The worker has no network access requirement. Send the exact byte counts
   // and digests before the archive data. Never forward a URL or credential.
   const header = ({ size, sha512, loader, gameVersion }: Archive) => ({
@@ -80,19 +87,33 @@ async function* request({ current, target }: Pair, signal: AbortSignal) {
     loader,
     gameVersion,
   });
-  yield Buffer.from(
-    JSON.stringify({ current: header(current), target: header(target), includeOverrides: true }) +
-      '\n',
-  );
-  yield* download(current, signal);
-  yield* download(target, signal);
+  if ('target' in source) {
+    yield Buffer.from(
+      JSON.stringify({
+        current: header(source.current),
+        target: header(source.target),
+        includeOverrides: true,
+      }) + '\n',
+    );
+    yield* download(source.current, signal);
+    yield* download(source.target, signal);
+  } else {
+    yield Buffer.from(JSON.stringify(header(source)) + '\n');
+    yield* download(source, signal);
+  }
 }
 
-async function compare(pair: Pair, signal: AbortSignal): Promise<ModpackComparison> {
+async function review<T>(
+  source: Pair | Archive,
+  schema: z.ZodType<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  const pair = 'target' in source;
+  const limit = pair ? COMPARISON_LIMIT : JAR_PLAN_LIMIT;
   signal.throwIfAborted();
   // One anonymous scratch file on Platter's data volume. Keep /tmp and
   // the Node heap out of the path for large packs on memory-limited hosts.
-  const worker = spawn(nativeExecutable('platter-modpacks'), ['compare'], {
+  const worker = spawn(nativeExecutable('platter-modpacks'), [pair ? 'compare' : 'required-jars'], {
     env: { TMPDIR: config.dataDir },
     stdio: ['pipe', 'pipe', 'ignore'],
     windowsHide: true,
@@ -115,7 +136,7 @@ async function compare(pair: Pair, signal: AbortSignal): Promise<ModpackComparis
   worker.stdout.on('error', fail);
   worker.stdout.on('data', (chunk: Buffer) => {
     received += chunk.length;
-    if (received > MAX_REPORT) return fail(new Error('Oversized pack comparison result'));
+    if (received > limit) return fail(new Error('Oversized pack review result'));
     chunks.push(chunk);
   });
   const closed = new Promise<number | null>((resolve) => {
@@ -129,7 +150,7 @@ async function compare(pair: Pair, signal: AbortSignal): Promise<ModpackComparis
     // A rejected first archive may close the worker's pipe early. Settle both
     // the upload and process before releasing this server's admission slot.
     const sent = pipeline(
-      Readable.from(request(pair, transfer), { objectMode: false }),
+      Readable.from(request(source, transfer), { objectMode: false }),
       worker.stdin,
       { signal: transfer },
     ).catch((error: unknown) => error);
@@ -137,7 +158,7 @@ async function compare(pair: Pair, signal: AbortSignal): Promise<ModpackComparis
     signal.throwIfAborted();
     if (failure || code !== 0) throw nativeUnavailable(failure);
     if (inputError instanceof PlatterError) throw inputError;
-    const result = nativeResult(Buffer.concat(chunks).toString('utf8'), modpackComparisonSchema);
+    const result = nativeResult(Buffer.concat(chunks).toString('utf8'), schema);
     if (inputError) throw unavailable('The pack download was interrupted. Try again.');
     return result;
   } finally {
@@ -145,33 +166,60 @@ async function compare(pair: Pair, signal: AbortSignal): Promise<ModpackComparis
   }
 }
 
-export async function compareIndexedFiles(
+export function compareIndexedFiles(
   serverId: string,
   selection: PackSelection,
   input: CompareModpackRequest,
   signal: AbortSignal,
 ): Promise<ModpackComparison> {
-  // A comparison can transfer up to 512 MiB. Never queue an unbounded number
-  // of jobs or compete with a second review of the same server.
+  return withPackReview(serverId, signal, async (combined) => {
+    const pair = await resolveComparisonArchives(selection, input, combined);
+    checkLocation(pair.current, input.projectId, input.expectedVersion);
+    checkLocation(pair.target, input.projectId, input.versionId);
+    return review(pair, modpackComparisonSchema, combined);
+  });
+}
+
+// Keep the admission slot until the storage worker has also stopped. This
+// bounds the number of simultaneous downloads, disk scans and in-memory plans.
+export function withRequiredJars<T, U>(
+  serverId: string,
+  selection: PackSelection,
+  input: CheckModpackFilesRequest,
+  signal: AbortSignal,
+  schema: z.ZodType<T>,
+  inspect: (plan: T, signal: AbortSignal) => Promise<U>,
+): Promise<U> {
+  return withPackReview(serverId, signal, async (combined) => {
+    const archive = await resolveCurrentArchive(selection, input, combined);
+    checkLocation(archive, input.projectId, input.expectedVersion);
+    const plan = await review(archive, schema, combined);
+    combined.throwIfAborted();
+    return inspect(plan, combined);
+  });
+}
+
+async function withPackReview<T>(
+  serverId: string,
+  signal: AbortSignal,
+  run: (combined: AbortSignal) => Promise<T>,
+) {
+  // A comparison can transfer up to 512 MiB. Never queue a second review.
   if (active.has(serverId) || active.size >= 2)
     throw new PlatterError(
       'rate_limited',
-      'A pack comparison is already in progress. Try again shortly.',
+      'A pack comparison or file check is already in progress. Try again shortly.',
     );
   active.add(serverId);
   const budget = AbortSignal.timeout(TIMEOUT_MS);
   const combined = AbortSignal.any([signal, budget]);
   try {
-    const pair = await resolveComparisonArchives(selection, input, combined);
-    checkLocation(pair.current, input.projectId, input.expectedVersion);
-    checkLocation(pair.target, input.projectId, input.versionId);
-    return await compare(pair, combined);
+    return await run(combined);
   } catch (error) {
     signal.throwIfAborted();
-    if (budget.aborted)
-      throw unavailable('Comparing these pack releases took too long. Try again later.');
+    if (budget.aborted) throw unavailable('Checking pack files took too long. Try again later.');
     if (error instanceof PlatterError) throw error;
-    throw unavailable('Could not download both releases from Modrinth. Try again later.');
+    throw unavailable('Could not finish checking pack files. Try again later.');
   } finally {
     active.delete(serverId);
   }
