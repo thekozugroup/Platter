@@ -154,6 +154,19 @@ export async function runFileArchive(input: FileArchive & { root: string; maxByt
   }
 }
 
+/** Read only. Callers hold an archive slot through verification or restore preflight. */
+export function verifyServerArchive(
+  input: ArchivePaths & { checksum: string; sizeBytes: number | null },
+  signal?: AbortSignal,
+) {
+  return runNative(
+    'platter-storage',
+    [JSON.stringify({ op: 'verifybackup', ...input })],
+    statsSchema,
+    { timeoutMs: 0, ...(signal && { signal }) },
+  );
+}
+
 /** No client abort or hard timeout across the atomic swap. Always wait for exit. */
 export async function restoreServerFiles(input: RestoreInput) {
   try {

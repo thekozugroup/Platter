@@ -100,6 +100,10 @@ it('limits snapshot IDs and restore times to backup readers, including on the lo
     });
     const lock = (locked: boolean) =>
       app.inject({ method: 'PATCH', url, headers, payload: { locked } });
+    const verify = () => app.inject({ method: 'POST', url: url + '/verify', headers, payload: {} });
+    const download = () => app.inject({ url: url + '/download', headers });
+    expect((await verify()).statusCode).toBe(403);
+    expect((await download()).statusCode).toBe(403);
     expect((await app.inject({ url: base, headers })).statusCode).toBe(403);
     const limited = await lock(true);
     expect(limited.statusCode).toBe(200);
@@ -111,6 +115,7 @@ it('limits snapshot IDs and restore times to backup readers, including on the lo
       where: { id: grant.id },
       data: { permissions: JSON.stringify(['backups.delete', 'backups.read']) },
     });
+    expect((await verify()).json()).toMatchObject({ error: { code: 'invalid_state' } });
     const configured = { project: 'Pack1234', version: 'Older123' };
     expect((await lock(false)).json<Backup>()).toMatchObject({
       configuredModpack: configured,

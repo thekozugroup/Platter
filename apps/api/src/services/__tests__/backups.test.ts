@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { buffer } from 'node:stream/consumers';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
@@ -156,6 +157,135 @@ function gate(): { promise: Promise<void>; open: () => void } {
 const tick = (ms = 60): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 // =======================================================================================
+
+describe('read-only backup checks', () => {
+  async function archived() {
+    await seedServer();
+    const { id } = await backups.createBackup(SERVER_ID, { ignore: ['*.log'], locked: true });
+    expect(await settle(id)).toBe('completed');
+    return { id, file: path.join(serverBackupDir(SERVER_ID), id + '.tar.gz') };
+  }
+
+  it('checks a locked archive on a running server without changing live files or restore history', async () => {
+    const { id } = await archived();
+    const live = path.join(serverDataDir(SERVER_ID), 'world', 'level.dat');
+    await writeFile(live, 'newer');
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'running' } });
+    const stop = vi.spyOn(lifecycle, 'stopServerHeldLock');
+    const before = await backups.getBackup(id);
+    const result = await backups.verifyBackup(SERVER_ID, id);
+    expect(result).toMatchObject({ bytes: 7, entries: 2 });
+    expect(new Date(result.verifiedAt).toISOString()).toBe(result.verifiedAt);
+    expect(stop).not.toHaveBeenCalled();
+    expect(await backups.getBackup(id)).toEqual(before);
+    expect(await readFile(live, 'utf8')).toBe('newer');
+    await expect(backups.verifyBackup('srv_other', id)).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    await expect(backups.getBackupDownload('srv_other', id)).rejects.toMatchObject({
+      code: 'not_found',
+    });
+  });
+
+  it('prevents downtime if a valid older backup no longer fits the allocation', async () => {
+    await seedServer();
+    await writeFile(path.join(serverDataDir(SERVER_ID), 'large.bin'), Buffer.alloc(1024 * 1024));
+    const { id } = await backups.createBackup(SERVER_ID);
+    expect(await settle(id)).toBe('completed');
+    await prisma.server.update({
+      where: { id: SERVER_ID },
+      data: { status: 'running', diskMb: 1 },
+    });
+    const stop = vi.spyOn(lifecycle, 'stopServerHeldLock');
+    await expect(backups.verifyBackup(SERVER_ID, id)).rejects.toMatchObject({
+      code: 'insufficient_resources',
+    });
+    await expect(backups.restoreBackup(id, { truncate: true })).rejects.toMatchObject({
+      code: 'insufficient_resources',
+    });
+    expect(stop).not.toHaveBeenCalled();
+    expect((await backups.getBackup(id)).status).toBe('completed');
+  });
+
+  it('refuses a checksum-valid damaged gzip before stopping a game', async () => {
+    const { id, file } = await archived();
+    const broken = (await readFile(file)).subarray(0, -6);
+    await writeFile(file, broken);
+    await prisma.backup.update({
+      where: { id },
+      data: {
+        sizeBytes: BigInt(broken.length),
+        checksum: createHash('sha256').update(broken).digest('hex'),
+      },
+    });
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'running' } });
+    const stop = vi.spyOn(lifecycle, 'stopServerHeldLock');
+    await expect(backups.restoreBackup(id)).rejects.toMatchObject({ code: 'bad_request' });
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('cancels a queued check without consuming an archive slot or leaving a claim', async () => {
+    const { id } = await archived();
+    const gatekeeper = gate();
+    const held = [
+      storage.withArchiveSlot(() => gatekeeper.promise),
+      storage.withArchiveSlot(() => gatekeeper.promise),
+    ];
+    const controller = new AbortController();
+    const job = backups.verifyBackup(SERVER_ID, id, controller.signal);
+    try {
+      await expect(backups.verifyBackup(SERVER_ID, id)).rejects.toMatchObject({ code: 'conflict' });
+      controller.abort();
+      await expect(job).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      gatekeeper.open();
+      await Promise.allSettled([...held, job]);
+    }
+    await expect(backups.verifyBackup(SERVER_ID, id)).resolves.toMatchObject({ bytes: 7 });
+  });
+
+  it('does not certify a stale backup after its disk allocation changes mid-check', async () => {
+    const { id } = await archived();
+    const verify = storage.verifyServerArchive;
+    vi.spyOn(storage, 'verifyServerArchive').mockImplementationOnce(async (...args) => {
+      const result = await verify(...args);
+      await prisma.server.update({ where: { id: SERVER_ID }, data: { diskMb: 1024 } });
+      return result;
+    });
+    await expect(backups.verifyBackup(SERVER_ID, id)).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('streams the opened archive through a rename and refuses changed length before sending headers', async () => {
+    const { id, file } = await archived();
+    const original = await readFile(file);
+    const download = await backups.getBackupDownload(SERVER_ID, id);
+    await rename(file, file + '.rotated');
+    await writeFile(file, 'wrong file');
+    expect(download.sizeBytes).toBe(original.length);
+    expect(await buffer(download.stream)).toEqual(original);
+    await expect(backups.getBackupDownload(SERVER_ID, id)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    await expect(backups.verifyBackup(SERVER_ID, id)).rejects.toMatchObject({ code: 'conflict' });
+    await rename(file + '.rotated', file);
+    await prisma.backup.update({ where: { id }, data: { sizeBytes: null } });
+    expect(await buffer((await backups.getBackupDownload(SERVER_ID, id)).stream)).toEqual(original);
+    await expect(backups.verifyBackup(SERVER_ID, id)).resolves.toMatchObject({ bytes: 7 });
+  });
+
+  it.each(['leaf', 'directory', 'hardlink'])(
+    'blocks a linked %s on both download and verification',
+    async (kind) => {
+      const { id, file } = await archived();
+      const original = kind === 'directory' ? path.dirname(file) : file;
+      await rename(original, original + '.moved');
+      if (kind === 'hardlink') await link(original + '.moved', original);
+      else await symlink(original + '.moved', original);
+      await expect(backups.getBackupDownload(SERVER_ID, id)).rejects.toBeInstanceOf(PlatterError);
+      await expect(backups.verifyBackup(SERVER_ID, id)).rejects.toBeInstanceOf(PlatterError);
+    },
+  );
+});
 
 describe('creating a backup', () => {
   it('writes an archive and honours the ignore list', async () => {
@@ -611,6 +741,43 @@ describe('restore shutdown and claim recovery', () => {
     vi.restoreAllMocks();
     await backups.drainBackupJobs();
     await backups.recoverInterruptedBackups({ warn: vi.fn() });
+  });
+
+  it('aborts queued manual verification before draining other jobs', async () => {
+    const { id } = await prepared();
+    const block = gate();
+    const held = [
+      storage.withArchiveSlot(() => block.promise),
+      storage.withArchiveSlot(() => block.promise),
+    ];
+    try {
+      const check = backups.verifyBackup(SERVER_ID, id);
+      const drain = backups.drainBackupJobs();
+      await expect(check).rejects.toMatchObject({ code: 'invalid_state' });
+      await drain;
+    } finally {
+      block.open();
+      await Promise.allSettled(held);
+    }
+  });
+
+  it('stops a running read-only scan during shutdown, without changing backup state', async () => {
+    const { id } = await prepared();
+    const entered = gate();
+    const worker = vi.spyOn(storage, 'verifyServerArchive').mockImplementationOnce(
+      (_input, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          entered.open();
+        }),
+    );
+    const check = backups.verifyBackup(SERVER_ID, id);
+    await entered.promise;
+    const drain = backups.drainBackupJobs();
+    await expect(check).rejects.toMatchObject({ code: 'invalid_state' });
+    await drain;
+    expect(worker.mock.calls[0]![1]?.aborted).toBe(true);
+    expect((await backups.getBackup(id)).status).toBe('completed');
   });
 
   it.each(['archive slot', 'server lock'] as const)(

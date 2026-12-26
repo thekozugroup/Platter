@@ -31,6 +31,14 @@ export const backupSchema = z.object({
 });
 export type Backup = z.infer<typeof backupSchema>;
 
+/** A read-only check at one instant. Counts expanded files and directories. */
+export const backupVerificationSchema = z.object({
+  bytes: z.number().int().nonnegative().safe(),
+  entries: z.number().int().nonnegative().safe(),
+  verifiedAt: isoDateSchema,
+});
+export type BackupVerification = z.infer<typeof backupVerificationSchema>;
+
 export const createBackupRequestSchema = z.object({
   name: z.string().min(1).max(80).optional(),
   /** Glob patterns excluded from the archive, on top of the blueprint's defaults. */

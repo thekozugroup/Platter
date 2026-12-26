@@ -1,9 +1,9 @@
-import { createReadStream } from 'node:fs';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
   backupSchema,
+  backupVerificationSchema,
   createBackupRequestSchema,
   idSchema,
   okSchema,
@@ -11,6 +11,7 @@ import {
 } from '@platter/shared';
 import { effectiveServerPermissions, requireServer } from '../plugins/auth.js';
 import { notFound } from '../lib/errors.js';
+import { clientAbortSignal } from '../lib/client-abort.js';
 import {
   createBackup,
   deleteBackup,
@@ -20,6 +21,7 @@ import {
   restoreBackup,
   setBackupLocked,
   toBackupWire,
+  verifyBackup,
 } from '../services/backups.js';
 
 /**
@@ -107,6 +109,23 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
       toBackupWire(await loadOwnedBackup(request.params.serverId, request.params.id)),
   );
 
+  app.post(
+    '/:id/verify',
+    {
+      config: { rateLimit: { max: 6, timeWindow: '1 minute' } },
+      preHandler: app.requireServerAccess('backups.read'),
+      schema: {
+        tags: ['backups'],
+        summary: 'Verify backup integrity and expanded size without stopping the game',
+        params: backupIdParamSchema,
+        body: z.strictObject({}).optional(),
+        response: { 200: backupVerificationSchema },
+      },
+    },
+    async (request, reply) =>
+      verifyBackup(request.params.serverId, request.params.id, clientAbortSignal(reply)),
+  );
+
   app.get(
     '/:id/download',
     {
@@ -118,12 +137,17 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      const download = await getBackupDownload(request.params.serverId, request.params.id);
+      const download = await getBackupDownload(
+        request.params.serverId,
+        request.params.id,
+        clientAbortSignal(reply),
+      );
+      reply.header('cache-control', 'private, no-store');
       reply
         .header('content-type', 'application/gzip')
         .header('content-length', download.sizeBytes)
         .header('content-disposition', `attachment; filename="${download.filename}"`);
-      return createReadStream(download.absolutePath);
+      return download.stream;
     },
   );
 

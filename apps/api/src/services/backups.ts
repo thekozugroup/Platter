@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, unlink, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -11,6 +10,7 @@ import {
   modpackVersionSchema,
   type Backup,
   type BackupStatus,
+  type BackupVerification,
 } from '@platter/shared';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
@@ -18,12 +18,18 @@ import { Deferred } from '../lib/async.js';
 import { conflict, internal, invalidState, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { parseServerVariables } from '../lib/server-variables.js';
-import { createServerArchive, withArchiveSlot, restoreServerFiles } from '../lib/storage.js';
+import {
+  createServerArchive,
+  withArchiveSlot,
+  restoreServerFiles,
+  verifyServerArchive,
+} from '../lib/storage.js';
+import { readNativeFile } from '../lib/file-stream.js';
 import type { ContainerState, OrchestrationDriver } from '../orchestration/driver.js';
 import { getDriver } from '../orchestration/registry.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { recordAudit } from './audit.js';
-import { serverDataDir } from '../lib/paths.js';
+import { serverBackupDir, serverDataDir } from '../lib/paths.js';
 import { getBlueprint } from './blueprints.js';
 import { withSnapshotGuard } from '../lib/restore-guard.js';
 import { clearCrashRecord, sendCommand, stopServerHeldLock, withServerLock } from './lifecycle.js';
@@ -57,6 +63,8 @@ const MAX_BACKUPS_PER_SERVER = 50;
 let shuttingDown = false;
 const backupsInFlight = new Map<string, Promise<void>>();
 const restoresInFlight = new Set<Promise<RestoreResult>>();
+const verifications = new Map<string, Promise<BackupVerification>>();
+let stopVerifications = new AbortController();
 function checkShutdown() {
   if (shuttingDown) throw invalidState('Platter is shutting down. Try again after it restarts.');
 }
@@ -236,6 +244,7 @@ export async function recoverInterruptedBackups(
   logger: Pick<FastifyBaseLogger, 'warn'>,
 ): Promise<void> {
   shuttingDown = false;
+  if (stopVerifications.signal.aborted) stopVerifications = new AbortController();
   const interrupted = await prisma.backup.findMany({
     where: { status: { in: ['pending', 'running'] } },
     select: {
@@ -281,7 +290,14 @@ export async function recoverInterruptedBackups(
 
 export async function drainBackupJobs(): Promise<void> {
   shuttingDown = true;
-  await Promise.allSettled([...backupsInFlight.values(), ...restoresInFlight]);
+  // A read-only check can yield its slot immediately. A restore that has
+  // started publishing must always run to completion.
+  stopVerifications.abort(invalidState('Verification stopped because Platter is shutting down.'));
+  await Promise.allSettled([
+    ...backupsInFlight.values(),
+    ...restoresInFlight,
+    ...verifications.values(),
+  ]);
 }
 
 function unconfirmedArchive(
@@ -527,25 +543,26 @@ export async function getBackup(id: string): Promise<BackupRow> {
   return row;
 }
 
-export interface BackupDownload {
-  absolutePath: string;
-  filename: string;
-  sizeBytes: number;
-}
-
-export async function getBackupDownload(serverId: string, id: string): Promise<BackupDownload> {
+export async function getBackupDownload(serverId: string, id: string, signal?: AbortSignal) {
   const row = await getBackup(id);
   if (row.serverId !== serverId) throw notFound('backup');
   if (row.status !== 'completed') throw notFound('backup archive');
 
-  const archivePath = backupArchivePath(row.serverId, row.id);
-  const info = await lstat(archivePath).catch(() => null);
-  if (!info?.isFile()) throw notFound('backup archive');
-
+  // Publish the length and bytes of one open descriptor. Rotation or a
+  // rename between the HTTP headers and body cannot select a new archive.
+  const download = await readNativeFile(
+    serverBackupDir(serverId),
+    `${row.id}.tar.gz`,
+    null,
+    signal,
+  );
+  if (row.sizeBytes !== null && BigInt(download.sizeBytes) !== row.sizeBytes) {
+    download.stream.destroy();
+    throw conflict('That backup archive does not match its recorded size.');
+  }
   return {
-    absolutePath: archivePath,
+    ...download,
     filename: `${row.name.replace(/[^\w.-]+/g, '_')}.tar.gz`,
-    sizeBytes: info.size,
   };
 }
 
@@ -641,24 +658,67 @@ export interface RestoreResult {
   warning?: string;
 }
 
-// Verify a running server's archive *before* requesting downtime. The Rust
-// worker checks the exact bytes it extracts in every case, including offline.
-async function verifyBeforeStop(filePath: string, expected: string): Promise<void> {
-  const file = await open(
-    filePath,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+function verifyContents(row: BackupRow, diskMb: number, signal?: AbortSignal) {
+  if (!row.checksum) throw invalidState('This backup has no checksum to verify.');
+  return verifyServerArchive(
+    {
+      root: serverDataDir(row.serverId),
+      archive: backupArchivePath(row.serverId, row.id),
+      checksum: row.checksum,
+      sizeBytes: row.sizeBytes === null ? null : Number(row.sizeBytes),
+      maxBytes: diskMb * 1024 * 1024,
+    },
+    signal,
   );
+}
+
+/** A read-only check. Do not claim the restore lock, stop the game or alter backup history. */
+export async function verifyBackup(
+  serverId: string,
+  id: string,
+  client?: AbortSignal,
+): Promise<BackupVerification> {
+  checkShutdown();
+  const signal = client
+    ? AbortSignal.any([client, stopVerifications.signal])
+    : stopVerifications.signal;
+  if (verifications.has(serverId))
+    throw conflict('Another backup is being verified on this server.');
+  const job = withArchiveSlot(async () => {
+    checkShutdown();
+    const row = await prisma.backup.findFirst({
+      where: { serverId, id },
+      include: { server: { select: { diskMb: true } } },
+    });
+    if (!row) throw notFound('backup');
+    if (row.status !== 'completed') throw invalidState('Only completed backups can be verified.');
+    const { bytes, entries } = await verifyContents(row, row.server.diskMb, signal);
+    signal.throwIfAborted();
+    // Rotation and disk-limit edits do not wait for a read-only scan.
+    const current = await prisma.backup.findFirst({
+      where: {
+        id,
+        serverId,
+        status: 'completed',
+        checksum: row.checksum,
+        sizeBytes: row.sizeBytes,
+        server: { diskMb: row.server.diskMb },
+      },
+      select: { id: true },
+    });
+    signal.throwIfAborted();
+    if (!current) throw conflict('The backup or disk limit changed. Verify the archive again.');
+    return { bytes, entries, verifiedAt: new Date().toISOString() };
+  }, signal);
+  verifications.set(serverId, job);
   try {
-    if (!(await file.stat()).isFile()) throw conflict('That backup archive is not a regular file.');
-    const hash = createHash('sha256');
-    for await (const chunk of file.createReadStream({ autoClose: false })) {
-      checkShutdown();
-      hash.update(chunk as Buffer);
-    }
-    if (hash.digest('hex') !== expected)
-      throw conflict('That backup archive failed its checksum check and will not be restored.');
+    return await job;
+  } catch (error) {
+    // A queued slot and a running worker can surface different abort errors.
+    signal.throwIfAborted();
+    throw error;
   } finally {
-    await file.close();
+    verifications.delete(serverId);
   }
 }
 
@@ -692,7 +752,9 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
       await driver.assertDataMount(row.serverId);
       let stoppedServer = false;
       if (RESTORE_STOPS.includes(server.status)) {
-        await verifyBeforeStop(archive, checksum);
+        // Parse and hash before downtime. The restore still verifies the
+        // bytes it consumes because the archive can change after this check.
+        await verifyContents(row, server.diskMb);
         checkShutdown();
         getLogHub(row.serverId).system(`Stopping ${server.name} to restore backup "${row.name}"…`);
         // The held-lock form: `stopServer` would queue behind the lock we are holding.
