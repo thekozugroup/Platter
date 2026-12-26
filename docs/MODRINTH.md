@@ -69,7 +69,8 @@ selection. It cannot guarantee the contents or safety of third-party code.
    For a particular build, open **Find a specific version** and enter its ID,
    version number or Modrinth version link. **Recent versions** resets the list.
 2. Inspect the target release and its notes, especially for removed mods and
-   world migrations. Record the previous pack version and its ID.
+   world migrations. Select **Compare pack files** to see which server files
+   changed. Record the previous pack version and its ID.
 3. Tell players, then stop the game. Select **Review update** or **Review change**.
 4. If you have backup access, **Take a backup** in the review and wait for
    completion. Alternatively, use **Backups** and verify a recent copy. Keep an
@@ -82,6 +83,32 @@ selection. It cannot guarantee the contents or safety of third-party code.
 **A modpack update can remove blocks and items.** Taking a backup from the review is
 optional. Once you ask Platter to create one, the dialog waits for it to finish
 before allowing the pin. Creating a backup never approves a version change.
+
+<details>
+<summary>Review a pack update on a phone</summary>
+
+<p><img src="assets/screenshot-pack-backup.png" width="320" alt="A sample server has completed a backup. The operator can pin version 1.1.0 or cancel."></p>
+
+</details>
+
+### Compare pack files
+
+Choose a target version and check the download size beside **Compare pack
+files**. Only that button starts the transfer. The panel downloads the two
+published `.mrpack` archives, verifies their sizes and SHA-512 digests, and
+reads each `modrinth.index.json`. You can cancel the transfer or switch to
+another version. The server can keep running throughout.
+
+- Expand **Removed**, **Changed** or **Added** for up to 30 paths per group.
+  Counts cover every indexed server file. Renaming a file counts as a removal
+  and an addition. A change in content, size or whether the server needs the
+  file counts as a change at the same path.
+- The totals include optional server files. The panel skips client-only files,
+  bundled overrides and local files. It does not download individual mods or
+  inspect the world. Check the author's migration notes before removing a mod.
+- This needs two exact release IDs and an archive of at most 256 MiB per
+  release. For larger packs, check the release notes on Modrinth. If the
+  configured version or access changed, check for updates again.
 
 ## Recover from a broken update
 
@@ -138,10 +165,16 @@ All paths below are under `/api/v1`. The interactive API reference is served at
 | GET    | `/modpacks/modrinth?q=...&offset=0&limit=6`                | Search server-compatible projects.                              |
 | GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version. |
 | GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.       |
+| POST   | `/servers/:serverId/modpack/compare`                       | Compare the file indexes without changing the server.           |
 | POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                   |
 
-Staging requires a signed-in user session with `server.view`, `server.update` and
-`files.write`. It checks the expected previous version, current settings and actual
-container state. Use the web interface for pack creation and version changes.
-API keys and MCP tools cannot authorize those actions. Individual mod proposals
-have a separate [human approval flow](MCP.md).
+Comparing and staging require a signed-in user session with `server.view`,
+`server.update` and `files.write`. For a comparison, send `projectId`, the
+current ID as `expectedVersion`, the target `versionId`, `loader`,
+`gameVersion`, `currentSize` and `targetSize` in bytes. Use the values from
+the version response. Platter checks them against the catalog before downloading.
+
+Staging checks the expected previous version, current settings and actual
+container state. Use the web interface for pack creation, file comparison and
+version changes. API keys and MCP tools cannot authorize those actions.
+Individual mod proposals have a separate [human approval flow](MCP.md).

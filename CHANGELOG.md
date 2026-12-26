@@ -13,16 +13,20 @@ change behaviour — the entry will say so.
 
 - Search Modrinth for Minecraft Java modpacks, paste an exact version link,
   review compatible releases and stage a pin while the server is stopped.
+  Compare indexed files before stopping the server. The comparison reports
+  added, removed and changed paths without touching live server files.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
 - Prepare files before a server's first start. Search and page large directories,
-  confirm upload replacements and extract archives into a new directory.
+  confirm upload replacements and extract ZIP or tar archives into a new directory.
   If a file changes during editing, the browser keeps your draft so you can
   copy it before reloading.
 - Run `pnpm setup:dev` on a fresh checkout for a private local mock installation.
 
 ### Changed
 
+- The live console processes fragmented Docker logs incrementally. It limits
+  pending writes per connection and batches screen updates during bursts.
 - Rust workers handle pack metadata, file transfers, disk usage, backups and
   staged restores. A source build now needs Rust 1.88 or newer and Node.js
   22.13 or newer. The Docker build includes both toolchains.

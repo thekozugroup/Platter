@@ -50,7 +50,12 @@ images have their own safety properties. The browser and API are TypeScript.
 | [platter-modpacks](../crates/platter-modpacks) | Validate Modrinth projects and versions, match exact pins, enforce Minecraft and loader constraints, select eligible updates     |
 | [platter-storage](../crates/platter-storage)   | Transfer, list and measure files, stream archive data, verify checksums, stage restores and detect retained recovery directories |
 
-The API launches a fixed executable with no shell and an empty environment.
+Both workers use [platter-zip](../crates/platter-zip) for bounded ZIP
+directory lookups, local record checks and ZIP64 data descriptors. The
+file browser checks all entries before publishing. The pack comparison reads
+only the root index. It never unpacks the rest of the archive.
+
+The API launches a fixed executable without a shell or inherited environment.
 A job receives its input over stdin. Replies use a bounded JSON envelope,
 validated again at the [API boundary](../apps/api/src/lib/native.ts). The
 process exits after each job, releasing its buffers. This costs a process
@@ -58,11 +63,20 @@ launch. It also keeps large registry JSON trees and filesystem walks out of
 the API's JavaScript heap. A worker runs with the panel user's filesystem
 permissions. Process separation alone provides no filesystem sandbox.
 
-The Modrinth worker accepts up to 12 MiB of input and returns at most 1 MiB.
+A Modrinth catalog query accepts up to 12 MiB of input and returns at most 1 MiB.
 Only the API contacts the registry. A successful pin records the exact project,
 release, Minecraft version, loader and Java choice. The game image downloads
 the pack on the next start. The configured pin says what should launch.
 Use the console to check what actually launched.
+
+An optional [file comparison](../apps/api/src/mods/pack-comparison.ts)
+resolves both releases from one catalog response. The API streams each body
+to `platter-modpacks compare` with backpressure. This command receives only
+`TMPDIR` in its environment. The worker verifies the archive digest before
+reading the index. It keeps one anonymous temporary file at a time. Limits per
+archive are 256 MiB on disk, 4 MiB for the expanded index, 8,192 index records
+and 4,096 server files. The API caps the report at 512 KiB. A disconnect or
+the three-minute deadline cancels both the fetch and worker.
 
 The [storage queue](../apps/api/src/lib/storage.ts) gives archive jobs,
 directory pages and disk walks separate concurrency limits. Two workers can
@@ -108,6 +122,20 @@ file fails the view so stale privileges are never inferred from an empty list.
 - Shutdown drains active jobs within the service's grace period. Startup
   reports interrupted jobs and retained recovery directories. Inspect both the
   current world and retained files before cleaning up or starting the server.
+
+### Console delivery
+
+The Docker driver decodes multiplexed output as bytes arrive. It retains
+UTF-8 decoder state per stream and splits long lines at the console limit.
+The [log hub](../apps/api/src/orchestration/log-buffer.ts) shares one stream
+between viewers and keeps 500 lines for replay. A backlog includes a
+`streamId` that identifies the lifetime of its sequence counter.
+
+The [WebSocket route](../apps/api/src/routes/console.ts) limits pending
+writes by count and bytes. A stalled connection closes independently of
+other viewers. The web client batches live updates, keeps up to 2,000 lines
+and flags possible gaps after a sequence jump or a new hub. Save persistent
+logs through the container runtime when you need a complete history.
 
 ## 3. Code map
 

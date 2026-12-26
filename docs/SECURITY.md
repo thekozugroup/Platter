@@ -443,6 +443,14 @@ release metadata and pins its ID. The Minecraft image downloads and installs
 the pack on start. See [pack recovery](MODRINTH.md#recover-from-a-broken-update)
 for the difference between a file restore and a version change.
 
+**Compare pack files** contacts Modrinth only after an operator requests a
+comparison. The panel checks both exact release IDs and published sizes. It
+restricts each archive to the matching project and version on
+`cdn.modrinth.com`, refuses redirects and verifies SHA-512 before parsing the
+index. It never follows download URLs from inside a pack. The report covers
+indexed server files only. A matching digest confirms the registry's bytes.
+Only run packs from authors you trust.
+
 ### The human approval gate
 
 An agent's proposal is a record, not an action. Two rules make the gate mean something:
@@ -510,6 +518,15 @@ rejects links at open time and reads from the same file descriptor after
 checking its type. Uploads and blueprint files use a private staging directory
 beside the server tree. An incomplete or oversized upload cannot publish.
 Creating a file refuses to overwrite a name claimed by another writer.
+
+**Archive imports.** The Files tab accepts tar, gzip-compressed tar and
+unencrypted single-disk ZIP files. ZIP imports support stored or deflated
+members with UTF-8 paths. The Rust worker checks record boundaries, expanded
+sizes and CRCs, rejects links and special files, and stages output outside
+the server. Extraction stops on an existing file. Keep extra space for
+staging and use a fresh destination. Importing a ZIP does not run or
+authenticate its contents. Only import files you trust. Backup restores use
+the panel's own tar format and recorded SHA-256 digest.
 
 **Console commands.** A command may not contain a newline. Container stdin is line-oriented, so a
 second line would be a second command that nothing authorised and nothing audited. Every command

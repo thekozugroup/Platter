@@ -270,6 +270,20 @@ is absent, Platter did not see a proxy variable.
 
 Credentials in a proxy URL are redacted before that line is logged.
 
+### Modrinth file comparison
+
+Allow the panel to reach `api.modrinth.com` and `cdn.modrinth.com` over HTTPS.
+[Compare pack files](MODRINTH.md#compare-pack-files) can transfer up to
+512 MiB per request. The Rust worker uses one temporary archive at a time on
+`DATA_DIR`. Leave up to 256 MiB free per comparison in addition to the space
+for servers, backups and restores. Each API process allows two comparisons,
+one per server. The route allows four requests per minute.
+
+The request can last up to three minutes. Set the reverse proxy's response
+timeout above that if operators need to compare large releases. A shorter
+timeout can cancel the comparison. The game image downloads the selected
+pack separately at startup.
+
 ### Tokens and sessions
 
 | Variable            | Default | Notes                                                                                                                                         |

@@ -59,7 +59,8 @@ then rerun the original command from the updated checkout.
 
 - **Modrinth packs for Java.** Search by name or paste a pack or version link.
   Select a specific release, then check for updates that keep the same Minecraft
-  version and loader.
+  version and loader. Compare the files listed by both releases while players
+  are still online.
 - **Review before changing a world.** Stop the server, take a backup from the
   review, pin the new version and start when your players are ready.
 - **Individual mods and plugins.** Browse compatible files and verify downloads
@@ -69,12 +70,14 @@ then rerun the original command from the updated checkout.
 
 [Create, update or recover a Modrinth server →](docs/MODRINTH.md)
 
+![Modrinth comparison on a sample server. The update removes one mod and changes another.](docs/assets/screenshot-modrinth.png)
+
 ### Server operations
 
 | Task                | In Platter                                                                                                       |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | Run games           | Allocate ports and memory, watch startup in the live console, and schedule power actions.                        |
-| Manage files        | Browse large folders, upload a world before first boot, edit configuration and extract archives.                 |
+| Manage files        | Browse large folders, upload a world before first boot, edit configuration and extract ZIP or tar archives.      |
 | Protect worlds      | Schedule backups, lock copies you want to keep, and restore into a staged directory before replacing live files. |
 | Monitor a host      | Inspect CPU, memory, disk and network history. Check node capacity before adding another server.                 |
 | Share access        | Grant permissions per server and review actions in the audit log.                                                |
@@ -90,8 +93,9 @@ architecture support before starting it.
 
 | Path                                                 | Responsibility                                                                            |
 | ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| [`crates/platter-modpacks`](crates/platter-modpacks) | Rust validation and selection of Modrinth releases                                        |
+| [`crates/platter-modpacks`](crates/platter-modpacks) | Rust validation, selection and file comparison for Modrinth releases                      |
 | [`crates/platter-storage`](crates/platter-storage)   | Rust file transfers, disk scans, streamed archives and atomic restores                    |
+| [`crates/platter-zip`](crates/platter-zip)           | ZIP validation shared by the two Rust workers                                             |
 | [`apps/api`](apps/api)                               | Fastify, Docker orchestration, scheduling, access control, Prisma and SQLite              |
 | [`apps/web`](apps/web)                               | React dashboard, server console and browser tests                                         |
 | [`packages/shared`](packages/shared)                 | API schemas, permissions and lifecycle rules shared across clients                        |
