@@ -185,3 +185,97 @@ fn exact_work_limits_are_inclusive_and_overflow_never_returns_a_partial_plan() {
     rows.push(row("mods/extra.jar"));
     rejected(plan(&pack(&index(json!(rows)))));
 }
+
+fn inventory(bytes: &[u8]) -> Value {
+    let mut meta = header(bytes, b"")["current"].clone();
+    meta["includeExtraJars"] = json!(true);
+    request(&meta.to_string(), bytes)
+}
+
+#[test]
+fn inventory_is_private_and_includes_excluded_and_effective_bundled_jars() {
+    let mut rows = json!([
+        row("mods/a.jar"),
+        row("mods/weak.jar"),
+        row("mods/client.jar"),
+        row("mods/opt.JAR"),
+        row("mods/shadow.jar"),
+        row("mods/child/sub.jar"),
+        row("plugins/z.jar")
+    ]);
+    rows[1]["hashes"] = json!({});
+    rows[2]["env"] = json!({"server":"unsupported"});
+    rows[3]["env"] = json!({"server":"optional"});
+    let doc = index(rows).to_string();
+    let bytes = archive(
+        &[
+            (INDEX, doc.as_bytes()),
+            ("overrides/mods/shadow.jar", b"ignored"),
+            ("server-overrides/mods/shadow.jar", b"effective"),
+            ("overrides/mods/新.JAR", b"bundled"),
+            ("client-overrides/mods/other.jar", b"ignored"),
+            ("overrides/mods/deeper/no.jar", b"ignored"),
+        ],
+        true,
+    );
+    let mut expected = plan(&bytes);
+    assert!(expected["data"].get("knownOtherJars").is_none());
+    let mut meta = header(&bytes, b"")["current"].clone();
+    meta["includeExtraJars"] = json!(false);
+    assert_eq!(request(&meta.to_string(), &bytes), expected);
+    expected["data"]["knownOtherJars"] = json!([
+        "mods/client.jar",
+        "mods/opt.JAR",
+        "mods/shadow.jar",
+        "mods/weak.jar",
+        "mods/新.JAR"
+    ]);
+    assert_eq!(inventory(&bytes), expected);
+    assert_eq!(
+        inventory(&pack(&index(json!([]))))["data"]["knownOtherJars"],
+        json!([])
+    );
+    for invalid in [Value::Null, json!(1), json!("true")] {
+        meta["includeExtraJars"] = invalid;
+        assert_eq!(request(&meta.to_string(), &bytes)["code"], "bad_request");
+    }
+    meta["includeExtraJars"] = json!(true);
+    assert_eq!(
+        invoke_command("preview", &meta.to_string(), &bytes, b"")["code"],
+        "bad_request"
+    );
+    let mut dual = header(&bytes, &bytes);
+    dual["current"] = meta;
+    assert_eq!(
+        super::invoke(&dual.to_string(), &bytes, &bytes)["code"],
+        "bad_request"
+    );
+}
+
+#[test]
+fn declines_unsafe_or_oversized_optional_inventory_without_losing_required_entries() {
+    let make = |count: usize, len: usize| {
+        let mut rows = vec![row("mods/required.jar")];
+        for i in 0..count {
+            rows.push(json!({"path":format!("mods/{i:04}{}.jar","x".repeat(len)), "fileSize":3,"env":{"server":"unsupported"}}));
+        }
+        pack(&index(json!(rows)))
+    };
+    let exact = inventory(&make(4096, 0));
+    assert_eq!(
+        exact["data"]["knownOtherJars"].as_array().unwrap().len(),
+        4096
+    );
+    for bytes in [
+        make(4097, 0),
+        make(4096, 130),
+        pack(&index(json!([
+            row("mods/required.jar"),
+            row("mods/.hidden.jar")
+        ]))),
+    ] {
+        let mut expected = plan(&bytes);
+        expected["data"]["knownOtherJars"] = Value::Null;
+        assert_eq!(inventory(&bytes), expected);
+    }
+}

@@ -1,8 +1,11 @@
 //! Compare only the required direct mod JARs selected by platter-modpacks.
-//! No directory enumeration, optional artifacts, writes, or executable loading.
+//! The optional inventory enumerates only direct names. No extra contents
+//! are opened. No operation writes files or loads executable code.
+mod extra;
 use super::observation::{Hash, server_dir};
 use super::{CHANGED, caller_connected, installer, jar, observation};
 use crate::{Error, Result};
+pub(crate) use extra::Inventory;
 use rustix::fs::Stat;
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
@@ -50,6 +53,25 @@ pub(crate) struct Report {
     results: Vec<Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
     installer_record: Option<installer::Record>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_jars: Option<Option<extra::Report>>,
+}
+
+fn mod_name(path: &str) -> Result<&str> {
+    jar::validate(Path::new(path))?;
+    let name = path.strip_prefix("mods/").ok_or(Error::REQUEST)?;
+    if name.len() > 255
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+                    ':' | '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+                )
+        })
+    {
+        return Err(Error::REQUEST);
+    }
+    Ok(name)
 }
 
 // The provider worker filters for required server items. Keep this boundary
@@ -62,18 +84,9 @@ fn validate(entries: &[Entry]) -> Result<(Vec<&str>, u64)> {
     let mut bytes = 0;
     let mut names = Vec::with_capacity(entries.len());
     for entry in entries {
-        jar::validate(Path::new(&entry.path))?;
-        let name = entry.path.strip_prefix("mods/").ok_or(Error::REQUEST)?;
+        let name = mod_name(&entry.path)?;
         let expected = &entry.expected;
-        if name.len() > 255
-            || name.chars().any(|c| {
-                c.is_control()
-                    || matches!(c,
-                        ':' | '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-                        | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-                    )
-            })
-            || !seen.insert(name.to_lowercase())
+        if !seen.insert(name.to_lowercase())
             || expected.size_bytes == 0
             || expected.sha512.len() != 128
             || !expected.sha512.bytes().all(|c| c.is_ascii_hexdigit())
@@ -124,8 +137,13 @@ fn hash(
     )
 }
 
-pub(crate) fn read(root: &Path, entries: &[Entry], version_id: Option<&str>) -> Result<Report> {
-    if (entries.is_empty() && version_id.is_none())
+pub(crate) fn read(
+    root: &Path,
+    entries: &[Entry],
+    version_id: Option<&str>,
+    inventory: Inventory,
+) -> Result<Report> {
+    if (entries.is_empty() && version_id.is_none() && !inventory.requested())
         || version_id.is_some_and(|id| !installer::valid_id(id))
     {
         return Err(Error::REQUEST);
@@ -138,6 +156,7 @@ pub(crate) fn read(root: &Path, entries: &[Entry], version_id: Option<&str>) -> 
         entries,
         &names,
         version_id,
+        inventory,
         until,
         until + Duration::from_secs(2),
     )
@@ -148,6 +167,7 @@ fn check(
     entries: &[Entry],
     names: &[&str],
     version_id: Option<&str>,
+    inventory: Inventory,
     until: Instant,
     deadline: Instant,
 ) -> Result<Report> {
@@ -158,11 +178,19 @@ fn check(
         record.map(|read| read.map_or(installer::Record::Unavailable, |s| s.confirm(root, &server)))
     };
     if entries.is_empty() {
+        let extra_jars = inventory.requested().then(|| {
+            let directory = observation::folder(&server.file, "mods").ok()?;
+            inventory
+                .scan(root, &server.stamp, directory.as_ref(), names)
+                .ok()
+        });
+        caller_connected()?;
         return Ok(Report {
             complete: false,
             hashed_bytes: 0,
             results: vec![],
             installer_record: confirm(),
+            extra_jars,
         });
     }
     let directory = observation::folder(&server.file, "mods")?;
@@ -215,20 +243,55 @@ fn check(
         results.fill(Status::Missing);
     }
 
+    // Always recheck required names last, so optional work cannot widen
+    // the window for a replacement after verification. Preserve the full
+    // original recheck budget, excluding only time spent on inventory.
+    let started = Instant::now();
+    let extra_jars = inventory.requested().then(|| {
+        inventory
+            .scan(root, &server.stamp, directory.as_ref(), names)
+            .ok()
+    });
+    let idle = if extra_jars.is_some() {
+        started.elapsed().min(extra::BUDGET)
+    } else {
+        Duration::ZERO
+    };
     recheck(
         root,
         &server.stamp,
         stamp,
         &observations,
         &mut results,
-        deadline,
+        deadline + idle,
     )?;
     Ok(Report {
+        extra_jars,
         complete: !results.contains(&Status::Unchecked),
         hashed_bytes,
         results,
         installer_record: confirm(),
     })
+}
+
+fn reopen(
+    root: &Path,
+    original: &Stat,
+    stamp: Option<Stat>,
+) -> Result<Option<observation::Directory>> {
+    let current = server_dir(root).map_err(|_| CHANGED)?;
+    let now = current.stamp;
+    if original.st_dev != now.st_dev || original.st_ino != now.st_ino {
+        return Err(CHANGED);
+    }
+    match (
+        stamp.as_ref(),
+        observation::folder(&current.file, "mods").map_err(|_| CHANGED)?,
+    ) {
+        (None, None) => Ok(None),
+        (Some(old), Some(dir)) if observation::same(old, &dir.stamp) => Ok(Some(dir)),
+        _ => Err(CHANGED),
+    }
 }
 
 fn recheck(
@@ -243,21 +306,7 @@ fn recheck(
     // edit or new file appearing at a previously missing name invalidates the
     // scan. No checksum is credited if there was no time to recheck the name.
     caller_connected()?;
-    let reopen = || -> Result<Option<observation::Directory>> {
-        let current = server_dir(root).map_err(|_| CHANGED)?;
-        let now = current.stamp;
-        if original.st_dev != now.st_dev || original.st_ino != now.st_ino {
-            return Err(CHANGED);
-        }
-        match (
-            stamp.as_ref(),
-            observation::folder(&current.file, "mods").map_err(|_| CHANGED)?,
-        ) {
-            (None, None) => Ok(None),
-            (Some(old), Some(dir)) if observation::same(old, &dir.stamp) => Ok(Some(dir)),
-            _ => Err(CHANGED),
-        }
-    };
+    let reopen = || reopen(root, original, stamp);
     let Some(dir) = reopen()? else { return Ok(()) };
     for (i, (name, before)) in observations.iter().enumerate() {
         caller_connected()?;
@@ -313,8 +362,16 @@ mod tests {
         let (names, _) = validate(&entries).unwrap_or_else(|e| panic!("{}", e.message));
         let now = Instant::now();
         for (work, verify, bytes) in [(now, now, 0), (now + Duration::from_secs(10), now, 3)] {
-            let r = check(temp.path(), &entries, &names, None, work, verify)
-                .unwrap_or_else(|err| panic!("{}", err.message));
+            let r = check(
+                temp.path(),
+                &entries,
+                &names,
+                None,
+                Inventory::default(),
+                work,
+                verify,
+            )
+            .unwrap_or_else(|err| panic!("{}", err.message));
             assert_eq!(r.hashed_bytes, bytes);
             assert!(!r.complete);
             assert_eq!(r.results, [Status::Unchecked]);

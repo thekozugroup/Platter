@@ -340,3 +340,168 @@ fn bad_installer_metadata_never_discards_valid_jar_results() {
         json!({"complete":true, "hashedBytes":2, "results":["matched"]})
     );
 }
+
+fn inventory(root: &Path, entries: Value, other: Value) -> Value {
+    invoke(
+        &serde_json::to_vec(&json!({
+            "op":"checkpackjars","root":root,"entries":entries,
+            "knownOtherJars":other
+        }))
+        .unwrap(),
+    )
+}
+
+#[test]
+fn extra_names_are_opt_in_and_leave_hash_results_independent() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("mods");
+    let known = json!([
+        "mods/Optional.JAR",
+        "mods/Cafe\u{301}.jar",
+        "mods/client.jar"
+    ]);
+    assert_eq!(
+        inventory(root.path(), json!([]), known.clone())["data"],
+        json!({
+            "complete":false,"hashedBytes":0,"results":[],
+            "extraJars":{"complete":true,"count":0,"paths":[]}
+        })
+    );
+    assert!(!dir.exists());
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    for name in [
+        "a.jar",
+        "sub/deep.jar",
+        "optional.jar",
+        "CAFÉ.jar",
+        "client.jar",
+        "disabled.jar.disabled",
+        "新.JAR",
+        "z.jar",
+    ] {
+        fs::write(dir.join(name), b"private").unwrap();
+    }
+    let entries = json!([entry("mods/a.jar", b"private")]);
+    let mut legacy = check(root.path(), entries.clone());
+    assert!(legacy["data"].get("extraJars").is_none());
+    legacy["data"]["extraJars"] =
+        json!({"complete":true,"count":2,"paths":["mods/z.jar","mods/新.JAR"]});
+    assert_eq!(inventory(root.path(), entries, known), legacy);
+}
+
+#[test]
+fn uncertain_extra_names_do_not_expose_links_or_produce_a_clean_inventory() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("mods");
+    symlink(root.path(), &dir).unwrap();
+    let scan = || inventory(root.path(), json!([]), json!([]));
+    assert_eq!(scan()["data"].get("extraJars"), Some(&Value::Null));
+    fs::remove_file(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("ok.jar"), b"private").unwrap();
+    let target = root.path().join("private");
+    fs::write(&target, b"secret").unwrap();
+    symlink(&target, dir.join("link.jar")).unwrap();
+    fs::hard_link(&target, dir.join("hard.jar")).unwrap();
+    mkfifoat(CWD, dir.join("pipe.jar"), Mode::RWXU).unwrap();
+    fs::create_dir(dir.join("folder.jar")).unwrap();
+    for name in [
+        ".hidden.jar",
+        "unsafe:jar.jar",
+        "x\u{202e}.jar",
+        " leading.jar",
+    ] {
+        fs::write(dir.join(name), b"").unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs::write(
+            dir.join(std::ffi::OsStr::from_bytes(b"private\xff.jar")),
+            b"",
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        scan()["data"],
+        json!({"complete":false,"hashedBytes":0,"results":[],
+        "extraJars":{"count":1,"paths":["mods/ok.jar"],"complete":false}})
+    );
+}
+
+#[test]
+fn local_aliases_never_advise_about_either_spelling() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("mods");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("É.jar"), b"x").unwrap();
+    fs::write(dir.join("main.jar"), b"m").unwrap();
+    let checked = json!([entry("mods/main.jar", b"m")]);
+    let collision = inventory(
+        root.path(),
+        checked.clone(),
+        json!(["mods/é.jar", "mods/e\u{301}.jar"]),
+    );
+    assert_eq!(
+        collision["data"],
+        json!({"complete":true,"hashedBytes":1,"results":["matched"],"extraJars":null})
+    );
+    if !dir.join("e\u{301}.JAR").exists() {
+        fs::write(dir.join("e\u{301}.JAR"), b"y").unwrap();
+        assert_eq!(
+            inventory(root.path(), checked, json!([]))["data"]["extraJars"],
+            json!({"count":0,"complete":false,"paths":[]})
+        );
+    }
+}
+
+#[test]
+fn bound_inventory_examples_after_sorting_and_leave_undeclared_bytes_unread() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("mods");
+    fs::create_dir(&dir).unwrap();
+    for i in (0..67).rev() {
+        fs::File::create(dir.join(format!("z{i:03}.jar")))
+            .unwrap()
+            .set_len(1024 * 1024)
+            .unwrap();
+    }
+    let report = inventory(root.path(), json!([]), json!([]));
+    let paths = (0..30)
+        .map(|i| format!("mods/z{i:03}.jar"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        report["data"],
+        json!({"complete":false,"hashedBytes":0,"results":[],"extraJars":{"count":67,"complete":true,"paths":paths}})
+    );
+}
+
+#[test]
+fn extra_plan_is_bounded_and_accepts_only_safe_direct_jar_names() {
+    let root = TempDir::new().unwrap();
+    let scan = |input| inventory(root.path(), json!([]), input);
+    for invalid in [
+        Value::Null,
+        json!(true),
+        json!([{}]),
+        json!(["plugins/name.jar"]),
+        json!(["mods/../name.jar"]),
+        json!(["mods/a\\name.jar"]),
+        json!(["mods/.private.jar"]),
+        json!(["mods/one\u{200e}.jar"]),
+        json!(["mods/secret.txt"]),
+        json!(["mods/folder/name.jar"]),
+    ] {
+        assert_eq!(scan(invalid)["code"], "bad_request");
+    }
+    let many = |count: usize, n: usize| {
+        Value::Array(
+            (0..count)
+                .map(|i| json!(format!("mods/{i:04}{}.jar", "x".repeat(n))))
+                .collect(),
+        )
+    };
+    assert_eq!(scan(many(4096, 0))["ok"], true);
+    assert_eq!(scan(many(4097, 0))["code"], "bad_request");
+    assert_eq!(scan(many(4096, 140))["code"], "bad_request");
+}

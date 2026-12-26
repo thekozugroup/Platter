@@ -59,6 +59,14 @@ struct Metadata {
     sha512: String,
     game_version: String,
     loader: String,
+    // Only required-jars may opt into the private inventory. A present
+    // flag must be a boolean, never null.
+    #[serde(default, deserialize_with = "inventory_flag")]
+    include_extra_jars: Option<bool>,
+}
+
+fn inventory_flag<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
 }
 
 impl Metadata {
@@ -67,6 +75,7 @@ impl Metadata {
             && valid_digest(&self.sha512, 128)
             && valid_game(&self.game_version)
             && valid_loader(&self.loader)
+            && self.include_extra_jars.is_none()
     }
 }
 
@@ -399,8 +408,7 @@ fn safe_mod_name(name: &str) -> bool {
 }
 
 // Single-release requests share one strict header, payload and EOF check.
-fn single(mut input: impl BufRead) -> Result<(platter_zip::Directory, Pack)> {
-    let metadata: Metadata = read_header(&mut input)?;
+fn single(mut input: impl BufRead, metadata: Metadata) -> Result<(platter_zip::Directory, Pack)> {
     if !metadata.valid() {
         return Err(Error::INVALID);
     }
@@ -425,8 +433,9 @@ struct Preview<'a> {
 
 // Describe what the release declares. Bundled replacements are counted
 // separately. A declared JAR is not a claim about the eventual installation.
-pub fn preview(input: impl BufRead) -> Result<Vec<u8>> {
-    let (zip, mut pack) = single(input)?;
+pub fn preview(mut input: impl BufRead) -> Result<Vec<u8>> {
+    let metadata = read_header(&mut input)?;
+    let (zip, mut pack) = single(input, metadata)?;
     let client_only = retain_server_files(&mut pack)?;
     let mut required_mods = Changes::default();
     let mut required_bytes = 0;

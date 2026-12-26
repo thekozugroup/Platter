@@ -261,8 +261,10 @@ pub fn run(request: Request) -> Result<Output> {
             root,
             entries,
             version_id,
+            known_other_jars,
         } => {
-            return packjars::read(&root, &entries, version_id.as_deref()).map(Output::PackJars);
+            return packjars::read(&root, &entries, version_id.as_deref(), known_other_jars)
+                .map(Output::PackJars);
         }
         Request::Verifyjar { root, entries } => {
             return jar::verify(&root, &entries).map(Output::Verification);

@@ -80,6 +80,10 @@
 //! or hashes. Incomplete checks leave unverifiable items unchecked.
 //! Optional versionId (8 alphanumeric bytes) also compares the fixed installer
 //! record and permits an empty JAR plan, which always has complete=false.
+//! knownOtherJars (0..4096 paths, 512 KiB serialized) opts into a separate
+//! read-only scan of the first-level mods directory, even for an empty
+//! required plan. extraJars is absent without opt-in, null if unavailable,
+//! or a count plus at most 30 path examples. These are not removal advice.
 //! checkPackConfig inspects only config/ and defaultconfigs/ from a private
 //! comparison plan. At least one of current/target is required per entry.
 //! Max 512 files and 256 MiB per side. Returns aggregate counts and bounded
@@ -189,6 +193,8 @@ enum Request {
     Checkpackjars {
         root: PathBuf,
         entries: Vec<storage::packjars::Entry>,
+        #[serde(rename = "knownOtherJars", default)]
+        known_other_jars: storage::packjars::Inventory,
         #[serde(rename = "versionId")]
         version_id: Option<String>,
     },
