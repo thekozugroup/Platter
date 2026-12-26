@@ -25,6 +25,7 @@ import {
 } from '../blueprints/index.js';
 import { prisma } from '../db.js';
 import { invalidState, notFound } from '../lib/errors.js';
+import { panelOnlyAddress } from '../net/host.js';
 import { tryQueryBasic } from '../minecraft/query.js';
 import { modSourceSchema } from '../mods/registry.js';
 import type { DriverLogLine } from '../orchestration/driver.js';
@@ -2753,13 +2754,13 @@ const checkReachabilityTool = defineTool({
   title: 'Check whether the server answers',
   description:
     "Probes this server's allocated ports from the Platter host and reports which of them answer. " +
-    'Use it to tell "the container is running" apart from "players can actually connect".\n' +
+    'A reply confirms only that this panel can reach the port. Keep RCON and private administration ports off the internet.\n' +
     'Important limits. The probe runs from the machine Platter is on, so it says nothing about ' +
     'whether a router, firewall or NAT lets the outside world in — a port that answers here can ' +
     'still be unreachable from the internet. TCP ports get a connect test. UDP ports cannot be ' +
     'probed that way and come back with `reachable: null`, except a Minecraft query port, which is ' +
     'asked for a real status. `reachable: null` means "not testable", never "down".\n' +
-    'Read-only; it opens and immediately closes a connection and sends nothing to the game.',
+    'No commands are sent. Private ports on another host and loopback addresses inside the panel are skipped.',
   input: z.object({
     serverId: serverIdArg,
     timeoutMs: z.number().int().min(200).max(5000).default(2000),
@@ -2795,7 +2796,7 @@ const checkReachabilityTool = defineTool({
     );
     const node = await prisma.node.findUnique({
       where: { id: server.nodeId },
-      select: { publicHost: true },
+      select: { publicHost: true, endpoint: true },
     });
     if (!node) throw notFound('node');
 
@@ -2809,13 +2810,22 @@ const checkReachabilityTool = defineTool({
     const targets = dto.allocations.slice(0, CAPS.addressChecks);
     const checks = await Promise.all(
       targets.map(async (allocation) => {
+        const host =
+          allocation.hostIp && !['0.0.0.0', '::'].includes(allocation.hostIp)
+            ? allocation.hostIp
+            : node.publicHost;
+        if (panelOnlyAddress(node, host)) {
+          return {
+            name: allocation.name,
+            port: allocation.hostPort,
+            protocol: allocation.protocol,
+            reachable: null,
+            latencyMs: null,
+            detail: 'This address points back to Platter. Check it on the game host.',
+          };
+        }
         if (allocation.protocol === 'tcp') {
-          const result = await probeTcp(
-            node.publicHost,
-            allocation.hostPort,
-            args.timeoutMs,
-            context.signal,
-          );
+          const result = await probeTcp(host, allocation.hostPort, args.timeoutMs, context.signal);
           return {
             name: allocation.name,
             port: allocation.hostPort,
@@ -2828,7 +2838,7 @@ const checkReachabilityTool = defineTool({
 
         if (allocation.name === 'query' && queryCapable) {
           const outcome = await tryQueryBasic({
-            host: node.publicHost,
+            host,
             port: allocation.hostPort,
             timeoutMs: args.timeoutMs,
             signal: context.signal,

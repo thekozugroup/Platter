@@ -406,6 +406,52 @@ describe('authorisation', () => {
     }
   });
 
+  it('skips panel loopback addresses in Docker and never probes a private service through the public hostname', async () => {
+    await prisma.allocation.create({
+      data: {
+        id: 'alc_private',
+        nodeId: NODE_ID,
+        hostPort: 25575,
+        hostIp: '127.0.0.1',
+        protocol: 'tcp',
+        portName: 'rcon',
+        serverId: SERVER_ID,
+      },
+    });
+    const session = await connect(viewOnlyKey.token);
+    vi.stubEnv('PLATTER_CONTAINER_NETWORK', 'bridge');
+    try {
+      const result = await call(session.client, 'check_reachability', {
+        serverId: SERVER_ID,
+        timeoutMs: 200,
+      });
+      expect(result.isError, result.text).toBe(false);
+      expect(result.structured['checks']).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'game', reachable: null, latencyMs: null }),
+          expect.objectContaining({ name: 'rcon', reachable: null, latencyMs: null }),
+        ]),
+      );
+      await prisma.node.update({ where: { id: NODE_ID }, data: { publicHost: 'remote.invalid' } });
+      const remote = await call(session.client, 'check_reachability', {
+        serverId: SERVER_ID,
+        timeoutMs: 200,
+      });
+      expect(remote.structured['checks']).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'rcon',
+            reachable: null,
+            detail: expect.stringContaining('game host'),
+          }),
+        ]),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await session.close();
+    }
+  });
+
   it("answers 'not found' for a server the principal has no relationship to", async () => {
     const session = await connect(strangerKey.token);
     try {
