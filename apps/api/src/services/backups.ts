@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, unlink, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
-import type { Backup as BackupRow } from '@prisma/client';
+import type { Backup as BackupRow, Server } from '@prisma/client';
 import { BACKUP_STATUSES, PlatterError, type Backup, type BackupStatus } from '@platter/shared';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
@@ -11,6 +11,7 @@ import { Deferred } from '../lib/async.js';
 import { conflict, internal, invalidState, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { createServerArchive, withArchiveSlot, restoreServerFiles } from '../lib/storage.js';
+import type { ContainerState, OrchestrationDriver } from '../orchestration/driver.js';
 import { getDriver } from '../orchestration/registry.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { recordAudit } from './audit.js';
@@ -68,6 +69,50 @@ function defaultBackupName(): string {
   return `Backup ${new Date().toISOString()}`;
 }
 
+type BackupTarget = Pick<Server, 'id' | 'nodeId' | 'status' | 'containerId' | 'suspended'>;
+type CheckGame = () => Promise<void>;
+const IDLE_STATUSES = ['offline', 'crashed', 'install_failed', 'suspended', 'provisioning'];
+const LIVE_WARNING =
+  'This backup was taken while the game was live. Recent saves may be missing. Stop the server and make a fresh backup before upgrading.';
+
+/** Recheck the daemon even under the lifecycle lock. It can restart or replace
+ * a game independently of Platter, including while the archive is streaming. */
+function gameCheck(
+  server: BackupTarget,
+  driver: OrchestrationDriver,
+  requestedAt: Date,
+): CheckGame {
+  let initial: ContainerState | undefined;
+  return async () => {
+    const state = await driver.inspect(server.id);
+    // A queued job or startup recovery must not act on a replacement game.
+    // Reconciliation can already have written the new container ID.
+    const matches =
+      server.status === 'running'
+        ? !server.suspended &&
+          state.exists &&
+          state.running &&
+          state.state === 'running' &&
+          !!state.id &&
+          state.id === server.containerId &&
+          state.startedAt !== null &&
+          Date.parse(state.startedAt) <= requestedAt.getTime()
+        : IDLE_STATUSES.includes(server.status) &&
+          !state.running &&
+          ['absent', 'created', 'exited'].includes(state.state);
+    if (
+      !matches ||
+      state.restarting ||
+      (initial && (initial.id !== state.id || initial.startedAt !== state.startedAt))
+    ) {
+      throw invalidState(
+        'The game state changed or could not be confirmed. Stop the server and retry the backup.',
+      );
+    }
+    initial ??= state;
+  };
+}
+
 export async function createBackup(
   serverId: string,
   options: CreateBackupOptions = {},
@@ -84,8 +129,21 @@ export async function createBackup(
   }
 
   try {
-    const server = await prisma.server.findUnique({ where: { id: serverId } });
+    const server = await prisma.server.findUnique({
+      where: { id: serverId },
+      select: {
+        id: true,
+        name: true,
+        nodeId: true,
+        status: true,
+        containerId: true,
+        suspended: true,
+      },
+    });
     if (!server) throw notFound('server');
+    if (server.status !== 'running' && !IDLE_STATUSES.includes(server.status)) {
+      throw invalidState('Wait for the server operation to finish before taking a backup.');
+    }
     const driver = await getDriver(server.nodeId);
     await driver.assertDataMount(serverId);
 
@@ -126,7 +184,7 @@ export async function createBackup(
     });
 
     // Track the preflight and the background worker as one shutdown unit.
-    void runBackup(row, options.ignore ?? []).finally(release);
+    void runBackup(row, options.ignore ?? [], server).finally(release);
     return row;
   } catch (error) {
     release();
@@ -135,10 +193,15 @@ export async function createBackup(
 }
 
 /** Re-enable saving before marking a backup complete, including after a failed flush. */
-async function resumeSaving(serverId: string, commands: readonly string[]): Promise<string | null> {
+async function resumeSaving(
+  serverId: string,
+  commands: readonly string[],
+  check: CheckGame,
+): Promise<string | null> {
   let failed = false;
   for (const command of commands) {
     try {
+      await check();
       await sendCommand(serverId, command);
     } catch {
       failed = true;
@@ -146,7 +209,10 @@ async function resumeSaving(serverId: string, commands: readonly string[]): Prom
   }
   if (!failed) return null;
   const warning =
-    'Could not resume saving after backup. Check the game console and enable saving before playing.';
+    'Could not resume saving after backup. Check the game console and ' +
+    (commands.includes('save-on')
+      ? 'run save-on if needed before playing.'
+      : 'enable saving before playing.');
   getLogHub(serverId).system(warning);
   return warning;
 }
@@ -168,17 +234,32 @@ export async function recoverInterruptedBackups(
       id: true,
       serverId: true,
       status: true,
-      server: { select: { status: true, blueprintKey: true, suspended: true } },
+      createdAt: true,
+      server: {
+        select: {
+          id: true,
+          nodeId: true,
+          containerId: true,
+          status: true,
+          blueprintKey: true,
+          suspended: true,
+        },
+      },
     },
   });
   for (const row of interrupted) {
     let warning: string | null = null;
     if (row.status === 'running') {
       try {
+        const check = gameCheck(row.server, await getDriver(row.server.nodeId), row.createdAt);
         const commands = saveCommands(row.server);
-        if (commands) warning = await resumeSaving(row.serverId, commands.resume);
+        if (commands) warning = await resumeSaving(row.serverId, commands.resume, check);
+        else await check();
       } catch {
-        warning = 'Check the game console and ensure saving is enabled before playing.';
+        warning =
+          row.server.blueprintKey === 'minecraft-java'
+            ? 'Check the game console and run save-on if needed before playing.'
+            : 'Check the game console and ensure saving is enabled before playing.';
       }
     }
     const message = ['Backup interrupted by a restart.', warning].filter(Boolean).join(' ');
@@ -211,7 +292,12 @@ function unconfirmedArchive(
   return internal([message, warning].filter(Boolean).join(' '), cause);
 }
 
-async function publishArchive(row: BackupRow, maxBytes: number, ignore: readonly string[]) {
+async function publishArchive(
+  row: BackupRow,
+  maxBytes: number,
+  ignore: readonly string[],
+  check: CheckGame,
+) {
   const archive = backupArchivePath(row.serverId, row.id);
   const directory = path.dirname(archive);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -225,6 +311,7 @@ async function publishArchive(row: BackupRow, maxBytes: number, ignore: readonly
     maxBytes,
   });
   try {
+    await check();
     // link is atomic and cannot replace an existing destination.
     await link(temp, archive);
   } catch (error) {
@@ -249,37 +336,57 @@ async function publishArchive(row: BackupRow, maxBytes: number, ignore: readonly
   return result;
 }
 
-async function takeSnapshot(row: BackupRow, ignore: readonly string[]): Promise<void> {
+async function takeSnapshot(
+  row: BackupRow,
+  ignore: readonly string[],
+  requested: BackupTarget,
+): Promise<void> {
   const server = await prisma.server.findUnique({ where: { id: row.serverId } });
   if (!server) throw notFound('server');
+  if (
+    server.status !== requested.status ||
+    server.nodeId !== requested.nodeId ||
+    server.containerId !== requested.containerId ||
+    server.suspended !== requested.suspended
+  ) {
+    throw invalidState(
+      'The server changed while the backup was queued. Check its status and try again.',
+    );
+  }
   const driver = await getDriver(server.nodeId);
   // The node or game binding could have changed while this job was pending.
   await driver.assertDataMount(row.serverId);
+  const check = gameCheck(server, driver, row.createdAt);
+  await check();
   checkShutdown();
   const commands = saveCommands(server);
   await prisma.backup.update({ where: { id: row.id }, data: { status: 'running' } });
   let result;
   let failure: unknown;
   let warning: string | null = null;
+  let pauseAttempted = false;
   checkShutdown();
   try {
     if (server.status === 'running') {
-      getLogHub(row.serverId).system(
-        'This backup is running while the game is live. Platter cannot confirm all writes have finished. Stop the server and make a fresh backup before upgrading.',
-      );
+      getLogHub(row.serverId).system(LIVE_WARNING);
     }
     if (commands) {
       try {
-        for (const command of commands.flush) await sendCommand(row.serverId, command);
+        for (const command of commands.flush) {
+          await check();
+          pauseAttempted = true;
+          await sendCommand(row.serverId, command);
+        }
       } catch {
         throw invalidState('Could not pause game saving. Stop the server and retry the backup.');
       }
     }
-    result = await publishArchive(row, server.diskMb * 1024 * 1024, ignore);
+    result = await publishArchive(row, server.diskMb * 1024 * 1024, ignore, check);
   } catch (error) {
     failure = error;
   } finally {
-    if (commands) warning = await resumeSaving(row.serverId, commands.resume);
+    if (commands && pauseAttempted)
+      warning = await resumeSaving(row.serverId, commands.resume, check);
   }
   if (!result) {
     if (!warning) throw failure;
@@ -287,6 +394,7 @@ async function takeSnapshot(row: BackupRow, ignore: readonly string[]): Promise<
       cause: failure,
     });
   }
+  if (server.status === 'running') warning = warning ? `${warning} ${LIVE_WARNING}` : LIVE_WARNING;
   try {
     await prisma.backup.update({
       where: { id: row.id },
@@ -310,11 +418,15 @@ function backupFailure(error: unknown) {
     : 'Could not write the backup. Check disk space, permissions and the Platter logs.';
 }
 
-async function runBackup(row: BackupRow, ignore: readonly string[]): Promise<void> {
+async function runBackup(
+  row: BackupRow,
+  ignore: readonly string[],
+  requested: BackupTarget,
+): Promise<void> {
   try {
     await withArchiveSlot(() =>
       withServerLock(row.serverId, () =>
-        withSnapshotGuard(row.serverId, () => takeSnapshot(row, ignore)),
+        withSnapshotGuard(row.serverId, () => takeSnapshot(row, ignore, requested)),
       ),
     );
   } catch (error) {

@@ -647,7 +647,8 @@ describe('restore shutdown and claim recovery', () => {
 
 describe('snapshot integrity and interruption recovery', () => {
   async function activeGame() {
-    await seedServer('running');
+    await seedServer();
+    await lifecycle.startServer(SERVER_ID);
     await prisma.server.update({
       where: { id: SERVER_ID },
       data: { blueprintKey: 'minecraft-java' },
@@ -656,6 +657,112 @@ describe('snapshot integrity and interruption recovery', () => {
   }
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each(['starting', 'stopping', 'restarting'])(
+    'rejects a backup while the game is %s',
+    async (status) => {
+      const commands = await activeGame();
+      await prisma.server.update({ where: { id: SERVER_ID }, data: { status } });
+      await expect(backups.createBackup(SERVER_ID)).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      expect(commands).not.toHaveBeenCalled();
+      expect(await prisma.backup.count()).toBe(0);
+    },
+  );
+
+  it.each([
+    'not running',
+    'unexpectedly live',
+    'replaced',
+    'restarting',
+    'paused',
+    'newer',
+    'undated',
+  ])('does not issue commands or publish when the container is %s', async (drift) => {
+    const commands = await activeGame();
+    const driver = await getDriver(NODE_ID);
+    const live = await driver.inspect(SERVER_ID);
+    if (drift === 'unexpectedly live') {
+      await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'offline' } });
+    } else if (drift === 'not running') {
+      await driver.kill(SERVER_ID);
+    } else {
+      vi.spyOn(driver, 'inspect').mockResolvedValue({
+        ...live,
+        ...(drift === 'paused' && { state: 'paused' }),
+        ...(drift === 'replaced' && { id: 'replacement' }),
+        ...(drift === 'newer' && { startedAt: '2099-01-01T00:00:00Z' }),
+        ...(drift === 'undated' && { startedAt: null }),
+        restarting: drift === 'restarting',
+      });
+    }
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('failed');
+    expect((await backups.getBackup(row.id)).error).toMatch(/stop the server/i);
+    expect(commands).not.toHaveBeenCalled();
+    expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
+  });
+
+  it('does not turn a queued offline backup into a live one', async () => {
+    await seedServer();
+    const held = gate();
+    const holder = lifecycle.withServerLock(SERVER_ID, () => held.promise);
+    const start = lifecycle.startServer(SERVER_ID);
+    const row = await backups.createBackup(SERVER_ID).finally(held.open);
+    await Promise.all([holder, start]);
+    expect(await settle(row.id)).toBe('failed');
+    expect((await backups.getBackup(row.id)).error).toMatch(/changed while the backup was queued/i);
+  });
+
+  it('does not publish or resume a different process if the game restarts mid-archive', async () => {
+    const commands = await activeGame();
+    const driver = await getDriver(NODE_ID);
+    const live = await driver.inspect(SERVER_ID);
+    const archive = storage.createServerArchive;
+    vi.spyOn(storage, 'createServerArchive').mockImplementationOnce(async (options) => {
+      const result = await archive(options);
+      vi.spyOn(driver, 'inspect').mockResolvedValue({ ...live, startedAt: '2099-01-01T00:00:00Z' });
+      return result;
+    });
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('failed');
+    expect((await backups.getBackup(row.id)).error).toContain('save-on');
+    expect(commands.mock.calls.map(([, command]) => command)).toEqual([
+      'save-off',
+      'save-all flush',
+    ]);
+    expect(await readdir(serverBackupDir(SERVER_ID))).toEqual([]);
+  });
+
+  it('does not resume saving after a replacement container was reconciled on boot', async () => {
+    const commands = await activeGame();
+    await prisma.backup.create({
+      data: {
+        id: 'bak_previous',
+        serverId: SERVER_ID,
+        name: 'previous',
+        status: 'running',
+        createdAt: new Date(0),
+      },
+    });
+    await backups.recoverInterruptedBackups({ warn: vi.fn() });
+    expect(commands).not.toHaveBeenCalled();
+    expect((await backups.getBackup('bak_previous')).error).toContain('save-on');
+  });
+
+  it('warns instead of sending save-on when startup sees a live container marked offline', async () => {
+    const commands = await activeGame();
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'offline' } });
+    await prisma.backup.create({
+      data: { id: 'bak_drift', serverId: SERVER_ID, name: 'drift', status: 'running' },
+    });
+    const logger = { warn: vi.fn() };
+    await backups.recoverInterruptedBackups(logger);
+    expect(commands).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('save-on'));
+    expect((await backups.getBackup('bak_drift')).error).toContain('save-on');
   });
 
   it('resumes saving before completing and drains jobs before shutdown', async () => {
@@ -689,7 +796,10 @@ describe('snapshot integrity and interruption recovery', () => {
       });
       resume.open();
       await shutdown;
-      expect((await backups.getBackup(row.id)).status).toBe('completed');
+      expect(await backups.getBackup(row.id)).toMatchObject({
+        status: 'completed',
+        error: expect.stringContaining('Recent saves may be missing'),
+      });
     } finally {
       resume.open();
       await backups.drainBackupJobs();
