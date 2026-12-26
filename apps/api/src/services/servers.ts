@@ -34,6 +34,7 @@ import {
 import { stagedPack } from './modpack-boot.js';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
+import { checkBedrockSettings } from '../blueprints/minecraft-bedrock.js';
 import { valheimSchedule } from '../blueprints/valheim.js';
 import { serverDataDir } from '../lib/paths.js';
 import {
@@ -620,6 +621,7 @@ export function resolveVariables(
   log?: FastifyBaseLogger,
   memoryMb?: number,
   previousHeap?: { value: string | undefined; memoryMb: number },
+  previousVariables?: Readonly<Record<string, string>>,
 ): Record<string, string> {
   const errors = new FieldErrors();
   const values: Record<string, string> = {};
@@ -653,6 +655,13 @@ export function resolveVariables(
     if (value !== null) values[variable.key] = value;
   }
 
+  if (blueprint.key === 'minecraft-bedrock') {
+    checkBedrockSettings(
+      values,
+      (key, message) => errors.add(`variables.${key}`, message),
+      previousVariables,
+    );
+  }
   errors.throwIfAny();
   return values;
 }
@@ -1132,6 +1141,7 @@ export async function updateServer(
       log,
       input.limits?.memoryMb ?? server.memoryMb,
       previousHeap,
+      stored,
     );
     if (blueprint.key === 'minecraft-java') {
       const pack = stored['TYPE'] === 'MODRINTH' || values['TYPE'] === 'MODRINTH';

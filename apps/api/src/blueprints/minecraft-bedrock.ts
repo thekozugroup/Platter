@@ -13,13 +13,10 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
   game: 'Minecraft',
   summary: 'The console, mobile and Windows edition. Cross-play with phones and consoles.',
   description: [
-    'Minecraft: Bedrock Edition — the version that ships on consoles, phones, tablets and the',
-    'Microsoft Store. Players on all of those can join the same world.',
-    '',
-    'Bedrock servers are much lighter than Java ones: 1 GB is comfortable for a family world.',
-    'There are no plugins and no mods, and the server speaks no RCON, so Platter drives it',
-    'through the container console instead. Console and phone clients cannot type a port, so',
-    'the mDNS name Platter advertises is usually the easiest way in on a home network.',
+    'Host a Bedrock world for mobile, Windows and console clients. Share the server address',
+    'and UDP port. Some consoles restrict custom servers.',
+    'Use the console for commands. Bedrock uses its own worlds, behavior packs and resource',
+    'packs. Java mods and plugins do not work here.',
   ].join(' '),
   category: 'sandbox',
   image: 'itzg/minecraft-bedrock-server:2026.8.0',
@@ -44,7 +41,7 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
       key: 'VERSION',
       label: 'Server version',
       description:
-        'LATEST tracks the current release. PREVIEW runs the beta build, which only preview clients can join.',
+        'LATEST tracks releases. PREVIEW requires preview clients. EXISTING needs a server executable from a previous install.',
       type: 'string',
       default: 'LATEST',
       max: 32,
@@ -92,7 +89,8 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
     {
       key: 'LEVEL_NAME',
       label: 'World name',
-      description: 'The folder the world is saved into. Changing it starts a new world.',
+      description:
+        'The folder inside worlds/. Choose an existing folder to load it. A new name creates a new world.',
       type: 'string',
       default: 'Bedrock level',
       max: 64,
@@ -134,14 +132,16 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
     {
       key: 'ALLOW_LIST',
       label: 'Allow list only',
-      description: 'When on, only the gamertags listed below can connect.',
+      description:
+        'Restrict access using allowlist.json. To open access, clear Allowed players and turn this off.',
       type: 'boolean',
       default: false,
     },
     {
       key: 'ALLOW_LIST_USERS',
       label: 'Allowed players',
-      description: 'Comma-separated gamertags. Only has an effect when the allow list is on.',
+      description:
+        'Turn on Allow list only before supplying gamertags. Enter a comma-separated list of names or name:XUID pairs. A nonempty list replaces allowlist.json on startup. Clearing this field leaves the file in place.',
       type: 'string',
       default: '',
       max: 4000,
@@ -150,7 +150,7 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
       key: 'OPS',
       label: 'Operators',
       description:
-        'Comma-separated gamertags or XUIDs given operator permission. Cheats must be on for their commands to work.',
+        'Comma-separated XUIDs or gamertags replace permissions.json on startup, including other roles. The image looks up gamertags using mcprofile.io. Clearing this field does not revoke access. While stopped, remove old grants in Files too.',
       type: 'string',
       default: '',
       max: 1000,
@@ -187,6 +187,8 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
     {
       key: 'DEFAULT_PLAYER_PERMISSION_LEVEL',
       label: 'Default permission level',
+      description:
+        'Operator gives every new player elevated privileges. Choose Member for normal play.',
       type: 'enum',
       default: 'member',
       options: [
@@ -238,3 +240,62 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
   features: { console: true, rcon: false, mods: false, worldUpload: true, playerList: true },
   docsUrl: 'https://github.com/itzg/docker-minecraft-bedrock-server',
 };
+
+// The image inserts names verbatim and chooses one list format by looking
+// for a colon anywhere in ALLOW_LIST_USERS. Only validate settings being
+// edited. A pre-existing list can force access restrictions even while the
+// stored toggle is off, so silently dropping the list would open the server.
+export function checkBedrockSettings(
+  values: Record<string, string>,
+  problem: (key: string, message: string) => void,
+  previous?: Readonly<Record<string, string>>,
+): void {
+  const changed = (key: string) =>
+    !previous || (values[key] ?? '') !== (previous[key] ?? (key === 'ALLOW_LIST' ? 'false' : ''));
+  const level = values['LEVEL_NAME'];
+  if (
+    level &&
+    changed('LEVEL_NAME') &&
+    (level === '.' || level === '..' || level.trim() !== level)
+  ) {
+    problem(
+      'LEVEL_NAME',
+      'Choose a world folder name without leading or trailing spaces. The names . and .. are reserved.',
+    );
+  }
+  for (const key of ['MAX_PLAYERS', 'VIEW_DISTANCE', 'TICK_DISTANCE', 'PLAYER_IDLE_TIMEOUT']) {
+    if (values[key] && changed(key) && !Number.isInteger(Number(values[key])))
+      problem(key, 'Use a whole number.');
+  }
+  for (const key of ['ALLOW_LIST_USERS', 'OPS']) {
+    const raw = values[key];
+    const users = key === 'ALLOW_LIST_USERS';
+    if (!raw || !(changed(key) || (users && changed('ALLOW_LIST')))) continue;
+    if (users && values['ALLOW_LIST'] !== 'true') {
+      problem(key, 'Turn on Allow list only, or clear Allowed players before opening access.');
+      continue;
+    }
+    const pairs = users && raw.includes(':');
+    const fields = raw
+      .split(/,|\r?\n/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const list: string[] = [];
+    for (const field of fields) {
+      const [name, id, extra] = field.split(':').map((part) => part.trim());
+      if (!name || /\p{Cc}/u.test(name) || extra !== undefined) break;
+      if (pairs ? !id || !/^\d{1,20}$/.test(id) : id !== undefined) break;
+      list.push(pairs ? `${name}:${id}` : name);
+    }
+    if (list.length === 0 || list.length !== fields.length) {
+      problem(
+        key,
+        users
+          ? 'List gamertags only or give every gamertag a numeric XUID as name:XUID. Separate entries with commas.'
+          : 'Enter comma-separated XUIDs or gamertags. Clear the field to manage permissions.json directly.',
+      );
+      continue;
+    }
+    values[key] = list.join(',');
+  }
+}

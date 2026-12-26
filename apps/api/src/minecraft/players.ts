@@ -288,6 +288,7 @@ const DISPLAY_GAMES = new Set([
   'counter-strike-2',
   'dont-starve-together',
   'factorio',
+  'minecraft-bedrock',
   'rust',
   'terraria',
   'valheim',

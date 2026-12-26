@@ -37,6 +37,18 @@ describe('display names from game announcements', () => {
     },
   );
 
+  it('keeps spaced Bedrock gamertags distinct and excludes the account identifier', () => {
+    for (const name of ['Ada East', 'Ada West']) {
+      for (const [verb, kind] of [
+        ['connected', 'join'],
+        ['disconnected', 'leave'],
+      ]) {
+        const line = `[INFO] Player ${verb}: ${name}, xuid: 1000000000000000`;
+        expect(match('minecraft-bedrock', line)).toEqual({ kind, name });
+      }
+    }
+  });
+
   it('treats a Valheim spawn as a sighting and never identifies a player by a socket', () => {
     expect(match('valheim', `Got character ZDOID from ${name} : 123:1`)).toEqual({
       kind: 'join',

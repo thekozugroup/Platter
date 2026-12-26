@@ -14,6 +14,7 @@ import {
   type BlueprintDefinition,
   type BlueprintServerContext,
 } from '../blueprints/index.js';
+import { checkBedrockSettings } from '../blueprints/minecraft-bedrock.js';
 import { valheimSchedule } from '../blueprints/valheim.js';
 import { internal, invalidState, notFound, zodDetails } from '../lib/errors.js';
 
@@ -466,6 +467,9 @@ export function validateVariables(
     if (value !== null) values[variable.key] = value;
   }
 
+  if (blueprint.key === 'minecraft-bedrock') {
+    checkBedrockSettings(values, (key, message) => addError(errors, key, message));
+  }
   return { ok: Object.keys(errors).length === 0, values, errors };
 }
 

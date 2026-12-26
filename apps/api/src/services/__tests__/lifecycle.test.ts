@@ -2064,3 +2064,64 @@ describe('survival game launchers', () => {
     },
   );
 });
+
+describe('Bedrock access settings', () => {
+  const app = Fastify({ logger: false });
+  it('rejects an access conflict on creation without creating a server or accepting the EULA', async () => {
+    const input = createServerRequestSchema.parse({
+      name: 'Bedrock',
+      blueprintKey: 'minecraft-bedrock',
+      startOnCreate: false,
+      autoStart: false,
+      variables: { EULA: 'false', ALLOW_LIST_USERS: 'Rose', ALLOW_LIST: 'false' },
+    });
+    await expect(
+      createServer(input, { id: OWNER_ID, role: 'owner' }, app.log),
+    ).rejects.toMatchObject({
+      code: 'validation_failed',
+      details: { 'variables.ALLOW_LIST_USERS': [expect.stringContaining('clear Allowed players')] },
+    });
+    expect(await prisma.server.count()).toBe(0);
+  });
+  it('keeps legacy restrictions until explicitly edited and never rewrites native access files', async () => {
+    await seed({ blueprintKey: 'minecraft-bedrock', status: 'offline' });
+    const where = { id: SERVER_ID };
+    const root = lifecycle.serverDataDir(SERVER_ID);
+    await mkdir(root, { recursive: true });
+    const files = ['permissions.json', 'allowlist.json', 'worlds-note.txt'];
+    for (const name of files) await writeFile(path.join(root, name), 'existing data');
+    const legacy = {
+      EULA: 'false',
+      ALLOW_LIST: 'false',
+      ALLOW_LIST_USERS: 'Rose, Harper',
+      OPS: 'Operator One',
+    };
+    const before = await prisma.server.update({
+      where,
+      data: { variables: JSON.stringify(legacy) },
+    });
+    const edit = (server: typeof before, variables: Record<string, string>) =>
+      updateServer(server, { variables }, [], app.log);
+    const renamed = await edit(before, { SERVER_NAME: 'New name' });
+    expect(renamed.variables).toMatchObject(legacy);
+    const current = await prisma.server.findUniqueOrThrow({ where });
+    await expect(edit(current, { ALLOW_LIST_USERS: 'Harper' })).rejects.toMatchObject({
+      code: 'validation_failed',
+    });
+    expect((await prisma.server.findUniqueOrThrow({ where })).variables).toBe(current.variables);
+    const managed = await edit(current, { ALLOW_LIST: 'true' });
+    expect(managed.variables).toMatchObject({
+      ALLOW_LIST_USERS: 'Rose,Harper',
+      ALLOW_LIST: 'true',
+    });
+    const enabled = await prisma.server.findUniqueOrThrow({ where });
+    await expect(edit(enabled, { ALLOW_LIST: 'false' })).rejects.toMatchObject({
+      code: 'validation_failed',
+    });
+    const cleared = await edit(enabled, { ALLOW_LIST: 'false', ALLOW_LIST_USERS: '', OPS: '' });
+    expect(cleared.variables).not.toHaveProperty('OPS');
+    expect(cleared.variables).not.toHaveProperty('ALLOW_LIST_USERS');
+    for (const name of files)
+      expect(await readFile(path.join(root, name), 'utf8')).toBe('existing data');
+  });
+});

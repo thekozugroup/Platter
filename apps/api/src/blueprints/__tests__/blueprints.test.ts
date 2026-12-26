@@ -780,3 +780,81 @@ describe('image settings for survival games', () => {
     ).toBe(false);
   });
 });
+
+describe('Bedrock launcher settings', () => {
+  const game = getBlueprint('minecraft-bedrock');
+  const settings = { EULA: 'false' };
+  it('normalizes permitted name lists without adding privileges, startup archives or hidden ports', () => {
+    const result = validateVariables(game, {
+      ...settings,
+      ALLOW_LIST: 'true',
+      ALLOW_LIST_USERS: ' Rose White,\n Harper ',
+      OPS: '1000000000000000,\r\n Ada Blue',
+      MEMBERS: 'bad',
+      VISITORS: 'bad',
+      MC_PACK: '/data/ignore',
+      FORCE_WORLD_COPY: 'true',
+      SERVER_PORT: '1',
+    });
+    expect(result.ok).toBe(true);
+    const env = buildEnvironment(game, result.values, serverContext());
+    expect(env).toMatchObject({
+      EULA: 'false',
+      ALLOW_LIST: 'true',
+      ALLOW_LIST_USERS: 'Rose White,Harper',
+      OPS: '1000000000000000,Ada Blue',
+      SERVER_PORT: '19132',
+    });
+    for (const key of ['MC_PACK', 'FORCE_WORLD_COPY', 'MEMBERS', 'VISITORS'])
+      expect(env).not.toHaveProperty(key);
+  });
+
+  it('keeps name to XUID pairs and permits a file-managed allow list with no users variable', () => {
+    const enabled = { ...settings, ALLOW_LIST: 'true' };
+    const pairs = validateVariables(game, {
+      ...enabled,
+      ALLOW_LIST_USERS: 'Rose : 1234567890, Oliver:0987654321',
+    });
+    expect(pairs.values.ALLOW_LIST_USERS).toBe('Rose:1234567890,Oliver:0987654321');
+    const managed = validateVariables(game, { ...enabled, ALLOW_LIST_USERS: '', OPS: '' });
+    expect(managed.ok).toBe(true);
+    const env = buildEnvironment(game, managed.values, serverContext());
+    expect(env.ALLOW_LIST).toBe('true');
+    expect(env).not.toHaveProperty('OPS');
+    expect(env).not.toHaveProperty('ALLOW_LIST_USERS');
+  });
+
+  it.each([
+    ['ALLOW_LIST_USERS', 'Rose:123, Oliver'],
+    ['ALLOW_LIST_USERS', 'Rose:text'],
+    ['ALLOW_LIST_USERS', 'Rose:1:2'],
+    ['ALLOW_LIST_USERS', ',,'],
+    ['OPS', 'Rose:123'],
+    ['OPS', '  '],
+    ['MAX_PLAYERS', '2.5'],
+    ['VIEW_DISTANCE', '8.5'],
+    ['TICK_DISTANCE', '4.5'],
+    ['PLAYER_IDLE_TIMEOUT', '0.5'],
+    ['LEVEL_NAME', '.'],
+    ['LEVEL_NAME', '..'],
+    ['LEVEL_NAME', ' world '],
+  ])('rejects an ambiguous %s value %j', (key, value) => {
+    expect(
+      validateVariables(game, { ...settings, ALLOW_LIST: 'true', [key]: value }).errors[
+        'variables.' + key
+      ],
+    ).toHaveLength(1);
+  });
+  it('requires a deliberate access choice when an allow-list setting would be overridden', () => {
+    for (const requested of [{}, { ALLOW_LIST: 'false' }]) {
+      const result = validateVariables(game, {
+        ...settings,
+        ...requested,
+        ALLOW_LIST_USERS: 'Rose',
+      });
+      expect(result.errors['variables.ALLOW_LIST_USERS']).toEqual([
+        expect.stringContaining('clear Allowed players'),
+      ]);
+    }
+  });
+});
