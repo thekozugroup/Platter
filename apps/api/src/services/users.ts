@@ -10,7 +10,7 @@ import {
   type User,
   type UserRole,
 } from '@platter/shared';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import { alreadyExists, badRequest, conflict, forbidden, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { hashPassword } from '../lib/password.js';
@@ -214,7 +214,7 @@ export async function updateUser(
   const passwordHash =
     input.password !== undefined ? await hashPassword(input.password) : undefined;
 
-  const { updated, wasSuspended } = await prisma.$transaction(async (tx) => {
+  const { updated, wasSuspended } = await writeTransaction(async (tx) => {
     const target = await tx.user.findUnique({ where: { id } });
     if (!target) throw notFound('user');
     assertCanAct(actor, target);
@@ -254,37 +254,26 @@ export async function updateUser(
     if (passwordHash !== undefined) data.passwordHash = passwordHash;
 
     const updatedRow = await tx.user.update({ where: { id }, data });
+    // A credential reset and revocation either both commit or both roll back.
+    if (passwordHash !== undefined) {
+      await tx.session.updateMany({
+        where: { userId: id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      await tx.apiKey.deleteMany({ where: { userId: id } });
+    }
     return { updated: updatedRow, wasSuspended: target.suspended };
   });
 
   if (input.suspended !== undefined || input.role !== undefined || passwordHash !== undefined) {
     options.onAccessChange?.(updated.id);
   }
-  // Side effects outside the transaction: neither needs the same atomicity guarantee, and
-  // both do meaningful I/O of their own (hashing already happened; this is driver calls
-  // and further writes) that has no business holding the transaction open.
-  if (passwordHash !== undefined) {
-    await revokeSessionsAndApiKeys(updated.id);
-  }
+  // Stop games after releasing the write lock.
   if (input.suspended === true && !wasSuspended) {
     await suspendUserServers(updated.id, actor.id, options.logger);
   }
 
   return toUserDto(updated, await serverCountOf(updated.id));
-}
-
-/** Password changes revoke every session and every API key — see `changePasswordRequestSchema`
- * in `routes/auth.ts` for the self-service equivalent this mirrors. Sessions are revoked
- * (kept, marked dead) the same way `revokeAllRefreshTokens` does; API keys have no revoked
- * flag in the schema, so "revoked" means deleted, the same as `DELETE /auth/keys/:keyId`. */
-async function revokeSessionsAndApiKeys(userId: string): Promise<void> {
-  await prisma.$transaction([
-    prisma.session.updateMany({
-      where: { userId, revokedAt: null },
-      data: { revokedAt: new Date() },
-    }),
-    prisma.apiKey.deleteMany({ where: { userId } }),
-  ]);
 }
 
 function bestStopAction(status: ServerStatus): PowerAction | null {
@@ -351,7 +340,7 @@ export async function deleteUser(
   actor: AuthenticatedUser,
   options: DeleteUserOptions = {},
 ): Promise<void> {
-  await prisma.$transaction(async (tx) => {
+  await writeTransaction(async (tx) => {
     const target = await tx.user.findUnique({ where: { id } });
     if (!target) throw notFound('user');
     assertCanAct(actor, target);

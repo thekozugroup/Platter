@@ -6,11 +6,7 @@ import { API_PREFIX, PlatterError, idSchema, readFileQuerySchema } from '@platte
 import { prisma } from '../db.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
 import { forbidden, notFound, tokenExpired } from '../lib/errors.js';
-import {
-  AUTH_USER_SELECT,
-  effectiveServerPermissions,
-  toAuthenticatedUser,
-} from '../plugins/auth.js';
+import { loadAuthUser, effectiveServerPermissions } from '../plugins/auth.js';
 import { getBackupDownload } from '../services/backups.js';
 import { getServerFileForDownload } from '../services/files.js';
 
@@ -62,6 +58,7 @@ const statusId = z.string().regex(/^[a-f0-9]{32}$/);
 
 type Grant = {
   owner: string;
+  familyId: string;
   expires: number;
   timer: NodeJS.Timeout;
   claim?: { target: Target; digest: Buffer; paired: boolean };
@@ -69,9 +66,9 @@ type Grant = {
   outcome?: { state: 'failed' } | { state: 'accepted'; sizeBytes: number };
 };
 
-async function allowed(owner: string, target: Target) {
+async function allowed(grant: Grant, target: Target) {
   const [account, row] = await Promise.all([
-    prisma.user.findUnique({ where: { id: owner }, select: AUTH_USER_SELECT }),
+    loadAuthUser(grant.owner, grant.familyId),
     prisma.server.findUnique({
       where: { id: target.serverId },
       select: { id: true, ownerId: true },
@@ -81,9 +78,7 @@ async function allowed(owner: string, target: Target) {
   const permission = target.kind === 'backup' ? 'backups.read' : 'files.read';
   const held = await effectiveServerPermissions(
     {
-      user: toAuthenticatedUser(account),
-      via: 'jwt',
-      apiKeyId: null,
+      user: account,
       scopes: new Set([permission]),
     },
     row,
@@ -93,7 +88,7 @@ async function allowed(owner: string, target: Target) {
 
 function browser(request: FastifyRequest) {
   if (request.auth?.via !== 'jwt') throw forbidden();
-  return request.auth.user.id;
+  return request.auth;
 }
 
 /** Each instance holds only unredeemed claims, active handoffs and brief status receipts.
@@ -108,8 +103,9 @@ export function browserDownloads() {
     clearTimeout(grant.timer);
     grant.opening?.abort();
   }
-  function revoke(owner: string) {
-    for (const [id, grant] of grants) if (grant.owner === owner) erase(id);
+  function revoke(owner: string, familyId?: string) {
+    for (const [id, grant] of grants)
+      if (grant.owner === owner && (!familyId || grant.familyId === familyId)) erase(id);
   }
   const routes: FastifyPluginAsync = async (fastify) => {
     const app = fastify.withTypeProvider<ZodTypeProvider>();
@@ -123,7 +119,11 @@ export function browserDownloads() {
     });
 
     function issue(request: FastifyRequest, reply: FastifyReply, target: Target) {
-      const owner = browser(request);
+      const {
+        user: { id: owner },
+        familyId,
+        validUntil,
+      } = browser(request);
       if (
         grants.size >= 256 ||
         Array.from(grants.values()).filter((g) => g.owner === owner).length >= 8
@@ -132,10 +132,8 @@ export function browserDownloads() {
           'rate_limited',
           'Too many downloads are starting. Try again shortly.',
         );
-      // The ordinary per-server preHandler already verified this JWT.
-      const jwt = app.jwt.decode<{ exp: number }>(request.headers.authorization!.slice(7).trim());
       const now = Date.now();
-      const expires = Math.min(now + TTL, (jwt?.exp ?? 0) * 1000);
+      const expires = Math.min(now + TTL, validUntil);
       if (!Number.isFinite(expires) || expires - now < 1000) throw tokenExpired();
 
       const id = randomBytes(16).toString('hex');
@@ -151,6 +149,7 @@ export function browserDownloads() {
         });
       grants.set(id, {
         owner,
+        familyId,
         expires,
         timer: setTimeout(() => erase(id), expires - now).unref(),
         claim: { target, digest: hash(token, nonce), paired: !!nonce },
@@ -188,7 +187,13 @@ export function browserDownloads() {
       },
       async (request) => {
         const grant = grants.get(request.body.id);
-        if (!grant || grant.owner !== browser(request) || grant.expires <= Date.now())
+        const session = browser(request);
+        if (
+          !grant ||
+          grant.owner !== session.user.id ||
+          grant.familyId !== session.familyId ||
+          grant.expires <= Date.now()
+        )
           throw notFound('download');
         if (grant.outcome) erase(request.body.id);
         return grant.outcome ?? { state: 'pending' };
@@ -240,12 +245,12 @@ export function browserDownloads() {
         const signal = AbortSignal.any([clientAbortSignal(reply), grant.opening.signal]);
         let file: Awaited<ReturnType<typeof attachment>> | undefined;
         try {
-          if (!(await allowed(grant.owner, claim.target))) throw forbidden();
+          if (!(await allowed(grant, claim.target))) throw forbidden();
           file = await attachment(claim.target, signal);
           // Opening a busy transfer can queue. Check the live account, owner and
           // permission after that wait, before a single byte reaches the caller.
           if (
-            !(await allowed(grant.owner, claim.target)) ||
+            !(await allowed(grant, claim.target)) ||
             signal.aborted ||
             grant.expires <= Date.now()
           )

@@ -1,7 +1,7 @@
 import fastifyCors from '@fastify/cors';
 import fastifyHelmet from '@fastify/helmet';
 import fastifyRateLimit, { type RateLimitOptions } from '@fastify/rate-limit';
-import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { PlatterError } from '@platter/shared';
 import { config, isProduction } from '../config.js';
 
@@ -20,6 +20,48 @@ export const BODY_LIMIT_BYTES = 2 * 1024 * 1024;
  * refreshing an existing session.
  */
 export const AUTH_RATE_LIMIT: RateLimitOptions = { max: 10, timeWindow: '1 minute' };
+
+/** A cold browser load checks for a cookie. Tabs and devices on one LAN
+ * share the same source address. Bound that total separately from the
+ * smaller number of credentials we are willing to reject per minute. */
+export const REFRESH_RATE_LIMIT: RateLimitOptions = { max: 30, timeWindow: '1 minute' };
+
+export function protectRefresh(app: FastifyInstance) {
+  const failures = app.createRateLimit({
+    max: 10,
+    timeWindow: '1 minute',
+    keyGenerator: rateLimitKey,
+  });
+  // Reserve attempts until verification finishes, so concurrent requests
+  // cannot all spend the last attempt. Only active sources live in this map.
+  const pending = new Map<string, number>();
+  return async function verify<T>(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    rotate: () => Promise<T>,
+  ): Promise<T> {
+    const limit = await failures(request, { increment: false });
+    const key = limit.key;
+    const active = pending.get(key) ?? 0;
+    if (!limit.isAllowed && active >= limit.remaining) {
+      const retry = limit.remaining > 0 ? 1 : Math.max(1, limit.ttlInSeconds);
+      reply.header('Retry-After', retry);
+      throw new PlatterError('rate_limited', 'Too many session checks. Try again shortly.');
+    }
+    pending.set(key, active + 1);
+    try {
+      return await rotate();
+    } catch (error) {
+      if (error instanceof PlatterError && (error.status === 401 || error.status === 403))
+        await failures(request);
+      throw error;
+    } finally {
+      const remaining = (pending.get(key) ?? 1) - 1;
+      if (remaining) pending.set(key, remaining);
+      else pending.delete(key);
+    }
+  };
+}
 
 /** Even stricter for the endpoints that mint long-lived credentials. */
 export const SENSITIVE_RATE_LIMIT: RateLimitOptions = { max: 5, timeWindow: '1 minute' };

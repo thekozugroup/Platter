@@ -166,6 +166,26 @@ function closeCode(socket: WebSocket) {
 }
 
 describe('live console permissions', () => {
+  it('closes the signed-out session immediately while another device keeps receiving logs', async () => {
+    const admin = await createTestUser('admin');
+    const first = await viewer(admin.accessToken);
+    await first.ready();
+    const login = await app.issueRefreshToken(admin);
+    const second = await viewer(app.issueAccessToken(admin, login.familyId));
+    await second.ready();
+    const hub = getLogHub(serverId);
+    expect(hub.subscriberCount).toBe(2);
+    const closed = closeCode(second.client);
+    const rotated = await app.rotateRefreshToken(login.token);
+    expect(hub.subscriberCount).toBe(2);
+    await app.revokeRefreshToken(rotated.token);
+    expect(await closed).toBe(WS_CLOSE.accessChanged);
+    expect(hub.subscriberCount).toBe(1);
+    hub.system('only a signed-in browser can read this');
+    await wait(() => expect(JSON.stringify(first.frames)).toContain('only a signed-in browser'));
+    expect(JSON.stringify(second.frames)).not.toContain('only a signed-in browser');
+  });
+
   it('unsubscribes the changed grant immediately, leaves other viewers alone and refreshes write access', async () => {
     const owner = await viewer();
     await owner.ready();

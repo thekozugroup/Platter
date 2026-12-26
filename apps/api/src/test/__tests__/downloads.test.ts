@@ -19,6 +19,13 @@ const app = await buildTestApp();
 const owner = await createTestUser();
 const member = await createTestUser('member');
 const headers = { ...authHeaders(owner), 'sec-fetch-site': 'same-origin' };
+async function newLogin() {
+  const refresh = await app.issueRefreshToken(owner);
+  Object.assign(
+    headers,
+    authHeaders({ accessToken: app.issueAccessToken(owner, refresh.familyId) }),
+  );
+}
 const serverId = newId('srv');
 const id = newId('bak');
 const root = `${API_PREFIX}/servers/${serverId}`;
@@ -179,6 +186,29 @@ it('requires the same resource permission after issue, including revocation or s
   expect((await status(b, h)).json()).toEqual({ state: 'failed' });
 });
 
+it('isolates pending downloads across logins and checks the family again after cookie reuse', async () => {
+  const session = await app.issueRefreshToken(owner);
+  const other = {
+    ...headers,
+    ...authHeaders({ accessToken: app.issueAccessToken(owner, session.familyId) }),
+  };
+  const first = await grant();
+  const second = await grant(file, { path }, other);
+  expect((await status(first, other)).statusCode).toBe(404);
+  expect((await status(second)).statusCode).toBe(404);
+  const rotated = await app.rotateRefreshToken(session.token);
+  expect((await status(second, other)).json()).toEqual({ state: 'pending' });
+  await expect(app.rotateRefreshToken(session.token)).rejects.toMatchObject({
+    code: 'token_expired',
+  });
+  expect((await consume(second)).statusCode).toBe(204);
+  expect((await status(second, other)).statusCode).toBe(401);
+  await expect(app.rotateRefreshToken(rotated.token)).rejects.toMatchObject({
+    code: 'token_expired',
+  });
+  expect((await consume(first)).rawPayload).toEqual(bytes);
+});
+
 it('rejects expired or logged-out claims and bounds outstanding starts per account', async () => {
   const expired = await grant();
   const later = Date.now() + 31_000;
@@ -193,6 +223,8 @@ it('rejects expired or logged-out claims and bounds outstanding starts per accou
   expect((await issue()).statusCode).toBe(429);
   await app.inject({ method: 'POST', url: API_PREFIX + '/auth/logout', headers, payload: {} });
   expect((await consume(pending)).statusCode).toBe(204);
+  expect((await issue()).statusCode).toBe(401);
+  await newLogin();
   expect((await issue()).statusCode).toBe(200);
 });
 
@@ -223,6 +255,8 @@ it('cancels an opening transfer when its owner logs out', async () => {
     await waiting;
     await app.inject({ method: 'POST', url: API_PREFIX + '/auth/logout', headers, payload: {} });
     expect((await pending).statusCode).toBe(204);
+    expect((await status(ticket)).statusCode).toBe(401);
+    await newLogin();
     expect((await status(ticket)).statusCode).toBe(404);
   } finally {
     open.mockRestore();

@@ -1,6 +1,6 @@
 import fastifyCookie from '@fastify/cookie';
 import fastifyJwt from '@fastify/jwt';
-import type { Server as ServerRecord } from '@prisma/client';
+import type { Prisma, Server as ServerRecord } from '@prisma/client';
 import type {
   FastifyInstance,
   FastifyPluginAsync,
@@ -16,7 +16,7 @@ import {
   type UserRole,
 } from '@platter/shared';
 import { config, isProduction } from '../config.js';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import { ConsoleGrants } from '../lib/console-grants.js';
 import { forbidden, internal, notFound, tokenExpired, unauthenticated } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
@@ -37,17 +37,25 @@ export interface AuthenticatedUser {
   createdAt: Date;
 }
 
-export interface AuthContext {
+/** Browser sessions are tied to one rotating refresh family. API keys
+ * instead carry their own immutable scope limit. */
+export interface BrowserAuth {
   user: AuthenticatedUser;
-  via: 'jwt' | 'apikey';
-  /** Set only for `apikey`, so audit entries can name the key that acted. */
-  apiKeyId: string | null;
-  /**
-   * What this credential may do, on top of what the user may do. `null` is unrestricted —
-   * always the case for a browser session, and for a key minted without scopes.
-   */
-  scopes: ReadonlySet<ApiKeyScope> | null;
+  via: 'jwt';
+  apiKeyId: null;
+  scopes: null;
+  familyId: string;
+  validUntil: number;
 }
+
+export type AuthContext =
+  | BrowserAuth
+  | {
+      user: AuthenticatedUser;
+      via: 'apikey';
+      apiKeyId: string;
+      scopes: ReadonlySet<ApiKeyScope> | null;
+    };
 
 export interface RefreshTokenMeta {
   userAgent?: string | null;
@@ -57,6 +65,7 @@ export interface RefreshTokenMeta {
 export interface IssuedRefreshToken {
   token: string;
   sessionId: string;
+  familyId: string;
   expiresAt: Date;
 }
 
@@ -64,11 +73,8 @@ export interface RotatedRefreshToken extends IssuedRefreshToken {
   user: AuthenticatedUser;
 }
 
-export interface SocketAuth extends AuthContext {
-  validUntil: number;
-}
-
 interface AccessTokenPayload {
+  fid: string;
   exp?: number;
   sub: string;
   role: UserRole;
@@ -107,16 +113,19 @@ declare module 'fastify' {
     /** For routes with no `:serverId` to hang a per-server permission off. */
     requireScope(scope: ApiKeyScope): preHandlerHookHandler;
 
-    issueAccessToken(user: AuthenticatedUser): string;
+    issueAccessToken(user: AuthenticatedUser, familyId: string): string;
     issueRefreshToken(
       user: AuthenticatedUser,
       meta?: RefreshTokenMeta,
+      tx?: Prisma.TransactionClient,
     ): Promise<IssuedRefreshToken>;
     rotateRefreshToken(token: string, meta?: RefreshTokenMeta): Promise<RotatedRefreshToken>;
-    revokeRefreshToken(token: string): Promise<void>;
-    revokeAllRefreshTokens(userId: string): Promise<void>;
+    revokeRefreshToken(
+      token: string | undefined,
+      session?: BrowserAuth,
+    ): Promise<{ userId: string; familyId: string } | null>;
     /** Verifies an access token off the wire (the console socket's `auth` frame). */
-    verifySocketToken(token: string): Promise<SocketAuth>;
+    verifySocketToken(token: string): Promise<BrowserAuth>;
     consoleGrants: ConsoleGrants;
   }
 }
@@ -213,8 +222,21 @@ function isExpiredJwtError(error: unknown): boolean {
   return code === 'FAST_JWT_EXPIRED' || code === 'FST_JWT_AUTHORIZATION_TOKEN_EXPIRED';
 }
 
-export async function loadAuthUser(userId: string): Promise<AuthenticatedUser | null> {
-  const row = await prisma.user.findUnique({ where: { id: userId }, select: AUTH_USER_SELECT });
+export function activeFamily(familyId: string) {
+  return { sessions: { some: { familyId, revokedAt: null, expiresAt: { gt: new Date() } } } };
+}
+
+export async function loadAuthUser(
+  userId: string,
+  familyId: string,
+): Promise<AuthenticatedUser | null> {
+  // Fold the indexed family predicate into the user lookup already needed
+  // to see live roles and suspension. Never authorize a revoked generation
+  // unless the same login still has a current refresh token.
+  const row = await prisma.user.findUnique({
+    where: { id: userId, ...activeFamily(familyId) },
+    select: AUTH_USER_SELECT,
+  });
   return row ? toAuthenticatedUser(row) : null;
 }
 
@@ -282,7 +304,7 @@ function parsePermissions(
  * Someone with no relationship to the server at all holds nothing.
  */
 export async function effectiveServerPermissions(
-  auth: AuthContext,
+  auth: Pick<AuthContext, 'user' | 'scopes'>,
   server: Pick<ServerRecord, 'id' | 'ownerId'>,
   log?: PermissionLogger,
 ): Promise<ReadonlySet<ServerPermission>> {
@@ -355,16 +377,23 @@ const authPlugin: FastifyPluginAsync = async (app) => {
     return payload;
   }
 
-  async function resolveJwt(token: string): Promise<SocketAuth> {
+  async function resolveJwt(token: string): Promise<BrowserAuth> {
     const payload = verifyAccessToken(token);
     if (typeof payload.exp !== 'number' || !Number.isSafeInteger(payload.exp * 1000))
       throw unauthenticated('That token is not valid.');
-    const user = await loadAuthUser(payload.sub);
-    // The token is signed and unexpired but the account is gone: treat it as no
-    // credentials at all rather than as a server error.
-    if (!user) throw unauthenticated('That token is not valid.');
+    // Old unbound access tokens must rotate once before they can be used.
+    if (typeof payload.fid !== 'string' || !payload.fid) throw tokenExpired();
+    const user = await loadAuthUser(payload.sub, payload.fid);
+    if (!user) throw tokenExpired();
     if (user.suspended) throw forbidden('This account is suspended.');
-    return { user, via: 'jwt', apiKeyId: null, scopes: null, validUntil: payload.exp * 1000 };
+    return {
+      user,
+      via: 'jwt',
+      apiKeyId: null,
+      scopes: null,
+      familyId: payload.fid,
+      validUntil: payload.exp * 1000,
+    };
   }
 
   async function resolveApiKey(token: string): Promise<AuthContext> {
@@ -518,8 +547,13 @@ const authPlugin: FastifyPluginAsync = async (app) => {
   // Tokens
   // -------------------------------------------------------------------------
 
-  app.decorate('issueAccessToken', (user: AuthenticatedUser): string => {
-    const payload: AccessTokenPayload = { sub: user.id, role: user.role, typ: 'access' };
+  app.decorate('issueAccessToken', (user: AuthenticatedUser, familyId: string): string => {
+    const payload: AccessTokenPayload = {
+      fid: familyId,
+      sub: user.id,
+      role: user.role,
+      typ: 'access',
+    };
     return app.jwt.sign(payload);
   });
 
@@ -527,12 +561,13 @@ const authPlugin: FastifyPluginAsync = async (app) => {
     user: AuthenticatedUser,
     familyId: string,
     meta: RefreshTokenMeta | undefined,
+    tx: Prisma.TransactionClient = prisma,
   ): Promise<IssuedRefreshToken> {
     const token = randomToken();
     const sessionId = newId('ses');
     const expiresAt = new Date(Date.now() + config.refreshTokenTtlSeconds * 1000);
 
-    await prisma.session.create({
+    await tx.session.create({
       data: {
         id: sessionId,
         userId: user.id,
@@ -544,15 +579,19 @@ const authPlugin: FastifyPluginAsync = async (app) => {
       },
     });
 
-    return { token, sessionId, expiresAt };
+    return { token, sessionId, familyId, expiresAt };
   }
 
   app.decorate(
     'issueRefreshToken',
-    async (user: AuthenticatedUser, meta?: RefreshTokenMeta): Promise<IssuedRefreshToken> => {
+    async (
+      user: AuthenticatedUser,
+      meta?: RefreshTokenMeta,
+      tx?: Prisma.TransactionClient,
+    ): Promise<IssuedRefreshToken> => {
       // A fresh login starts a new family, so revoking one compromised chain does not sign
       // the user out of their other devices.
-      return createSession(user, newId('ses'), meta);
+      return createSession(user, newId('ses'), meta, tx);
     },
   );
 
@@ -560,65 +599,68 @@ const authPlugin: FastifyPluginAsync = async (app) => {
     'rotateRefreshToken',
     async (token: string, meta?: RefreshTokenMeta): Promise<RotatedRefreshToken> => {
       const tokenHash = sha256Hex(token);
-      const session = await prisma.session.findUnique({
-        where: { tokenHash },
-        select: {
-          id: true,
-          familyId: true,
-          revokedAt: true,
-          expiresAt: true,
-          user: { select: AUTH_USER_SELECT },
-        },
-      });
-
-      if (!session) throw tokenExpired();
-
-      if (session.revokedAt !== null) {
-        // A rotated token being presented again means either a replay or a stolen cookie
-        // that raced the legitimate client. We cannot tell which, so the whole chain of
-        // tokens descended from that login is burned and the user re-authenticates.
-        await prisma.session.updateMany({
-          where: { familyId: session.familyId, revokedAt: null },
-          data: { revokedAt: new Date() },
+      const result = await writeTransaction(async (tx) => {
+        const session = await tx.session.findUnique({
+          where: { tokenHash },
+          select: {
+            id: true,
+            familyId: true,
+            userId: true,
+            revokedAt: true,
+            expiresAt: true,
+            user: { select: AUTH_USER_SELECT },
+          },
         });
-        app.log.warn(
-          { familyId: session.familyId },
-          'refresh token reuse detected; family revoked',
-        );
+        if (!session || session.expiresAt.getTime() <= Date.now()) throw tokenExpired();
+        const { familyId, userId } = session;
+        if (session.revokedAt !== null) {
+          // Commit revocation before reporting reuse. Throwing inside the
+          // transaction would roll back the protection.
+          await tx.session.updateMany({
+            where: { familyId, userId, revokedAt: null },
+            data: { revokedAt: new Date() },
+          });
+          return { reused: true, familyId, userId } as const;
+        }
+        const user = toAuthenticatedUser(session.user);
+        if (user.suspended) throw forbidden('This account is suspended.');
+        await tx.session.update({ where: { id: session.id }, data: { revokedAt: new Date() } });
+        const issued = await createSession(user, familyId, meta, tx);
+        return { reused: false, issued: { ...issued, user } } as const;
+      });
+      if (result.reused) {
+        app.consoleGrants.changed(result.userId, undefined, result.familyId);
+        app.log.warn({ familyId: result.familyId }, 'refresh token reuse detected; family revoked');
         throw tokenExpired();
       }
-
-      if (session.expiresAt.getTime() <= Date.now()) throw tokenExpired();
-
-      const user = toAuthenticatedUser(session.user);
-      if (user.suspended) throw forbidden('This account is suspended.');
-
-      await prisma.session.update({
-        where: { id: session.id },
-        data: { revokedAt: new Date() },
-      });
-      const issued = await createSession(user, session.familyId, meta);
-      return { ...issued, user };
+      return result.issued;
     },
   );
 
-  app.decorate('revokeRefreshToken', async (token: string): Promise<void> => {
-    // updateMany, not update: signing out twice, or with a token we never issued, is a
-    // no-op rather than a 404.
-    await prisma.session.updateMany({
-      where: { tokenHash: sha256Hex(token), revokedAt: null },
-      data: { revokedAt: new Date() },
+  app.decorate('revokeRefreshToken', async (token: string | undefined, session?: BrowserAuth) => {
+    // The rotating cookie is the current browser login. Its predecessor
+    // may still be in flight. Close that family, never an unrelated device.
+    const target = await writeTransaction(async (tx) => {
+      const fromCookie = token
+        ? await tx.session.findUnique({
+            where: { tokenHash: sha256Hex(token) },
+            select: { familyId: true, userId: true },
+          })
+        : null;
+      const current =
+        fromCookie ?? (session ? { familyId: session.familyId, userId: session.user.id } : null);
+      if (current)
+        await tx.session.updateMany({
+          where: { ...current, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      return current;
     });
+    if (target) app.consoleGrants.changed(target.userId, undefined, target.familyId);
+    return target;
   });
 
-  app.decorate('revokeAllRefreshTokens', async (userId: string): Promise<void> => {
-    await prisma.session.updateMany({
-      where: { userId, revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
-  });
-
-  app.decorate('verifySocketToken', async (token: string): Promise<SocketAuth> => {
+  app.decorate('verifySocketToken', async (token: string): Promise<BrowserAuth> => {
     return resolveJwt(token);
   });
 };
@@ -640,7 +682,7 @@ export function requireServer(request: FastifyRequest): ServerRecord {
  * Standalone form for callers that hold an instance but not a request — the console socket
  * verifies its `auth` frame outside any route's preHandler chain.
  */
-export function verifySocketToken(app: FastifyInstance, token: string): Promise<SocketAuth> {
+export function verifySocketToken(app: FastifyInstance, token: string): Promise<BrowserAuth> {
   return app.verifySocketToken(token);
 }
 

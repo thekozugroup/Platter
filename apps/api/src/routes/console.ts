@@ -22,7 +22,7 @@ import { recordAudit } from '../services/audit.js';
 import { getBlueprint, supportsConsoleInput } from '../services/blueprints.js';
 import { sendCommand } from '../services/lifecycle.js';
 import { websocketConnections } from '../services/metrics.js';
-import { loadAuthUser, type ServerRecord, type SocketAuth } from '../plugins/auth.js';
+import { loadAuthUser, type ServerRecord, type BrowserAuth } from '../plugins/auth.js';
 
 /**
  * The console socket: one connection per open console, carrying scrollback, live output,
@@ -111,12 +111,13 @@ interface ConsoleAccess {
  */
 async function resolveAccess(
   serverId: string,
-  userId: string,
+  auth: BrowserAuth,
   log: FastifyRequest['log'],
 ): Promise<ConsoleAccess | null> {
+  const userId = auth.user.id;
   const [server, user] = await Promise.all([
     prisma.server.findUnique({ where: { id: serverId } }),
-    loadAuthUser(userId),
+    loadAuthUser(userId, auth.familyId),
   ]);
   if (!server || !user || user.suspended) return null;
 
@@ -157,7 +158,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
     const { serverId } = request.params as { serverId?: string };
     const log = request.log;
 
-    let authed: SocketAuth | null = null;
+    let authed: BrowserAuth | null = null;
     let unwatch: (() => void) | undefined;
     let expiry: NodeJS.Timeout | undefined;
     let authStarted = false;
@@ -296,7 +297,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
       if (authStarted || closed) return;
       authStarted = true; // Reserve this handshake before the first asynchronous check.
 
-      let context: SocketAuth;
+      let context: BrowserAuth;
       try {
         context = await fastify.verifySocketToken(token);
       } catch {
@@ -311,8 +312,13 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const accessChanged = () => shutdown(WS_CLOSE.accessChanged, 'console access changed');
-      unwatch = fastify.consoleGrants.watch(context.user.id, serverId, accessChanged);
-      const access = await resolveAccess(serverId, context.user.id, log);
+      unwatch = fastify.consoleGrants.watch(
+        context.user.id,
+        serverId,
+        context.familyId,
+        accessChanged,
+      );
+      const access = await resolveAccess(serverId, context, log);
       if (closed) return;
       if (!access) {
         shutdown(WS_CLOSE.gone, 'no such server');
@@ -369,7 +375,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
         checking = true;
         let current: ConsoleAccess | null;
         try {
-          current = await resolveAccess(serverId, context.user.id, log);
+          current = await resolveAccess(serverId, context, log);
         } catch {
           return accessChanged();
         } finally {
@@ -417,7 +423,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
       try {
         await previous;
         if (!grantActive()) return;
-        const current = await resolveAccess(serverId, authed.user.id, log);
+        const current = await resolveAccess(serverId, authed, log);
         if (!grantActive()) return;
         if (!current) return shutdown(WS_CLOSE.gone, 'no such server');
         if (!current.canWrite) return shutdown(WS_CLOSE.accessChanged, 'console access changed');

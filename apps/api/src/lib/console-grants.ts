@@ -3,13 +3,13 @@
  * subscribe before reading their grants, so a racing change closes the handshake
  * too. Other processes and out-of-band edits are covered by fresh database reads.
  */
-type Subscription = { serverId: string; invalidate: () => void };
+type Subscription = { serverId: string; familyId: string; invalidate: () => void };
 
 export class ConsoleGrants {
   readonly #watchers = new Map<string, Set<Subscription>>();
 
-  watch(userId: string, serverId: string, invalidate: () => void): () => void {
-    const entry = { serverId, invalidate };
+  watch(userId: string, serverId: string, familyId: string, invalidate: () => void): () => void {
+    const entry = { serverId, familyId, invalidate };
     const set = this.#watchers.get(userId) ?? new Set<Subscription>();
     set.add(entry);
     this.#watchers.set(userId, set);
@@ -18,11 +18,15 @@ export class ConsoleGrants {
     };
   }
 
-  changed(userId: string, serverId?: string): void {
+  changed(userId: string, serverId?: string, familyId?: string): void {
     const watched = this.#watchers.get(userId);
     if (!watched) return;
     for (const entry of [...watched]) {
-      if (serverId === undefined || entry.serverId === serverId) entry.invalidate();
+      if (
+        (serverId === undefined || entry.serverId === serverId) &&
+        (familyId === undefined || entry.familyId === familyId)
+      )
+        entry.invalidate();
     }
   }
 }

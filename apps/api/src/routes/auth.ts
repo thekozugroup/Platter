@@ -1,7 +1,9 @@
 import type { FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
+import type { User as Account } from '@prisma/client';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
+  PlatterError,
   apiKeySchema,
   authResponseSchema,
   changePasswordRequestSchema,
@@ -20,12 +22,13 @@ import {
   type UserRole,
 } from '@platter/shared';
 import { config } from '../config.js';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import {
   alreadyExists,
   badRequest,
   forbidden,
   invalidCredentials,
+  isPrismaKnownError,
   notFound,
   tokenExpired,
   unauthenticated,
@@ -43,13 +46,21 @@ import {
 import {
   AUTH_USER_SELECT,
   REFRESH_COOKIE_NAME,
+  activeFamily,
   generateApiKey,
   refreshCookieOptions,
   toAuthenticatedUser,
   type AuthContext,
   type AuthenticatedUser,
+  type BrowserAuth,
+  type IssuedRefreshToken,
 } from '../plugins/auth.js';
-import { AUTH_RATE_LIMIT, SENSITIVE_RATE_LIMIT } from '../plugins/security.js';
+import {
+  AUTH_RATE_LIMIT,
+  REFRESH_RATE_LIMIT,
+  SENSITIVE_RATE_LIMIT,
+  protectRefresh,
+} from '../plugins/security.js';
 import { recordAudit, recordAuditFromRequest } from '../services/audit.js';
 
 /** Palette used for generated avatars — picked to stay legible on both themes. */
@@ -88,12 +99,20 @@ function requireAuth(request: FastifyRequest): AuthContext {
  * change the account's password or mint more keys, turning a scoped credential into a full
  * account takeover.
  */
-function requireInteractiveSession(request: FastifyRequest): AuthContext {
+function requireInteractiveSession(request: FastifyRequest): BrowserAuth {
   const auth = requireAuth(request);
   if (auth.via !== 'jwt') {
     throw forbidden('Sign in with your password to change account security settings.');
   }
   return auth;
+}
+
+// A concurrent logout or password reset can win after the request guard
+// ran. Test the login again in the credential write.
+function currentAccount(request: FastifyRequest) {
+  const session = requireInteractiveSession(request);
+  if (session.validUntil <= Date.now()) throw tokenExpired();
+  return { id: session.user.id, suspended: false, ...activeFamily(session.familyId) };
 }
 
 function requestMeta(request: FastifyRequest): { userAgent: string | null; ip: string } {
@@ -105,19 +124,51 @@ function requestMeta(request: FastifyRequest): { userAgent: string | null; ip: s
  * token in the body for the SPA to hold in memory. Splitting them means XSS cannot steal a
  * long-lived credential and CSRF cannot use the short-lived one.
  */
-async function completeLogin(
+function completeLogin(
   app: FastifyInstance,
   reply: FastifyReply,
-  request: FastifyRequest,
   user: AuthenticatedUser,
-): Promise<{ user: SessionUser; accessToken: string; expiresIn: number }> {
-  const refresh = await app.issueRefreshToken(user, requestMeta(request));
+  refresh: IssuedRefreshToken,
+): { user: SessionUser; accessToken: string; expiresIn: number } {
   reply.setCookie(REFRESH_COOKIE_NAME, refresh.token, refreshCookieOptions());
   return {
     user: toSessionUser(user),
-    accessToken: app.issueAccessToken(user),
+    accessToken: app.issueAccessToken(user, refresh.familyId),
     expiresIn: config.accessTokenTtlSeconds,
   };
+}
+
+/** Password verification runs off the write lock. Check the same credentials
+ * when committing the login, including the single-use proof when supplied.
+ * A reset between verification and commit must not start a fresh session. */
+function commitLogin(
+  app: FastifyInstance,
+  request: FastifyRequest,
+  account: Account,
+  proof?: { lastTotpStep: number } | { recoveryCodes: string },
+) {
+  return writeTransaction(async (tx) => {
+    const { id, email, passwordHash, totpEnabled, totpSecret } = account;
+    const changed = await tx.user.updateMany({
+      where: {
+        id,
+        email,
+        passwordHash,
+        totpEnabled,
+        totpSecret,
+        suspended: false,
+        ...(proof && 'lastTotpStep' in proof && { lastTotpStep: account.lastTotpStep }),
+        ...(proof && 'recoveryCodes' in proof && { recoveryCodes: account.recoveryCodes }),
+      },
+      data: { lastLoginAt: new Date(), ...proof },
+    });
+    if (changed.count !== 1) throw invalidCredentials();
+    const authenticated = toAuthenticatedUser(
+      await tx.user.findUniqueOrThrow({ where: { id }, select: AUTH_USER_SELECT }),
+    );
+    const refresh = await app.issueRefreshToken(authenticated, requestMeta(request), tx);
+    return { authenticated, refresh };
+  });
 }
 
 function parseRecoveryHashes(raw: string): string[] {
@@ -131,11 +182,11 @@ function parseRecoveryHashes(raw: string): string[] {
   }
 }
 
-const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void }> = async (
-  fastify,
-  options,
-) => {
+const authRoutes: FastifyPluginAsync<{
+  revokeDownloads?: (owner: string, familyId?: string) => void;
+}> = async (fastify, options) => {
   const app = fastify.withTypeProvider<ZodTypeProvider>();
+  const verifyRefresh = protectRefresh(fastify);
   // Token helpers live on the untyped instance; `fastify` is the exact `FastifyInstance`
   // they were declared against, while `app` only exists to type route schemas.
 
@@ -207,6 +258,7 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
         throw forbidden('This account is suspended.');
       }
 
+      let proof: { lastTotpStep: number } | undefined;
       if (user.totpEnabled) {
         // The `details` key tells the client to show the code field. It does reveal that
         // the password was correct, which is unavoidable: a second factor cannot be
@@ -235,26 +287,9 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
             totp: ['Check the code and try again.'],
           });
         }
-        // Guarded on the value we read, so two logins racing the same code cannot both
-        // record it — the loser's update matches nothing and it is refused.
-        const spent = await prisma.user.updateMany({
-          where: { id: user.id, lastTotpStep: user.lastTotpStep },
-          data: { lastTotpStep: step },
-        });
-        if (spent.count === 0) {
-          throw invalidCredentials('That code has already been used.', {
-            totp: ['Wait for your authenticator to show the next code.'],
-          });
-        }
+        proof = { lastTotpStep: step };
       }
-
-      const authenticated = toAuthenticatedUser(
-        await prisma.user.update({
-          where: { id: user.id },
-          data: { lastLoginAt: new Date() },
-          select: AUTH_USER_SELECT,
-        }),
-      );
+      const { authenticated, refresh } = await commitLogin(fastify, request, user, proof);
 
       await recordAudit({
         action: 'auth.login',
@@ -267,7 +302,7 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
         logger: request.log,
       });
 
-      return completeLogin(fastify, reply, request, authenticated);
+      return completeLogin(fastify, reply, authenticated, refresh);
     },
   );
 
@@ -288,35 +323,38 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
     async (request, reply) => {
       const { email, username, displayName, password } = request.body;
 
-      const existingUsers = await prisma.user.count();
-      const isBootstrap = existingUsers === 0;
-      if (!isBootstrap && !config.registrationEnabled) {
+      // Reject closed registration cheaply. Password hashing is slow, so
+      // ownership must be decided again inside the write transaction.
+      if (!config.registrationEnabled && (await prisma.user.count()) > 0)
         throw forbidden('Registration is closed. Ask an administrator for an invite.');
-      }
-
-      const clash = await prisma.user.findFirst({
-        where: { OR: [{ email }, { username }] },
-        select: { email: true },
+      const passwordHash = await hashPassword(password);
+      const { user, refresh, role, isBootstrap } = await writeTransaction(async (tx) => {
+        const isBootstrap = (await tx.user.count()) === 0;
+        if (!isBootstrap && !config.registrationEnabled)
+          throw forbidden('Registration is closed. Ask an administrator for an invite.');
+        const clash = await tx.user.findFirst({
+          where: { OR: [{ email }, { username }] },
+          select: { email: true },
+        });
+        if (clash) throw alreadyExists(clash.email === email ? 'email' : 'username');
+        const role: UserRole = isBootstrap ? 'owner' : 'member';
+        const created = await tx.user.create({
+          data: {
+            id: newId('usr'),
+            email,
+            username,
+            displayName,
+            passwordHash,
+            role,
+            avatarColor: pickAvatarColor(username),
+            lastLoginAt: new Date(),
+          },
+          select: AUTH_USER_SELECT,
+        });
+        const user = toAuthenticatedUser(created);
+        const refresh = await fastify.issueRefreshToken(user, requestMeta(request), tx);
+        return { user, refresh, role, isBootstrap };
       });
-      if (clash) throw alreadyExists(clash.email === email ? 'email' : 'username');
-
-      // Whoever installs Platter owns it. Every later account starts as a member.
-      const role: UserRole = isBootstrap ? 'owner' : 'member';
-
-      const created = await prisma.user.create({
-        data: {
-          id: newId('usr'),
-          email,
-          username,
-          displayName,
-          passwordHash: await hashPassword(password),
-          role,
-          avatarColor: pickAvatarColor(username),
-          lastLoginAt: new Date(),
-        },
-        select: AUTH_USER_SELECT,
-      });
-      const user = toAuthenticatedUser(created);
 
       await recordAudit({
         action: 'user.created',
@@ -330,7 +368,7 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
         logger: request.log,
       });
 
-      const body = await completeLogin(fastify, reply, request, user);
+      const body = completeLogin(fastify, reply, user, refresh);
       return reply.status(201).send(body);
     },
   );
@@ -338,7 +376,7 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
   app.post(
     '/refresh',
     {
-      config: { rateLimit: AUTH_RATE_LIMIT },
+      config: { rateLimit: REFRESH_RATE_LIMIT },
       schema: {
         tags: ['auth'],
         summary: 'Rotate the refresh cookie and mint a new access token',
@@ -352,18 +390,22 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
 
       let rotated;
       try {
-        rotated = await fastify.rotateRefreshToken(token, requestMeta(request));
+        rotated = await verifyRefresh(request, reply, () =>
+          fastify.rotateRefreshToken(token, requestMeta(request)),
+        );
       } catch (error) {
-        // The cookie is dead either way; clearing it stops the client from retrying with
-        // it forever and keeps the browser's state honest.
-        reply.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions(0));
+        // A failed transaction leaves the original cookie valid. Let the
+        // browser retry after a temporary database or service interruption.
+        if (error instanceof PlatterError && (error.status === 401 || error.status === 403)) {
+          reply.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions(0));
+        }
         throw error;
       }
 
       reply.setCookie(REFRESH_COOKIE_NAME, rotated.token, refreshCookieOptions());
       return {
         user: toSessionUser(rotated.user),
-        accessToken: fastify.issueAccessToken(rotated.user),
+        accessToken: fastify.issueAccessToken(rotated.user, rotated.familyId),
         expiresIn: config.accessTokenTtlSeconds,
       };
     },
@@ -377,18 +419,21 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
       preHandler: app.tryAuthenticate,
       schema: {
         tags: ['auth'],
-        summary: 'Revoke the current refresh token',
+        summary: 'Sign this browser out and revoke its access and refresh tokens',
         security: [],
         response: { 200: okSchema },
       },
     },
     async (request, reply) => {
       const token = request.cookies[REFRESH_COOKIE_NAME];
-      if (token) await fastify.revokeRefreshToken(token);
+      const closed = await fastify.revokeRefreshToken(
+        token,
+        request.auth?.via === 'jwt' ? request.auth : undefined,
+      );
+      if (closed) options.revokeDownloads?.(closed.userId, closed.familyId);
       reply.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions(0));
 
       if (request.auth) {
-        if (request.auth.via === 'jwt') options.revokeDownloads?.(request.auth.user.id);
         await recordAuditFromRequest(request, {
           action: 'auth.logout',
           targetType: 'user',
@@ -501,14 +546,19 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
         });
       }
 
-      await prisma.user.update({
-        where: { id: user.id },
-        data: { passwordHash: await hashPassword(newPassword) },
+      const passwordHash = await hashPassword(newPassword);
+      await writeTransaction(async (tx) => {
+        const changed = await tx.user.updateMany({
+          where: { ...currentAccount(request), passwordHash: record.passwordHash },
+          data: { passwordHash },
+        });
+        if (changed.count !== 1) throw invalidCredentials();
+        await tx.session.updateMany({
+          where: { userId: user.id, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
       });
-
-      // A password change is how someone reacts to a suspected compromise, so every other
-      // session dies with it — including whatever the attacker was holding.
-      await fastify.revokeAllRefreshTokens(user.id);
+      options.revokeDownloads?.(user.id);
       fastify.consoleGrants.changed(user.id);
       reply.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions(0));
 
@@ -550,14 +600,16 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
       const recoveryCodes = generateRecoveryCodes();
 
       // Written but not enabled: an interrupted enrolment must not lock the account.
-      await prisma.user.update({
-        where: { id: user.id },
+      const started = await prisma.user.updateMany({
+        where: { ...currentAccount(request), totpEnabled: false },
         data: {
           totpSecret: secret,
           recoveryCodes: JSON.stringify(recoveryCodes.map(hashRecoveryCode)),
         },
       });
 
+      if (started.count !== 1)
+        throw invalidCredentials('Check your current two-factor settings and try again.');
       return {
         secret,
         otpauthUrl: buildOtpauthUrl(secret, user.email),
@@ -594,10 +646,12 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
         });
       }
 
-      await prisma.user.update({
-        where: { id: user.id },
+      const confirmed = await prisma.user.updateMany({
+        where: { ...currentAccount(request), ...record },
         data: { totpEnabled: true, lastTotpStep: step },
       });
+      if (confirmed.count !== 1)
+        throw invalidCredentials('Two-factor settings changed. Check them and try again.');
       await recordAuditFromRequest(request, {
         action: 'auth.totp_enabled',
         targetType: 'user',
@@ -640,10 +694,12 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
 
       // `lastTotpStep` is cleared alongside the secret: a future enrolment mints a new
       // secret, and a step counter from the old one would reject its first codes.
-      await prisma.user.update({
-        where: { id: user.id },
+      const disabled = await prisma.user.updateMany({
+        where: { ...currentAccount(request), ...record },
         data: { totpEnabled: false, totpSecret: null, recoveryCodes: '[]', lastTotpStep: null },
       });
+      if (disabled.count !== 1)
+        throw invalidCredentials('Two-factor settings changed. Check them and try again.');
       await recordAuditFromRequest(request, {
         action: 'auth.totp_disabled',
         targetType: 'user',
@@ -705,13 +761,9 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
       }
 
       // Single use: consumed in the same write that records the login.
-      const authenticated = toAuthenticatedUser(
-        await prisma.user.update({
-          where: { id: user.id },
-          data: { recoveryCodes: JSON.stringify(remaining), lastLoginAt: new Date() },
-          select: AUTH_USER_SELECT,
-        }),
-      );
+      const { authenticated, refresh } = await commitLogin(fastify, request, user, {
+        recoveryCodes: JSON.stringify(remaining),
+      });
 
       await recordAudit({
         action: 'auth.login',
@@ -725,7 +777,7 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
         logger: request.log,
       });
 
-      return completeLogin(fastify, reply, request, authenticated);
+      return completeLogin(fastify, reply, authenticated, refresh);
     },
   );
 
@@ -779,7 +831,7 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
       },
     },
     async (request, reply) => {
-      const { user } = requireInteractiveSession(request);
+      requireInteractiveSession(request);
       const { name, scopes, expiresInDays } = request.body;
 
       const { token, prefix, tokenHash } = generateApiKey();
@@ -789,17 +841,22 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
       // De-duplicated so the stored list is the set it is read back as, and the audit row
       // records the grant: which scopes a key carries is the whole of what it can do.
       const granted = [...new Set(scopes)];
-      const created = await prisma.apiKey.create({
-        data: {
-          id: newId('key'),
-          userId: user.id,
-          name,
-          prefix,
-          tokenHash,
-          scopes: JSON.stringify(granted),
-          expiresAt,
-        },
-      });
+      const created = await prisma.apiKey
+        .create({
+          data: {
+            id: newId('key'),
+            user: { connect: currentAccount(request) },
+            name,
+            prefix,
+            tokenHash,
+            scopes: JSON.stringify(granted),
+            expiresAt,
+          },
+        })
+        .catch((error: unknown) => {
+          if (isPrismaKnownError(error) && error.code === 'P2025') throw tokenExpired();
+          throw error;
+        });
 
       await recordAuditFromRequest(request, {
         action: 'apikey.created',
@@ -846,7 +903,10 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
       });
       if (!key) throw notFound('API key');
 
-      await prisma.apiKey.delete({ where: { id: key.id } });
+      const revoked = await prisma.apiKey.deleteMany({
+        where: { id: key.id, user: currentAccount(request) },
+      });
+      if (revoked.count !== 1) throw notFound('API key');
       await recordAuditFromRequest(request, {
         action: 'apikey.revoked',
         targetType: 'apikey',

@@ -133,7 +133,8 @@ export async function createTestUser(
   // Signed with the same app instance's key. Built lazily so a test that only needs a row
   // does not pay for an app.
   const app = await tokenSigner();
-  return { ...user, password, accessToken: app.issueAccessToken(user) };
+  const session = await app.issueRefreshToken(user);
+  return { ...user, password, accessToken: app.issueAccessToken(user, session.familyId) };
 }
 
 let signer: FastifyInstance | null = null;
