@@ -1,6 +1,13 @@
 import { useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ModpackDetail, ModpackSearch, PinModpackRequest, Server } from '@platter/shared';
+import type {
+  CompareModpackRequest,
+  ModpackComparison,
+  ModpackDetail,
+  ModpackSearch,
+  PinModpackRequest,
+  Server,
+} from '@platter/shared';
 import { api } from '@/lib/api-client';
 import { queryKeys } from '@/lib/query';
 
@@ -82,6 +89,26 @@ export function useModpackVersions(server: Server) {
         generation: (prev?.generation ?? 0) + 1,
       }));
     },
+  };
+}
+
+/** Explicit transfer only. A target change drops this observer and aborts the request. */
+export function usePackComparison(serverId: string, input: CompareModpackRequest) {
+  const client = useQueryClient();
+  const queryKey = [...queryKeys.servers.modpack(serverId), 'compare', input] as const;
+  const result = useQuery({
+    queryKey,
+    queryFn: ({ signal }) =>
+      api.post<ModpackComparison>(`/servers/${serverId}/modpack/compare`, input, { signal }),
+    enabled: false,
+    gcTime: 0,
+    staleTime: Infinity,
+    retry: false,
+    networkMode: 'always',
+  });
+  return {
+    ...result,
+    cancel: () => client.cancelQueries({ queryKey, exact: true }),
   };
 }
 

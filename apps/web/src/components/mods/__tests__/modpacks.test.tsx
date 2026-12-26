@@ -206,6 +206,125 @@ describe('Modrinth pack selection', () => {
   });
 });
 
+describe('Modrinth file comparison', () => {
+  const report = {
+    current: { required: 22, optional: 1, bytes: 1000 },
+    target: { required: 3, optional: 1, bytes: 500 },
+    removed: { count: 20, paths: ['mods/pine.jar', 'mods/<script>.jar'] },
+    changed: { count: 2, paths: ['mods/valley.jar', 'mods/meadow.jar'] },
+    added: { count: 1, paths: ['mods/peaks.jar'] },
+    unchanged: 1,
+  };
+
+  it('compares on request before stopping a running server and never stages a change', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={{ ...server, status: 'running' }} />);
+    post.mockResolvedValueOnce(report);
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    const compare = await screen.findByRole('button', { name: 'Compare pack files' });
+    expect(post).not.toHaveBeenCalled();
+    expect(compare).toHaveAccessibleDescription(/Downloads 234 KB to the panel host/);
+    compare.focus();
+    await user.keyboard('{Enter}');
+    await screen.findByText(/20 removed · 2 changed · 1 added · 1 unchanged/);
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/servers/srv_1/modpack/compare',
+      {
+        projectId: detail.project.id,
+        expectedVersion: current.id,
+        versionId: update.id,
+        currentSize: current.size,
+        targetSize: update.size,
+        gameVersion: '1.21.1',
+        loader: 'fabric',
+      },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(compare).toHaveFocus();
+    expect(screen.getByRole('button', { name: 'Review update' })).toBeDisabled();
+    await user.click(screen.getByText('Removed (20)'));
+    expect(screen.getByText('mods/<script>.jar')).toBeVisible();
+    expect(screen.getByText('Showing the first 2 of 20 paths.')).toBeVisible();
+    await user.click(compare);
+    expect(screen.getByText('Configured release')).not.toBeVisible();
+    await user.click(compare);
+    expect(screen.getByText('Configured release')).toBeVisible();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels an active transfer on request or when the selected release changes', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={server} />);
+    post.mockImplementation(
+      (_path, _body, options) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Cancelled', 'AbortError')),
+          );
+        }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    const compare = await screen.findByRole('button', { name: 'Compare pack files' });
+    await user.click(compare);
+    await user.click(await screen.findByRole('button', { name: 'Cancel comparison' }));
+    expect(post.mock.calls[0]![2]?.signal?.aborted).toBe(true);
+    expect(await screen.findByText(/Comparison cancelled\./)).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Target version' }), preview.id);
+    await waitFor(() => expect(post.mock.calls[1]![2]?.signal?.aborted).toBe(true));
+    expect(screen.queryByText(/Downloading and verifying/)).toBeNull();
+    expect(screen.queryByText(/Cancelled/)).toBeNull();
+  });
+
+  it.each([403, 409])(
+    'discards a stale review and returns focus to the update check after %i',
+    async (status) => {
+      const { user, post } = renderWithApi(<PackUpdates server={server} />);
+      const message = status === 403 ? 'Access has changed.' : 'The pin changed.';
+      post.mockRejectedValueOnce(
+        new ApiError({ code: status === 403 ? 'forbidden' : 'conflict', status, message }),
+      );
+      const check = screen.getByRole('button', { name: 'Check for pack updates' });
+      await user.click(check);
+      await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+      expect(await screen.findByText(message)).toBeInTheDocument();
+      expect(check).toHaveFocus();
+      expect(screen.queryByRole('button', { name: 'Retry comparison' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Review update' })).toBeNull();
+      await user.click(check);
+      expect(await screen.findByRole('button', { name: 'Review update' })).toBeEnabled();
+      expect(post).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps the version review usable after a comparison error and retries only on demand', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={server} />);
+    post
+      .mockRejectedValueOnce(new Error('The pack archive was unreadable.'))
+      .mockResolvedValueOnce(report);
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+    await screen.findByText(/You can still review the version on Modrinth/);
+    expect(screen.getByRole('button', { name: 'Review update' })).toBeEnabled();
+    expect(post).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: 'Retry comparison' }));
+    await screen.findByText('Target release');
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('explains an oversized archive without attempting the download', async () => {
+    const large = { ...update, size: 256 * 1024 * 1024 + 1 };
+    const { user, post } = renderWithApi(<PackUpdates server={server} />, {
+      ...detail,
+      update: large,
+      versions: [large, current],
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await screen.findByText(/supports archives up to 256 MiB each/);
+    expect(screen.queryByRole('button', { name: 'Compare pack files' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Review update' })).toBeEnabled();
+    expect(post).not.toHaveBeenCalled();
+  });
+});
+
 describe('Modrinth version review', () => {
   it('checks on demand and sends the reviewed pin only after explicit confirmation', async () => {
     const { user, get, post, client } = renderWithApi(<LiveReview />);

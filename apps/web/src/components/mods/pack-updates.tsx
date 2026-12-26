@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input';
 import { backupPin, backupReview } from '@/components/servers/backup-pack';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction, pageActionClass } from '@/components/layout/page-header';
+import { PackComparison } from '@/components/mods/pack-comparison';
 import { ModIcon } from '@/components/mods/mod-card';
 import { packMemoryHint, packRuntime } from '@/components/mods/pack-runtime';
 import { PackVersion, packTarget, packLoaderName } from '@/components/mods/pack-version';
@@ -220,6 +221,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
   const [targetId, setTargetId] = useState<string | null>(null);
   const [lookupProject, setLookupProject] = useState<ModpackDetail['project']>();
   const [review, setReview] = useState(false);
+  const [outdated, setOutdated] = useState<string | null>(null);
   const backup = useReviewBackup(server, review, !!recovery);
   // History carries IDs only. Get the archive name from a permitted server
   // response, and revoke the hint if the archive no longer matches.
@@ -257,7 +259,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
       found.gameVersion !== VERSION ||
       found.loader !== MODRINTH_LOADER);
   const expired = !!request && !recovery && !pin.isSuccess;
-  const detail = mismatch || expired || waitingForBackup ? null : result;
+  const detail = mismatch || expired || waitingForBackup || outdated ? null : result;
   // A reappearing archive or restored permission is not a new confirmation.
   // Discard the open state while the dialog is unmounted.
   useEffect(() => {
@@ -321,11 +323,16 @@ function ServerPackUpdates({ server }: { server: Server }) {
   }, [idle, isSuccess, reset]);
 
   function lookupMessage() {
+    if (outdated) return outdated;
     if (expired) return 'The server settings or your access changed. Check for pack updates again.';
     if (waitingForBackup)
       return backup.list.isFetching
         ? 'Checking the backup record…'
         : 'The backup could not be verified. Return to Backups to check the archive.';
+    if (result && server.status === 'suspended')
+      return 'Pack changes are unavailable while the server is suspended.';
+    if (result && !canPin)
+      return 'Read-only access. You can check versions but cannot compare or change the pack.';
     if (check.isFetching) return 'Checking Modrinth for compatible versions…';
     if (check.isError)
       return wanted
@@ -352,6 +359,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
     )
       return;
     setReview(false);
+    setOutdated(null);
     backup.resetFinished();
     pin.reset();
     checkButton.current?.focus();
@@ -364,6 +372,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
     // The form can disappear during lookup. Keep focus on the stable result
     // region so Enter and Recent versions both announce what happened.
     lookupStatus.current?.focus();
+    setOutdated(null);
     setRequest(null);
     if (detail) setLookupProject(detail.project);
     setTargetId(null);
@@ -530,6 +539,30 @@ function ServerPackUpdates({ server }: { server: Server }) {
                 >
                   View this version on Modrinth
                 </a>
+              ) : null}
+              {version &&
+              loader &&
+              gameVersion &&
+              detail.current &&
+              detail.current.id === MODRINTH_VERSION &&
+              version.id !== detail.current.id &&
+              !pin.isPending &&
+              server.status !== 'suspended' ? (
+                <PackComparison
+                  key={`${detail.current.id}-${version.id}`}
+                  serverId={server.id}
+                  onExpired={setOutdated}
+                  returnFocus={checkButton}
+                  input={{
+                    projectId: detail.project.id,
+                    expectedVersion: detail.current.id,
+                    versionId: version.id,
+                    loader,
+                    gameVersion,
+                    currentSize: detail.current.size,
+                    targetSize: version.size,
+                  }}
+                />
               ) : null}
               <p className="max-w-prose text-subhead text-label-secondary">
                 Back up the world before changing versions. The server applies the pack on its next
