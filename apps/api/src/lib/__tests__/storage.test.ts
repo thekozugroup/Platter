@@ -1,5 +1,10 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
-import { measureDiskUsage, invalidateDiskUsage, restoreServerFiles } from '../storage.js';
+import {
+  measureDiskUsage,
+  invalidateDiskUsage,
+  restoreServerFiles,
+  withArchiveSlot,
+} from '../storage.js';
 import { runNative } from '../native.js';
 
 // The service tests exercise the real Rust binary on disk. Keep the worker
@@ -77,4 +82,28 @@ describe('local disk measurement', () => {
     expect(worker.mock.calls[1]?.[3]).toEqual({ timeoutMs: 0 });
     expect(await measureDiskUsage('/failed')).toBe(23);
   });
+});
+
+it('limits concurrent archive I/O and rejects excess backlog before touching a game', async () => {
+  const held = Promise.withResolvers<void>();
+  let started = 0;
+  const jobs = Array.from({ length: 34 }, () =>
+    withArchiveSlot(async () => {
+      started++;
+      await held.promise;
+    }),
+  );
+  expect(started).toBe(2);
+  const excess = vi.fn(async () => undefined);
+  await expect(withArchiveSlot(excess)).rejects.toMatchObject({ code: 'rate_limited' });
+  expect(excess).not.toHaveBeenCalled();
+  held.resolve();
+  await Promise.all(jobs);
+  expect(started).toBe(34);
+  await expect(
+    withArchiveSlot(async () => {
+      throw new Error('interrupted');
+    }),
+  ).rejects.toThrow('interrupted');
+  await expect(withArchiveSlot(async () => 5)).resolves.toBe(5);
 });

@@ -1,23 +1,21 @@
 import { createHash } from 'node:crypto';
-import { constants, createWriteStream } from 'node:fs';
-import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { link, lstat, mkdir, open, unlink, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { create as tarCreate } from 'tar';
+import type { FastifyBaseLogger } from 'fastify';
 import type { Backup as BackupRow } from '@prisma/client';
-import { BACKUP_STATUSES, type Backup, type BackupStatus } from '@platter/shared';
+import { BACKUP_STATUSES, PlatterError, type Backup, type BackupStatus } from '@platter/shared';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
 import { conflict, internal, invalidState, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
-import { restoreServerFiles } from '../lib/storage.js';
+import { createServerArchive, withArchiveSlot, restoreServerFiles } from '../lib/storage.js';
 import { getDriver } from '../orchestration/registry.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { recordAudit } from './audit.js';
 import { serverDataDir } from '../lib/paths.js';
 import { getBlueprint } from './blueprints.js';
-import { withRestoreGuard } from '../lib/restore-guard.js';
+import { withSnapshotGuard } from '../lib/restore-guard.js';
 import { clearCrashRecord, sendCommand, stopServerHeldLock, withServerLock } from './lifecycle.js';
 
 /**
@@ -45,145 +43,14 @@ const MAX_AUTOMATIC_BACKUPS_PER_SERVER = 10;
  */
 const MAX_BACKUPS_PER_SERVER = 50;
 
-/** Servers currently being backed up, in this process. The authoritative guard against
- * two backups of the same server running at once — the DB row exists before this is set,
- * but nothing else reads or writes the archive until this is held. */
+// Claim the server synchronously, before looking up the node or creating a row.
+const backupJobs = new Set<Promise<void>>();
+let shuttingDown = false;
 const backupsInFlight = new Set<string>();
 
 function backupArchivePath(serverId: string, backupId: string): string {
   return path.join(config.backupDir, serverId, `${backupId}.tar.gz`);
 }
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : 'unknown error';
-}
-
-// ---------------------------------------------------------------------------
-// A deliberately minimal glob, for the `ignore` list
-// ---------------------------------------------------------------------------
-
-/**
- * Deliberately not a regular expression.
- *
- * The obvious compiler — `**` to `.*`, `*` to `[^/]*` — is a denial-of-service primitive.
- * `ignore` is attacker-controlled (50 patterns of 200 characters each), and `**a**a**a…`
- * compiles to `^.*a.*a.*a…$`, whose backtracking grows about 7x per repetition: 23
- * characters already costs seconds against a 60-character filename, and the match runs
- * synchronously inside tar's `filter`, so the event loop — HTTP, every console socket, the
- * scheduler, the crash supervisor — stops with it.
- *
- * These four token kinds are simulated directly instead, one subject character at a time
- * over the set of reachable token positions. That is O(pattern x subject) with no
- * backtracking at all, so the worst case is bounded by the input sizes rather than
- * exponential in them.
- */
-type GlobToken =
-  /** A literal character. */
-  | { kind: 'char'; value: string }
-  /** `?` — exactly one character, but never a separator. */
-  | { kind: 'one' }
-  /** `*` — any run of characters within a single path segment. */
-  | { kind: 'star' }
-  /** `**` — any run of characters, separators included. */
-  | { kind: 'globstar' };
-
-function tokenizeGlob(pattern: string): GlobToken[] {
-  const chars = Array.from(pattern);
-  const tokens: GlobToken[] = [];
-  for (let i = 0; i < chars.length; i += 1) {
-    const ch = chars[i] ?? '';
-    if (ch === '*' && chars[i + 1] === '*') {
-      i += 1;
-      // A run of wildcards collapses into one: `.*[^/]*` and `[^/]*.*` both accept exactly
-      // what `.*` accepts, so keeping them apart only costs states to walk.
-      const last = tokens[tokens.length - 1];
-      if (last?.kind === 'globstar') continue;
-      if (last?.kind === 'star') tokens[tokens.length - 1] = { kind: 'globstar' };
-      else tokens.push({ kind: 'globstar' });
-    } else if (ch === '*') {
-      const last = tokens[tokens.length - 1];
-      if (last?.kind === 'star' || last?.kind === 'globstar') continue;
-      tokens.push({ kind: 'star' });
-    } else if (ch === '?') {
-      tokens.push({ kind: 'one' });
-    } else {
-      tokens.push({ kind: 'char', value: ch });
-    }
-  }
-  return tokens;
-}
-
-/**
- * Bit i means the first i tokens matched. A literal or '?' advances one
- * position, a star can stay put, and either star can also match nothing.
- * Adjacent stars have already been collapsed, so a single shift covers all
- * zero-width transitions. A legal pattern has at most 201 bits of state.
- */
-function compileGlob(pattern: string): (subject: string) => boolean {
-  if (!pattern.includes('*') && !pattern.includes('?')) return (subject) => subject === pattern;
-  const tokens = tokenizeGlob(pattern);
-  const literals = new Map<string, bigint>();
-  let one = 0n;
-  let star = 0n;
-  let globstar = 0n;
-  let end = 1n;
-  for (const token of tokens) {
-    switch (token.kind) {
-      case 'char':
-        literals.set(token.value, (literals.get(token.value) ?? 0n) | end);
-        break;
-      case 'one':
-        one |= end;
-        break;
-      case 'star':
-        star |= end;
-        break;
-      case 'globstar':
-        globstar |= end;
-        break;
-    }
-    end <<= 1n;
-  }
-
-  const wildcards = star | globstar;
-  const close = (states: bigint) => states | ((states & wildcards) << 1n);
-  const suffix = pattern.slice(Math.max(pattern.lastIndexOf('*'), pattern.lastIndexOf('?')) + 1);
-  return (subject) => {
-    if (suffix && !subject.endsWith(suffix)) return false;
-    let states = close(1n);
-    for (const ch of subject) {
-      const advance = (literals.get(ch) ?? 0n) | (ch === '/' ? 0n : one);
-      const stay = ch === '/' ? globstar : wildcards;
-      states = close(((states & advance) << 1n) | (states & stay));
-      if (states === 0n) return false;
-    }
-    return (states & end) !== 0n;
-  };
-}
-
-/**
- * `*`, `**` and `?` only, matched against the basename unless the pattern itself contains
- * a `/`. Enough for what operators actually type (`*.log`, `cache/**`) without pulling in
- * a globbing dependency for four characters.
- */
-export function compileIgnoreMatcher(patterns: readonly string[]): (entryPath: string) => boolean {
-  const compiled = [...new Set(patterns)]
-    .filter((pattern) => pattern.trim().length > 0)
-    .map((pattern) => ({ matches: compileGlob(pattern), basenameOnly: !pattern.includes('/') }));
-  if (compiled.length === 0) return () => false;
-
-  return (entryPath: string): boolean => {
-    const normalised = entryPath.replace(/^\.\/+/, '');
-    const basename = normalised.slice(normalised.lastIndexOf('/') + 1);
-    return compiled.some(({ matches, basenameOnly }) =>
-      matches(basenameOnly ? basename : normalised),
-    );
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Create
-// ---------------------------------------------------------------------------
 
 export interface CreateBackupOptions {
   name?: string | null;
@@ -205,6 +72,7 @@ export async function createBackup(
   // concurrent calls both awaiting the lookups below would otherwise both see the guard
   // clear and both start a backup. Nothing here is a lock in any other sense — it lives in
   // this process only — but that is also all "one backup per server at a time" needs to be.
+  if (shuttingDown) throw invalidState('Platter is shutting down. Try again after it restarts.');
   if (backupsInFlight.has(serverId)) {
     throw conflict('A backup is already running for this server.');
   }
@@ -223,21 +91,6 @@ export async function createBackup(
       throw notFound('server data directory');
     }
 
-    // A `pending`/`running` row with nobody in this process actually writing to it means a
-    // previous process died mid-backup. Failing it here — rather than refusing every future
-    // backup for this server forever — is what makes that self-healing.
-    const stuck = await prisma.backup.findFirst({
-      where: { serverId, status: { in: ['pending', 'running'] } },
-    });
-    if (stuck) {
-      await prisma.backup.update({
-        where: { id: stuck.id },
-        data: { status: 'failed', error: 'Interrupted by a restart.', completedAt: new Date() },
-      });
-    }
-
-    // After the stuck-row sweep above, so a failed run left by a restart is not counted
-    // against the ceiling forever.
     const existing = await prisma.backup.count({ where: { serverId } });
     if (existing >= MAX_BACKUPS_PER_SERVER) {
       throw conflict(
@@ -268,7 +121,11 @@ export async function createBackup(
 
     // Not awaited: the caller gets the `pending` row back now, and the archive is built
     // in the background. `backupsInFlight` is only cleared once that finishes.
-    void runBackup(row, options.ignore ?? []).finally(() => backupsInFlight.delete(serverId));
+    const job = runBackup(row, options.ignore ?? []).finally(() => {
+      backupsInFlight.delete(serverId);
+      backupJobs.delete(job);
+    });
+    backupJobs.add(job);
     return row;
   } catch (error) {
     backupsInFlight.delete(serverId);
@@ -276,146 +133,162 @@ export async function createBackup(
   }
 }
 
-/**
- * Holds a running game still while its files are read.
- *
- * `tar` streaming a Minecraft region directory mid-write produces an archive that passes
- * its own checksum — the hash is of what was read — and still restores a corrupt world. The
- * games that can be told to stop writing have a console command for exactly this, so it is
- * asked for; a game that has no console, or a server that is not running, needs nothing.
- *
- * Returns the resume step, which the caller must run whatever happens: a world left with
- * saving switched off would lose everything since the backup on its next crash.
- */
-async function quiesce(serverId: string): Promise<() => Promise<void>> {
-  const noop = async (): Promise<void> => undefined;
-  const server = await prisma.server.findUnique({
-    where: { id: serverId },
-    select: { status: true, suspended: true, blueprintKey: true },
-  });
-  if (!server || server.suspended || server.status !== 'running') return noop;
-
-  let blueprint;
-  try {
-    blueprint = await getBlueprint(server.blueprintKey);
-  } catch {
-    return noop;
-  }
-  if (!blueprint.features.console || blueprint.saveCommands === null) return noop;
-
-  const { flush, resume } = blueprint.saveCommands;
-  try {
-    for (const command of flush) await sendCommand(serverId, command);
-  } catch (error) {
-    // A game that refused the command is backed up live rather than not at all; the
-    // console line above is the operator's record that it was not quiesced.
-    getLogHub(serverId).system(`Could not pause saving before the backup: ${messageOf(error)}`);
-    return async () => {
-      for (const command of resume) await sendCommand(serverId, command).catch(() => undefined);
-    };
-  }
-
-  return async () => {
-    for (const command of resume) {
-      await sendCommand(serverId, command).catch((error: unknown) => {
-        getLogHub(serverId).system(`Could not resume saving after the backup: ${messageOf(error)}`);
-      });
+/** Re-enable saving before marking a backup complete, including after a failed flush. */
+async function resumeSaving(serverId: string, commands: readonly string[]): Promise<string | null> {
+  let failed = false;
+  for (const command of commands) {
+    try {
+      await sendCommand(serverId, command);
+    } catch {
+      failed = true;
     }
-  };
+  }
+  if (!failed) return null;
+  const warning =
+    'Could not resume saving after backup. Check the game console and enable saving before playing.';
+  getLogHub(serverId).system(warning);
+  return warning;
+}
+
+function saveCommands(server: { status: string; blueprintKey: string; suspended: boolean }) {
+  if (server.suspended || server.status !== 'running') return null;
+  const blueprint = getBlueprint(server.blueprintKey);
+  return blueprint.features.console ? blueprint.saveCommands : null;
+}
+
+/** Called after reconciliation and before the scheduler can start new jobs. */
+export async function recoverInterruptedBackups(
+  logger: Pick<FastifyBaseLogger, 'warn'>,
+): Promise<void> {
+  shuttingDown = false;
+  const interrupted = await prisma.backup.findMany({
+    where: { status: { in: ['pending', 'running'] } },
+    select: {
+      id: true,
+      serverId: true,
+      status: true,
+      server: { select: { status: true, blueprintKey: true, suspended: true } },
+    },
+  });
+  for (const row of interrupted) {
+    let warning: string | null = null;
+    if (row.status === 'running') {
+      try {
+        const commands = saveCommands(row.server);
+        if (commands) warning = await resumeSaving(row.serverId, commands.resume);
+      } catch {
+        warning = 'Check the game console and ensure saving is enabled before playing.';
+      }
+    }
+    const message = ['Backup interrupted by a restart.', warning].filter(Boolean).join(' ');
+    await prisma.backup.updateMany({
+      where: { id: row.id, status: row.status },
+      data: { status: 'failed', error: message, completedAt: new Date() },
+    });
+    logger.warn({ backupId: row.id, serverId: row.serverId }, message);
+  }
+}
+
+export async function drainBackupJobs(): Promise<void> {
+  shuttingDown = true;
+  await Promise.allSettled(backupJobs);
+}
+
+async function publishArchive(row: BackupRow, maxBytes: number, ignore: readonly string[]) {
+  const archive = backupArchivePath(row.serverId, row.id);
+  const directory = path.dirname(archive);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const temp = archive + '.part';
+  // The worker publishes exclusively and only after it finishes streaming
+  // and syncing the archive. Do not unlink someone else's failed collision.
+  const result = await createServerArchive({
+    root: serverDataDir(row.serverId),
+    archive: temp,
+    ignore,
+    maxBytes,
+  });
+  try {
+    // link is atomic and cannot replace an existing destination.
+    await link(temp, archive);
+  } finally {
+    await unlink(temp);
+  }
+  const parent = await open(
+    directory,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    await parent.sync();
+  } finally {
+    await parent.close();
+  }
+  return result;
+}
+
+async function takeSnapshot(row: BackupRow, ignore: readonly string[]): Promise<void> {
+  const server = await prisma.server.findUnique({ where: { id: row.serverId } });
+  if (!server) throw notFound('server');
+  const driver = await getDriver(server.nodeId);
+  // The node or game binding could have changed while this job was pending.
+  await driver.assertDataMount(row.serverId);
+  const commands = saveCommands(server);
+  await prisma.backup.update({ where: { id: row.id }, data: { status: 'running' } });
+  let result;
+  let warning: string | null = null;
+  try {
+    if (commands) {
+      try {
+        for (const command of commands.flush) await sendCommand(row.serverId, command);
+      } catch {
+        throw invalidState('Could not pause game saving. Stop the server and retry the backup.');
+      }
+    }
+    result = await publishArchive(row, server.diskMb * 1024 * 1024, ignore);
+  } finally {
+    if (commands) warning = await resumeSaving(row.serverId, commands.resume);
+  }
+  await prisma.backup.update({
+    where: { id: row.id },
+    data: {
+      status: 'completed',
+      sizeBytes: BigInt(result.bytes),
+      checksum: result.checksum,
+      completedAt: new Date(),
+      error: warning,
+    },
+  });
 }
 
 async function runBackup(row: BackupRow, ignore: readonly string[]): Promise<void> {
-  const dataDir = serverDataDir(row.serverId);
-  const archivePath = backupArchivePath(row.serverId, row.id);
-  const temp = `${archivePath}.part`;
   try {
-    // Publish and mark completed under the same lock as server deletion.
-    await withServerLock(row.serverId, async () => {
-      await prisma.backup.update({ where: { id: row.id }, data: { status: 'running' } });
-      await mkdir(path.dirname(archivePath), { recursive: true });
-      const resume = await quiesce(row.serverId);
-      try {
-        const { sizeBytes, checksum } = await writeArchive(dataDir, temp, ignore);
-        await rename(temp, archivePath);
-        await prisma.backup.update({
-          where: { id: row.id },
-          data: {
-            status: 'completed',
-            sizeBytes: BigInt(sizeBytes),
-            checksum,
-            completedAt: new Date(),
-          },
-        });
-      } finally {
-        await resume();
-      }
-    });
+    await withArchiveSlot(() =>
+      withServerLock(row.serverId, () =>
+        withSnapshotGuard(row.serverId, () => takeSnapshot(row, ignore)),
+      ),
+    );
   } catch (error) {
-    await rm(temp, { force: true }).catch(() => undefined);
+    // Filesystem errors can include host paths. Keep those out of the API.
+    const message =
+      error instanceof PlatterError
+        ? error.message
+        : 'Could not write the backup. Check disk space, permissions and the Platter logs.';
+    if (!(error instanceof PlatterError))
+      process.stderr.write(`Backup ${row.id} failed: ${String(error)}\n`);
+    getLogHub(row.serverId).system(message);
     await prisma.backup
       .updateMany({
         where: { id: row.id, status: { in: ['pending', 'running'] } },
-        data: { status: 'failed', error: messageOf(error), completedAt: new Date() },
+        data: { status: 'failed', error: message, completedAt: new Date() },
       })
       .catch((updateError: unknown) => {
         process.stderr.write(`failed to record a failed backup: ${String(updateError)}\n`);
       });
     return;
   }
-  // A retention error must never demote the completed, restorable archive.
   if (row.automatic)
     await enforceRetention(row.serverId).catch((error: unknown) => {
       process.stderr.write(`failed to rotate an old backup: ${String(error)}\n`);
     });
-}
-
-/** Never buffers the archive: the tar stream is hashed and written a chunk at a time, so a
- * multi-gigabyte world costs a bounded amount of memory, not one buffer the size of it. */
-async function writeArchive(
-  sourceDir: string,
-  destPath: string,
-  ignore: readonly string[],
-): Promise<{ sizeBytes: number; checksum: string }> {
-  const isIgnored = compileIgnoreMatcher(ignore);
-  // An unsupported entry makes the archive unusable. Record it in the async
-  // filter and fail the job after draining the stream, before publishing.
-  let unsupported = false;
-  const pack = tarCreate(
-    {
-      gzip: true,
-      cwd: sourceDir,
-      portable: true,
-      strict: true,
-      filter: (entryPath, entry) => {
-        if (isIgnored(entryPath)) return false;
-        if (
-          'isDirectory' in entry &&
-          (entry.isDirectory() || (entry.isFile() && entry.nlink === 1))
-        )
-          return true;
-        unsupported = true;
-        return false;
-      },
-    },
-    ['.'],
-  );
-
-  const hash = createHash('sha256');
-  let bytes = 0;
-  const counter = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      bytes += chunk.length;
-      hash.update(chunk);
-      callback(null, chunk);
-    },
-  });
-
-  await pipeline(pack, counter, createWriteStream(destPath, { flags: 'wx', mode: 0o600 }));
-  if (unsupported)
-    throw new Error(
-      'The server contains a link or special file. Exclude that path before trying again.',
-    );
-  return { sizeBytes: bytes, checksum: hash.digest('hex') };
 }
 
 async function enforceRetention(serverId: string): Promise<void> {
@@ -562,6 +435,7 @@ export interface RestoreOptions {
 export interface RestoreResult {
   /** True if the server was running and this call stopped it to perform the restore. */
   stoppedServer: boolean;
+  warning?: string;
 }
 
 // Verify a running server's archive *before* requesting downtime. The Rust
@@ -596,7 +470,7 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
   // The server must remain stopped through the atomic exchange. A restore
   // always finishes under the lock, even after an HTTP disconnect.
   return withServerLock(row.serverId, () =>
-    withRestoreGuard(row.serverId, async () => {
+    withSnapshotGuard(row.serverId, async () => {
       const server = await prisma.server.findUnique({ where: { id: row.serverId } });
       if (!server) throw notFound('server');
 
@@ -644,7 +518,7 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
         `Restored from backup "${row.name}"${options.truncate ? ' (replaced the data directory)' : ''}.`,
       );
 
-      return { stoppedServer };
+      return { stoppedServer, ...(restored.warning ? { warning: restored.warning } : {}) };
     }),
   );
 }
@@ -668,7 +542,7 @@ export async function restoreBackup(
 
   const row = await prisma.backup.findUniqueOrThrow({ where: { id: backupId } });
   try {
-    const result = await performRestore(row, options);
+    const result = await withArchiveSlot(() => performRestore(row, options));
     await recordAudit({
       action: 'backup.restored',
       targetType: 'backup',

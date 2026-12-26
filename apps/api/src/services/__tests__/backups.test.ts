@@ -9,20 +9,7 @@ import { testPaths } from '../../test/setup.js';
 import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
 import type * as Blueprints from '../blueprints.js';
 
-/**
- * Backups, against the real filesystem and the mock driver.
- *
- * Three round-three findings live here, and they are all the same shape — a claim made
- * about one thing standing in for a claim about another:
- *
- *  - the `ignore` glob compiled to a backtracking regular expression, so an attacker-chosen
- *    pattern halted the whole process;
- *  - deleting a server dropped its `Backup` rows by cascade and left the archives on disk
- *    with nothing able to find them again;
- *  - a restore claimed the *backup* row and nothing on the *server*, so a start was free to
- *    boot the game onto a directory being emptied and repopulated underneath it.
- */
-
+// Real SQLite, native storage workers and game files. The simulator keeps Docker isolated.
 const dataDir = path.join(testPaths.workdir, 'data');
 
 const catalogue = vi.hoisted(() => new Map<string, unknown>());
@@ -168,77 +155,6 @@ const tick = (ms = 60): Promise<void> => new Promise((resolve) => setTimeout(res
 
 // =======================================================================================
 
-describe('the ignore glob', () => {
-  const match = (pattern: string, subject: string): boolean =>
-    backups.compileIgnoreMatcher([pattern])(subject);
-
-  it('still matches what a minimal glob is supposed to match', () => {
-    expect(match('*.log', 'server.log')).toBe(true);
-    expect(match('*.log', 'logs/server.log')).toBe(true); // basename-only: no `/` in the pattern
-    expect(match('*.log', 'server.txt')).toBe(false);
-    expect(match('cache/**', 'cache/a/b/c.tmp')).toBe(true);
-    expect(match('cache/**', 'other/a.tmp')).toBe(false);
-    expect(match('cache/*', 'cache/a/b')).toBe(false); // a single star does not cross `/`
-    expect(match('level.?at', 'level.dat')).toBe(true);
-    expect(match('level.?at', 'level.at')).toBe(false);
-    expect(match('a+b.txt', 'a+b.txt')).toBe(true); // regex metacharacters stay literal
-    expect(match('a+b.txt', 'aab.txt')).toBe(false);
-    expect(match('', 'anything')).toBe(false);
-  });
-
-  it('matches code points, repeated stars and long paths without crossing a single-star boundary', () => {
-    expect(match('world/?/level.*', 'world/🌲/level.dat')).toBe(true);
-    expect(match('world/?/level.*', 'world/ab/level.dat')).toBe(false);
-    expect(match('world/*/level.*', 'world/a/b/level.dat')).toBe(false);
-    expect(match('world/***/level.*', 'world/a/b/level.dat')).toBe(true);
-    expect(match('world/***/level.*', 'world//level.')).toBe(true);
-    expect(match('a*?*b', 'ab')).toBe(false);
-    expect(match('a*?*b', 'abb')).toBe(true);
-    expect(match('x'.repeat(140) + '*?z', 'x'.repeat(140) + 'az')).toBe(true);
-  });
-
-  it('ignores nothing when the list is empty, and everything named in it when it is not', () => {
-    expect(backups.compileIgnoreMatcher([])('server.log')).toBe(false);
-    const matcher = backups.compileIgnoreMatcher(['*.log', 'cache/**']);
-    expect(matcher('./server.log')).toBe(true);
-    expect(matcher('./cache/x')).toBe(true);
-    expect(matcher('./world/level.dat')).toBe(false);
-  });
-
-  /**
-   * The finding. `**` compiled to `.*`, so `**a**a**a…` became `^.*a.*a.*a…$` — measured at
-   * roughly 7x per added repetition, and the schema allows 50 patterns of 200 characters.
-   * The match runs synchronously inside tar's `filter`, so the whole event loop stopped:
-   * HTTP, every console socket, the scheduler and the crash supervisor with it.
-   *
-   * The budget is deliberately loose. On the old compiler this exact input does not finish
-   * in any amount of time anyone would wait for; a linear matcher does it in under a
-   * millisecond, so anything in this range separates them without being flaky.
-   */
-  it('cannot be made to backtrack by a pattern of any legal length', () => {
-    const pattern = `${'**a'.repeat(66)}/z`; // 199 characters, inside the 200-char cap
-    expect(pattern.length).toBeLessThanOrEqual(200);
-    const subject = `${'a'.repeat(200)}.dat`;
-    const matcher = backups.compileIgnoreMatcher([pattern]);
-
-    const started = process.hrtime.bigint();
-    expect(matcher(subject)).toBe(false);
-    const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
-    expect(elapsedMs).toBeLessThan(250);
-  });
-
-  it('stays linear against the full 50-pattern list', () => {
-    const patterns = Array.from({ length: 50 }, () => `${'**a'.repeat(66)}/z`);
-    const matcher = backups.compileIgnoreMatcher(patterns);
-    const started = process.hrtime.bigint();
-    for (let i = 0; i < 20; i += 1) matcher(`${'a'.repeat(200)}.dat`);
-    const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
-    expect(elapsedMs).toBeLessThan(1000);
-  });
-});
-
-// =======================================================================================
-
 describe('creating a backup', () => {
   it('writes an archive and honours the ignore list', async () => {
     await seedServer();
@@ -248,6 +164,11 @@ describe('creating a backup', () => {
     const completed = await prisma.backup.findUniqueOrThrow({ where: { id: row.id } });
     expect(completed.checksum).toMatch(/^[0-9a-f]{64}$/);
     expect(Number(completed.sizeBytes)).toBeGreaterThan(0);
+    const archive = await readFile(path.join(serverBackupDir(SERVER_ID), row.id + '.tar.gz'));
+    expect(Number(completed.sizeBytes)).toBe(archive.length);
+    expect(completed.checksum).toBe(createHash('sha256').update(archive).digest('hex'));
+    await backups.restoreBackup(row.id, { truncate: true });
+    expect(await readdir(serverDataDir(SERVER_ID))).toEqual(['world']);
     expect(await readdir(serverBackupDir(SERVER_ID))).toEqual([`${row.id}.tar.gz`]);
   });
 
@@ -574,5 +495,130 @@ describe('restoring a backup', () => {
     await holder;
     expect(await settle(row.id)).toBe('completed');
     expect(await readdir(serverBackupDir(SERVER_ID))).toEqual([`${row.id}.tar.gz`]);
+  });
+});
+
+describe('snapshot integrity and interruption recovery', () => {
+  async function activeGame() {
+    await seedServer('running');
+    await prisma.server.update({
+      where: { id: SERVER_ID },
+      data: { blueprintKey: 'minecraft-java' },
+    });
+    return vi.spyOn(MockDriver.prototype, 'writeStdin').mockResolvedValue(undefined);
+  }
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('resumes saving before completing and drains jobs before shutdown', async () => {
+    const commands = await activeGame();
+    const resume = gate();
+    commands.mockImplementation(async (_id, command) => {
+      if (command === 'save-on') await resume.promise;
+    });
+    const row = await backups.createBackup(SERVER_ID);
+    try {
+      await vi.waitFor(() => expect(commands).toHaveBeenCalledWith(SERVER_ID, 'save-on'), {
+        timeout: 10_000,
+      });
+      expect(commands.mock.calls.map(([, command]) => command)).toEqual([
+        'save-off',
+        'save-all flush',
+        'save-on',
+      ]);
+      expect((await backups.getBackup(row.id)).status).toBe('running');
+      await expect(withDataEdit(SERVER_ID, async () => undefined)).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      const shutdown = backups.drainBackupJobs();
+      await expect(backups.createBackup(SERVER_ID)).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      resume.open();
+      await shutdown;
+      expect((await backups.getBackup(row.id)).status).toBe('completed');
+    } finally {
+      resume.open();
+      await backups.drainBackupJobs();
+      await backups.recoverInterruptedBackups({ warn: vi.fn() });
+    }
+  });
+
+  it('reports a failed flush and re-enables saving even if the second command fails', async () => {
+    const commands = await activeGame();
+    commands.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('failed to flush'));
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('failed');
+    expect(commands.mock.calls.map(([, command]) => command)).toEqual([
+      'save-off',
+      'save-all flush',
+      'save-on',
+    ]);
+    expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
+  });
+
+  it('keeps the archive with an operator warning when resuming fails', async () => {
+    const commands = await activeGame();
+    commands
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('resume failed'));
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    expect((await backups.getBackup(row.id)).error).toMatch(/resume saving/i);
+  });
+
+  it('recovers only interrupted jobs, resumes the game once, and never replays the backup', async () => {
+    const commands = await activeGame();
+    await prisma.backup.createMany({
+      data: ['pending', 'running', 'completed'].map((status) => ({
+        id: 'bak_' + status,
+        serverId: SERVER_ID,
+        name: status,
+        status,
+      })),
+    });
+    const logger = { warn: vi.fn() };
+    await backups.recoverInterruptedBackups(logger);
+    await backups.recoverInterruptedBackups(logger);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    expect(commands.mock.calls).toEqual([[SERVER_ID, 'save-on']]);
+    expect((await backups.getBackup('bak_running')).status).toBe('failed');
+    expect((await backups.getBackup('bak_pending')).status).toBe('failed');
+    expect((await backups.getBackup('bak_completed')).status).toBe('completed');
+    expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
+  });
+
+  it.each(['.tar.gz.part', '.tar.gz'])(
+    'preserves an existing %s on publication failure',
+    async (extension) => {
+      await seedServer();
+      const held = gate();
+      const holder = lifecycle.withServerLock(SERVER_ID, () => held.promise);
+      const row = await backups.createBackup(SERVER_ID);
+      const dir = serverBackupDir(SERVER_ID);
+      const foreign = path.join(dir, row.id + extension);
+      try {
+        await mkdir(dir, { recursive: true });
+        await writeFile(foreign, 'existing');
+      } finally {
+        held.open();
+        await holder;
+      }
+      expect(await settle(row.id)).toBe('failed');
+      expect(await readFile(foreign, 'utf8')).toBe('existing');
+      expect(await readdir(dir)).toEqual([path.basename(foreign)]);
+    },
+  );
+
+  it('rejects a backup during a pending file update before touching game saves', async () => {
+    const commands = await activeGame();
+    await withDataEdit(SERVER_ID, async () => {
+      const row = await backups.createBackup(SERVER_ID);
+      expect(await settle(row.id)).toBe('failed');
+      expect((await backups.getBackup(row.id)).error).toMatch(/files are changing/i);
+    });
+    expect(commands).not.toHaveBeenCalled();
   });
 });

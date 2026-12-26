@@ -8,13 +8,53 @@ const statsSchema = z.object({
   entries: z.number().int().nonnegative().safe(),
 });
 
-export interface RestoreInput {
+interface ArchivePaths {
   root: string;
   archive: string;
-  checksum: string;
-  truncate: boolean;
   maxBytes: number;
 }
+
+export interface RestoreInput extends ArchivePaths {
+  checksum: string;
+  truncate: boolean;
+}
+
+export async function createServerArchive(input: ArchivePaths & { ignore: readonly string[] }) {
+  return runNative(
+    'platter-storage',
+    [JSON.stringify({ op: 'backup', ...input })],
+    statsSchema.extend({ checksum: z.string().regex(/^[a-f0-9]{64}$/) }),
+    { timeoutMs: 0 },
+  );
+}
+
+// Hold a slot across all I/O, including preflight and publication. A queue entry
+// never pauses saving, stops the game, or locks another server's live files.
+function workerPool(limit: number, backlog: number, message: string) {
+  const waiting: (() => void)[] = [];
+  let active = 0;
+  return async function run<T>(work: () => Promise<T>): Promise<T> {
+    if (active < limit) active++;
+    else {
+      if (waiting.length >= backlog)
+        throw new PlatterError('rate_limited', message, { retryable: true });
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    }
+    try {
+      return await work();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+export const withArchiveSlot = workerPool(
+  2,
+  32,
+  'Too many backup and restore jobs are pending. Try again later.',
+);
 
 /** No client abort or hard timeout across the atomic swap. Always wait for exit. */
 export async function restoreServerFiles(input: RestoreInput) {
@@ -30,6 +70,12 @@ export async function restoreServerFiles(input: RestoreInput) {
   }
 }
 
+export function checkStorageRecovery(root: string) {
+  return runNative('platter-storage', [JSON.stringify({ op: 'recovery', root })], statsSchema, {
+    timeoutMs: 10_000,
+  });
+}
+
 async function walk(root: string): Promise<number> {
   const result = await runNative(
     'platter-storage',
@@ -40,13 +86,11 @@ async function walk(root: string): Promise<number> {
   return result.bytes;
 }
 
-const MAX_SCANS = 2;
 const MAX_CACHED = 256;
 const TTL_MS = 10_000;
 const sizes = new Map<string, { bytes: number; at: number }>();
 const inFlight = new Map<string, Promise<number>>();
-const queue: (() => void)[] = [];
-let scans = 0;
+const scan = workerPool(2, MAX_CACHED, 'Too many disk measurements are pending.');
 
 export function invalidateDiskUsage(root: string): void {
   sizes.delete(root);
@@ -63,19 +107,7 @@ export async function measureDiskUsage(root: string): Promise<number> {
   if (cached && performance.now() - cached.at < TTL_MS) return cached.bytes;
   const pending = inFlight.get(root);
   if (pending) return pending;
-  if (queue.length >= MAX_CACHED)
-    throw new PlatterError('rate_limited', 'Too many disk measurements are pending.');
-  const job = (async () => {
-    if (scans < MAX_SCANS) scans++;
-    else await new Promise<void>((resolve) => queue.push(resolve));
-    try {
-      return await walk(root);
-    } finally {
-      const next = queue.shift();
-      if (next) next();
-      else scans--;
-    }
-  })();
+  const job = scan(() => walk(root));
   inFlight.set(root, job);
   try {
     const bytes = await job;

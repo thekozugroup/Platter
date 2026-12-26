@@ -35,7 +35,11 @@ const serverIdParamSchema = z.object({ serverId: z.string().min(1).max(64) });
 const backupIdParamSchema = z.object({ serverId: z.string().min(1).max(64), id: idSchema });
 const listBackupsResponseSchema = z.object({ data: z.array(backupSchema) });
 const lockBackupRequestSchema = z.object({ locked: z.boolean() });
-const restoreResponseSchema = z.object({ ok: z.literal(true), stoppedServer: z.boolean() });
+const restoreResponseSchema = z.object({
+  ok: z.literal(true),
+  stoppedServer: z.boolean(),
+  warning: z.string().optional(),
+});
 
 /** Every handler below re-checks this: `id` alone would let one server's backup id be
  * read or acted on through a different server's URL, since ids are globally unique. */
@@ -179,7 +183,7 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
         truncate: request.body.truncate,
         actorId: request.auth?.user.id ?? null,
       });
-      return { ok: true as const, stoppedServer: result.stoppedServer };
+      return { ok: true as const, ...result };
     },
   );
 };

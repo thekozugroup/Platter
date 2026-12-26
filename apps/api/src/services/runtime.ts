@@ -9,6 +9,9 @@ import {
   startHealthPolling,
   stopHealthPolling,
 } from '../orchestration/registry.js';
+import { drainBackupJobs, recoverInterruptedBackups } from './backups.js';
+import { checkStorageRecovery } from '../lib/storage.js';
+import { config } from '../config.js';
 import { ensureDefaultNode } from './nodes.js';
 import { reconcile, startCrashSupervisor, stopCrashSupervisor } from './lifecycle.js';
 import { startMetricsCollection, stopMetricsCollection } from './metrics.js';
@@ -53,6 +56,13 @@ export async function startBackgroundServices(logger: FastifyBaseLogger): Promis
       'released interrupted restore claims. Check server files before starting these servers',
     );
 
+  try {
+    const state = await checkStorageRecovery(config.serversDir);
+    if (state.warning) logger.warn({ count: state.entries }, state.warning);
+  } catch (err) {
+    logger.warn({ err }, 'could not check for interrupted restore directories');
+  }
+
   // Before anything creates a container: if Platter and the daemon disagree about what a
   // path means, every file Platter writes for a server goes somewhere the server cannot
   // read, and nothing else in the system notices. Measured once, against the real daemon.
@@ -79,6 +89,7 @@ export async function startBackgroundServices(logger: FastifyBaseLogger): Promis
     'reconciled servers against the runtime',
   );
 
+  await recoverInterruptedBackups(logger);
   startCrashSupervisor({ logger });
   await startScheduler({ logger });
   startMetricsCollection({ logger });
@@ -101,6 +112,7 @@ export async function stopBackgroundServices(logger: FastifyBaseLogger): Promise
   stopMetricsCollection();
   stopTimeseriesMaintenance();
   stopHealthPolling();
+  await drainBackupJobs();
 
   // After the collectors have stopped, so the last interval's readings are not lost — the
   // buffer is in memory and would otherwise die with the process.
