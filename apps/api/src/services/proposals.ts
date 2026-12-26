@@ -6,7 +6,6 @@ import { z } from 'zod';
 import { PlatterError } from '@platter/shared';
 import { prisma } from '../db.js';
 import { conflict, notFound } from '../lib/errors.js';
-import { withDataEdit } from '../lib/restore-guard.js';
 import {
   invalidateModCaches,
   modDetailSchema,
@@ -18,7 +17,7 @@ import {
 } from '../mods/registry.js';
 import { resolutionSchema, type InstalledMod, type Resolution } from '../mods/resolve.js';
 import { recordAudit } from './audit.js';
-import { applyResolution, planModInstall } from './mods.js';
+import { type ModInstaller, planModInstall, withModChange } from './mods.js';
 
 /**
  * The human-approval gate.
@@ -590,13 +589,16 @@ export async function approve(
 ): Promise<ApprovalOutcome> {
   // A restore between resolving dependencies and writing the jars would make the
   // reviewed plan stale. Keep the same tree through the final manifest update.
-  return withDataEdit(server.id, () => approveOnCurrentFiles(server, id, options));
+  return withReviewer(id, () =>
+    withModChange(server, (install) => approveOnCurrentFiles(server, id, options, install)),
+  );
 }
 
 async function approveOnCurrentFiles(
   server: ServerRecord,
   id: string,
   options: ApproveOptions,
+  install: ModInstaller,
 ): Promise<ApprovalOutcome> {
   const proposal = await getProposal(server.id, id, options.log);
   if (proposal.status !== 'pending') {
@@ -666,7 +668,7 @@ async function approveOnCurrentFiles(
 
   let installed: InstalledMod[];
   try {
-    installed = await applyResolution(server, plan.resolution, {
+    installed = await install(plan.resolution, {
       actorId: options.reviewerId,
       actorName: options.reviewerName,
       proposalId: proposal.id,
@@ -766,23 +768,42 @@ async function approveOnCurrentFiles(
 
 const MAX_REVIEW_NOTE = 1000;
 
+// A rejection must not succeed while an approval is already writing files.
+// Unlike approvals, rejecting a different proposal needs no server lock.
+const reviewing = new Set<string>();
+async function withReviewer<T>(id: string, work: () => Promise<T>): Promise<T> {
+  if (reviewing.has(id)) {
+    throw new PlatterError('invalid_state', 'Another review is in progress. Try again shortly.', {
+      retryable: true,
+    });
+  }
+  reviewing.add(id);
+  try {
+    return await work();
+  } finally {
+    reviewing.delete(id);
+  }
+}
+
 export async function reject(
   server: ServerRecord,
   id: string,
   note: string | null,
   options: ReviewerContext,
 ): Promise<ModProposal> {
-  const proposal = await getProposal(server.id, id, options.log);
-  if (proposal.status !== 'pending') {
-    throw new PlatterError('invalid_state', `That proposal was already ${proposal.status}.`);
-  }
+  return withReviewer(id, async () => {
+    const proposal = await getProposal(server.id, id, options.log);
+    if (proposal.status !== 'pending') {
+      throw new PlatterError('invalid_state', `That proposal was already ${proposal.status}.`);
+    }
 
-  return save({
-    ...proposal,
-    status: 'rejected',
-    reviewedById: options.reviewerId,
-    reviewedByName: options.reviewerName,
-    reviewedAt: new Date().toISOString(),
-    reviewNote: note === null ? null : note.slice(0, MAX_REVIEW_NOTE),
+    return save({
+      ...proposal,
+      status: 'rejected',
+      reviewedById: options.reviewerId,
+      reviewedByName: options.reviewerName,
+      reviewedAt: new Date().toISOString(),
+      reviewNote: note === null ? null : note.slice(0, MAX_REVIEW_NOTE),
+    });
   });
 }

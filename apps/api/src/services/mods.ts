@@ -3,11 +3,14 @@ import type { FastifyBaseLogger } from 'fastify';
 import { PlatterError, type Blueprint } from '@platter/shared';
 import { minecraftModTarget, parseMinecraftVersion } from '../blueprints/index.js';
 import { conflict, internal, notFound } from '../lib/errors.js';
-import { withDataEdit } from '../lib/restore-guard.js';
+import { withSnapshotGuard } from '../lib/restore-guard.js';
+import { withIdleServerLock } from './lifecycle.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import {
   forgetInstalledMod,
-  installModFile,
+  installAndRecord,
+  MAX_TRACKED_MODS,
+  safeModFilename,
   readModManifest,
   recordInstalledMod,
   removeModFile,
@@ -44,7 +47,7 @@ import { getBlueprint } from './blueprints.js';
  * This module is where a `Server` row becomes the compatibility context the resolver needs —
  * which Minecraft version, which loader, what is already installed — and where a resolved plan
  * becomes files on disk. It is deliberately the *only* thing that calls the installer, and the
- * only exported path to it is `applyResolution`, which `services/proposals.ts` reaches after a
+ * only exported path to it is `withModChange`, used by `services/proposals.ts` for a
  * human approval. There is no `installMod(serverId, slug)` here, because that function is
  * precisely the one an agent must not be able to call. See docs/ARCHITECTURE.md §4.
  */
@@ -400,6 +403,25 @@ export async function planModInstall(
 // Applying — reachable only from an approved proposal
 // ---------------------------------------------------------------------------
 
+// A single reviewer owns the live tree from the fresh dependency lookup
+// through publication. Power changes, other installs and file-manager writes
+// must not invalidate the plan between verification and publication.
+export type ModInstaller = (
+  resolution: Resolution,
+  options: ApplyOptions,
+) => Promise<InstalledMod[]>;
+
+export async function withModChange<T>(
+  server: ServerRecord,
+  change: (install: ModInstaller) => Promise<T>,
+): Promise<T> {
+  return withSnapshotGuard(server.id, () =>
+    withIdleServerLock(server.id, () =>
+      change((resolution, options) => applyResolution(server, resolution, options)),
+    ),
+  );
+}
+
 export interface ApplyOptions {
   actorId: string | null;
   actorName: string | null;
@@ -417,7 +439,7 @@ export interface ApplyOptions {
  * The superseded file is deleted only after the replacement is verified and renamed into
  * place, so an interrupted update leaves the old, working mod behind rather than nothing.
  */
-export async function applyResolution(
+async function applyResolution(
   server: ServerRecord,
   resolution: Resolution,
   options: ApplyOptions,
@@ -428,57 +450,84 @@ export async function applyResolution(
   ) {
     throw new PlatterError('conflict', 'That plan has unresolved problems and was not installed.');
   }
-  // Keep the jars, manifest updates and superseded-file cleanup on the same tree.
-  return withDataEdit(server.id, () => installResolution(server, resolution, options));
-}
-
-async function installResolution(
-  server: ServerRecord,
-  resolution: Resolution,
-  options: ApplyOptions,
-): Promise<InstalledMod[]> {
-  const previous = new Map(
-    (await readModManifest(server.id)).map(
-      (mod) => [modKey(mod.source, mod.projectId), mod] as const,
-    ),
-  );
-  const installed: InstalledMod[] = [];
-
+  const manifest = await readModManifest(server.id, true);
+  const previous = new Map(manifest.map((mod) => [modKey(mod.source, mod.projectId), mod]));
+  const owners = new Map<string, string>();
+  const claim = (key: string, target: string, filename: string) => {
+    const relative = target + '/' + safeModFilename(filename);
+    const normalized = relative.normalize('NFC').toLowerCase();
+    const owner = owners.get(normalized);
+    if (owner && owner !== key) throw conflict(relative + ' is already used by another project.');
+    owners.set(normalized, key);
+  };
+  for (const entry of manifest)
+    claim(modKey(entry.source, entry.projectId), entry.target, entry.filename);
+  const projects = new Set<string>();
   for (const planned of resolution.install) {
-    const downloaded = await installModFile({
-      serverId: server.id,
-      target: planned.target,
-      source: planned.source,
-      file: planned.version.file,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-
-    const record: InstalledMod = {
-      source: planned.source,
-      projectId: planned.projectId,
-      versionId: planned.version.versionId,
-      slug: planned.slug,
-      title: planned.title,
-      versionNumber: planned.version.versionNumber,
-      filename: downloaded.filename,
-      target: planned.target,
-      sizeBytes: downloaded.sizeBytes,
-      sha512: downloaded.sha512,
-      sha1: downloaded.sha1,
-      gameVersions: planned.version.gameVersions,
-      loaders: planned.version.loaders,
-      publishedAt: planned.version.publishedAt,
-      installedAt: new Date().toISOString(),
-      installedById: options.actorId,
-      installedByName: options.actorName,
-      proposalId: options.proposalId,
-    };
-    await recordInstalledMod(server.id, record);
-    installed.push(record);
-
+    const key = modKey(planned.source, planned.projectId);
+    if (projects.has(key)) throw conflict('The installation plan contains a duplicate project.');
+    projects.add(key);
+    claim(key, planned.target, planned.version.file.filename);
+  }
+  if (new Set([...projects, ...previous.keys()]).size > MAX_TRACKED_MODS)
+    throw conflict('This server cannot track more than ' + MAX_TRACKED_MODS + ' mods.');
+  const installed: InstalledMod[] = [];
+  for (const planned of resolution.install) {
     const superseded = previous.get(modKey(planned.source, planned.projectId));
-    if (superseded && superseded.filename !== record.filename) {
-      await removeModFile(server.id, superseded.target, superseded.filename);
+    const replacing =
+      superseded &&
+      superseded.filename === safeModFilename(planned.version.file.filename) &&
+      superseded.target === planned.target;
+    const saved = await installAndRecord(
+      {
+        serverId: server.id,
+        target: planned.target,
+        source: planned.source,
+        file: planned.version.file,
+        signal: options.signal,
+        previous: replacing ? superseded : undefined,
+      },
+      async (downloaded) => {
+        const record: InstalledMod = {
+          source: planned.source,
+          projectId: planned.projectId,
+          versionId: planned.version.versionId,
+          slug: planned.slug,
+          title: planned.title,
+          versionNumber: planned.version.versionNumber,
+          filename: downloaded.filename,
+          target: planned.target,
+          sizeBytes: downloaded.sizeBytes,
+          sha512: downloaded.sha512,
+          sha1: downloaded.sha1,
+          gameVersions: planned.version.gameVersions,
+          loaders: planned.version.loaders,
+          publishedAt: planned.version.publishedAt,
+          installedAt: new Date().toISOString(),
+          installedById: options.actorId,
+          installedByName: options.actorName,
+          proposalId: options.proposalId,
+        };
+        await recordInstalledMod(server.id, record);
+        return record;
+      },
+    );
+    installed.push(saved);
+    if (superseded && !replacing) {
+      try {
+        await removeModFile(server.id, superseded.target, superseded.filename, superseded);
+      } catch (error) {
+        throw new PlatterError(
+          'conflict',
+          saved.filename +
+            ' was installed, but Platter could not remove the old ' +
+            superseded.target +
+            '/' +
+            superseded.filename +
+            '. Review both files before starting the server.',
+          { cause: error },
+        );
+      }
     }
   }
 
@@ -497,16 +546,28 @@ export async function removeInstalledMod(
   source: ModSource,
   ref: string,
 ): Promise<InstalledMod> {
-  return withDataEdit(server.id, async () => {
-    const manifest = await readModManifest(server.id);
+  return withModChange(server, async () => {
+    const manifest = await readModManifest(server.id, true);
     const match = manifest.find(
       (mod) => mod.source === source && (mod.projectId === ref || mod.slug === ref),
     );
     if (!match) throw notFound('installed mod');
 
+    if (
+      manifest.some(
+        (other) =>
+          other !== match &&
+          other.target === match.target &&
+          other.filename.normalize('NFC').toLowerCase() ===
+            match.filename.normalize('NFC').toLowerCase(),
+      )
+    )
+      throw conflict(
+        match.filename + ' is also tracked by another project. Check the mod manifest.',
+      );
+    await removeModFile(server.id, match.target, match.filename, match);
     const removed = await forgetInstalledMod(server.id, source, match.projectId);
     if (!removed) throw notFound('installed mod');
-    await removeModFile(server.id, removed.target, removed.filename);
     return removed;
   });
 }

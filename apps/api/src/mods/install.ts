@@ -1,7 +1,13 @@
-import { createHash } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { PlatterError } from '@platter/shared';
+import { z } from 'zod';
+import { readNativeFile, writeNativeFile } from '../lib/file-stream.js';
+import { runNative } from '../lib/native.js';
+import { invalidateDiskUsage } from '../lib/storage.js';
+import { workerPool } from '../lib/worker-pool.js';
 import { internal } from '../lib/errors.js';
 import { serverDataDir } from '../lib/paths.js';
 import {
@@ -27,8 +33,8 @@ import type { ModFile, ModSource } from './registry.js';
  * - the transfer is capped, so a hostile Content-Length (or none at all) cannot fill the
  *   node's disk.
  *
- * The staging file lives in the destination directory so the final step is a rename on the
- * same filesystem, which is atomic: the game never sees a half-written jar.
+ * The storage worker stages outside the game volume and verifies the byte
+ * count and every supplied checksum before publishing the complete file.
  */
 
 /** Generous for a single mod, far below anything that threatens a node's disk. */
@@ -47,8 +53,8 @@ const ALLOWED_DOWNLOAD_HOSTS: Record<ModSource, readonly string[]> = {
 };
 
 /** Manifest lives beside the jars so a backup restore rolls both back together. */
-const MANIFEST_DIR = '.platter';
-const MANIFEST_FILE = 'mods.json';
+const MANIFEST_FILE = '.platter/mods.json';
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MANIFEST_VERSION = 1;
 
 /** A server with more mods than this is not a case Platter's approval flow is for. */
@@ -98,14 +104,6 @@ export function modDirectory(serverId: string, target: ModInstallTarget): string
   return path.join(serverDataDir(serverId), target);
 }
 
-function manifestDirectory(serverId: string): string {
-  return path.join(serverDataDir(serverId), MANIFEST_DIR);
-}
-
-function manifestPath(serverId: string): string {
-  return path.join(manifestDirectory(serverId), MANIFEST_FILE);
-}
-
 // ---------------------------------------------------------------------------
 // Download
 // ---------------------------------------------------------------------------
@@ -119,7 +117,7 @@ function assertAllowedUrl(source: ModSource, rawUrl: string): URL {
       retryable: false,
     });
   }
-  if (url.protocol !== 'https:') {
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) {
     throw new PlatterError('service_unavailable', 'Platter only downloads mods over HTTPS.', {
       retryable: false,
     });
@@ -194,10 +192,6 @@ async function fetchAllowedUrl(
   });
 }
 
-function hexEquals(left: string, right: string): boolean {
-  return left.toLowerCase() === right.toLowerCase();
-}
-
 export interface DownloadedMod {
   /** The validated name actually written, which may differ from the provider's by whitespace. */
   filename: string;
@@ -214,6 +208,8 @@ export interface InstallFileRequest {
   target: ModInstallTarget;
   source: ModSource;
   file: ModFile;
+  /** Only the same project at the same path may be replaced. */
+  previous?: InstalledMod;
   signal?: AbortSignal;
   /** Injected by tests; production uses global fetch. */
   fetch?: (input: string, init?: RequestInit) => Promise<Response>;
@@ -232,12 +228,18 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
 
   const filename = safeModFilename(file.filename);
 
-  if (file.sha512 === null && file.sha1 === null) {
-    // Nothing to verify against means nothing to trust. Refusing is the only honest option:
-    // installing it would make every guarantee above decorative.
+  if (target !== 'mods' && target !== 'plugins')
+    throw new PlatterError('bad_request', 'Choose mods or plugins.');
+  if (
+    !Number.isSafeInteger(file.sizeBytes) ||
+    file.sizeBytes < 0 ||
+    (file.sha512 !== null && !/^[a-f0-9]{128}$/i.test(file.sha512)) ||
+    (file.sha1 !== null && !/^[a-f0-9]{40}$/i.test(file.sha1)) ||
+    (file.sha512 === null && file.sha1 === null)
+  ) {
     throw new PlatterError(
       'service_unavailable',
-      `${source} did not publish a checksum for ${filename}, so Platter cannot verify it.`,
+      `${source} did not publish a valid size and checksum for ${filename}, so Platter cannot verify it.`,
       { retryable: false },
     );
   }
@@ -249,14 +251,28 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
   }
 
   const url = assertAllowedUrl(source, file.url);
-  const directory = modDirectory(serverId, target);
-  await mkdir(directory, { recursive: true });
-
-  const finalPath = path.join(directory, filename);
-  // Same directory, therefore same filesystem, therefore the rename below is atomic. The
-  // leading dot keeps a partial download out of the game's own scan of the directory.
-  const stagingPath = path.join(directory, `.${filename}.${process.pid}.${Date.now()}.part`);
-
+  const root = serverDataDir(serverId);
+  const relativePath = target + '/' + filename;
+  const previous = request.previous;
+  if (
+    previous &&
+    (previous.source !== source || previous.filename !== filename || previous.target !== target)
+  ) {
+    throw new PlatterError('conflict', 'Installation record does not own ' + relativePath + '.');
+  }
+  // The API owns the server root. Child directories belong to the game
+  // and must be opened one component at a time by the worker.
+  await mkdir(root, { recursive: true });
+  try {
+    await runNative(
+      'platter-storage',
+      [JSON.stringify({ op: 'mkdir', root, path: target })],
+      z.object({ type: z.literal('directory') }),
+      { timeoutMs: 15000 },
+    );
+  } catch (error) {
+    if (!(error instanceof PlatterError && error.code === 'already_exists')) throw error;
+  }
   const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
 
@@ -287,78 +303,91 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
     throw new PlatterError('payload_too_large', `${filename} is too large to install.`);
   }
 
-  const sha512 = createHash('sha512');
-  const sha1 = createHash('sha1');
-  let bytes = 0;
-
-  const reader = response.body.getReader();
-  const handle = await open(stagingPath, 'wx').catch(async (error: unknown) => {
-    await reader.cancel().catch(() => undefined);
-    throw error;
-  });
+  const content = Readable.fromWeb(response.body);
+  // A failed response can arrive while the worker pool is still queued.
+  content.on('error', () => {});
   try {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      const value = chunk.value;
-      bytes += value.byteLength;
-      if (bytes > MAX_MOD_FILE_BYTES) {
-        throw new PlatterError(
-          'payload_too_large',
-          `${filename} exceeded the ${Math.round(MAX_MOD_FILE_BYTES / 1024 / 1024)} MB download limit.`,
-        );
-      }
-      sha512.update(value);
-      sha1.update(value);
-      // Awaited per chunk, which is what applies backpressure: without it a fast CDN buffers
-      // the whole file in memory while the disk catches up.
-      // FileHandle.write can report a short write. writeFile continues from
-      // this handle's current offset until all the hashed bytes are on disk.
-      await handle.writeFile(value);
-    }
-
-    const digest512 = sha512.digest('hex');
-    const digest1 = sha1.digest('hex');
-
-    // The gate. Everything above this line is a temporary file; nothing below runs unless the
-    // bytes we received are the bytes the provider published.
-    const expected = file.sha512 ?? file.sha1;
-    const actual = file.sha512 === null ? digest1 : digest512;
-    const algorithm = file.sha512 === null ? 'SHA-1' : 'SHA-512';
-    if (expected === null || !hexEquals(expected, actual)) {
-      throw new PlatterError(
-        'conflict',
-        `${filename} did not match the ${algorithm} checksum ${source} published. It was not installed.`,
-      );
-    }
-
-    await handle.close();
-    await rename(stagingPath, finalPath);
+    const result = await writeNativeFile(
+      {
+        root,
+        path: relativePath,
+        createOnly: !previous,
+        jar: { expected: fingerprint(file), previous: previous && fingerprint(previous) },
+      },
+      content,
+      signal,
+    );
+    if (!result.sha512 || !result.sha1)
+      throw internal('No verification result for ' + relativePath + '.');
+    if (result.warning) console.warn(result.warning);
     return {
       filename,
-      absolutePath: finalPath,
-      relativePath: `${target}/${filename}`,
-      sizeBytes: bytes,
-      sha512: digest512,
-      sha1: digest1,
+      relativePath,
+      absolutePath: path.join(root, relativePath),
+      sizeBytes: result.sizeBytes,
+      sha512: result.sha512,
+      sha1: result.sha1,
     };
   } catch (error) {
-    // `close` is idempotent enough for this: a second close throws, which must not mask the
-    // real error, and the staging file is removed either way.
-    await reader.cancel().catch(() => undefined);
-    await handle.close().catch(() => undefined);
-    await rm(stagingPath, { force: true }).catch(() => undefined);
+    if (error instanceof PlatterError) throw fileError(relativePath, error);
     throw error;
+  } finally {
+    content.destroy();
+    invalidateDiskUsage(root);
   }
 }
 
-/** Removes an installed jar. A file that is already gone is a success, not a 404. */
+type Fingerprint = Pick<ModFile, 'sizeBytes' | 'sha512' | 'sha1'>;
+function fingerprint({ sizeBytes, sha512, sha1 }: Fingerprint): Fingerprint {
+  return { sizeBytes, sha512, sha1 };
+}
+
+function fileError(file: string, error: PlatterError) {
+  return new PlatterError(error.code, file + ' — ' + error.message, {
+    cause: error,
+    retryable: error.retryable,
+  });
+}
+
+const removals = workerPool(2, 16, 'Too many mods are being removed. Try again shortly.');
+
+/** Delete only an unchanged tracked JAR. A missing file is already removed. */
 export async function removeModFile(
   serverId: string,
   target: ModInstallTarget,
   filename: string,
+  expected: Fingerprint,
 ): Promise<void> {
-  await rm(path.join(modDirectory(serverId, target), safeModFilename(filename)), { force: true });
+  const root = serverDataDir(serverId);
+  if (safeModFilename(filename) !== filename)
+    throw new PlatterError('conflict', 'Check the JAR name in the mod manifest.');
+  const relative = target + '/' + filename;
+  try {
+    const result = await removals(() =>
+      runNative(
+        'platter-storage',
+        [
+          JSON.stringify({
+            op: 'removejar',
+            root,
+            path: relative,
+            expected: fingerprint(expected),
+          }),
+        ],
+        z.object({ removed: z.boolean(), warning: z.string().max(512).optional() }),
+        { timeoutMs: 0 },
+      ),
+    );
+    if (result.warning) console.warn(result.warning);
+  } catch (error) {
+    if (error instanceof PlatterError) {
+      if (error.code === 'not_found') return;
+      throw fileError(relative, error);
+    }
+    throw error;
+  } finally {
+    invalidateDiskUsage(root);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -387,10 +416,6 @@ function withManifestLock<T>(serverId: string, work: () => Promise<T>): Promise<
   return result;
 }
 
-function isEnoent(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
-}
-
 /**
  * Reads the manifest.
  *
@@ -399,55 +424,80 @@ function isEnoent(error: unknown): boolean {
  * manager and a restore can replace wholesale — a hand-mangled row must cost one forgotten
  * mod, not the entire mods page.
  */
-export async function readModManifest(serverId: string): Promise<InstalledMod[]> {
-  let raw: string;
+export async function readModManifest(serverId: string, forEdit = false): Promise<InstalledMod[]> {
+  // A listing can safely omit invalid rows. Never write that partial view
+  // over the operator's only copy of a damaged or oversized manifest.
+  const invalid = () =>
+    new PlatterError(
+      'conflict',
+      'Check .platter/mods.json for invalid or duplicate entries before changing mods.',
+    );
+  let bytes: Buffer;
   try {
-    raw = await readFile(manifestPath(serverId), 'utf8');
+    const { sizeBytes, stream } = await readNativeFile(
+      serverDataDir(serverId),
+      MANIFEST_FILE,
+      MAX_MANIFEST_BYTES,
+    );
+    if (sizeBytes > MAX_MANIFEST_BYTES) {
+      stream.destroy();
+      throw new PlatterError('conflict', 'The mod manifest exceeds the 2 MiB limit.');
+    }
+    bytes = await buffer(stream);
+    if (bytes.length !== sizeBytes)
+      throw new PlatterError('conflict', 'The mod manifest changed during the read.');
   } catch (error) {
-    if (isEnoent(error)) return [];
-    throw internal('Could not read the mod manifest for this server.', error);
+    if (error instanceof PlatterError && error.code === 'not_found') return [];
+    throw error;
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch {
+    if (forEdit) throw invalid();
     return [];
   }
-
-  const entries =
-    typeof parsed === 'object' &&
-    parsed !== null &&
-    Array.isArray((parsed as { mods?: unknown }).mods)
-      ? (parsed as { mods: unknown[] }).mods
-      : [];
-
+  if (!parsed || typeof parsed !== 'object' || !('mods' in parsed) || !Array.isArray(parsed.mods)) {
+    if (forEdit) throw invalid();
+    return [];
+  }
+  if (forEdit && 'version' in parsed && parsed.version !== MANIFEST_VERSION) {
+    throw new PlatterError('conflict', 'This version of .platter/mods.json is not supported.');
+  }
+  const entries: unknown[] = parsed.mods;
+  if (forEdit && entries.length > MAX_TRACKED_MODS) throw invalid();
   const mods: InstalledMod[] = [];
-  for (const entry of entries) {
+  const keys = new Set<string>();
+  for (const entry of entries.slice(0, MAX_TRACKED_MODS)) {
     const result = installedModSchema.safeParse(entry);
-    if (result.success) mods.push(result.data);
-    if (mods.length >= MAX_TRACKED_MODS) break;
+    if (!result.success) {
+      if (forEdit) throw invalid();
+      continue;
+    }
+    if (forEdit) {
+      const mod = result.data;
+      const key = mod.source + '/' + mod.projectId;
+      if (safeModFilename(mod.filename) !== mod.filename || keys.has(key)) throw invalid();
+      keys.add(key);
+    }
+    mods.push(result.data);
   }
   return mods;
 }
 
 async function writeModManifest(serverId: string, mods: readonly InstalledMod[]): Promise<void> {
-  await mkdir(manifestDirectory(serverId), { recursive: true });
-  const target = manifestPath(serverId);
-  const staging = `${target}.${process.pid}.tmp`;
-  const body = JSON.stringify(
-    { version: MANIFEST_VERSION, mods: mods.slice(0, MAX_TRACKED_MODS) },
-    null,
-    2,
+  const root = serverDataDir(serverId);
+  await mkdir(root, { recursive: true });
+  const body = JSON.stringify({ version: MANIFEST_VERSION, mods }, null, 2);
+  if (Buffer.byteLength(body) > MAX_MANIFEST_BYTES)
+    throw new PlatterError('conflict', 'The mod manifest exceeds the 2 MiB limit.');
+  const result = await writeNativeFile(
+    { root, path: MANIFEST_FILE, createOnly: false, blueprint: true },
+    body,
   );
-
-  await writeFile(staging, body, 'utf8');
-  try {
-    await rename(staging, target);
-  } catch (error) {
-    await rm(staging, { force: true }).catch(() => undefined);
-    throw internal('Could not write the mod manifest for this server.', error);
-  }
+  if (result.warning) console.warn(result.warning);
+  invalidateDiskUsage(root);
 }
 
 /**
@@ -462,10 +512,19 @@ export function recordInstalledMod(
   record: InstalledMod,
 ): Promise<InstalledMod[]> {
   return withManifestLock(serverId, async () => {
-    const existing = await readModManifest(serverId);
+    const existing = await readModManifest(serverId, true);
     const next = existing.filter(
       (mod) => !(mod.source === record.source && mod.projectId === record.projectId),
     );
+    if (
+      next.some(
+        (other) =>
+          other.target === record.target &&
+          other.filename.normalize('NFC').toLowerCase() ===
+            record.filename.normalize('NFC').toLowerCase(),
+      )
+    )
+      throw new PlatterError('conflict', record.filename + ' belongs to another project.');
     if (next.length >= MAX_TRACKED_MODS) {
       throw new PlatterError(
         'conflict',
@@ -485,7 +544,7 @@ export function forgetInstalledMod(
   projectId: string,
 ): Promise<InstalledMod | null> {
   return withManifestLock(serverId, async () => {
-    const existing = await readModManifest(serverId);
+    const existing = await readModManifest(serverId, true);
     const removed =
       existing.find((mod) => mod.source === source && mod.projectId === projectId) ?? null;
     if (!removed) return null;
@@ -495,4 +554,112 @@ export function forgetInstalledMod(
     );
     return removed;
   });
+}
+
+/**
+ * A same-name update would otherwise replace the only old copy before a
+ * manifest write could fail. Keep one verified copy outside the game. Never
+ * hold an open download through the network request or the manifest read.
+ */
+async function copyTrackedJar(
+  from: string,
+  to: string,
+  old: InstalledMod,
+  replace?: DownloadedMod,
+): Promise<boolean> {
+  const relative = old.target + '/' + safeModFilename(old.filename);
+  let source;
+  try {
+    source = await readNativeFile(from, relative, null);
+  } catch (error) {
+    if (!replace && error instanceof PlatterError && error.code === 'not_found') return false;
+    throw error;
+  }
+  try {
+    if (source.sizeBytes > MAX_MOD_FILE_BYTES)
+      throw new PlatterError('conflict', relative + ' exceeds the size of an installed JAR.');
+    if (!replace) await mkdir(path.join(to, old.target));
+    const result = await writeNativeFile(
+      {
+        root: to,
+        path: relative,
+        createOnly: !replace,
+        jar: { expected: fingerprint(old), previous: replace && fingerprint(replace) },
+      },
+      source.stream,
+    );
+    if (result.warning) {
+      console.warn(result.warning);
+      throw new Error(result.warning);
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof PlatterError) throw fileError(relative, error);
+    throw error;
+  } finally {
+    source.stream.destroy();
+  }
+}
+
+const installations = workerPool(4, 12, 'Too many mods are being installed. Try again shortly.');
+
+/** A JAR and the manifest are separate publications. Compensate for an
+ * ordinary manifest error, leaving a recoverable copy if rollback fails. */
+export function installAndRecord(
+  request: InstallFileRequest,
+  record: (jar: DownloadedMod) => Promise<InstalledMod>,
+): Promise<InstalledMod> {
+  return installations(async () => {
+    const { serverId, target, previous } = request;
+    const root = serverDataDir(serverId);
+    let backup: string | undefined;
+    let preserve = false;
+    try {
+      let replaced = false;
+      if (previous) {
+        backup = await mkdtemp(path.join(path.dirname(root), '.platter-jar-'));
+        replaced = await copyTrackedJar(root, backup, previous);
+      }
+      const file = await installModFile({ ...request, previous: replaced ? previous : undefined });
+      try {
+        return await record(file);
+      } catch (error) {
+        try {
+          if (replaced && backup && previous) {
+            await copyTrackedJar(backup, root, previous, file);
+          } else {
+            await removeModFile(serverId, target, file.filename, file);
+          }
+        } catch (rollback) {
+          preserve = replaced;
+          const recovery =
+            preserve && backup
+              ? ' The previous JAR is in ' +
+                path.basename(backup) +
+                '/' +
+                file.relativePath +
+                ' in the servers folder.'
+              : '';
+          throw internal(
+            'Could not save the manifest or roll back ' +
+              file.relativePath +
+              '. Check this file before starting the server.' +
+              recovery,
+            new AggregateError([error, rollback]),
+          );
+        }
+        throw internal(
+          'Could not save the mod manifest for ' +
+            file.relativePath +
+            '. The JAR change was undone.',
+          error,
+        );
+      }
+    } finally {
+      if (backup && !preserve)
+        await rm(backup, { recursive: true, force: true }).catch(() =>
+          console.warn('Could not remove a private mod backup in the servers folder.'),
+        );
+    }
+  }, request.signal);
 }

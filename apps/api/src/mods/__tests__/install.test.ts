@@ -1,5 +1,15 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import {
+  mkdtemp,
+  readFile,
+  rm,
+  mkdir,
+  readdir,
+  writeFile,
+  symlink,
+  link,
+  stat,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -18,7 +28,8 @@ process.env['DATA_DIR'] = path.join(workdir, 'data');
 process.env['DATABASE_URL'] = `file:${path.join(workdir, 'unused.db')}`;
 process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
 
-const { installModFile } = await import('../install.js');
+const { installModFile, installAndRecord, removeModFile, readModManifest, recordInstalledMod } =
+  await import('../install.js');
 import type { ModFile } from '../registry.js';
 
 afterAll(async () => {
@@ -165,4 +176,195 @@ describe('mod download redirects', () => {
     ).rejects.toMatchObject({ code: 'service_unavailable' });
     expect(seen.length).toBeLessThanOrEqual(6);
   });
+});
+
+const { serverDataDir } = await import('../../lib/paths.js');
+import type { InstalledMod } from '../resolve.js';
+
+const base = modFile('https://cdn.modrinth.com/data/project/file.jar');
+const request = (serverId: string) => ({
+  serverId,
+  source: 'modrinth' as const,
+  target: 'mods' as const,
+  file: base,
+  fetch: async () => okResponse(),
+});
+
+function oldJar(): InstalledMod {
+  return {
+    source: 'modrinth',
+    projectId: 'example',
+    versionId: 'v1',
+    versionNumber: '1',
+    title: 'Example',
+    slug: 'example',
+    target: 'mods',
+    filename: base.filename,
+    sizeBytes: 3,
+    sha512: createHash('sha512').update('old').digest('hex'),
+    sha1: null,
+    gameVersions: [],
+    loaders: [],
+    publishedAt: null,
+    installedAt: new Date().toISOString(),
+    installedById: null,
+    installedByName: null,
+    proposalId: null,
+  };
+}
+
+async function fixture(server: string) {
+  const root = serverDataDir(server);
+  const jar = path.join(root, 'mods', base.filename);
+  const backupNames = async () =>
+    (await readdir(path.dirname(root))).filter((n) => n.startsWith('.platter-jar-'));
+  await mkdir(path.dirname(jar), { recursive: true });
+  await writeFile(jar, 'old');
+  return { root, jar, backupNames };
+}
+
+describe('verified native JAR installation', () => {
+  it('requires every provided digest, matches declared sizes, and accepts missing provider sizes', async () => {
+    const initial = request('srv_jar_verify');
+    for (const bad of [
+      { sizeBytes: BODY.length - 1 },
+      { sizeBytes: BODY.length + 1 },
+      { sha1: '0'.repeat(40) },
+    ]) {
+      await expect(installModFile({ ...initial, file: { ...base, ...bad } })).rejects.toMatchObject(
+        { code: 'conflict' },
+      );
+    }
+    const result = await installModFile({
+      ...initial,
+      file: { ...base, sizeBytes: 0, sha512: SHA512.toUpperCase() },
+    });
+    expect(result).toMatchObject({
+      sizeBytes: BODY.length,
+      sha512: SHA512,
+      sha1: createHash('sha1').update(BODY).digest('hex'),
+    });
+  });
+
+  it('refuses unowned collisions, edited old bytes, and a wrong replacement hash', async () => {
+    const initial = request('srv_jar_collision');
+    const { jar } = await fixture(initial.serverId);
+    await expect(installModFile(initial)).rejects.toMatchObject({ code: 'already_exists' });
+    await expect(
+      installModFile({
+        ...initial,
+        previous: oldJar(),
+        file: { ...base, sha512: 'a'.repeat(128) },
+      }),
+    ).rejects.toMatchObject({ code: 'conflict' });
+    expect(await readFile(jar, 'utf8')).toBe('old');
+    await writeFile(jar, 'new');
+    await expect(installModFile({ ...initial, previous: oldJar() })).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    await expect(
+      removeModFile(initial.serverId, 'mods', base.filename, oldJar()),
+    ).rejects.toMatchObject({ code: 'conflict' });
+    expect(await readFile(jar, 'utf8')).toBe('new');
+  });
+
+  it('updates an owned JAR, then removes it idempotently', async () => {
+    const initial = request('srv_jar_update');
+    const { jar, backupNames } = await fixture(initial.serverId);
+    const record = await installAndRecord({ ...initial, previous: oldJar() }, async (file) => ({
+      ...oldJar(),
+      ...file,
+    }));
+    expect(await readFile(jar, 'utf8')).toBe(BODY);
+    expect(await backupNames()).toEqual([]);
+    for (let i = 0; i < 2; i++)
+      await removeModFile(initial.serverId, 'mods', base.filename, record);
+    await expect(stat(jar)).rejects.toMatchObject({ code: 'ENOENT' });
+    await mkdir(jar);
+    await expect(
+      removeModFile(initial.serverId, 'mods', base.filename, record),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    expect((await stat(jar)).isDirectory()).toBe(true);
+  });
+
+  it('refuses unsafe parent directories, hardlinks and oversized manifests', async () => {
+    const initial = request('srv_jar_links');
+    const { root, jar } = await fixture(initial.serverId);
+    const outside = await mkdtemp(path.join(workdir, 'outside-'));
+    await link(jar, path.join(outside, 'untouched'));
+    await expect(installModFile({ ...initial, previous: oldJar() })).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    await rm(path.dirname(jar), { recursive: true });
+    await symlink(outside, path.dirname(jar));
+    await symlink(outside, path.join(root, '.platter'));
+    await expect(installModFile(initial)).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(recordInstalledMod(initial.serverId, oldJar())).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    expect(await readdir(outside)).toEqual(['untouched']);
+    await rm(path.join(root, '.platter'));
+    await mkdir(path.join(root, '.platter'));
+    await writeFile(path.join(root, '.platter/mods.json'), Buffer.alloc(2 * 1024 * 1024 + 1));
+    await expect(readModManifest(initial.serverId)).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('undoes a manifest failure both for updates and repairs of a missing JAR', async () => {
+    const initial = request('srv_jar_undo');
+    const { jar, backupNames } = await fixture(initial.serverId);
+    for (const exists of [true, false]) {
+      if (!exists) await rm(jar);
+      await expect(
+        installAndRecord({ ...initial, previous: oldJar() }, async () => {
+          throw new Error('manifest unavailable');
+        }),
+      ).rejects.toThrow('undone');
+      if (exists) expect(await readFile(jar, 'utf8')).toBe('old');
+      else await expect(stat(jar)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await backupNames()).toEqual([]);
+    }
+  });
+
+  it('retains the verified old copy if a conflicting edit prevents compensation', async () => {
+    const initial = request('srv_jar_recovery');
+    const { root, jar, backupNames } = await fixture(initial.serverId);
+    await expect(
+      installAndRecord({ ...initial, previous: oldJar() }, async () => {
+        await writeFile(jar, 'external change');
+        throw new Error('failed');
+      }),
+    ).rejects.toThrow(/\.platter-jar-.*\/mods\/example-1.0.0.jar/);
+    expect(await readFile(jar, 'utf8')).toBe('external change');
+    const backups = await backupNames();
+    expect(backups).toHaveLength(1);
+    const backup = path.join(path.dirname(root), backups[0]!);
+    expect(await readFile(path.join(backup, 'mods', base.filename), 'utf8')).toBe('old');
+    await rm(backup, { recursive: true });
+  });
+});
+
+it.each([
+  ['a future version', Buffer.from('{"version":2,"mods":[],"newSetting":true}')],
+  [
+    'malformed UTF-8',
+    Buffer.concat([Buffer.from('{"note":"'), Buffer.from([255]), Buffer.from('","mods":[]}')]),
+  ],
+] as const)('preserves a manifest with %s', async (_case, raw) => {
+  const serverId = 'srv_unsupported_manifest';
+  const file = path.join(serverDataDir(serverId), '.platter/mods.json');
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, raw);
+  await expect(recordInstalledMod(serverId, oldJar())).rejects.toMatchObject({ code: 'conflict' });
+  expect(await readFile(file)).toEqual(raw);
+});
+
+it('does not overwrite a damaged manifest when another install is recorded', async () => {
+  const serverId = 'srv_invalid_manifest';
+  const file = path.join(serverDataDir(serverId), '.platter/mods.json');
+  await mkdir(path.dirname(file), { recursive: true });
+  const raw = JSON.stringify({ mods: [oldJar(), { broken: true }] });
+  await writeFile(file, raw);
+  expect(await readModManifest(serverId)).toHaveLength(1);
+  await expect(recordInstalledMod(serverId, oldJar())).rejects.toMatchObject({ code: 'conflict' });
+  expect(await readFile(file, 'utf8')).toBe(raw);
 });

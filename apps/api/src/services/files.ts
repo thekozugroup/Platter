@@ -331,6 +331,10 @@ export async function writeServerFileStream(
   createOnly = false,
   signal?: AbortSignal,
 ): Promise<FileEntry> {
+  // The part can fail while the directory or a worker slot is pending.
+  // Node remembers the error in readable.errored for the publisher. Keep
+  // a listener while draining a refused part, too.
+  stream.once('error', () => {});
   return withDataEdit(serverId, () =>
     saveFile(serverId, relPath, stream, createOnly, signal),
   ).catch((error: unknown) => {

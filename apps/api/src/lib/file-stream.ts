@@ -23,6 +23,14 @@ export const writtenSchema = z.object({
   mode: z.string().regex(/^[0-7]{4}$/),
   modifiedMs: z.number().int().min(0).max(8_640_000_000_000_000),
   text: z.boolean(),
+  sha512: z
+    .string()
+    .regex(/^[0-9a-f]{128}$/)
+    .optional(),
+  sha1: z
+    .string()
+    .regex(/^[0-9a-f]{40}$/)
+    .optional(),
   warning: z.string().min(1).max(512).optional(),
 });
 
@@ -35,6 +43,7 @@ function start(signal?: AbortSignal) {
   });
   let closed = false;
   let failed = false;
+  let sealed = false;
   let reap: NodeJS.Timeout | undefined;
   const idle = setTimeout(stop, IDLE_MS).unref();
   function stop() {
@@ -69,8 +78,21 @@ function start(signal?: AbortSignal) {
     child,
     done,
     stop,
+    // The final frame authorizes publication. After this point an abort
+    // cannot safely distinguish a failed write from a successful rename.
+    // Wait for the result so a mod installer can also commit its manifest.
+    seal() {
+      signal?.throwIfAborted();
+      if (failed || closed) throw nativeUnavailable();
+      sealed = true;
+      clearTimeout(idle);
+      signal?.removeEventListener('abort', stop);
+    },
+    get sealed() {
+      return sealed;
+    },
     progress() {
-      if (!closed && !reap) idle.refresh();
+      if (!closed && !reap && !sealed) idle.refresh();
     },
   };
 }
@@ -157,11 +179,19 @@ export async function readNativeFile(
 }
 
 export type Upload = Readable & { truncated?: boolean };
+interface JarFingerprint {
+  sizeBytes: number;
+  sha512: string | null;
+  sha1: string | null;
+}
+
 interface Destination {
   root: string;
   path: string;
   createOnly: boolean;
   blueprint?: boolean;
+  ifSha256?: string;
+  jar?: { expected: JarFingerprint; previous?: JarFingerprint };
 }
 
 async function publish(job: Job, source: Upload, target: Destination, signal?: AbortSignal) {
@@ -172,9 +202,10 @@ async function publish(job: Job, source: Upload, target: Destination, signal?: A
   let sourceError: unknown;
   function interrupted(error?: Error) {
     if (source.readableEnded && !error) return;
-    sourceError = new PlatterError('bad_request', 'The file upload was interrupted.', {
-      cause: error,
-    });
+    sourceError ??=
+      error instanceof PlatterError
+        ? error
+        : new PlatterError('bad_request', 'The file upload was interrupted.', { cause: error });
     input.destroy(error);
   }
   source.once('error', interrupted);
@@ -206,7 +237,7 @@ async function publish(job: Job, source: Upload, target: Destination, signal?: A
       );
       throw sourceError;
     }
-    signal?.throwIfAborted();
+    job.seal();
     yield Buffer.alloc(4);
   }
   const sent = pipeline(input, frames, child.stdin).then(
@@ -214,7 +245,8 @@ async function publish(job: Job, source: Upload, target: Destination, signal?: A
     () => false,
   );
   source.pipe(input);
-  if (source.destroyed && !source.readableEnded) interrupted();
+  if (source.errored || (source.destroyed && !source.readableEnded))
+    interrupted(source.errored ?? undefined);
   try {
     const chunks: AsyncIterator<Buffer> = child.stdout[Symbol.asyncIterator]();
     const { data, rest } = await header(chunks, writtenSchema);
@@ -222,7 +254,7 @@ async function publish(job: Job, source: Upload, target: Destination, signal?: A
       throw nativeUnavailable();
     return data;
   } catch (error) {
-    signal?.throwIfAborted();
+    if (!job.sealed) signal?.throwIfAborted();
     if (sourceError) throw sourceError;
     throw error instanceof PlatterError ? error : nativeUnavailable(error);
   } finally {

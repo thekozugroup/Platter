@@ -151,6 +151,18 @@ describe('native file transfers', () => {
     }
   });
 
+  it('handles stream failure before the upload can acquire a worker', async () => {
+    const input = new PassThrough();
+    const target = path.join(root(), 'early.txt');
+    await writeFile(target, 'original');
+    const result = files.writeServerFileStream(SERVER_ID, 'early.txt', input);
+    input.destroy(new Error('multipart request failed'));
+    await expect(result).rejects.toMatchObject({ code: 'bad_request' });
+    await withRestoreGuard(SERVER_ID, async () => {
+      expect(await readFile(target, 'utf8')).toBe('original');
+    });
+  });
+
   it('rejects an interrupted upload without publishing or leaving a pending edit', async () => {
     const input = new PassThrough();
     const controller = new AbortController();

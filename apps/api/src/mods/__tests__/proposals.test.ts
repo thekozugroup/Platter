@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testPaths } from '../../test/setup.js';
 import type { ModVersion } from '../registry.js';
+import type { ModInstaller } from '../../services/mods.js';
 
 /**
  * The approval gate, end to end.
@@ -46,15 +47,22 @@ const { prisma } = await import('../../db.js');
 const { resetModProviders } = await import('../registry.js');
 const { readModManifest, recordInstalledMod } = await import('../install.js');
 const proposals = await import('../../services/proposals.js');
-const { withRestoreGuard } = await import('../../lib/restore-guard.js');
+const { withDataEdit, withRestoreGuard } = await import('../../lib/restore-guard.js');
 const {
-  applyResolution,
+  withModChange,
   buildModContext,
   checkModUpdates,
   getServerMod,
   listServerModVersions,
   removeInstalledMod,
 } = await import('../../services/mods.js');
+
+async function applyResolution(
+  server: Parameters<typeof withModChange>[0],
+  ...args: Parameters<ModInstaller>
+) {
+  return withModChange(server, (install) => install(...args));
+}
 
 const NODE_ID = 'nod_test';
 const OWNER_ID = 'usr_test';
@@ -453,7 +461,10 @@ describe('approve', () => {
     expect((await proposals.getProposal(SERVER_ID, proposal.id)).status).toBe('pending');
 
     const approval = proposals.approve(row, proposal.id, REVIEWER);
-    // The very first await in approval precedes dependency resolution and downloads.
+    // A simultaneous review or manual edit must not invalidate the decision.
+    await expect(proposals.reject(row, proposal.id, null, REVIEWER)).rejects.toMatchObject(busy);
+    await expect(proposals.approve(row, proposal.id, REVIEWER)).rejects.toMatchObject(busy);
+    await expect(withDataEdit(SERVER_ID, async () => undefined)).rejects.toMatchObject(busy);
     await expect(withRestoreGuard(SERVER_ID, async () => undefined)).rejects.toMatchObject(busy);
     await expect(approval).resolves.toMatchObject({ status: 'installed' });
     await expect(
@@ -737,5 +748,53 @@ describe('reject and list', () => {
     await expect(proposals.getProposal(SERVER_ID, 'mpr_nope')).rejects.toMatchObject({
       code: 'not_found',
     });
+  });
+});
+
+describe('serialized mod changes', () => {
+  const options = { actorId: OWNER_ID, actorName: 'Ada', proposalId: null };
+
+  it('checks every destination for duplicate ownership before the first download', async () => {
+    const { resolution } = (await propose()).snapshot;
+    const [first, second] = resolution.install;
+    if (!first || !second) throw new Error('Expected dependency');
+    second.version.file.filename = first.version.file.filename.toUpperCase();
+    await expect(applyResolution(await server(), resolution, options)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    expect(serveJar).not.toHaveBeenCalled();
+    expect(await readModManifest(SERVER_ID)).toEqual([]);
+  });
+
+  it('blocks concurrent removals during installation and allows retry after completion', async () => {
+    const proposal = await propose();
+    const row = await server();
+    const install = applyResolution(row, proposal.snapshot.resolution, options);
+    await expect(removeInstalledMod(row, 'modrinth', 'carpet')).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    await expect(install).resolves.toHaveLength(2);
+    await expect(removeInstalledMod(row, 'modrinth', 'carpet')).resolves.toMatchObject({
+      projectId: 'carpet',
+    });
+  });
+
+  it('keeps the installation record if a JAR changed on disk', async () => {
+    const { writeFile } = await import('node:fs/promises');
+    const { serverDataDir } = await import('../../lib/paths.js');
+    const proposal = await propose();
+    const row = await server();
+    await applyResolution(row, proposal.snapshot.resolution, options);
+    await writeFile(
+      path.join(serverDataDir(SERVER_ID), 'mods/carpet-carpet-1.jar'),
+      'operator edit',
+    );
+    await expect(removeInstalledMod(row, 'modrinth', 'carpet')).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    expect(await readModManifest(SERVER_ID)).toHaveLength(2);
+    await expect(applyResolution(row, proposal.snapshot.resolution, options)).rejects.toMatchObject(
+      { code: 'conflict' },
+    );
   });
 });
