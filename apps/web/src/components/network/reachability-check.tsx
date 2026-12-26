@@ -84,7 +84,15 @@ export function ReachabilityCheck({
   allocations,
   className,
 }: ReachabilityCheckProps) {
-  const primary = allocations.find((allocation) => allocation.primary) ?? allocations[0];
+  // UDP can stay silent until a player connects. Check the TCP
+  // signaling listener first, while keeping both choices available.
+  const signal =
+    blueprintKey === 'minecraft-bedrock'
+      ? allocations.find(
+          (allocation) => allocation.name === 'signal' && allocation.protocol === 'tcp',
+        )
+      : undefined;
+  const primary = signal ?? allocations.find((allocation) => allocation.primary) ?? allocations[0];
   const [choice, setPortName] = useState<string>();
   const selected = allocations.find((allocation) => allocation.name === choice) ?? primary;
   const portName = selected?.name ?? '';

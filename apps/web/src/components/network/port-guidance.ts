@@ -17,6 +17,24 @@ export function playerPortGuidance(
   if (isPrivatePort(selected)) {
     return 'This port is private. Never forward it to the internet or give it to players.';
   }
+  if (blueprintKey === 'minecraft-bedrock' && ['game', 'signal'].includes(selected.name)) {
+    const game = allocations.find((row) => row.name === 'game');
+    const signal = allocations.find((row) => row.name === 'signal');
+    if (!signal)
+      return 'Only UDP is reserved. Current Bedrock releases also need TCP. Check the version and port setup before sharing this address.';
+    if (
+      !game?.primary ||
+      game.protocol !== 'udp' ||
+      signal.protocol !== 'tcp' ||
+      game.hostPort !== signal.hostPort ||
+      game.hostIp !== signal.hostIp ||
+      isPrivatePort(game) ||
+      isPrivatePort(signal)
+    ) {
+      return 'Check both Bedrock ports before inviting players. TCP and UDP need the same address and port number.';
+    }
+    return `Bedrock uses ${game.hostPort} TCP to connect and ${game.hostPort} UDP to play. If you use port forwarding, direct both to this server. A TCP check cannot confirm gameplay. Test joining from a player’s network.`;
+  }
   if (blueprintKey === 'satisfactory' && ['game', 'api', 'messaging'].includes(selected.name)) {
     const game = allocations.find((port) => port.name === 'game');
     const api = allocations.find((port) => port.name === 'api');

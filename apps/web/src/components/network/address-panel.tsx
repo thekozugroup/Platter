@@ -24,6 +24,9 @@ import { cn } from '@/lib/utils';
 
 /** Why the headline address is the length it is, in one sentence. */
 function explainAddress(address: ServerAddress): string {
+  if (address.bedrockSignal) {
+    return 'The configured Bedrock address takes effect on the next start. Players use this port over TCP to connect and UDP to play. Check both routes before sharing it.';
+  }
   if (address.srv !== null) {
     return `No port needed. An SRV record points ${address.srv.service}._${address.srv.protocol}.${address.fqdn} at port ${address.srv.port}, and the Minecraft client follows it automatically.`;
   }
@@ -101,58 +104,62 @@ export function AddressPanel({ serverId, serverName, className }: AddressPanelPr
         </p>
       </div>
 
-      <dl className="grid gap-4 sm:grid-cols-2">
-        <div className="flex flex-col gap-1.5">
-          <dt className="text-caption font-medium text-label-tertiary">Hostname and port</dt>
-          <dd>
-            <CopyField label="Hostname and port" value={hostPort} />
-          </dd>
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <dt className="text-caption font-medium text-label-tertiary">IP address and port</dt>
-          <dd>
-            <CopyField label="IP address and port" value={ipPort} />
-          </dd>
-        </div>
-      </dl>
+      {address.bedrockSignal ? null : (
+        <>
+          <dl className="grid gap-4 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <dt className="text-caption font-medium text-label-tertiary">Hostname and port</dt>
+              <dd>
+                <CopyField label="Hostname and port" value={hostPort} />
+              </dd>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <dt className="text-caption font-medium text-label-tertiary">IP address and port</dt>
+              <dd>
+                <CopyField label="IP address and port" value={ipPort} />
+              </dd>
+            </div>
+          </dl>
 
-      {isMdnsZone ? (
-        address.mdnsAvailable ? (
-          /* Not `success`: green in this system means a *running* server and nothing else
+          {isMdnsZone ? (
+            address.mdnsAvailable ? (
+              /* Not `success`: green in this system means a *running* server and nothing else
              (DESIGN §2). A green panel under a green Running dot that meant something
              different was the clearest way to teach a reader that the colour is
              decorative. `info` is monochrome. */
-          <Alert variant="info">
-            <AlertTitle className="font-sans">Advertised on this network</AlertTitle>
-            <AlertDescription>
-              <code className="font-mono">{address.fqdn}</code> is being announced over mDNS, so
-              anything on the same network resolves it with no DNS setup at all. It does not leave
-              the local network — anyone connecting from outside needs the IP address, or a real
-              domain.
-            </AlertDescription>
-          </Alert>
-        ) : (
-          <Alert variant="warning">
-            <AlertTitle className="font-sans">
-              The <code className="font-mono">.local</code> name is not being announced
-            </AlertTitle>
-            <AlertDescription>
-              {serverName} is not currently advertised over mDNS — the responder announces a server
-              only while it is running, and some networks block multicast entirely. Give players{' '}
-              <code className="font-mono">{ipPort}</code> until it comes back.
-            </AlertDescription>
-          </Alert>
-        )
-      ) : (
-        <Alert>
-          <AlertTitle className="font-sans">
-            Using the <code className="font-mono">{address.zone}</code> zone
-          </AlertTitle>
-          <AlertDescription>
-            This name resolves through your own DNS rather than mDNS, so it works from anywhere the
-            records are published. The records to paste are further down this page.
-          </AlertDescription>
-        </Alert>
+              <Alert variant="info">
+                <AlertTitle className="font-sans">Advertised on this network</AlertTitle>
+                <AlertDescription>
+                  <code className="font-mono">{address.fqdn}</code> is being announced over mDNS, so
+                  anything on the same network resolves it with no DNS setup at all. It does not
+                  leave the local network — anyone connecting from outside needs the IP address, or
+                  a real domain.
+                </AlertDescription>
+              </Alert>
+            ) : (
+              <Alert variant="warning">
+                <AlertTitle className="font-sans">
+                  The <code className="font-mono">.local</code> name is not being announced
+                </AlertTitle>
+                <AlertDescription>
+                  {serverName} is not currently advertised over mDNS — the responder announces a
+                  server only while it is running, and some networks block multicast entirely. Give
+                  players <code className="font-mono">{ipPort}</code> until it comes back.
+                </AlertDescription>
+              </Alert>
+            )
+          ) : (
+            <Alert>
+              <AlertTitle className="font-sans">
+                Using the <code className="font-mono">{address.zone}</code> zone
+              </AlertTitle>
+              <AlertDescription>
+                This name resolves through your own DNS rather than mDNS, so it works from anywhere
+                the records are published. The records to paste are further down this page.
+              </AlertDescription>
+            </Alert>
+          )}
+        </>
       )}
     </div>
   );

@@ -3,6 +3,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import type { ServerPermission, ServerSubuser } from '@platter/shared';
 import {
+  bedrockEndpointProblem,
+  bedrockTransport,
   DEFAULT_SUBUSER_PERMISSIONS,
   RUN_SUBUSER_PERMISSIONS,
   LIMITS,
@@ -664,6 +666,12 @@ function VariablesCard({ revision }: { revision: string }) {
         : null,
     [managedPack, server.variables.VERSION, server.variables.JAVA_VERSION],
   );
+  const bedrock = server.blueprintKey === 'minecraft-bedrock';
+  const paired = bedrock && server.allocations.some((port) => port.name === 'signal');
+  const canSetAddress =
+    paired &&
+    server.permissions.includes('settings.write') &&
+    server.permissions.includes('server.view');
   const variables = useMemo(() => {
     if (!blueprint) return [];
     // Only passwords support editing while masked. Never turn a player
@@ -672,6 +680,12 @@ function VariablesCard({ revision }: { revision: string }) {
       (variable) =>
         variable.type === 'password' || !server.redactedVariables.includes(variable.key),
     );
+    if (bedrock)
+      return editable
+        .filter((variable) => variable.key !== 'SERVER_PUBLIC_IP' || canSetAddress)
+        .map((variable) =>
+          variable.key === 'SERVER_PUBLIC_IP' ? { ...variable, required: true } : variable,
+        );
     if (server.blueprintKey !== 'minecraft-java') return editable;
     // A pack changes what runs on the server. Only the version review may change its pin.
     return editable
@@ -692,7 +706,15 @@ function VariablesCard({ revision }: { revision: string }) {
             ? runtime.variable(variable)
             : variable,
       );
-  }, [blueprint, server.blueprintKey, server.redactedVariables, managedPack, runtime]);
+  }, [
+    blueprint,
+    server.blueprintKey,
+    server.redactedVariables,
+    managedPack,
+    runtime,
+    bedrock,
+    canSetAddress,
+  ]);
 
   const edit = useSettingsDraft<VariableValues>(server.variables, revision);
   const draft = edit.value;
@@ -717,6 +739,19 @@ function VariablesCard({ revision }: { revision: string }) {
     if (problem) localErrors.MEMORY = problem;
     // Existing unitless byte counts predate the blueprint pattern.
     else delete localErrors.MEMORY;
+  }
+  if (
+    bedrock &&
+    (values.VERSION !== server.variables.VERSION ||
+      values.SERVER_PUBLIC_IP !== server.variables.SERVER_PUBLIC_IP)
+  ) {
+    const problem = bedrockEndpointProblem(
+      values.VERSION || 'LATEST',
+      values.SERVER_PUBLIC_IP ?? '',
+      paired ? 'paired' : 'udp',
+    );
+    if (problem && (problem.key !== 'SERVER_PUBLIC_IP' || canSetAddress))
+      localErrors[problem.key] = problem.message;
   }
   const errors = { ...localErrors, ...apiErrors };
   const changes = variables.filter(
@@ -767,6 +802,18 @@ function VariablesCard({ revision }: { revision: string }) {
           </p>
         ) : null}
 
+        {bedrock && !paired && bedrockTransport(values.VERSION || 'LATEST') === 'nethernet' ? (
+          <p className="max-w-prose text-subhead text-label-secondary">
+            This version needs TCP and UDP. Save any version change, stop the server and{' '}
+            <Link
+              className="inline-flex min-h-11 items-center underline underline-offset-4"
+              to={`/servers/${server.id}/network`}
+            >
+              set up TCP in Network
+            </Link>{' '}
+            before starting.
+          </p>
+        ) : null}
         <VariableFields
           errors={errors}
           onChange={(key, next) => {

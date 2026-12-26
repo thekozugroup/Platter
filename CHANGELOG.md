@@ -15,6 +15,12 @@ change behaviour — the entry will say so.
 > directory alone can miss worlds in that volume.
 
 > [!WARNING]
+> **Bedrock operators** should [review the game port](docs/DEPLOYMENT.md#set-up-bedrock-networking)
+> before starting or restarting a server. `LATEST` now needs TCP and UDP
+> on the same number and an explicit IPv4 address. Older assignments stay
+> UDP-only until you enable TCP. Platter blocks incompatible launches.
+
+> [!WARNING]
 > Never forward RCON or the Palworld REST API to the internet. Check existing
 > [administration port rules](docs/DEPLOYMENT.md#forwarding). Palworld's
 > REST port moves to game-host loopback on the next start through Platter.

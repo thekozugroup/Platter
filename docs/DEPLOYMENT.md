@@ -1005,6 +1005,58 @@ The label comes from editable save metadata. It cannot prove which game
 will run or that a downgrade is safe. Repeat the check after transferring
 files, restoring a backup or changing the configuration.
 
+### Set up Bedrock networking
+
+**Before restarting an existing Bedrock server**, open **Network** and
+check the protocols next to the game port. Older Platter installations
+reserved only UDP. Updating the panel leaves those assignments alone.
+`LATEST` downloads the current game at startup even when the Docker
+image has a fixed tag.
+
+| Bedrock version                                 | What to expect                                                                                                                                              |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LATEST`, `PREVIEW` or a release from `1.26.70` | Reserve TCP and UDP on the same number and enter a player-facing IPv4 address. Preview clients must match the preview server.                               |
+| `1.26.50` through `1.26.69`                     | These builds use a different address format. Platter blocks launch. Back up before selecting a supported version and check client compatibility.            |
+| Releases before `1.26.50`                       | The existing UDP port maps to `19132` in the container. Check whether your clients still support the older protocol.                                        |
+| `EXISTING`                                      | For a previous UDP-only install. Platter cannot identify the transport of an executable already on disk. Choose a supported game version before adding TCP. |
+
+New current servers ask for **Player-facing IPv4 address** during
+creation. Use an address that reaches the same machine for both
+protocols. For local play use the game host's LAN address. For internet
+play use a reachable public IPv4 address. Hostnames, loopback, port
+suffixes and public-IP lookup placeholders are rejected. The address is
+shared with players and can appear in logs. Platter never looks it up
+through a public IP service.
+
+To update a UDP-only server, sign in with permission to view the server,
+edit settings and change ports.
+
+1. Tell players, stop the game and back up the world. Keep a copy of
+   `server.properties`. Review any manually added `server-ip`,
+   `server-public-ip` or duplicate `server-udp-ports` entries. Remove
+   conflicting overrides while stopped.
+2. Check **Server version** in **Settings**. Save any change before
+   continuing. Platter keeps your version choice. Changing to a newer
+   game can upgrade the world.
+3. In **Network**, choose **Set up TCP**. Check the game port, enter
+   the address and select **Enable TCP** for that number. If another
+   service has the TCP port, free it or change the UDP port first.
+   The server stays stopped. A later port change moves both protocols.
+4. Check the firewall. For internet play behind a router, forward TCP
+   and UDP on the same external and internal port to the game host.
+   On a private network, leave internet forwarding off. Platter does
+   not change your router or enable LAN discovery.
+5. Start the server. Verify you can join from a player's network.
+   A TCP response confirms only that a listener answered. Bedrock can
+   wait until a player connects before opening the UDP game socket.
+
+If your public address changes, update it in **Settings** and restart.
+Check any DNS records you manage separately. If the router itself has
+a private upstream address, ask your provider about inbound connections
+before sharing the server. See the
+[Bedrock image guide](https://github.com/itzg/docker-minecraft-bedrock-server/blob/2026.12.2/README.md#nethernet)
+and the [change to separate public IP and port settings](https://github.com/itzg/docker-minecraft-bedrock-server/pull/726).
+
 ### Minecraft Bedrock worlds and add-ons
 
 Bedrock uses its own world format, behavior packs and resource packs.
@@ -1022,8 +1074,8 @@ settings too. Restoring a backup changes files but leaves settings in place.
    A different spelling can start a new world.
    Start the server and check the world before inviting players. To switch
    back, stop the server and select the original folder name.
-3. Share the published UDP port and server address. Some console clients
-   restrict custom servers.
+3. Check [Bedrock networking](#set-up-bedrock-networking) before sharing
+   the address and port. Some console clients restrict custom servers.
 
 For an add-on, stop the server first. You can extract ZIP-based `.mcpack`,
 `.mcaddon` and `.mctemplate` uploads into a new folder for inspection.
@@ -1035,7 +1087,7 @@ or `resource_packs` at the server root as directed by the pack author.
 In the chosen world's `world_behavior_packs.json` or
 `world_resource_packs.json`, preserve existing entries and add the pack's
 `header.uuid` as `pack_id` and its `header.version` as `version`. Check
-the [image's add-on guide](https://github.com/itzg/docker-minecraft-bedrock-server/blob/2026.8.0/README.md#mods-addons)
+the [image's add-on guide](https://github.com/itzg/docker-minecraft-bedrock-server/blob/2026.12.2/README.md#mods-addons)
 for an example. Start the server and confirm that the pack loads.
 
 **Access settings**

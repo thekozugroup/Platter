@@ -113,3 +113,27 @@ it('lists all Satisfactory transports only when the player ports agree and messa
     expect(screen.getByText(/Check the factory ports/)).toBeVisible();
   }
 });
+
+it('tests the Bedrock signaling listener first without inferring a working gameplay route', async () => {
+  const get = vi.spyOn(api, 'get').mockResolvedValue({ ...reply, port: 25180 });
+  const game = entry('game', 25180, 'udp');
+  const signal = entry('signal', 25180);
+  const { user, update } = setup([game, signal], 'minecraft-bedrock');
+  const select = screen.getByRole('combobox', { name: 'Port to test' });
+  expect(select).toHaveValue('signal');
+  expect(screen.getByText(/A TCP check cannot confirm gameplay/)).toBeVisible();
+  expect(get).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button', { name: 'Run the check' }));
+  expect(await screen.findByText('Answered from Platter')).toBeVisible();
+  expect(get).toHaveBeenCalledWith(
+    '/servers/srv_1/network/reachability',
+    expect.objectContaining({ query: { portName: 'signal' } }),
+  );
+  await user.selectOptions(select, 'game');
+  expect(screen.queryByText('Answered from Platter')).toBeNull();
+  expect(screen.getByText(/25180 TCP to connect and 25180 UDP to play/)).toBeVisible();
+  update([game, entry('signal', 25182)]);
+  expect(screen.queryByText(/If you use port forwarding/)).toBeNull();
+  update([game]);
+  expect(screen.getByText(/Only UDP is reserved/)).toBeVisible();
+});

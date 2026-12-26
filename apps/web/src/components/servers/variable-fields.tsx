@@ -269,6 +269,7 @@ function VariableField({
   }
 
   const isNumber = variable.type === 'number';
+  const address = variable.key === 'SERVER_PUBLIC_IP';
 
   return (
     <Field invalid={invalid} required={variable.required}>
@@ -277,7 +278,8 @@ function VariableField({
         {variable.required ? <FieldRequiredIndicator /> : null}
       </FieldLabel>
       <Input
-        className={cn(CONTROL_HEIGHT, 'max-w-sm', isNumber && 'tabular font-mono')}
+        className={cn(CONTROL_HEIGHT, 'max-w-sm', (address || isNumber) && 'tabular font-mono')}
+        {...(address && { autoComplete: 'off', autoCorrect: 'off', spellCheck: false })}
         {...(isNumber
           ? {
               inputMode: 'numeric' as const,

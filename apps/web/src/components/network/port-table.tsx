@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { LIMITS, type Server, type ServerAllocation } from '@platter/shared';
+import { BedrockConnection } from '@/components/network/bedrock-connection';
 import { isPrivatePort } from '@/components/network/port-guidance';
 import { describeReachability } from '@/components/network/reachability-check';
 import { ErrorState } from '@/components/common/error-state';
@@ -58,6 +59,10 @@ const PURPOSE: Record<string, PortPurpose> = {
   game: {
     label: 'Game',
     hint: 'The port players use to join.',
+  },
+  signal: {
+    label: 'Bedrock connection',
+    hint: 'Players connect over TCP before gameplay moves to UDP on the same number.',
   },
   api: {
     label: 'Server API',
@@ -187,7 +192,8 @@ function ReachabilityCell({
 
 // ---------------------------------------------------------------------------------------
 
-type PortServer = Pick<Server, 'id' | 'status' | 'blueprintKey' | 'permissions'>;
+type PortServer = Pick<Server, 'id' | 'status' | 'blueprintKey' | 'permissions'> &
+  Partial<Pick<Server, 'variables' | 'settingsRevision'>>;
 
 export interface PortTableProps {
   server: PortServer;
@@ -196,6 +202,7 @@ export interface PortTableProps {
 
 export function PortTable({ server, className }: PortTableProps) {
   const satisfactory = server.blueprintKey === 'satisfactory';
+  const bedrock = server.blueprintKey === 'minecraft-bedrock';
   const isStopped = ['offline', 'provisioning', 'install_failed', 'crashed'].includes(
     server.status,
   );
@@ -203,13 +210,14 @@ export function PortTable({ server, className }: PortTableProps) {
     server.permissions.includes('settings.write') &&
     server.status !== 'deleting' &&
     server.status !== 'suspended' &&
-    (!satisfactory || isStopped);
+    (!(satisfactory || bedrock) || isStopped);
   return (
     <PortRows
       canChange={canChange}
       className={className}
       key={server.id + ':' + canChange}
       satisfactory={satisfactory}
+      bedrock={bedrock ? server : null}
       serverId={server.id}
     />
   );
@@ -220,11 +228,13 @@ function PortRows({
   className,
   canChange,
   satisfactory,
+  bedrock,
 }: {
   serverId: string;
   className: string | undefined;
   canChange: boolean;
   satisfactory: boolean;
+  bedrock: PortServer | null;
 }) {
   const query = useServerAllocations(serverId);
   const { advanced } = useAdvancedMode();
@@ -266,14 +276,20 @@ function PortRows({
   const all = query.data.data;
 
   // Satisfactory players need both transports and a separate messaging port.
-  const game = satisfactory ? all.find((row) => row.name === 'game') : undefined;
+  const game = satisfactory || bedrock ? all.find((row) => row.name === 'game') : undefined;
   const api = satisfactory ? all.find((row) => row.name === 'api') : undefined;
   const split = game && api && game.hostPort !== api.hostPort;
-  const paired = editing?.name === 'game' ? api : editing?.name === 'api' ? game : undefined;
+  const companion = bedrock ? all.find((row) => row.name === 'signal') : api;
+  const paired =
+    editing?.name === 'game'
+      ? companion
+      : companion && editing?.name === companion.name
+        ? game
+        : undefined;
   const notable = all.filter(
     (allocation) => allocation.primary || allocation.hostPort !== allocation.containerPort,
   );
-  const allocations = satisfactory || advanced || notable.length === 0 ? all : notable;
+  const allocations = satisfactory || bedrock || advanced || notable.length === 0 ? all : notable;
   const hiddenCount = all.length - allocations.length;
 
   if (allocations.length === 0) {
@@ -286,6 +302,9 @@ function PortRows({
 
   return (
     <div className={cn('flex flex-col gap-4', className)}>
+      {bedrock ? (
+        <BedrockConnection server={bedrock} allocations={all} canChange={canChange} />
+      ) : null}
       {satisfactory && (!game || !api) ? (
         <Alert variant="warning">
           <AlertTitle>Missing game or API port</AlertTitle>
@@ -513,6 +532,7 @@ function ChangePortForm({
     if (change.isSuccess) close.current?.focus();
     else if (change.isError) input.current?.focus();
   }, [change.isSuccess, change.isError, input]);
+  const bedrock = paired?.name === 'signal' || allocation.name === 'signal';
   const gamePort = paired?.name === 'game' ? paired.hostPort : allocation.hostPort;
   const [value, setValue] = useState(String(gamePort));
   const [touched, setTouched] = useState(false);
@@ -543,12 +563,16 @@ function ChangePortForm({
       <DialogHeader>
         <DialogTitle className="font-sans text-title-3 font-semibold">
           {paired
-            ? 'Change game and API ports'
+            ? bedrock
+              ? 'Change Bedrock ports'
+              : 'Change game and API ports'
             : `Change port for ${purposeFor(allocation.name).label}`}
         </DialogTitle>
         <DialogDescription>
           {paired
-            ? `Game uses ${gamePort} UDP. Server API uses ${allocation.name === 'api' ? allocation.hostPort : paired.hostPort} TCP. Saving sets both to the number below.`
+            ? bedrock
+              ? `Players use ${gamePort} over TCP and UDP. Saving changes both to the number below.`
+              : `Game uses ${gamePort} UDP. Server API uses ${allocation.name === 'api' ? allocation.hostPort : paired.hostPort} TCP. Saving sets both to the number below.`
             : 'Platter checks for port conflicts on this node.'}
         </DialogDescription>
       </DialogHeader>
@@ -559,7 +583,11 @@ function ChangePortForm({
                colour is reserved for status. */
           <Alert variant="info">
             <AlertTitle className="font-sans">
-              {change.data.pairedAllocation ? 'Game and API ports changed to ' : 'Port changed to '}
+              {change.data.pairedAllocation
+                ? bedrock
+                  ? 'TCP and UDP changed to '
+                  : 'Game and API ports changed to '
+                : 'Port changed to '}
               {change.data.allocation.hostPort}
             </AlertTitle>
             <AlertDescription>
@@ -617,7 +645,9 @@ function ChangePortForm({
               {isPrivatePort(allocation) || (paired && isPrivatePort(paired))
                 ? 'Keep this service private. Never forward this port to the internet.'
                 : paired
-                  ? 'If you use port forwarding, update both UDP and TCP. Keep messaging on its own TCP port.'
+                  ? bedrock
+                    ? 'If you use port forwarding, change both TCP and UDP to the new number. Share it with players.'
+                    : 'If you use port forwarding, update both UDP and TCP. Keep messaging on its own TCP port.'
                   : allocation.name === 'messaging'
                     ? 'Choose a different number from the game port. Update any TCP forwarding rule for messaging.'
                     : allocation.primary && allocation.name === 'game'

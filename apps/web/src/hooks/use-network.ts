@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query';
-import type { ServerAllocation } from '@platter/shared';
+import type { BedrockSignalRequest, ServerAllocation } from '@platter/shared';
 import { api } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
 
@@ -26,6 +26,7 @@ export interface ServerAddress {
   port: number;
   protocol: 'tcp' | 'udp';
   mdnsAvailable: boolean;
+  bedrockSignal?: boolean;
   srv: SrvRecordInfo | null;
   /** The shortest thing a player can actually type. */
   connectString: string;
@@ -112,8 +113,9 @@ export interface ChangeAllocationPortResult {
 export function useChangeAllocationPort(
   serverId: string,
 ): UseMutationResult<ChangeAllocationPortResult, Error, ChangeAllocationPortInput> {
-  const queryClient = useQueryClient();
+  const refresh = useRefreshBindings(serverId);
   return useMutation({
+    ...refresh,
     mutationFn: ({ portName, hostPort }: ChangeAllocationPortInput) =>
       api.patch<ChangeAllocationPortResult>(
         `/servers/${serverId}/network/allocations/${portName}`,
@@ -121,6 +123,21 @@ export function useChangeAllocationPort(
           hostPort,
         },
       ),
+  });
+}
+
+export function useEnableBedrockSignal(serverId: string) {
+  const refresh = useRefreshBindings(serverId);
+  return useMutation({
+    ...refresh,
+    mutationFn: (input: BedrockSignalRequest) =>
+      api.post<ChangeAllocationPortResult>(`/servers/${serverId}/network/bedrock-signal`, input),
+  });
+}
+
+function useRefreshBindings(serverId: string) {
+  const queryClient = useQueryClient();
+  return {
     onSuccess: () => {
       // Probes only run on request. Drop the previous answers, including
       // a paired TCP/UDP binding, without probing the new sockets.
@@ -136,7 +153,7 @@ export function useChangeAllocationPort(
         exact: true,
       });
     },
-  });
+  };
 }
 
 /**

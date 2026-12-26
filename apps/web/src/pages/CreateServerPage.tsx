@@ -3,6 +3,8 @@ import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState 
 import { useNavigate } from 'react-router';
 import {
   LIMITS,
+  bedrockEndpointProblem,
+  bedrockTransport,
   formatMegabytes,
   minecraftHeapProblem,
   minecraftHeapWarning,
@@ -241,10 +243,17 @@ export function CreateServerPage() {
     () => (gameVersion ? packRuntime(gameVersion, packJava) : null),
     [gameVersion, packJava],
   );
-  const settingsVariables = useMemo(
-    () => (runtime ? blueprint?.variables.map(runtime.variable) : blueprint?.variables),
-    [blueprint, runtime],
-  );
+  const bedrock = blueprintKey === 'minecraft-bedrock';
+  const usesTcp = bedrock && bedrockTransport(variables.VERSION || 'LATEST') === 'nethernet';
+  const settingsVariables = useMemo(() => {
+    if (!bedrock)
+      return runtime ? blueprint?.variables.map(runtime.variable) : blueprint?.variables;
+    return blueprint?.variables
+      .filter((variable) => usesTcp || variable.key !== 'SERVER_PUBLIC_IP')
+      .map((variable) =>
+        variable.key === 'SERVER_PUBLIC_IP' ? { ...variable, required: true } : variable,
+      );
+  }, [blueprint, runtime, bedrock, usesTcp]);
   const settingsValues = useMemo(
     () => (runtime ? { ...variables, JAVA_VERSION: runtime.selected } : variables),
     [variables, runtime],
@@ -286,12 +295,29 @@ export function CreateServerPage() {
       const problem = minecraftHeapProblem(settingsValues.MEMORY, limits?.memoryMb);
       if (problem) live.MEMORY = problem;
     }
+    if (bedrock) {
+      const problem = bedrockEndpointProblem(
+        settingsValues.VERSION || 'LATEST',
+        usesTcp ? (settingsValues.SERVER_PUBLIC_IP ?? '') : '',
+        'create',
+      );
+      if (problem) live[problem.key] = problem.message;
+    }
     // The API's own complaints win: it knows things the client cannot check.
     for (const [key, message] of Object.entries(apiErrors)) {
       if (key.startsWith('variables.')) live[key.slice('variables.'.length)] = message;
     }
     return live;
-  }, [settingsVariables, settingsValues, omitKeys, apiErrors, blueprintKey, limits?.memoryMb]);
+  }, [
+    settingsVariables,
+    settingsValues,
+    omitKeys,
+    apiErrors,
+    blueprintKey,
+    limits?.memoryMb,
+    bedrock,
+    usesTcp,
+  ]);
 
   const packError = omitKeys.map((key) => settingsErrors[key]).find(Boolean);
   const packBlocker = !choosingPack
@@ -349,6 +375,9 @@ export function CreateServerPage() {
           if (packBlocker) return packBlocker;
           const outstanding = Object.keys(settingsErrors).length;
           if (outstanding === 1 && settingsErrors.MEMORY) return settingsErrors.MEMORY;
+          if (bedrock && outstanding === 1 && settingsErrors.SERVER_PUBLIC_IP)
+            return settingsErrors.SERVER_PUBLIC_IP;
+          if (bedrock && outstanding === 1 && settingsErrors.VERSION) return settingsErrors.VERSION;
           if (minecraftEula && outstanding === 1 && settingsErrors.EULA) {
             return (
               apiErrors['variables.EULA'] ?? 'Accept the Minecraft EULA to create this server.'
@@ -372,6 +401,7 @@ export function CreateServerPage() {
       capacity,
       settingsErrors,
       minecraftEula,
+      bedrock,
       apiErrors,
       packBlocker,
     ],
@@ -481,6 +511,10 @@ export function CreateServerPage() {
 
     setFormError(null);
     // The submitted variables include the type even though its own picker owns the step.
+    // Preserve the address draft across version changes, but only send
+    // it when the operator can see and confirm it on the last step.
+    const submitted = { ...variables };
+    if (bedrock && !usesTcp) delete submitted.SERVER_PUBLIC_IP;
     creating.current = true;
     create.mutate({
       name: name.trim(),
@@ -497,7 +531,7 @@ export function CreateServerPage() {
               MODRINTH_LOADER: pack.target.loader,
               VERSION: pack.target.gameVersion,
             }
-          : variables,
+          : submitted,
     });
   }
 
@@ -517,8 +551,10 @@ export function CreateServerPage() {
     if (choosingPack && key === 'JAVA_VERSION') setPackJava(value);
     else setVariables((current) => ({ ...current, [key]: value }));
     setApiErrors((current) => {
-      if (!(`variables.${key}` in current)) return current;
+      const resetIp = bedrock && key === 'VERSION';
+      if (!resetIp && !(`variables.${key}` in current)) return current;
       const next = { ...current };
+      if (resetIp) delete next['variables.SERVER_PUBLIC_IP'];
       delete next[`variables.${key}`];
       return next;
     });
@@ -740,6 +776,7 @@ export function CreateServerPage() {
                   <span className="font-medium text-label">{name.trim() || 'Unnamed server'}</span>
                   {` · ${blueprint.name}`}
                   {showTypeStep ? ` · ${minecraftTypeLabel(selectedType)}` : ''}
+                  {isLastStep && bedrock ? (usesTcp ? ' · TCP and UDP' : ' · UDP only') : ''}
                   {choosingPack && pack?.target.version
                     ? ` · ${pack.detail.project.title} ${pack.target.version.versionNumber} · Java ${runtime?.selected}`
                     : ''}

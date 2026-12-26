@@ -647,6 +647,15 @@ checking its type. Uploads and blueprint files use a private staging directory
 beside the server tree. An incomplete or oversized upload cannot publish.
 Creating a file refuses to overwrite a name claimed by another writer.
 
+**Bedrock addresses.** Changing the advertised IPv4 address can redirect
+players. It requires `server.view`, `server.update` and `settings.write`
+and the current settings revision. Enabling TCP on an existing server
+also requires a signed-in browser session and confirmation of the UDP
+port number. The reachability check uses the configured node as its
+target. It never dials the address from a game's settings. Check the
+[firewall and port rules](DEPLOYMENT.md#set-up-bedrock-networking)
+before enabling access from outside your LAN.
+
 **Java save metadata.** `GET /servers/:id/world-version` accepts no file
 path. It requires both `server.view` and `files.read`. Platter checks access
 and stopped state on both sides of the read and discards the report if

@@ -72,6 +72,8 @@ servers** may keep saves in a separate Docker volume. [Check the worlds first](d
   [look for extra JARs](docs/MODRINTH.md#look-for-extra-jars) left after an update.
 - **Individual mods and plugins.** Browse compatible files and verify downloads
   against the registry's published checksums. Review agent proposals in the panel.
+- **Bedrock connections.** [Set up TCP and UDP](docs/DEPLOYMENT.md#set-up-bedrock-networking)
+  on one game port. Check older UDP-only servers before restarting them.
 - **Player management.** Inspect the player list, manage access and send console
   commands. Available actions depend on the game and server configuration.
 
