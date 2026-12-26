@@ -59,6 +59,10 @@ const MAX_RATE_LIMIT_WAIT_MS = 65_000;
 
 const MAX_SEARCH_LIMIT = 100;
 const MAX_SEARCH_BYTES = 2 * 1024 * 1024;
+// Project details can contain long Markdown and many release IDs. Keep the
+// full version endpoint's independent 16 MiB budget for the Rust worker.
+const MAX_PROJECT_BYTES = 4 * 1024 * 1024;
+const MAX_TEAM_BYTES = 1024 * 1024;
 const MAX_VERSIONS = 200;
 const MODRINTH_ID = /^[A-Za-z0-9]{8}$/;
 
@@ -84,10 +88,10 @@ const projectTypeSchema = z
   .catch('other');
 
 // z.array(...).max() validates every child before checking cardinality.
-// Reject oversized search pages and tag lists before creating those objects.
-const searchList = (limit: number) =>
+// Reject oversized provider lists before creating per-row objects.
+const boundedList = (limit: number) =>
   z.custom<unknown[]>((items) => Array.isArray(items) && items.length <= limit);
-const searchTags = searchList(4096).pipe(z.array(z.string())).default([]);
+const tagsSchema = boundedList(4096).pipe(z.array(z.string())).default([]);
 
 const searchHitSchema = z.object({
   project_id: z.string(),
@@ -96,9 +100,9 @@ const searchHitSchema = z.object({
   title: z.string(),
   description: z.string().default(''),
   author: z.string().nullish(),
-  categories: searchTags,
-  display_categories: searchTags,
-  versions: searchTags,
+  categories: tagsSchema,
+  display_categories: tagsSchema,
+  versions: tagsSchema,
   downloads: z.number().default(0),
   follows: z.number().default(0),
   icon_url: z.string().nullish(),
@@ -110,7 +114,7 @@ const searchHitSchema = z.object({
 
 const searchResponseSchema = (limit: number) =>
   z.object({
-    hits: searchList(limit).pipe(z.array(searchHitSchema)).default([]),
+    hits: boundedList(limit).pipe(z.array(searchHitSchema)).default([]),
     offset: z.number().default(0),
     limit: z.number().default(0),
     total_hits: z.number().default(0),
@@ -123,10 +127,10 @@ const projectSchema = z.object({
   title: z.string(),
   description: z.string().default(''),
   body: z.string().default(''),
-  categories: z.array(z.string()).default([]),
-  additional_categories: z.array(z.string()).default([]),
-  game_versions: z.array(z.string()).default([]),
-  loaders: z.array(z.string()).default([]),
+  categories: tagsSchema,
+  additional_categories: tagsSchema,
+  game_versions: tagsSchema,
+  loaders: tagsSchema,
   downloads: z.number().default(0),
   followers: z.number().default(0),
   icon_url: z.string().nullish(),
@@ -140,17 +144,19 @@ const projectSchema = z.object({
   license: z
     .object({ id: z.string().nullish(), name: z.string().nullish(), url: z.string().nullish() })
     .nullish(),
-  donation_urls: z
-    .array(z.object({ platform: z.string().nullish(), url: z.string().nullish() }))
+  donation_urls: boundedList(256)
+    .pipe(z.array(z.object({ platform: z.string().nullish(), url: z.string().nullish() })))
     .default([]),
-  gallery: z
-    .array(
-      z.object({
-        url: z.string(),
-        featured: z.boolean().default(false),
-        title: z.string().nullish(),
-        description: z.string().nullish(),
-      }),
+  gallery: boundedList(1024)
+    .pipe(
+      z.array(
+        z.object({
+          url: z.string(),
+          featured: z.boolean().default(false),
+          title: z.string().nullish(),
+          description: z.string().nullish(),
+        }),
+      ),
     )
     .default([]),
 });
@@ -501,8 +507,9 @@ export function createModrinthProvider(options?: ModrinthOptions): ModProvider {
       const members = await client.get(
         `/project/${encodeURIComponent(ref)}/members`,
         null,
-        z.array(memberSchema),
+        boundedList(1024).pipe(z.array(memberSchema)),
         signal,
+        MAX_TEAM_BYTES,
       );
       const owner = members.find((member) => member.role.toLowerCase() === 'owner') ?? members[0];
       if (!owner) return null;
@@ -523,6 +530,7 @@ export function createModrinthProvider(options?: ModrinthOptions): ModProvider {
       null,
       z.object({ id: z.string().regex(MODRINTH_ID), slug: z.string() }),
       signal,
+      MAX_PROJECT_BYTES,
     );
     if (project.slug.toLowerCase() !== ref.toLowerCase())
       throw new PlatterError('conflict', 'Modrinth returned a different project.');
@@ -597,7 +605,13 @@ export function createModrinthProvider(options?: ModrinthOptions): ModProvider {
 
     async getProject(ref, signal): Promise<ModDetail> {
       const [project, author] = await Promise.all([
-        client.get(`/project/${encodeURIComponent(ref)}`, null, projectSchema, signal),
+        client.get(
+          `/project/${encodeURIComponent(ref)}`,
+          null,
+          projectSchema,
+          signal,
+          MAX_PROJECT_BYTES,
+        ),
         fetchAuthor(ref, signal),
       ]);
       return toDetail(project, author);

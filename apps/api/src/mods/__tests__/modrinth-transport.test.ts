@@ -231,3 +231,83 @@ describe('Modrinth search bounds', () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 });
+
+describe('Modrinth project bounds', () => {
+  const project = { id: 'Mod00001', slug: 'sample', title: 'Sample', project_type: 'mod' };
+  const author = { user: { username: 'Owner' }, role: 'Owner' };
+  function provider(detail: Response, members = Response.json([author])) {
+    return createModrinthProvider({
+      fetch: async (url) => (url.endsWith('/members') ? members : detail),
+    });
+  }
+
+  it('keeps the release ID list independent from displayed tag and image budgets', async () => {
+    const details = Response.json({
+      ...project,
+      versions: Array.from({ length: 6000 }, (_, i) => 'V' + String(i).padStart(7, '0')),
+      game_versions: ['1.20.1', '1.21.4'],
+      gallery: [{ url: 'https://example.invalid/image.png', title: 'Screenshot' }],
+    });
+    await expect(provider(details).getProject(project.id)).resolves.toMatchObject({
+      author: 'Owner',
+      gameVersions: ['1.20.1', '1.21.4'],
+      gallery: [{ title: 'Screenshot' }],
+    });
+  });
+
+  it('bounds gallery, donation and tag cardinality before mapping the project', async () => {
+    for (const extra of [
+      { gallery: Array(1025).fill({ url: 'https://example.invalid/image' }) },
+      {
+        donation_urls: Array(257).fill({
+          platform: 'Support',
+          url: 'https://example.invalid/thanks',
+        }),
+      },
+      ...['categories', 'additional_categories', 'game_versions', 'loaders'].map((key) => ({
+        [key]: Array(4097).fill('tag'),
+      })),
+    ]) {
+      await expect(
+        provider(Response.json({ ...project, ...extra })).getProject(project.id),
+      ).rejects.toMatchObject({
+        code: 'service_unavailable',
+        retryable: false,
+      });
+    }
+  });
+
+  it('keeps usable project metadata if the optional team exceeds a byte or row budget', async () => {
+    const { response, cancel } = streamResponse([
+      '[',
+      ' '.repeat(1024 * 1024),
+      JSON.stringify(author),
+      ']',
+    ]);
+    for (const members of [Response.json(Array(1025).fill(author)), response]) {
+      await expect(
+        provider(Response.json(project), members).getProject(project.id),
+      ).resolves.toMatchObject({
+        projectId: project.id,
+        author: null,
+      });
+    }
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('stops an oversized project stream on direct and slug lookups', async () => {
+    for (const slugLookup of [false, true]) {
+      const { response, cancel } = streamResponse([
+        ' '.repeat(4 * 1024 * 1024),
+        JSON.stringify(project),
+        ' ',
+      ]);
+      const client = provider(response);
+      const result = slugLookup
+        ? client.listVersions(project.slug, {})
+        : client.getProject(project.id);
+      await expect(result).rejects.toMatchObject({ code: 'service_unavailable', retryable: false });
+      expect(cancel).toHaveBeenCalledOnce();
+    }
+  });
+});
