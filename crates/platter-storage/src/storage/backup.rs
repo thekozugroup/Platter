@@ -253,6 +253,44 @@ impl Writer {
     }
 }
 
+/// Rotation and manual deletion share this operation. Anchor both the
+/// inspection and unlink in the same private backup directory, even if a
+/// parent is concurrently renamed. A missing archive can be retried safely.
+pub(super) fn remove(root: &Path, id: &str) -> Result<Stats> {
+    use rustix::fs::{AtFlags, FileType, fstat, statat, unlinkat};
+    let suffix = id.strip_prefix("bak_").ok_or(Error::REQUEST)?;
+    if suffix.is_empty()
+        || id.len() > 64
+        || !suffix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return Err(Error::REQUEST);
+    }
+    let Some(directory) = super::open_if_present(root, DIRECTORY)? else {
+        return Ok(Stats::default());
+    };
+    let name = format!("{id}.tar.gz");
+    let info = match statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(info) => info,
+        Err(Errno::NOENT) => return Ok(Stats::default()),
+        Err(error) => return Err(error.into()),
+    };
+    if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile
+        || info.st_nlink != 1
+        || info.st_dev != fstat(&directory)?.st_dev
+    {
+        return Err(super::UNSAFE);
+    }
+    caller_connected()?;
+    match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
+        Ok(()) => directory.sync_all()?,
+        Err(Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Stats::default())
+}
+
 pub fn create(root: &Path, archive: &Path, patterns: Vec<String>, max_bytes: u64) -> Result<Stats> {
     if !(1..=MAX_BYTES).contains(&max_bytes)
         || !archive.is_absolute()

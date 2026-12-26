@@ -209,6 +209,7 @@ pub fn run(request: Request) -> Result<Output> {
             ignore,
             max_bytes,
         } => backup::create(&root, &archive, ignore, max_bytes),
+        Request::Removebackup { root, id } => backup::remove(&root, &id),
         Request::Verifybackup {
             root,
             archive,

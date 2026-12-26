@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, unlink, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, open, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Backup as BackupRow, Server } from '@prisma/client';
@@ -20,6 +20,7 @@ import { newId } from '../lib/ids.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import {
   createServerArchive,
+  removeBackupArchive,
   withArchiveSlot,
   restoreServerFiles,
   verifyServerArchive,
@@ -616,7 +617,7 @@ async function removeArchive(serverId: string, id: string, status: string): Prom
     if (removed.count !== 1) return false;
     // A failed no-clobber publication can mean the destination belonged to
     // someone else. Only remove archives this row successfully published.
-    if (status === 'completed') await rm(backupArchivePath(serverId, id), { force: true });
+    if (status === 'completed') await removeBackupArchive(serverBackupDir(serverId), id);
     return true;
   });
 }

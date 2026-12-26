@@ -154,6 +154,17 @@ export async function runFileArchive(input: FileArchive & { root: string; maxByt
   }
 }
 
+/** Called after the database claims a deletable row. Never wait on an
+ * archive slot while holding the transaction that rotation needs. */
+export function removeBackupArchive(root: string, id: string) {
+  return runNative(
+    'platter-storage',
+    [JSON.stringify({ op: 'removebackup', root, id })],
+    statsSchema,
+    { timeoutMs: 0 },
+  );
+}
+
 /** Read only. Callers hold an archive slot through verification or restore preflight. */
 export function verifyServerArchive(
   input: ArchivePaths & { checksum: string; sizeBytes: number | null },

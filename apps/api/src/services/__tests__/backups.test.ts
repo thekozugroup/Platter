@@ -637,6 +637,35 @@ describe('restoring a backup', () => {
     expect(await readdir(root)).not.toContain('alias');
   });
 
+  it('keeps the row when the archive directory becomes a link and allows a safe retry', async () => {
+    await seedServer();
+    const { id } = await backups.createBackup(SERVER_ID, {});
+    expect(await settle(id)).toBe('completed');
+    const directory = serverBackupDir(SERVER_ID);
+    const moved = directory + '-moved';
+    await rename(directory, moved);
+    try {
+      await symlink(moved, directory);
+      await expect(backups.deleteBackup(id)).rejects.toBeInstanceOf(Error);
+      expect((await backups.getBackup(id)).status).toBe('completed');
+      expect(await readdir(moved)).toEqual([id + '.tar.gz']);
+    } finally {
+      await rm(directory, { force: true });
+      await rename(moved, directory);
+    }
+    await backups.deleteBackup(id);
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('can delete a completed backup record after the archive goes missing', async () => {
+    await seedServer();
+    const { id } = await backups.createBackup(SERVER_ID, {});
+    expect(await settle(id)).toBe('completed');
+    await rm(path.join(serverBackupDir(SERVER_ID), id + '.tar.gz'));
+    await backups.deleteBackup(id);
+    await expect(backups.getBackup(id)).rejects.toMatchObject({ code: 'not_found' });
+  });
+
   it('never unlinks a locked or busy backup and still allows a later delete', async () => {
     await seedServer();
     const row = await backups.createBackup(SERVER_ID, { locked: true });

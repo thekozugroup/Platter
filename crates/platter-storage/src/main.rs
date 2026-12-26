@@ -25,6 +25,7 @@
 //!   {"op":"recovery","root":"/data/servers"}
 //!   {"op":"backup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz.part",
 //!    "ignore":["*.log","cache/**"],"maxBytes":2147483648}
+//!   {"op":"removebackup","root":"/data/backups/srv_abc","id":"bak_abc"}
 //!   {"op":"verifybackup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
 //!    "checksum":"<lowercase SHA-256>","sizeBytes":12345,"maxBytes":2147483648}
 //!   {"op":"restore","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
@@ -84,6 +85,8 @@
 //! On success the API promotes the .part file. maxBytes limits uncompressed
 //! file bytes. Backup returns compressed bytes and an additional checksum
 //! field (lowercase SHA-256). All operations count entries excluding root.
+//! Removebackup deletes one regular archive below a private per-server backup
+//! directory. An absent directory or archive counts as an idempotent success.
 //! Verifybackup checks the recorded compressed size (nullable for legacy
 //! rows), SHA-256 and the full restore stream without creating a stage or
 //! opening the server tree. It returns expanded bytes and entries, including
@@ -181,6 +184,10 @@ enum Request {
         ignore: Vec<String>,
         #[serde(rename = "maxBytes")]
         max_bytes: u64,
+    },
+    Removebackup {
+        root: PathBuf,
+        id: String,
     },
     Verifybackup {
         root: PathBuf,

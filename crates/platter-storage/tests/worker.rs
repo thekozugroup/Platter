@@ -26,6 +26,50 @@ fn run(request: Value) -> Value {
     result
 }
 
+#[test]
+fn rotation_only_removes_regular_archives_inside_the_opened_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("backups");
+    let archive = root.join("bak_abc.tar.gz");
+    let outside = tmp.path().join("other");
+    let remove = |id: &str| run(json!({"op": "removebackup", "root": root, "id": id}));
+    for id in [
+        "",
+        "bak_",
+        "bak_.",
+        "bak_a/../b",
+        "../other",
+        "srv_abc",
+        &"bak_a".repeat(16),
+    ] {
+        assert_eq!(remove(id)["ok"], false);
+    }
+    assert_eq!(remove("bak_abc")["ok"], true);
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&archive).unwrap();
+    assert_eq!(remove("bak_abc")["ok"], false);
+    fs::remove_dir(&archive).unwrap();
+    fs::write(&outside, "keep").unwrap();
+    symlink(&outside, &archive).unwrap();
+    assert_eq!(remove("bak_abc")["ok"], false);
+    fs::remove_file(&archive).unwrap();
+    fs::hard_link(&outside, &archive).unwrap();
+    assert_eq!(remove("bak_abc")["ok"], false);
+    fs::remove_file(&archive).unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    fs::write(&archive, "original").unwrap();
+    let moved = tmp.path().join("moved");
+    fs::rename(&root, &moved).unwrap();
+    symlink(&moved, &root).unwrap();
+    assert_eq!(remove("bak_abc")["ok"], false);
+    fs::remove_file(&root).unwrap();
+    fs::rename(moved, &root).unwrap();
+    assert_eq!(fs::read(&archive).unwrap(), b"original");
+    assert_eq!(remove("bak_abc")["ok"], true);
+    assert!(!archive.exists());
+    assert_eq!(remove("bak_abc")["ok"], true);
+}
+
 struct Fixture {
     tmp: TempDir,
     root: PathBuf,
