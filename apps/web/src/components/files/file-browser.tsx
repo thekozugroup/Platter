@@ -1395,13 +1395,33 @@ function RowActions({
   useEffect(() => {
     if (!open || !triggerId) return;
     const origin = document.getElementById(triggerId);
+    // Resizing the viewport or enlarging text can move the anchor offscreen
+    // without scrolling, leaving the last menu actions out of reach.
+    const visibility =
+      typeof IntersectionObserver === 'function'
+        ? new IntersectionObserver(([entry], observer) => {
+            if (!entry || entry.isIntersecting) return;
+            observer.disconnect();
+            if (document.activeElement?.matches(':focus-visible')) {
+              origin?.scrollIntoView({ block: 'nearest' });
+            }
+            setOpen(false);
+          })
+        : null;
     // A right-click menu stays at its pointer coordinates. Dismiss it and
     // ordinary menus when their owning list moves, but let tall menus scroll.
     const dismiss = (event: Event) => {
-      if (event.target instanceof Node && event.target.contains(origin)) setOpen(false);
+      if (event.target instanceof Node && event.target.contains(origin)) {
+        visibility?.disconnect();
+        setOpen(false);
+      }
     };
+    if (origin) visibility?.observe(origin);
     document.addEventListener('scroll', dismiss, true);
-    return () => document.removeEventListener('scroll', dismiss, true);
+    return () => {
+      visibility?.disconnect();
+      document.removeEventListener('scroll', dismiss, true);
+    };
   }, [open, setOpen, triggerId]);
   if (!value) return null;
   const entry = entries.find((item) => encodeURIComponent(item.path) === value);

@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FileEntry, ListFilesResponse } from '@platter/shared';
@@ -369,6 +369,39 @@ describe('Folder pages', () => {
     expect(await screen.findByRole('menu')).toHaveAccessibleName('Actions for south.txt');
     await user.keyboard('{Escape}');
     await waitFor(() => expect(second).toHaveFocus());
+  });
+
+  it('dismisses a menu when its button leaves the viewport after a resize', async () => {
+    const visible = new Map<Element, (show: boolean) => void>();
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class extends IntersectionObserver {
+        constructor(
+          private callback: IntersectionObserverCallback,
+          private settings?: IntersectionObserverInit,
+        ) {
+          super(callback, settings);
+        }
+        override observe(target: Element) {
+          // Leave the positioning library's layout-shift observers alone.
+          if (this.settings) return;
+          visible.set(target, (isIntersecting) =>
+            this.callback([{ target, isIntersecting } as IntersectionObserverEntry], this),
+          );
+        }
+      },
+    );
+    const { user } = setup(() => listing(['world.txt']), true);
+    const trigger = await screen.findByRole('button', { name: 'Actions for world.txt' });
+    trigger.focus();
+    await user.keyboard('{ArrowDown}');
+    await screen.findByRole('menu');
+    await waitFor(() => expect(visible.has(trigger)).toBe(true));
+    act(() => visible.get(trigger)?.(true));
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    act(() => visible.get(trigger)?.(false));
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('withholds cached actions until a revisited page has been verified', async () => {
