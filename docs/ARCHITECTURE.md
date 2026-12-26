@@ -171,6 +171,26 @@ other viewers. The web client batches live updates, keeps up to 2,000 lines
 and flags possible gaps after a sequence jump or a new hub. Save persistent
 logs through the container runtime when you need a complete history.
 
+## Monitoring history
+
+The [time series store](../apps/api/src/services/timeseries.ts) keeps a
+separate `metrics.db`. It flushes buffered readings every ten seconds.
+The normal retention periods are three hours for ten-second samples,
+48 hours for one-minute buckets and 14 days for five-minute buckets.
+A 30-day request returns only the history still available.
+
+Each reading belongs to one tier. The API and MCP choose resolution from the
+oldest requested time and fold in newer, finer samples. For custom dates,
+bounds apply to stored bucket starts. A partial first bucket uses its first
+in-range timestamp. Asking for a finer resolution than the one still stored
+can leave a gap. Counts weight the averages across partial buckets.
+
+SQLite indexes samples by resolution and timestamp. Each cleanup transaction
+folds and removes the same ordered batch of up to 1,024 rows. The service
+yields between batches. An interrupted sweep resumes from the remaining rows
+without counting a reading twice. The first open after an upgrade builds the
+index once, which can take longer on a large history file.
+
 ## 3. Code map
 
 | Location                                                | What to change here                                                                       |

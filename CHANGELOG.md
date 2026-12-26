@@ -56,6 +56,9 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Include fresh readings in longer monitoring windows. Keep sample counts
+  when averaging and retry buffered readings if the metrics database fails
+  to open. Process large backlogs in smaller transactions.
 - Reuse one public lookup for servers on the same pack and release. Discard
   outdated results if settings change during a check.
 - Reject mismatched Modrinth downloads. Flag a pinned pack with an incompatible

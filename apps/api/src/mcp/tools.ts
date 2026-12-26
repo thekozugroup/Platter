@@ -65,7 +65,12 @@ import {
   loadServerDto,
   presentStatus,
 } from '../services/servers.js';
-import { METRIC_NAMES, RESOLUTIONS, querySeries, type Resolution } from '../services/timeseries.js';
+import {
+  METRIC_NAMES,
+  RESOLUTIONS,
+  querySeries,
+  resolutionForWindow,
+} from '../services/timeseries.js';
 import {
   authorizeServer,
   assertScope,
@@ -1372,18 +1377,6 @@ const RANGE_MS = {
   '30d': 30 * 86_400_000,
 } as const;
 
-/**
- * Full-resolution samples are only retained for a few hours (see `services/timeseries.ts`),
- * so a wide window asked for at `raw` would come back empty. This mirrors the same choice
- * `routes/metrics.ts` makes; it is repeated rather than shared because that module owns its
- * copy and neither should reach into the other.
- */
-function pickResolution(spanMs: number): Resolution {
-  if (spanMs <= 3 * 3_600_000) return 'raw';
-  if (spanMs <= 2 * 86_400_000) return '1m';
-  return '5m';
-}
-
 const getMetricsTool = defineTool({
   name: 'get_metrics',
   title: 'Get resource-usage history',
@@ -1393,7 +1386,7 @@ const getMetricsTool = defineTool({
     'differences between points are throughput), `players`, `tps`.\n' +
     `Returns at most ${CAPS.metricPoints} points — the most recent ones — with \`summary\` computed ` +
     'over the whole requested window, so a truncated series still gives you the right min, max and ' +
-    'average. Older windows are served from coarser rollups; `resolution` says which.\n' +
+    'sample-weighted average. History covers up to 14 days, including for a 30d query.\n' +
     'An empty `points` array means no data yet, not a failure: `players` and `tps` are empty for games ' +
     'that expose no way to read them, and every series is empty for a server that has never run.',
   input: z.object({
@@ -1440,7 +1433,7 @@ const getMetricsTool = defineTool({
     const spanMs = RANGE_MS[args.range];
     const to = new Date();
     const from = new Date(to.getTime() - spanMs);
-    const resolution = args.resolution ?? pickResolution(spanMs);
+    const resolution = args.resolution ?? resolutionForWindow(from, to, to.getTime());
 
     const points = await querySeries(server.id, args.metric, from, to, resolution);
     const kept = points.slice(-CAPS.metricPoints);
@@ -1450,10 +1443,12 @@ const getMetricsTool = defineTool({
     let min = Number.POSITIVE_INFINITY;
     let max = Number.NEGATIVE_INFINITY;
     let sum = 0;
+    let samples = 0;
     for (const point of points) {
       if (point.min < min) min = point.min;
       if (point.max > max) max = point.max;
-      sum += point.avg;
+      sum += point.avg * point.samples;
+      samples += point.samples;
     }
 
     const summary =
@@ -1462,7 +1457,7 @@ const getMetricsTool = defineTool({
         : {
             min,
             max,
-            avg: sum / points.length,
+            avg: samples > 0 ? sum / samples : 0,
             latest: points[points.length - 1]?.avg ?? 0,
           };
 

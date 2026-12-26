@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { setImmediate as yieldToEvents } from 'node:timers/promises';
 import type { FastifyBaseLogger } from 'fastify';
 import { config } from '../config.js';
 
@@ -93,6 +94,14 @@ const RAW_RETENTION_MS = 3 * 60 * 60_000; // 3h of full resolution
 const MINUTE_RETENTION_MS = 2 * 24 * 60 * 60_000; // 48h of 1-minute rollups
 const FIVE_MINUTE_RETENTION_MS = 14 * 24 * 60 * 60_000; // 14d of 5-minute rollups
 
+/** A short window in the past may be older than the raw retention period. */
+export function resolutionForWindow(from: Date, to: Date, nowMs = Date.now()): Resolution {
+  const age = Math.max(nowMs, to.getTime()) - from.getTime();
+  if (age <= RAW_RETENTION_MS) return 'raw';
+  if (age <= MINUTE_RETENTION_MS) return '1m';
+  return '5m';
+}
+
 // ---------------------------------------------------------------------------
 // Database
 // ---------------------------------------------------------------------------
@@ -108,7 +117,8 @@ CREATE TABLE IF NOT EXISTS samples (
   min_value    REAL NOT NULL,
   max_value    REAL NOT NULL,
   PRIMARY KEY (server_id, metric, resolution, bucket_ms)
-) STRICT
+) STRICT;
+CREATE INDEX IF NOT EXISTS samples_by_age ON samples (resolution, bucket_ms);
 `;
 
 let db: DatabaseSync | null = null;
@@ -123,9 +133,14 @@ function open(): DatabaseSync {
   // WAL so the frequent small writes from the flush timer never block a concurrent read
   // (a chart open while a sample lands); NORMAL sync because nothing here is the record
   // of truth — worst case on an unclean shutdown is losing the last unflushed buffer.
-  instance.exec('PRAGMA journal_mode = WAL');
-  instance.exec('PRAGMA synchronous = NORMAL');
-  instance.exec(SCHEMA_SQL);
+  try {
+    instance.exec('PRAGMA journal_mode = WAL');
+    instance.exec('PRAGMA synchronous = NORMAL');
+    instance.exec(SCHEMA_SQL);
+  } catch (error) {
+    instance.close();
+    throw error;
+  }
   db = instance;
   return instance;
 }
@@ -141,6 +156,7 @@ function stmt(sql: string): StatementSync {
 
 /** Releases the file handle. A live process never needs this; tests use it between cases. */
 export function closeTimeseriesDb(): void {
+  sweepEpoch++;
   statementCache.clear();
   if (db) {
     db.close();
@@ -188,7 +204,7 @@ export function recordSample(
 ): void {
   // A bad driver read (NaN, an unset counter) must not corrupt an aggregate that many
   // future averages are computed from.
-  if (!Number.isFinite(value)) return;
+  if (!Number.isFinite(value) || !Number.isFinite(at.getTime())) return;
 
   const bucketMs = Math.floor(at.getTime() / RAW_BUCKET_MS) * RAW_BUCKET_MS;
   const key = bufferKey(serverId, metric, bucketMs);
@@ -208,15 +224,34 @@ export function recordSample(
   buffer.set(key, { serverId, metric, bucketMs, sum: value, count: 1, min: value, max: value });
 }
 
-const UPSERT_SQL = `
-  INSERT INTO samples (server_id, metric, resolution, bucket_ms, sum_value, sample_count, min_value, max_value)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+const INSERT_SQL = `INSERT INTO samples
+  (server_id, metric, resolution, bucket_ms, sum_value, sample_count, min_value, max_value)`;
+const MERGE_SQL = `
   ON CONFLICT(server_id, metric, resolution, bucket_ms) DO UPDATE SET
     sum_value = sum_value + excluded.sum_value,
     sample_count = sample_count + excluded.sample_count,
     min_value = MIN(min_value, excluded.min_value),
     max_value = MAX(max_value, excluded.max_value)
 `;
+
+function transaction<T>(operation: () => T): T {
+  const database = open();
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    const result = operation();
+    database.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      database.exec('ROLLBACK');
+    } catch {
+      // A disk error can end a transaction itself. Never reuse a handle
+      // with an uncertain transaction state or lose the original error.
+      closeTimeseriesDb();
+    }
+    throw error;
+  }
+}
 
 /**
  * Drains the buffer into the raw tier, one upsert per distinct (server, metric, bucket).
@@ -225,14 +260,11 @@ const UPSERT_SQL = `
  */
 export async function flushSamples(): Promise<void> {
   if (buffer.size === 0) return;
-  const entries = [...buffer.values()];
-  buffer.clear();
-
-  const database = open();
-  const upsert = stmt(UPSERT_SQL);
-  database.exec('BEGIN');
-  try {
-    for (const entry of entries) {
+  const upsert = stmt(`${INSERT_SQL} VALUES (?, ?, ?, ?, ?, ?, ?, ?) ${MERGE_SQL}`);
+  // DatabaseSync does not yield. Leave the buffer intact through open,
+  // prepare, BEGIN, writes and COMMIT so every failure is retryable.
+  transaction(() => {
+    for (const entry of buffer.values()) {
       upsert.run(
         entry.serverId,
         entry.metric,
@@ -244,25 +276,8 @@ export async function flushSamples(): Promise<void> {
         entry.max,
       );
     }
-    database.exec('COMMIT');
-  } catch (error) {
-    database.exec('ROLLBACK');
-    // A transient write failure must not lose the samples — put them back so the next
-    // flush retries, merging with anything recorded in the meantime.
-    for (const entry of entries) {
-      const key = bufferKey(entry.serverId, entry.metric, entry.bucketMs);
-      const existing = buffer.get(key);
-      if (existing) {
-        existing.sum += entry.sum;
-        existing.count += entry.count;
-        existing.min = Math.min(existing.min, entry.min);
-        existing.max = Math.max(existing.max, entry.max);
-      } else {
-        buffer.set(key, entry);
-      }
-    }
-    throw error;
-  }
+  });
+  buffer.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -291,101 +306,58 @@ export function mergeBuckets(a: Bucket, b: Bucket): Bucket {
   };
 }
 
-interface StoredRow {
-  serverId: string;
-  metric: string;
-  bucketMs: number;
-  sum: number;
-  count: number;
-  min: number;
-  max: number;
+// An outage can leave millions of expired samples. Keep each lock and
+// temporary aggregation small, and yield between commits so the event
+// loop can continue serving requests and shutdown can interrupt a sweep.
+const SWEEP_SIZE = 1_024;
+let sweepEpoch = 0;
+
+// The same indexed, deterministic prefix is aggregated and removed inside
+// one transaction. The inserted rows have a different resolution. A batch
+// boundary can split a bucket, which is why both writes use MERGE_SQL.
+const EXPIRED = `FROM samples WHERE resolution = ? AND bucket_ms < ?
+  ORDER BY bucket_ms, rowid LIMIT ?`;
+const EXPIRE_SQL = `DELETE FROM samples WHERE rowid IN (SELECT rowid ${EXPIRED})`;
+
+// SQLite's % truncates toward zero. Align with Math.floor for pre-epoch data too.
+const BUCKET_SQL = 'bucket_ms - ((bucket_ms % ?) + ?) % ?';
+const ROLLUP_SQL = `${INSERT_SQL}
+  SELECT server_id, metric, ?, ${BUCKET_SQL} AS target_ms,
+    SUM(sum_value), SUM(sample_count), MIN(min_value), MAX(max_value)
+  FROM (SELECT server_id, metric, bucket_ms, sum_value, sample_count, min_value, max_value ${EXPIRED})
+  GROUP BY server_id, metric, target_ms
+  ${MERGE_SQL}`;
+
+function sweepBatch(from: Resolution, cutoffMs: number, into?: Resolution): number {
+  const source = [from, cutoffMs, SWEEP_SIZE] as const;
+  const remove = stmt(EXPIRE_SQL);
+  if (!into) return Number(remove.run(...source).changes);
+  const roll = stmt(ROLLUP_SQL);
+  const size = BUCKET_MS[into];
+  return transaction(() => {
+    roll.run(into, size, size, size, ...source);
+    return Number(remove.run(...source).changes);
+  });
 }
 
-function selectOlderThan(resolution: Resolution, cutoffMs: number): StoredRow[] {
-  const rows = stmt(
-    `SELECT server_id, metric, bucket_ms, sum_value, sample_count, min_value, max_value
-     FROM samples WHERE resolution = ? AND bucket_ms < ?`,
-  ).all(resolution, cutoffMs);
-
-  return rows.map((row) => ({
-    serverId: String(row['server_id']),
-    metric: String(row['metric']),
-    bucketMs: Number(row['bucket_ms']),
-    sum: Number(row['sum_value']),
-    count: Number(row['sample_count']),
-    min: Number(row['min_value']),
-    max: Number(row['max_value']),
-  }));
-}
-
-const DELETE_SQL = `DELETE FROM samples WHERE resolution = ? AND bucket_ms < ?`;
-
-/**
- * Rolls every row of `from` older than `cutoffMs` into `into`, then deletes the rows it
- * just consumed. Grouping happens in application code rather than in a single SQL
- * statement: the aggregation math (`mergeBuckets`) is the part worth being able to unit
- * test in isolation, and this keeps it out of a string.
- */
-function rollupTier(from: Resolution, into: Resolution, cutoffMs: number): number {
-  const rows = selectOlderThan(from, cutoffMs);
-  if (rows.length === 0) return 0;
-
-  const targetBucketMs = BUCKET_MS[into];
-  const grouped = new Map<string, StoredRow>();
-  for (const row of rows) {
-    const bucketMs = Math.floor(row.bucketMs / targetBucketMs) * targetBucketMs;
-    const key = bufferKey(row.serverId, row.metric, bucketMs);
-    const existing = grouped.get(key);
-    if (existing) {
-      const merged = mergeBuckets(existing, row);
-      existing.sum = merged.sum;
-      existing.count = merged.count;
-      existing.min = merged.min;
-      existing.max = merged.max;
-    } else {
-      grouped.set(key, { ...row, bucketMs });
-    }
-  }
-
-  const database = open();
-  const upsert = stmt(UPSERT_SQL);
-  const del = stmt(DELETE_SQL);
-  database.exec('BEGIN');
-  try {
-    for (const group of grouped.values()) {
-      upsert.run(
-        group.serverId,
-        group.metric,
-        into,
-        group.bucketMs,
-        group.sum,
-        group.count,
-        group.min,
-        group.max,
-      );
-    }
-    del.run(from, cutoffMs);
-    database.exec('COMMIT');
-  } catch (error) {
-    database.exec('ROLLBACK');
-    throw error;
-  }
-  return rows.length;
-}
-
-/**
- * The maintenance sweep: rolls raw into 1-minute buckets, 1-minute into 5-minute buckets,
- * then deletes 5-minute data past its own retention. Idempotent — running it twice in a
- * row does nothing the second time, because each rollup consumes (deletes) what it reads.
- */
 export async function pruneOldSamples(now: Date = new Date()): Promise<PruneResult> {
-  const nowMs = now.getTime();
-  const rolledToMinute = rollupTier('raw', '1m', nowMs - RAW_RETENTION_MS);
-  const rolledToFiveMinute = rollupTier('1m', '5m', nowMs - MINUTE_RETENTION_MS);
-  const result = stmt(`DELETE FROM samples WHERE resolution = '5m' AND bucket_ms < ?`).run(
-    nowMs - FIVE_MINUTE_RETENTION_MS,
-  );
-  return { rolledToMinute, rolledToFiveMinute, deleted: Number(result.changes) };
+  const epoch = sweepEpoch;
+  const result: PruneResult = { rolledToMinute: 0, rolledToFiveMinute: 0, deleted: 0 };
+  const tiers = [
+    ['raw', RAW_RETENTION_MS, 'rolledToMinute', '1m'],
+    ['1m', MINUTE_RETENTION_MS, 'rolledToFiveMinute', '5m'],
+    ['5m', FIVE_MINUTE_RETENTION_MS, 'deleted', undefined],
+  ] as const;
+  for (const [from, retention, field, into] of tiers) {
+    const cutoff = now.getTime() - retention;
+    while (epoch === sweepEpoch) {
+      const count = sweepBatch(from, cutoff, into);
+      result[field] += count;
+      if (count < SWEEP_SIZE) break;
+      await yieldToEvents();
+    }
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -408,18 +380,43 @@ export async function querySeries(
 ): Promise<SeriesPoint[]> {
   if (from.getTime() > to.getTime()) return [];
 
-  const rows = stmt(
-    `SELECT bucket_ms, sum_value, sample_count, min_value, max_value
-     FROM samples
-     WHERE server_id = ? AND metric = ? AND resolution = ? AND bucket_ms >= ? AND bucket_ms <= ?
-     ORDER BY bucket_ms ASC`,
-  ).all(serverId, metric, resolution, from.getTime(), to.getTime());
+  const bounds = [from.getTime(), to.getTime()] as const;
+  const size = BUCKET_MS[resolution];
+  // Each sample lives in exactly one tier. Fold finer rows into the
+  // requested display interval, including the newest unrolled hours.
+  // Never fabricate finer points by splitting an old aggregate.
+  const tiers = RESOLUTIONS.slice(0, RESOLUTIONS.indexOf(resolution) + 1);
+  const rows =
+    resolution === 'raw'
+      ? stmt(`SELECT bucket_ms, sum_value, sample_count, min_value, max_value
+        FROM samples
+        WHERE server_id = ? AND metric = ? AND resolution = ? AND bucket_ms BETWEEN ? AND ?
+        ORDER BY bucket_ms`).all(serverId, metric, resolution, ...bounds)
+      : stmt(`SELECT ${BUCKET_SQL} AS target_ms, MIN(bucket_ms) AS first_ms,
+          SUM(sum_value) AS sum_value, SUM(sample_count) AS sample_count,
+          MIN(min_value) AS min_value, MAX(max_value) AS max_value
+        FROM samples
+        WHERE server_id = ? AND metric = ? AND resolution IN (${tiers.map(() => '?').join(',')})
+          AND bucket_ms BETWEEN ? AND ?
+        GROUP BY target_ms ORDER BY target_ms`).all(
+          size,
+          size,
+          size,
+          serverId,
+          metric,
+          ...tiers,
+          ...bounds,
+        );
 
   return rows.map((row) => {
     const count = Number(row['sample_count']);
     const sum = Number(row['sum_value']);
+    // A partial opening bucket is labelled with its first in-range reading.
+    const timestamp = Number(row['bucket_ms'] ?? row['target_ms']);
     return {
-      timestamp: new Date(Number(row['bucket_ms'])).toISOString(),
+      timestamp: new Date(
+        timestamp < bounds[0] ? Number(row['first_ms']) : timestamp,
+      ).toISOString(),
       avg: count > 0 ? sum / count : 0,
       min: Number(row['min_value']),
       max: Number(row['max_value']),
@@ -460,15 +457,23 @@ export function startTimeseriesMaintenance(options: TimeseriesMaintenanceOptions
     MIN_INTERVAL_MS,
     options.pruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS,
   );
+  let sweeping = false;
   pruneTimer = setInterval(() => {
-    pruneOldSamples().catch((error: unknown) => {
-      maintenanceLogger?.error({ err: error }, 'failed to roll up metric samples');
-    });
+    if (sweeping) return;
+    sweeping = true;
+    pruneOldSamples()
+      .catch((error: unknown) => {
+        maintenanceLogger?.error({ err: error }, 'failed to roll up metric samples');
+      })
+      .finally(() => {
+        sweeping = false;
+      });
   }, pruneIntervalMs);
   pruneTimer.unref();
 }
 
 export function stopTimeseriesMaintenance(): void {
+  sweepEpoch++;
   if (flushTimer) {
     clearInterval(flushTimer);
     flushTimer = null;

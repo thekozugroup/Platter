@@ -432,6 +432,32 @@ describe('authorisation', () => {
   });
 });
 
+it('summarises every reading when a long history contains uneven buckets', async () => {
+  const series = await import('../../services/timeseries.js');
+  const session = await connect(fullKey.token);
+  try {
+    const at = Math.floor(Date.now() / 60_000) * 60_000 - 180_000;
+    series.recordSample(SERVER_ID, 'cpu', 4, new Date(at));
+    series.recordSample(SERVER_ID, 'cpu', 8, new Date(at + 10_000));
+    series.recordSample(SERVER_ID, 'cpu', 18, new Date(at + 60_000));
+    await series.flushSamples();
+    const { isError, structured } = await call(session.client, 'get_metrics', {
+      serverId: SERVER_ID,
+      metric: 'cpu',
+      range: '6h',
+    });
+    expect(isError).toBe(false);
+    expect(structured).toMatchObject({
+      resolution: '1m',
+      total: 2,
+      summary: { min: 4, max: 18, avg: 10, latest: 18 },
+    });
+  } finally {
+    series.resetTimeseriesState();
+    await session.close();
+  }
+});
+
 describe('destructive tools', () => {
   it('refuses to delete without both confirmations and changes nothing', async () => {
     const session = await connect(fullKey.token);

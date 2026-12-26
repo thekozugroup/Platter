@@ -3,7 +3,12 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { idSchema, isoDateSchema } from '@platter/shared';
 import { requireServer } from '../plugins/auth.js';
-import { METRIC_NAMES, RESOLUTIONS, querySeries, type Resolution } from '../services/timeseries.js';
+import {
+  METRIC_NAMES,
+  RESOLUTIONS,
+  querySeries,
+  resolutionForWindow,
+} from '../services/timeseries.js';
 
 /**
  * Per-server monitoring charts. Mounted at `/servers/:serverId/metrics` by
@@ -41,15 +46,6 @@ function resolveWindow(query: { range: RangePreset; from?: string; to?: string }
   }
   const to = Date.now();
   return { from: new Date(to - RANGE_PRESETS[query.range]), to: new Date(to) };
-}
-
-/** Full resolution is only kept for a few hours (see `timeseries.ts`'s retention constants),
- * so a window wider than that would silently come back empty at `raw` — pick a tier the
- * data actually survives at instead of making every caller know the retention schedule. */
-function pickResolution(spanMs: number): Resolution {
-  if (spanMs <= 3 * 3_600_000) return 'raw';
-  if (spanMs <= 2 * 86_400_000) return '1m';
-  return '5m';
 }
 
 const seriesPointSchema = z.object({
@@ -103,8 +99,7 @@ const metricsRoutes: FastifyPluginAsync = async (fastify) => {
     async (request) => {
       const server = requireServer(request);
       const { from, to } = resolveWindow(request.query);
-      const resolution =
-        request.query.resolution ?? pickResolution(Math.max(0, to.getTime() - from.getTime()));
+      const resolution = request.query.resolution ?? resolutionForWindow(from, to);
       const points = await querySeries(server.id, request.params.metric, from, to, resolution);
 
       return {

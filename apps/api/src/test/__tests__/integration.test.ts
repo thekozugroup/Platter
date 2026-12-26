@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  flushSamples,
+  pruneOldSamples,
+  recordSample,
+  resetTimeseriesState,
+} from '../../services/timeseries.js';
 import { MockDriver } from '../../orchestration/mock.js';
 import { API_PREFIX, LIMITS } from '@platter/shared';
 import {
@@ -161,6 +167,71 @@ describe('blueprints', () => {
     const type = detail.json().variables.find((v: { key: string }) => v.key === 'TYPE');
     const options = type.options.map((o: { value: string }) => o.value);
     expect(options).toEqual(expect.arrayContaining(['PAPER', 'VANILLA', 'FABRIC', 'FORGE']));
+  });
+});
+
+describe('monitoring history over HTTP', () => {
+  afterEach(resetTimeseriesState);
+
+  it('includes recent readings in long charts and chooses a retained tier for old windows', async () => {
+    const owner = authHeaders(await createTestUser('owner'));
+    const viewer = await createTestUser('member');
+    const created = await app.inject({
+      method: 'POST',
+      url: BASE + '/servers',
+      headers: owner,
+      payload: paperBody(),
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const id = created.json().id as string;
+    const root = BASE + '/servers/' + id;
+    const read = (query: Record<string, string>) =>
+      app.inject({ url: root + '/metrics/cpu', headers: authHeaders(viewer), query });
+    expect((await read({ range: '6h' })).statusCode).toBe(404);
+    const grant = await app.inject({
+      method: 'POST',
+      url: root + '/subusers',
+      headers: owner,
+      payload: { email: viewer.email, permissions: ['server.view'] },
+    });
+    expect(grant.statusCode, grant.body).toBe(201);
+
+    // Align all three tiers and give the two recent raw buckets different sample counts.
+    const hour = 3_600_000;
+    const recent = Math.floor(Date.now() / 300_000) * 300_000 - 600_000;
+    const middle = recent - 4 * hour;
+    const oldest = recent - 72 * hour;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    recordSample(id, 'cpu', 20, new Date(oldest));
+    recordSample(id, 'cpu', 12, new Date(middle));
+    recordSample(id, 'cpu', 4, new Date(recent));
+    recordSample(id, 'cpu', 8, new Date(recent + 5_000));
+    recordSample(id, 'cpu', 18, new Date(recent + 20_000));
+    await flushSamples();
+    await pruneOldSamples();
+
+    const first = { timestamp: iso(oldest), avg: 20, samples: 1 };
+    const second = { timestamp: iso(middle), avg: 12, samples: 1 };
+    const last = { timestamp: iso(recent), avg: 10, min: 4, max: 18, samples: 3 };
+    for (const range of ['6h', '24h', '7d']) {
+      const response = await read({ range });
+      expect(response.statusCode, response.body).toBe(200);
+      expect.soft(response.json(), range).toMatchObject({
+        serverId: id,
+        metric: 'cpu',
+        resolution: range === '7d' ? '5m' : '1m',
+        points: range === '7d' ? [first, second, last] : [second, last],
+      });
+    }
+    const window = { from: iso(oldest - 300_000), to: iso(oldest + 300_000) };
+    expect
+      .soft((await read(window)).json())
+      .toMatchObject({ ...window, resolution: '5m', points: [first] });
+    expect((await read({ ...window, resolution: '1m' })).json()).toMatchObject({
+      ...window,
+      resolution: '1m',
+      points: [],
+    });
   });
 });
 
