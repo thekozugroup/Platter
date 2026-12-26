@@ -9,6 +9,7 @@ import {
   type Blueprint,
 } from '@platter/shared';
 import { testPaths } from '../../test/setup.js';
+import { withTimeout } from '../../lib/async.js';
 import type { MockDriver } from '../../orchestration/mock.js';
 import type * as Blueprints from '../blueprints.js';
 
@@ -739,6 +740,7 @@ describe('Modrinth pack lifecycle', () => {
     const installing = lifecycle.installServer(id);
     await expect(stageModrinthPack(deferred, next, app.log)).rejects.toMatchObject({
       code: 'invalid_state',
+      retryable: true,
     });
     await installing;
     const before = await row(id);
@@ -778,7 +780,7 @@ describe('Modrinth pack lifecycle', () => {
   });
 
   it.each([true, false])(
-    'handles a pending crash restart when staging succeeds = %s',
+    'skips a crash retry due during staging and cancels it only on success = %s',
     async (success) => {
       const { id } = await create();
       await lifecycle.startServer(id);
@@ -789,6 +791,19 @@ describe('Modrinth pack lifecycle', () => {
       await lifecycle.superviseOnce(now);
       expect(await statusOf(id)).toBe('crashed');
       const crashed = await row(id);
+      // Pause staging inside the lifecycle lock until a due supervisor pass
+      // finishes. Queueing a retry behind this lock would deadlock the test
+      // and could boot a newly pinned release without an operator start.
+      const inspect = driver.inspect.bind(driver);
+      const start = vi.spyOn(driver, 'start');
+      vi.spyOn(driver, 'inspect').mockImplementationOnce(async (serverId) => {
+        await withTimeout(
+          lifecycle.superviseOnce(now + 10_000),
+          5000,
+          'Retry queued behind staging',
+        );
+        return inspect(serverId);
+      });
       if (success) {
         await stageModrinthPack(crashed, next, app.log);
       } else {
@@ -798,7 +813,9 @@ describe('Modrinth pack lifecycle', () => {
         });
         expect((await row(id)).variables).toBe(crashed.variables);
       }
-      await lifecycle.superviseOnce(now + 10_000);
+      expect(start).not.toHaveBeenCalled();
+      await lifecycle.superviseOnce(now + 20_000);
+      expect(start).toHaveBeenCalledTimes(success ? 0 : 1);
       expect((await driver.inspect(id)).running).toBe(!success);
       expect(await statusOf(id)).toBe(success ? 'crashed' : 'starting');
     },
@@ -887,6 +904,24 @@ describe('kill versus an operation already in flight', () => {
 });
 
 describe('log-detected crashes', () => {
+  it('drops a fatal signal queued by the previous container during a restart', async () => {
+    await seed({ blueprintKey: CRASHY.key });
+    await lifecycle.installServer(SERVER_ID);
+    await lifecycle.startServer(SERVER_ID, OWNER_ID);
+    const driver = await driverFor();
+    const first = await driver.inspect(SERVER_ID);
+    // Restart has the lock but is still reading the server row. The previous
+    // run's subscription can still emit while the new container is pending.
+    const restart = lifecycle.restartServer(SERVER_ID, OWNER_ID);
+    getLogHub(SERVER_ID).append({ stream: 'stderr', content: 'FATAL from the old container' });
+    await restart;
+    await lifecycle.withServerLock(SERVER_ID, async () => {});
+    const replacement = await driver.inspect(SERVER_ID);
+    expect(replacement.id).not.toBe(first.id);
+    expect(replacement.running).toBe(true);
+    expect(await statusOf()).toBe('running');
+  });
+
   it('marks a server crashed when the blueprint crash pattern appears', async () => {
     await seed({ blueprintKey: CRASHY.key });
     await lifecycle.installServer(SERVER_ID);
@@ -1052,6 +1087,19 @@ describe('crash supervision', () => {
 });
 
 describe('reconcile', () => {
+  it('keeps a failed first installation retryable across a panel restart', async () => {
+    await seed();
+    (await driverFor()).failNext('pullImage');
+    await expect(lifecycle.installServer(SERVER_ID)).rejects.toMatchObject({
+      code: 'driver_error',
+    });
+    expect(await statusOf()).toBe('install_failed');
+    await lifecycle.reconcile();
+    expect(await statusOf()).toBe('install_failed');
+    await lifecycle.startServer(SERVER_ID, OWNER_ID);
+    expect(await statusOf()).toBe('running');
+  });
+
   it('corrects a stored status that the runtime disagrees with', async () => {
     await seed();
     await lifecycle.installServer(SERVER_ID);

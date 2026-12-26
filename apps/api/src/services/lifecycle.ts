@@ -199,6 +199,21 @@ export async function withServerLock<T>(serverId: string, fn: () => Promise<T>):
   }
 }
 
+/** Refuse a stale decision instead of queuing it behind a restart or deletion.
+ * The check and lock acquisition must stay in the same synchronous turn. */
+export async function withIdleServerLock<T>(serverId: string, work: () => Promise<T>): Promise<T> {
+  if (operations.has(serverId)) {
+    throw new PlatterError(
+      'invalid_state',
+      'The server is busy. Wait for the current operation to finish.',
+      {
+        retryable: true,
+      },
+    );
+  }
+  return withServerLock(serverId, work);
+}
+
 /**
  * Stage settings for the next deliberate start. Refuse a server in transition instead
  * of queuing behind an install or stop and applying an earlier decision to a new state.
@@ -209,10 +224,7 @@ export async function withStoppedServer(
   serverId: string,
   stage: (server: ServerRow) => Promise<void>,
 ): Promise<void> {
-  if (operations.has(serverId)) {
-    throw invalidState('The server is busy. Wait for the current operation to finish.');
-  }
-  await withServerLock(serverId, async () => {
+  await withIdleServerLock(serverId, async () => {
     const { server, driver } = await loadServer(serverId);
     if (server.suspended) {
       throw invalidState('A suspended server cannot change its modpack.');
@@ -897,7 +909,7 @@ async function armRunWatcher(
   unsubscribe = hub.subscribe((event) => {
     if (event.type === 'ready') finishBootDetached('ready');
     else if (event.type === 'crash') {
-      void onCrashSignal(serverId, event.line).catch((error: unknown) => {
+      void onCrashSignal(serverId, event.line, cleanup).catch((error: unknown) => {
         report('warn', { err: error, serverId }, 'could not record a log-detected crash');
       });
     }
@@ -937,9 +949,12 @@ function cancelRunWatcher(serverId: string): void {
  * arms can only work from a stopped container. A pattern that turns out to be too eager is
  * bounded by the same crash-loop cutoff every other crash goes through.
  */
-async function onCrashSignal(serverId: string, line: LogLine): Promise<void> {
+async function onCrashSignal(serverId: string, line: LogLine, watcher: () => void): Promise<void> {
   await withServerLock(serverId, async () => {
     const server = await prisma.server.findUnique({ where: { id: serverId } });
+    // A restart may have replaced the container while this signal waited
+    // for the lock. Only the watcher for the current run can report a crash.
+    if (runWatchers.get(serverId) !== watcher) return;
     if (!server || server.suspended) return;
     if (server.status !== 'starting' && server.status !== 'running') return;
 
@@ -1393,6 +1408,10 @@ async function reconcileServer(
   }
 
   let derived = deriveStatus(state, statusOf(server));
+  // A failed first install can leave no container at all. Calling it offline
+  // would send Start down the normal boot path, which requires installedAt.
+  if (server.status === 'install_failed' && !state.running && !state.restarting)
+    derived = 'install_failed';
   // `starting` means "waiting for a ready line", and the watcher that was waiting died
   // with the previous process. A container that is still up has had its chance to boot.
   if (derived === 'starting' && state.running) derived = 'running';
