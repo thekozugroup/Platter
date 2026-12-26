@@ -4,61 +4,18 @@ import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import { config } from '../config.js';
 
-/**
- * Proves that Platter and the Docker daemon mean the same directory by the same path.
- *
- * Platter asks the daemon to bind-mount each server's data directory into its game
- * container. The daemon resolves bind sources on the *host*, so a path that exists only
- * inside Platter's own container names a different directory to each side. When Platter ran
- * with a named volume that is exactly what happened, and nothing anywhere reported it: mods,
- * `server.properties`, `eula.txt` and backups were written into Platter's volume while the
- * game server read an empty directory the daemon created at the host root. Servers booted,
- * the panel looked healthy, and every file-facing feature was quietly operating on a phantom
- * copy — including backups, which produced archives with no world in them.
- *
- * A comment cannot hold this invariant, and neither can a unit test: it is a property of how
- * this particular container was started. So it is measured, once, against the real daemon.
- */
+import { withTimeout } from '../lib/async.js';
 
-/**
- * The last result, so provisioning can refuse rather than write into a phantom directory.
- * Module state because it describes the process's own container, which cannot change while
- * the process lives.
- */
-let lastCheck: MountCheck | null = null;
-
-export function recordMountCheck(result: MountCheck): void {
-  lastCheck = result;
-}
-
-/**
- * Null until the check has run. Callers treat null as "not yet known" rather than "fine":
- * a check that has not run is not a check that passed.
- */
-export function getMountCheck(): MountCheck | null {
-  return lastCheck;
-}
-
-/** Reset for tests, which build many apps in one process. */
-export function resetMountCheck(): void {
-  lastCheck = null;
-}
-
+// A named volume can make the panel and game read different worlds at the same
+// path. Ask this daemon to find a fresh random file inside the server root.
 export type MountCheck =
   | { ok: true; skipped: false }
   | { ok: true; skipped: true; reason: string }
   | { ok: false; skipped: false; reason: string; remedy: string };
 
-/** Where the sentinel lives. Inside the data dir, because that is the claim under test. */
-function probeDir(): string {
-  return path.join(config.dataDir, '.platter', 'mount-probe');
-}
+const PROBE_MS = 10_000;
+const LIMIT_MESSAGE = 'Docker did not finish checking the server directory in time.';
 
-/**
- * Writes a sentinel, then asks the daemon to show it back through a bind mount of the same
- * path. Equality of bytes is the whole assertion — not that the path parses, or exists, or
- * looks plausible.
- */
 export async function verifyDataMount(
   docker: {
     createContainer: (options: unknown) => Promise<{
@@ -70,43 +27,48 @@ export async function verifyDataMount(
   image: string,
   log?: FastifyBaseLogger,
 ): Promise<MountCheck> {
-  // Not an entity id: `newId` takes a closed set of entity prefixes, and this is a nonce.
   const token = randomUUID();
-  const dir = probeDir();
+  const dir = path.join(config.serversDir, '.platter-mount-probe');
   const file = path.join(dir, token);
 
   await mkdir(dir, { recursive: true });
-  await writeFile(file, token, 'utf8');
+  await writeFile(file, token, { flag: 'wx' });
 
   try {
-    /*
-     * `Entrypoint: []` is not optional. Platter's own image has an entrypoint that applies
-     * database migrations, so leaving it in place would run a migration inside a throwaway
-     * container and report its failure as a mount failure — a wrong diagnosis for the most
-     * confusing bug in the product.
-     */
-    const container = await docker.createContainer({
+    // Skip the image's entrypoint. It would apply migrations inside the probe.
+    const creating = docker.createContainer({
       Image: image,
-      Entrypoint: [],
-      Cmd: ['test', '-f', file],
+      Entrypoint: ['/usr/bin/test'],
+      Cmd: ['-f', '/platter-probe/' + token],
       HostConfig: {
-        Binds: [`${config.dataDir}:${config.dataDir}:ro`],
+        // Expose just the random marker. Mounts (unlike Binds) cannot
+        // create a missing source directory on an unrelated remote host.
+        Mounts: [{ Type: 'bind', Source: dir, Target: '/platter-probe', ReadOnly: true }],
         AutoRemove: false,
         NetworkMode: 'none',
       },
       Labels: { 'sh.platter.probe': 'mount' },
     });
 
+    const cleanup = (container: Awaited<typeof creating>) =>
+      withTimeout(container.remove({ force: true, v: true }), PROBE_MS, LIMIT_MESSAGE).catch(
+        (err: unknown) => log?.warn({ err }, 'could not remove the data mount probe'),
+      );
+    const container = await withTimeout(creating, PROBE_MS, LIMIT_MESSAGE).catch((err: unknown) => {
+      // The daemon can still complete a timed-out create. Reap a late container, too.
+      void creating.then(cleanup, () => undefined);
+      throw err;
+    });
     try {
-      await container.start();
-      const { StatusCode } = await container.wait();
+      await withTimeout(container.start(), PROBE_MS, LIMIT_MESSAGE);
+      const { StatusCode } = await withTimeout(container.wait(), PROBE_MS, LIMIT_MESSAGE);
       if (StatusCode === 0) return { ok: true, skipped: false };
 
       return {
         ok: false,
         skipped: false,
         reason:
-          `The Docker daemon does not see ${config.dataDir} as the directory Platter writes ` +
+          `The Docker daemon does not see ${config.serversDir} as the directory Platter writes ` +
           `to. A file written there was not visible through a bind mount of the same path.`,
         remedy:
           `Platter's data directory must be a host directory mounted at the same absolute ` +
@@ -115,7 +77,7 @@ export async function verifyDataMount(
           `"\${PLATTER_DATA_DIR}:\${PLATTER_DATA_DIR}". A named volume cannot satisfy this.`,
       };
     } finally {
-      await container.remove({ force: true }).catch(() => undefined);
+      await cleanup(container);
     }
   } catch (error) {
     /*

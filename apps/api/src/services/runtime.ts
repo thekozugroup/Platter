@@ -3,7 +3,6 @@ import { closeAllRcon } from '../minecraft/rcon.js';
 import { stopMdns } from '../net/mdns.js';
 import { prisma } from '../db.js';
 import { DockerDriver } from '../orchestration/docker.js';
-import { recordMountCheck } from '../orchestration/mount-check.js';
 import {
   getDriverForNode,
   resetDrivers,
@@ -41,6 +40,18 @@ export async function startBackgroundServices(logger: FastifyBaseLogger): Promis
   // First, because everything downstream resolves a node: reconcile needs one to find
   // containers, and the allocator needs one to hand out ports. A fresh install has none.
   await ensureDefaultNode();
+
+  // A restore claims its archive only for the lifetime of this API process.
+  // Never replay the restore or infer that a previous exchange succeeded.
+  const interrupted = await prisma.backup.updateMany({
+    where: { status: 'restoring' },
+    data: { status: 'completed' },
+  });
+  if (interrupted.count)
+    logger.warn(
+      { count: interrupted.count },
+      'released interrupted restore claims. Check server files before starting these servers',
+    );
 
   // Before anything creates a container: if Platter and the daemon disagree about what a
   // path means, every file Platter writes for a server goes somewhere the server cannot
@@ -117,29 +128,8 @@ async function checkDataMount(logger: FastifyBaseLogger): Promise<void> {
     if (!node) return;
 
     const driver = getDriverForNode(node);
-    if (!(driver instanceof DockerDriver) || !driver.isLocal) {
-      recordMountCheck({
-        ok: true,
-        skipped: true,
-        reason: 'No local Docker driver to check.',
-      });
-      return;
-    }
-
-    const image = await driver.resolveProbeImage();
-    if (image === null) {
-      recordMountCheck({
-        ok: true,
-        skipped: true,
-        reason: 'Could not determine an image to run the check with.',
-      });
-      logger.warn('skipping the data mount check: no probe image');
-      return;
-    }
-
-    const result = await driver.checkDataMount(image, logger);
-    recordMountCheck(result);
-
+    if (!(driver instanceof DockerDriver)) return;
+    const result = await driver.dataMountStatus(logger);
     if (!result.ok) {
       // Error, not warn: this is the difference between a working install and one that
       // silently loses every mod, config edit and backup.

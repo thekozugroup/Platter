@@ -38,6 +38,7 @@ import {
 } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { parseServerVariables } from '../lib/server-variables.js';
+import { withDataEdit } from '../lib/restore-guard.js';
 import { getDriver } from '../orchestration/registry.js';
 import { allocatePorts, releasePorts } from './allocations.js';
 import { getBlueprint } from './blueprints.js';
@@ -1021,19 +1022,30 @@ export async function updateServer(
     data.variables = JSON.stringify(values);
   }
 
-  const updated = await prisma.server
-    .update({
-      // A PATCH that started before a pack update must never put the old version back.
-      where: { id: server.id, ...(input.variables ? { variables: server.variables } : {}) },
-      data,
-      include: { allocations: true },
-    })
-    .catch((error: unknown) => {
-      if (input.variables && isPrismaKnownError(error) && error.code === 'P2025') {
-        throw conflict('The server settings changed. Refresh before saving again.');
-      }
-      throw error;
-    });
+  const save = () =>
+    prisma.server
+      .update({
+        // A PATCH that started before a pack update must never put the old version back.
+        where: {
+          id: server.id,
+          ...(input.variables ? { variables: server.variables } : {}),
+          ...(input.limits && { diskMb: server.diskMb }),
+        },
+        data,
+        include: { allocations: true },
+      })
+      .catch((error: unknown) => {
+        if (
+          (input.variables || input.limits) &&
+          isPrismaKnownError(error) &&
+          error.code === 'P2025'
+        ) {
+          throw conflict('The server settings changed. Refresh before saving again.');
+        }
+        throw error;
+      });
+  // A restore's byte budget must stay valid until the tree is published.
+  const updated = await (input.limits ? withDataEdit(server.id, save) : save());
   // New limits and variables reach the container when it is next created; the lifecycle
   // service recreates from the row on start, so nothing is applied behind the operator.
   return toServerDto(updated, blueprint, await connectStringFor(updated), permissions, log);

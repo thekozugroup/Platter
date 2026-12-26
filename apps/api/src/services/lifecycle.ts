@@ -15,7 +15,6 @@ import {
   type ServerStatus,
 } from '@platter/shared';
 import { config } from '../config.js';
-import { getMountCheck } from '../orchestration/mount-check.js';
 import { prisma } from '../db.js';
 import { sleep } from '../lib/async.js';
 import { serverBackupDir, serverDataDir } from '../lib/paths.js';
@@ -657,22 +656,6 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     throw invalidState(`${server.name} is suspended, so it cannot be installed.`);
   }
 
-  /*
-   * Refuse rather than write into a directory the game server will never read.
-   *
-   * When Platter and the daemon disagree about what a path means, an install "succeeds"
-   * completely: files are rendered, the container starts, the panel goes green, and every
-   * one of those files is invisible to the running game. Backups then archive the empty
-   * copy. Failing here, loudly, is the only honest option — the check itself is a
-   * measurement against the real daemon, not an assumption.
-   */
-  const mount = getMountCheck();
-  if (mount && !mount.ok) {
-    throw invalidState(
-      `${server.name} cannot be installed: ${mount.reason} ${mount.remedy}`.replace(/\s+/g, ' '),
-    );
-  }
-
   const blueprint = await loadBlueprint(server);
   const hub = getLogHub(serverId);
 
@@ -685,6 +668,10 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
   cancelledOperations.delete(serverId);
   try {
     await setStatus(serverId, 'installing', { message: `Installing ${blueprint.name}…` });
+
+    // A failed storage check must leave a retryable install_failed status.
+    await driver.assertDataMount(serverId);
+    assertNotCancelled();
 
     // The image the *server* runs, which is not always the blueprint's default: a blueprint
     // may let one of its variables choose (JAVA_VERSION). Pulling the default and creating
@@ -795,6 +782,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
     throw invalidState(`${server.name} has not finished installing yet.`);
   }
 
+  await driver.assertDataMount(serverId);
   const blueprint = await loadBlueprint(server);
   const dataDir = serverDataDir(serverId);
   await mkdir(dataDir, { recursive: true });
@@ -1457,7 +1445,8 @@ function crashRecordFor(serverId: string, now: number): CrashRecord {
   return record;
 }
 
-function clearCrashRecord(serverId: string): void {
+/** A successful restore or explicit stop cancels any queued automatic restart. */
+export function clearCrashRecord(serverId: string): void {
   crashRecords.delete(serverId);
 }
 

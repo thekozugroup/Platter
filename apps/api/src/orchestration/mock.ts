@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { readdir, stat } from 'node:fs/promises';
+import { measureDiskUsage } from '../lib/storage.js';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { create as createTar } from 'tar';
@@ -216,6 +217,11 @@ export class MockDriver implements OrchestrationDriver {
   // -------------------------------------------------------------------------
   // Driver surface
   // -------------------------------------------------------------------------
+
+  // The simulator performs all file operations in this process.
+  assertDataMount(): Promise<void> {
+    return Promise.resolve();
+  }
 
   async health(): Promise<DriverHealth> {
     await Promise.resolve();
@@ -443,7 +449,7 @@ export class MockDriver implements OrchestrationDriver {
   async diskUsage(serverId: string): Promise<number> {
     this.check('diskUsage');
     const container = this.require(serverId);
-    return directorySize(container.spec.dataHostPath);
+    return measureDiskUsage(container.spec.dataHostPath);
   }
 
   async archivePath(serverId: string, target: string): Promise<Readable> {
@@ -639,24 +645,4 @@ function resolveInside(hostRoot: string, containerRoot: string, target: string):
     throw new PlatterError('bad_request', 'That path is outside the server directory.');
   }
   return resolved;
-}
-
-async function directorySize(root: string): Promise<number> {
-  let total = 0;
-  const queue: string[] = [root];
-  while (queue.length > 0) {
-    const current = queue.pop();
-    if (current === undefined) break;
-    const entries = await readdir(current, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        queue.push(full);
-      } else if (entry.isFile()) {
-        const info = await stat(full).catch(() => null);
-        if (info) total += info.size;
-      }
-    }
-  }
-  return total;
 }

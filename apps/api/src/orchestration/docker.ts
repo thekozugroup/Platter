@@ -1,4 +1,6 @@
-import { readdir, stat } from 'node:fs/promises';
+import { invalidState } from '../lib/errors.js';
+import { measureDiskUsage } from '../lib/storage.js';
+import { serverDataDir } from '../lib/paths.js';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import Docker from 'dockerode';
@@ -270,33 +272,57 @@ export class DockerDriver implements OrchestrationDriver {
     this.local = connection.socketPath !== undefined;
   }
 
-  /**
-   * Whether this driver talks to a daemon on the same machine.
-   *
-   * Path identity between Platter and the daemon is only meaningful for a local socket; a
-   * remote daemon has its own filesystem and the same directory name means something else
-   * there. `verifyDataMount` is therefore only run — and only trusted — when this is true.
-   */
-  get isLocal(): boolean {
-    return this.local;
+  /** A TCP proxy can point at the local daemon. Transport cannot prove path identity. */
+  private mountProof?: Promise<MountCheck>;
+
+  async dataMountStatus(log?: FastifyBaseLogger): Promise<MountCheck> {
+    if (this.mountProof) return this.mountProof;
+    const probe = (async (): Promise<MountCheck> => {
+      const image = await this.resolveProbeImage();
+      if (!image)
+        return {
+          ok: true,
+          skipped: true,
+          reason: 'Set PLATTER_IMAGE to a local Platter image to check the data mount.',
+        };
+      return verifyDataMount(this.docker as never, image, log);
+    })();
+    this.mountProof = probe;
+    let verified = false;
+    try {
+      const result = await probe;
+      verified = result.ok && !result.skipped;
+      return result;
+    } finally {
+      // A replacement node gets a new driver. Never cache a transient failure.
+      if (!verified && this.mountProof === probe) this.mountProof = undefined;
+    }
   }
 
-  /**
-   * Proves Platter and this daemon agree on what `config.dataDir` names.
-   *
-   * Lives here rather than in a service because it needs the driver's own connection: a
-   * check performed against a different daemon than the one that will create the container
-   * proves nothing about the container that gets created.
-   */
-  async checkDataMount(image: string, log?: FastifyBaseLogger): Promise<MountCheck> {
-    if (!this.local) {
-      return {
-        ok: true,
-        skipped: true,
-        reason: 'The daemon is remote, so host paths are not shared and cannot be compared.',
-      };
+  /** A successful probe on the primary node says nothing about a second daemon. */
+  async assertDataMount(serverId?: string): Promise<void> {
+    const result = await this.dataMountStatus();
+    if (!result.ok) throw invalidState(result.reason + ' ' + result.remedy);
+    if (result.skipped)
+      throw invalidState(
+        'Cannot verify that Docker shares the server files. Check the data mount and PLATTER_IMAGE, then retry.',
+      );
+    if (!serverId) return;
+    const info = await this.withContainer(serverId, 'inspect', (container) => container.inspect());
+    if (!info) return; // A deferred install or an absent game still has a local data directory.
+    const root = serverDataDir(serverId);
+    if (
+      !info.Mounts.some(
+        (mount) =>
+          mount.Type === 'bind' &&
+          mount.Source === root &&
+          mount.Destination === info.Config.WorkingDir,
+      )
+    ) {
+      throw invalidState(
+        'The game container uses a different data directory. Check the server mounts before continuing.',
+      );
     }
-    return verifyDataMount(this.docker as never, image, log);
   }
 
   /**
@@ -313,7 +339,11 @@ export class DockerDriver implements OrchestrationDriver {
 
     try {
       // Docker sets the container's hostname to its short id unless told otherwise.
-      const self = await this.docker.getContainer(hostname()).inspect();
+      const self = await withTimeout(
+        this.docker.getContainer(hostname()).inspect(),
+        HEALTH_TIMEOUT_MS,
+        'Could not identify the Platter image in time.',
+      );
       const image = (self as { Config?: { Image?: string } }).Config?.Image;
       return image !== undefined && image.length > 0 ? image : null;
     } catch {
@@ -671,19 +701,22 @@ export class DockerDriver implements OrchestrationDriver {
     );
     if (!info) throw new PlatterError('not_found', 'That container no longer exists.');
 
-    const bind = info.Mounts.find((mount) => mount.Type === 'bind');
-    if (this.local && bind) {
-      // Walking the host directory beats `du` in the container: the image is not
-      // guaranteed to ship coreutils, and a busy game server should not fork for a number
-      // shown on a dashboard.
-      const size = await directorySize(bind.Source);
-      if (size !== null) return size;
+    const root = serverDataDir(serverId);
+    const bind = info.Mounts.find(
+      (mount) => mount.Type === 'bind' && mount.Destination === info.Config.WorkingDir,
+    );
+    if (this.local && bind && path.resolve(bind.Source) === root) {
+      // Only scan Platter's own verified path, never another mount from a
+      // replaced container. The worker cannot follow game-created links.
+      return measureDiskUsage(root);
     }
-
     const target = bind?.Destination ?? '/data';
+    if (!path.posix.isAbsolute(target))
+      throw new PlatterError('driver_error', 'Invalid container data directory.');
     const result = await this.exec(serverId, ['du', '-sb', target], { timeoutMs: 60_000 });
-    const bytes = Number.parseInt(result.stdout.trim().split(/\s+/)[0] ?? '', 10);
-    if (Number.isNaN(bytes)) {
+    const field = result.stdout.trim().split(/\s+/)[0] ?? '';
+    const bytes = /^\d+$/.test(field) ? Number(field) : NaN;
+    if (result.exitCode !== 0 || !Number.isSafeInteger(bytes) || bytes < 0) {
       throw new PlatterError('driver_error', 'The node could not measure that disk usage.');
     }
     return bytes;
@@ -960,25 +993,4 @@ function slugify(name: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 24);
   return slug.length > 0 ? slug : 'server';
-}
-
-async function directorySize(root: string): Promise<number | null> {
-  const queue: string[] = [root];
-  let total = 0;
-  try {
-    while (queue.length > 0) {
-      const current = queue.pop();
-      if (current === undefined) break;
-      const entries = await readdir(current, { withFileTypes: true });
-      for (const entry of entries) {
-        const full = path.join(current, entry.name);
-        if (entry.isDirectory()) queue.push(full);
-        else if (entry.isFile()) total += (await stat(full)).size;
-      }
-    }
-    return total;
-  } catch {
-    // A remote daemon's bind source does not exist locally; the caller falls back to exec.
-    return null;
-  }
 }

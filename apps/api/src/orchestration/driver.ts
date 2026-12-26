@@ -133,6 +133,9 @@ export interface OrchestrationDriver {
   /** Probe the runtime. Never throws — an unreachable node is a value, not an exception. */
   health(): Promise<DriverHealth>;
 
+  /** Verify shared storage before provisioning, backup or restore. */
+  assertDataMount(serverId?: string): Promise<void>;
+
   /** Pull the image, reporting progress. Resolves once the image is locally available. */
   pullImage(image: string, onProgress?: (progress: PullProgress) => void): Promise<void>;
 

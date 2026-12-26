@@ -1,22 +1,24 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
+import { constants, createWriteStream } from 'node:fs';
+import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { create as tarCreate, extract as tarExtract } from 'tar';
+import { create as tarCreate } from 'tar';
 import type { Backup as BackupRow } from '@prisma/client';
 import { BACKUP_STATUSES, type Backup, type BackupStatus } from '@platter/shared';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
 import { conflict, internal, invalidState, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
+import { restoreServerFiles } from '../lib/storage.js';
+import { getDriver } from '../orchestration/registry.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { recordAudit } from './audit.js';
 import { serverDataDir } from '../lib/paths.js';
 import { getBlueprint } from './blueprints.js';
 import { withRestoreGuard } from '../lib/restore-guard.js';
-import { sendCommand, stopServerHeldLock, withServerLock } from './lifecycle.js';
+import { clearCrashRecord, sendCommand, stopServerHeldLock, withServerLock } from './lifecycle.js';
 
 /**
  * Backups: a streamed `.tar.gz` of a server's data directory, hashed as it is written so
@@ -211,9 +213,12 @@ export async function createBackup(
   try {
     const server = await prisma.server.findUnique({ where: { id: serverId } });
     if (!server) throw notFound('server');
+    const driver = await getDriver(server.nodeId);
+    await driver.assertDataMount(serverId);
 
     try {
-      await stat(serverDataDir(serverId));
+      if (!(await lstat(serverDataDir(serverId))).isDirectory())
+        throw notFound('server data directory');
     } catch {
       throw notFound('server data directory');
     }
@@ -320,51 +325,48 @@ async function quiesce(serverId: string): Promise<() => Promise<void>> {
 }
 
 async function runBackup(row: BackupRow, ignore: readonly string[]): Promise<void> {
-  await prisma.backup
-    .update({ where: { id: row.id }, data: { status: 'running' } })
-    .catch(() => undefined);
-
   const dataDir = serverDataDir(row.serverId);
   const archivePath = backupArchivePath(row.serverId, row.id);
-  await mkdir(path.dirname(archivePath), { recursive: true });
   const temp = `${archivePath}.part`;
-
   try {
-    // Under the server's own lock, the same one `lifecycle.ts` uses. Without it a restore
-    // could be extracting into this directory while tar reads it, and the archive would
-    // still pass its checksum — the hash is of what was read. `backupsInFlight` only ever
-    // stopped a *second backup*, which is the collision that mattered least.
-    const archived = await withServerLock(row.serverId, async () => {
+    // Publish and mark completed under the same lock as server deletion.
+    await withServerLock(row.serverId, async () => {
+      await prisma.backup.update({ where: { id: row.id }, data: { status: 'running' } });
+      await mkdir(path.dirname(archivePath), { recursive: true });
       const resume = await quiesce(row.serverId);
       try {
-        return await writeArchive(dataDir, temp, ignore);
+        const { sizeBytes, checksum } = await writeArchive(dataDir, temp, ignore);
+        await rename(temp, archivePath);
+        await prisma.backup.update({
+          where: { id: row.id },
+          data: {
+            status: 'completed',
+            sizeBytes: BigInt(sizeBytes),
+            checksum,
+            completedAt: new Date(),
+          },
+        });
       } finally {
         await resume();
       }
     });
-    const { sizeBytes, checksum } = archived;
-    await rename(temp, archivePath);
-    await prisma.backup.update({
-      where: { id: row.id },
-      data: {
-        status: 'completed',
-        sizeBytes: BigInt(sizeBytes),
-        checksum,
-        completedAt: new Date(),
-      },
-    });
-    if (row.automatic) await enforceRetention(row.serverId);
   } catch (error) {
     await rm(temp, { force: true }).catch(() => undefined);
     await prisma.backup
-      .update({
-        where: { id: row.id },
+      .updateMany({
+        where: { id: row.id, status: { in: ['pending', 'running'] } },
         data: { status: 'failed', error: messageOf(error), completedAt: new Date() },
       })
       .catch((updateError: unknown) => {
         process.stderr.write(`failed to record a failed backup: ${String(updateError)}\n`);
       });
+    return;
   }
+  // A retention error must never demote the completed, restorable archive.
+  if (row.automatic)
+    await enforceRetention(row.serverId).catch((error: unknown) => {
+      process.stderr.write(`failed to rotate an old backup: ${String(error)}\n`);
+    });
 }
 
 /** Never buffers the archive: the tar stream is hashed and written a chunk at a time, so a
@@ -375,8 +377,26 @@ async function writeArchive(
   ignore: readonly string[],
 ): Promise<{ sizeBytes: number; checksum: string }> {
   const isIgnored = compileIgnoreMatcher(ignore);
+  // An unsupported entry makes the archive unusable. Record it in the async
+  // filter and fail the job after draining the stream, before publishing.
+  let unsupported = false;
   const pack = tarCreate(
-    { gzip: true, cwd: sourceDir, portable: true, filter: (entryPath) => !isIgnored(entryPath) },
+    {
+      gzip: true,
+      cwd: sourceDir,
+      portable: true,
+      strict: true,
+      filter: (entryPath, entry) => {
+        if (isIgnored(entryPath)) return false;
+        if (
+          'isDirectory' in entry &&
+          (entry.isDirectory() || (entry.isFile() && entry.nlink === 1))
+        )
+          return true;
+        unsupported = true;
+        return false;
+      },
+    },
     ['.'],
   );
 
@@ -390,7 +410,11 @@ async function writeArchive(
     },
   });
 
-  await pipeline(pack, counter, createWriteStream(destPath));
+  await pipeline(pack, counter, createWriteStream(destPath, { flags: 'wx', mode: 0o600 }));
+  if (unsupported)
+    throw new Error(
+      'The server contains a link or special file. Exclude that path before trying again.',
+    );
   return { sizeBytes: bytes, checksum: hash.digest('hex') };
 }
 
@@ -404,10 +428,7 @@ async function enforceRetention(serverId: string): Promise<void> {
   if (excess <= 0) return;
 
   for (const old of eligible.slice(0, excess)) {
-    await rm(backupArchivePath(serverId, old.id), { force: true }).catch(() => undefined);
-    await prisma.backup.delete({ where: { id: old.id } }).catch((error: unknown) => {
-      process.stderr.write(`failed to rotate an old backup: ${String(error)}\n`);
-    });
+    if (!(await removeArchive(serverId, old.id))) continue;
     // Routine housekeeping, not a human decision — recorded as system-initiated, same as
     // a schedule firing.
     await recordAudit({
@@ -447,8 +468,8 @@ export async function getBackupDownload(serverId: string, id: string): Promise<B
   if (row.status !== 'completed') throw notFound('backup archive');
 
   const archivePath = backupArchivePath(row.serverId, row.id);
-  const info = await stat(archivePath).catch(() => null);
-  if (!info) throw notFound('backup archive');
+  const info = await lstat(archivePath).catch(() => null);
+  if (!info?.isFile()) throw notFound('backup archive');
 
   return {
     absolutePath: archivePath,
@@ -493,6 +514,20 @@ export async function setBackupLocked(id: string, locked: boolean): Promise<Back
   return prisma.backup.update({ where: { id }, data: { locked } });
 }
 
+// Claim a deletable row before unlinking anything. A concurrent restore or
+// lock wins if it changed the row after the caller read it. A failed unlink
+// rolls the deletion back, keeping the archive visible for another attempt.
+async function removeArchive(serverId: string, id: string): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    const removed = await tx.backup.deleteMany({
+      where: { id, serverId, locked: false, status: { in: ['completed', 'failed'] } },
+    });
+    if (removed.count !== 1) return false;
+    await rm(backupArchivePath(serverId, id), { force: true });
+    return true;
+  });
+}
+
 export async function deleteBackup(id: string, actorId: string | null = null): Promise<void> {
   const row = await prisma.backup.findUnique({ where: { id } });
   if (!row) throw notFound('backup');
@@ -501,8 +536,9 @@ export async function deleteBackup(id: string, actorId: string | null = null): P
     throw invalidState('This backup is busy and cannot be deleted right now.');
   }
 
-  await rm(backupArchivePath(row.serverId, row.id), { force: true });
-  await prisma.backup.delete({ where: { id } });
+  if (!(await removeArchive(row.serverId, row.id))) {
+    throw conflict('That backup is now locked or busy. Refresh the list before deleting.');
+  }
   await recordAudit({
     action: 'backup.deleted',
     targetType: 'backup',
@@ -518,8 +554,7 @@ export async function deleteBackup(id: string, actorId: string | null = null): P
 // ---------------------------------------------------------------------------
 
 export interface RestoreOptions {
-  /** Wipe the existing data directory before extracting. Off by default: merge is the
-   * safer surprise — nothing already on disk disappears unless the archive replaces it. */
+  /** Replace the whole tree at commit. By default keep unrelated existing files. */
   truncate?: boolean;
   actorId?: string | null;
 }
@@ -529,19 +564,23 @@ export interface RestoreResult {
   stoppedServer: boolean;
 }
 
-async function hashFile(filePath: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest('hex');
-}
-
-async function emptyDirectory(dir: string): Promise<void> {
-  const entries = await readdir(dir);
-  await Promise.all(
-    entries.map((entry) => rm(path.join(dir, entry), { recursive: true, force: true })),
+// Verify a running server's archive *before* requesting downtime. The Rust
+// worker checks the exact bytes it extracts in every case, including offline.
+async function verifyBeforeStop(filePath: string, expected: string): Promise<void> {
+  const file = await open(
+    filePath,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
+  try {
+    if (!(await file.stat()).isFile()) throw conflict('That backup archive is not a regular file.');
+    const hash = createHash('sha256');
+    for await (const chunk of file.createReadStream({ autoClose: false }))
+      hash.update(chunk as Buffer);
+    if (hash.digest('hex') !== expected)
+      throw conflict('That backup archive failed its checksum check and will not be restored.');
+  } finally {
+    await file.close();
+  }
 }
 
 const RESTORE_STOPS: readonly string[] = ['starting', 'running', 'restarting'];
@@ -552,22 +591,10 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
     throw internal('That backup has no recorded checksum and cannot be safely restored.');
   }
 
-  // Verified before a single byte of the live world is touched: a corrupted or tampered
-  // archive is caught right here, never partway through overwriting something real.
-  const actual = await hashFile(backupArchivePath(row.serverId, row.id));
-  if (actual !== row.checksum) {
-    throw conflict('That backup archive failed its checksum check and will not be restored.');
-  }
-
-  /**
-   * Everything from here holds the server's lifecycle lock.
-   *
-   * The status check, the stop and the extraction have to be one indivisible step. Claiming
-   * the *backup* row — which is all `restoreBackup` did — says nothing about the server, and
-   * `offline: ['start']` makes a concurrent start perfectly legal: a scheduled start, the
-   * crash supervisor's auto-restart or a second operator could boot the game onto a
-   * directory that had just been emptied and was being repopulated one file at a time.
-   */
+  const archive = backupArchivePath(row.serverId, row.id);
+  const checksum = row.checksum;
+  // The server must remain stopped through the atomic exchange. A restore
+  // always finishes under the lock, even after an HTTP disconnect.
   return withServerLock(row.serverId, () =>
     withRestoreGuard(row.serverId, async () => {
       const server = await prisma.server.findUnique({ where: { id: row.serverId } });
@@ -579,8 +606,12 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
         );
       }
 
+      const driver = await getDriver(server.nodeId);
+      // Check the exact daemon and bind before requesting any downtime.
+      await driver.assertDataMount(row.serverId);
       let stoppedServer = false;
       if (RESTORE_STOPS.includes(server.status)) {
+        await verifyBeforeStop(archive, checksum);
         getLogHub(row.serverId).system(`Stopping ${server.name} to restore backup "${row.name}"…`);
         // The held-lock form: `stopServer` would queue behind the lock we are holding.
         await stopServerHeldLock(row.serverId, options.actorId ?? null);
@@ -589,21 +620,28 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
         throw invalidState(`${server.name} is busy, so this backup cannot be restored right now.`);
       }
 
-      const dataDir = serverDataDir(row.serverId);
-      await mkdir(dataDir, { recursive: true });
-      if (options.truncate) await emptyDirectory(dataDir);
-
-      try {
-        await pipeline(
-          createReadStream(backupArchivePath(row.serverId, row.id)),
-          tarExtract({ cwd: dataDir, strict: true }),
-        );
-      } catch (error) {
-        throw internal('Could not extract that backup onto the server.', error);
+      const state = await driver.inspect(row.serverId);
+      if (
+        state.running ||
+        state.restarting ||
+        !['absent', 'created', 'exited'].includes(state.state)
+      ) {
+        throw invalidState('Restore requires a stopped container. Check the server on its node.');
       }
 
+      const root = serverDataDir(row.serverId);
+      await mkdir(root, { recursive: true });
+      const restored = await restoreServerFiles({
+        root,
+        archive,
+        checksum,
+        truncate: options.truncate ?? false,
+        maxBytes: server.diskMb * 1024 * 1024,
+      });
+      if (server.status === 'crashed') clearCrashRecord(row.serverId);
+      if (restored.warning) getLogHub(row.serverId).system(restored.warning);
       getLogHub(row.serverId).system(
-        `Restored from backup "${row.name}"${options.truncate ? ' (existing files were removed first)' : ''}.`,
+        `Restored from backup "${row.name}"${options.truncate ? ' (replaced the data directory)' : ''}.`,
       );
 
       return { stoppedServer };

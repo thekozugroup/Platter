@@ -1,6 +1,9 @@
-import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isMockDriver, MockDriver } from '../../orchestration/mock.js';
+import { measureDiskUsage, invalidateDiskUsage } from '../../lib/storage.js';
 import { withDataEdit } from '../../lib/restore-guard.js';
 import { testPaths } from '../../test/setup.js';
 import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
@@ -33,7 +36,7 @@ vi.mock('../blueprints.js', async (importOriginal) => {
 });
 
 const { prisma } = await import('../../db.js');
-const { resetDrivers } = await import('../../orchestration/registry.js');
+const { getDriver, resetDrivers } = await import('../../orchestration/registry.js');
 const { resetLogHubs } = await import('../../orchestration/log-buffer.js');
 const { serverBackupDir, serverDataDir } = await import('../../lib/paths.js');
 const backups = await import('../backups.js');
@@ -138,6 +141,7 @@ async function settle(backupId: string, timeoutMs = 10_000): Promise<string> {
 }
 
 beforeEach(async () => {
+  invalidateDiskUsage(serverDataDir(SERVER_ID));
   resetDrivers();
   resetLogHubs();
 });
@@ -308,6 +312,52 @@ describe('deleting a server', () => {
 // =======================================================================================
 
 describe('restoring a backup', () => {
+  it('checks the current daemon before making a backup or stopping the game for restore', async () => {
+    await seedServer();
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'running' } });
+    const mount = vi
+      .spyOn(MockDriver.prototype, 'assertDataMount')
+      .mockRejectedValue(new PlatterError('invalid_state', 'Wrong mount'));
+    try {
+      await expect(backups.createBackup(SERVER_ID)).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      await expect(backups.restoreBackup(row.id, { truncate: true })).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      expect(mount).toHaveBeenCalledTimes(2);
+      expect((await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } })).status).toBe(
+        'running',
+      );
+      expect(
+        await prisma.auditLog.count({ where: { action: 'backup.restored', targetId: row.id } }),
+      ).toBe(0);
+    } finally {
+      mount.mockRestore();
+    }
+  });
+
+  it('cancels a queued crash restart when the restore succeeds', async () => {
+    await seedServer();
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { autoRestart: true } });
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    await lifecycle.startServer(SERVER_ID);
+    const driver = await getDriver(NODE_ID);
+    if (!isMockDriver(driver)) throw new Error('expected mock driver');
+    driver.crash(SERVER_ID, { message: 'Process exited' });
+    const now = Date.now();
+    await lifecycle.superviseOnce(now);
+    expect((await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } })).status).toBe(
+      'crashed',
+    );
+    await backups.restoreBackup(row.id, { truncate: true });
+    await lifecycle.superviseOnce(now + 60_000);
+    expect((await driver.inspect(SERVER_ID)).running).toBe(false);
+  });
+
   it('keeps a busy backup available for retry when a file edit overlaps the restore', async () => {
     await seedServer();
     const row = await backups.createBackup(SERVER_ID);
@@ -322,6 +372,135 @@ describe('restoring a backup', () => {
     await expect(backups.restoreBackup(row.id)).resolves.toMatchObject({ stoppedServer: false });
   });
 
+  it('overlays files by default and removes unrelated ones only on explicit replacement', async () => {
+    await seedServer();
+    const root = serverDataDir(SERVER_ID);
+    const row = await backups.createBackup(SERVER_ID, { ignore: ['*.log'] });
+    expect(await settle(row.id)).toBe('completed');
+    await writeFile(path.join(root, 'world', 'level.dat'), 'changed');
+    await writeFile(path.join(root, 'custom.txt'), 'unrelated');
+    expect(await measureDiskUsage(root)).toBe(7 + 5 + 9);
+    await backups.restoreBackup(row.id);
+    expect(await readFile(path.join(root, 'world', 'level.dat'), 'utf8')).toBe('a world');
+    expect(await readFile(path.join(root, 'custom.txt'), 'utf8')).toBe('unrelated');
+    expect(await readFile(path.join(root, 'server.log'), 'utf8')).toBe('a log');
+    expect(await measureDiskUsage(root)).toBe(7 + 5 + 9);
+    await backups.restoreBackup(row.id, { truncate: true });
+    expect(await readdir(root)).toEqual(['world']);
+    expect(await measureDiskUsage(root)).toBe(7);
+  });
+
+  it('leaves the live tree intact even if a checksum-valid archive fails late in extraction', async () => {
+    await seedServer();
+    const root = serverDataDir(SERVER_ID);
+    const file = path.join(root, 'world', 'level.dat');
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    const archive = path.join(serverBackupDir(SERVER_ID), row.id + '.tar.gz');
+    const original = await readFile(archive);
+    const broken = original.subarray(0, original.length - 6);
+    await writeFile(archive, broken);
+    await prisma.backup.update({
+      where: { id: row.id },
+      data: { checksum: createHash('sha256').update(broken).digest('hex') },
+    });
+    await writeFile(file, 'after backup');
+    for (const truncate of [false, true]) {
+      await expect(backups.restoreBackup(row.id, { truncate })).rejects.toMatchObject({
+        code: 'bad_request',
+      });
+      expect(await readFile(file, 'utf8')).toBe('after backup');
+      expect((await backups.getBackup(row.id)).status).toBe('completed');
+      expect(
+        (await readdir(path.dirname(root))).filter((name) => name.startsWith('.platter-restore-')),
+      ).toEqual([]);
+    }
+  });
+
+  it('verifies integrity before stopping a running server and again in the offline worker', async () => {
+    await seedServer();
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    await prisma.backup.update({ where: { id: row.id }, data: { checksum: '0'.repeat(64) } });
+    const file = path.join(serverDataDir(SERVER_ID), 'world', 'level.dat');
+    await writeFile(file, 'live');
+    for (const status of ['running', 'offline']) {
+      await prisma.server.update({ where: { id: SERVER_ID }, data: { status } });
+      await expect(backups.restoreBackup(row.id, { truncate: true })).rejects.toMatchObject({
+        code: 'conflict',
+      });
+      expect(await readFile(file, 'utf8')).toBe('live');
+      expect((await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } })).status).toBe(
+        status,
+      );
+    }
+  });
+
+  it('refuses a drifting driver even when the stored state says offline', async () => {
+    await seedServer();
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    const driver = await getDriver(NODE_ID);
+    const absent = await driver.inspect(SERVER_ID);
+    vi.spyOn(driver, 'inspect').mockResolvedValueOnce({
+      ...absent,
+      state: 'running',
+      exists: true,
+      running: true,
+    });
+    await expect(backups.restoreBackup(row.id, { truncate: true })).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    expect((await backups.getBackup(row.id)).status).toBe('completed');
+  });
+
+  it('limits the complete merged tree to the disk quota before publishing', async () => {
+    await seedServer();
+    const file = path.join(serverDataDir(SERVER_ID), 'large.bin');
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { diskMb: 1 } });
+    await writeFile(file, Buffer.alloc(1024 * 1024));
+    await expect(backups.restoreBackup(row.id)).rejects.toMatchObject({
+      code: 'insufficient_resources',
+    });
+    expect((await readFile(file)).length).toBe(1024 * 1024);
+    await expect(backups.restoreBackup(row.id, { truncate: true })).resolves.toEqual({
+      stoppedServer: false,
+    });
+  });
+
+  it('rejects linked entries during creation and safely retries with an exclusion', async () => {
+    await seedServer();
+    const root = serverDataDir(SERVER_ID);
+    await symlink(path.join(root, 'world'), path.join(root, 'alias'));
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('failed');
+    expect(await readdir(serverBackupDir(SERVER_ID))).toEqual([]);
+    const ok = await backups.createBackup(SERVER_ID, { ignore: ['alias'] });
+    expect(await settle(ok.id)).toBe('completed');
+    await expect(backups.restoreBackup(ok.id)).rejects.toMatchObject({ code: 'bad_request' });
+    expect(await readFile(path.join(root, 'alias', 'level.dat'), 'utf8')).toBe('a world');
+    await expect(backups.restoreBackup(ok.id, { truncate: true })).resolves.toEqual({
+      stoppedServer: false,
+    });
+    expect(await readdir(root)).not.toContain('alias');
+  });
+
+  it('never unlinks a locked or busy backup and still allows a later delete', async () => {
+    await seedServer();
+    const row = await backups.createBackup(SERVER_ID, { locked: true });
+    expect(await settle(row.id)).toBe('completed');
+    await expect(backups.deleteBackup(row.id)).rejects.toMatchObject({ code: 'conflict' });
+    await backups.setBackupLocked(row.id, false);
+    await prisma.backup.update({ where: { id: row.id }, data: { status: 'restoring' } });
+    await expect(backups.deleteBackup(row.id)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(await readdir(serverBackupDir(SERVER_ID))).toEqual([row.id + '.tar.gz']);
+    await prisma.backup.update({ where: { id: row.id }, data: { status: 'completed' } });
+    await backups.deleteBackup(row.id);
+    expect(await readdir(serverBackupDir(SERVER_ID))).toEqual([]);
+  });
+
   it('puts the archived files back', async () => {
     await seedServer();
     const row = await backups.createBackup(SERVER_ID);
@@ -332,6 +511,9 @@ describe('restoring a backup', () => {
 
     const restored = await readdir(path.join(serverDataDir(SERVER_ID), 'world'));
     expect(restored).toContain('level.dat');
+    expect(await readFile(path.join(serverDataDir(SERVER_ID), 'world', 'level.dat'), 'utf8')).toBe(
+      'a world',
+    );
   });
 
   /**
@@ -383,9 +565,9 @@ describe('restoring a backup', () => {
     const row = await backups.createBackup(SERVER_ID);
     await tick();
 
-    // The row exists and is `running`, but the lock has stopped tar before it read a byte.
+    // Queued backups stay pending until the server lock allows archive creation.
     const midway = await prisma.backup.findUniqueOrThrow({ where: { id: row.id } });
-    expect(midway.status).toBe('running');
+    expect(midway.status).toBe('pending');
     expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
 
     held.open();
