@@ -14,7 +14,7 @@ import {
   type BackupVerification,
 } from '@platter/shared';
 import { config } from '../config.js';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import { workerPool } from '../lib/worker-pool.js';
 import { Deferred } from '../lib/async.js';
 import { conflict, internal, invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
@@ -217,7 +217,7 @@ async function beginBackup(
     }
 
     checkShutdown();
-    const { row, replaced } = await prisma.$transaction(async (tx) => {
+    const { row, replaced } = await writeTransaction(async (tx) => {
       // A mount check can race a delete. Serialize this claim with the
       // lifecycle transition that refuses pending and active backups.
       const ready = await tx.server.findUnique({
@@ -826,7 +826,7 @@ export async function setBackupLocked(id: string, locked: boolean): Promise<Back
 // rolls the deletion back, keeping the archive visible for another attempt.
 async function removeArchive(serverId: string, id: string, status: string): Promise<boolean> {
   if (status !== 'completed' && status !== 'failed') return false;
-  return prisma.$transaction(async (tx) => {
+  return writeTransaction(async (tx) => {
     const removed = await tx.backup.deleteMany({
       where: { id, serverId, locked: false, status },
     });

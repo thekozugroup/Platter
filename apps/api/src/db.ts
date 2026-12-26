@@ -1,6 +1,8 @@
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, type Prisma } from '@prisma/client';
+import { PlatterError } from '@platter/shared';
+import { workerPool } from './lib/worker-pool.js';
 import type { FastifyBaseLogger } from 'fastify';
 import { config, isProduction } from './config.js';
 
@@ -31,6 +33,34 @@ const globalCache = globalThis as typeof globalThis & { __platterPrisma?: Databa
 export const prisma: DatabaseClient = globalCache.__platterPrisma ?? createClient();
 
 if (!isProduction) globalCache.__platterPrisma = prisma;
+
+// Prisma's SQLite interactive transactions begin with an immediate
+// write lock, even for read-only callbacks. Starting many at once can
+// exhaust the connection pool while the first is trying to commit.
+// Hold the queue in this process. SQLite still arbitrates across processes.
+const busy = 'The database is busy. Try again shortly.';
+const writers = workerPool(1, 64, busy);
+
+export async function writeTransaction<T>(
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  const wait = AbortSignal.timeout(2_000);
+  let release: () => void;
+  try {
+    const slot = writers.acquire(wait);
+    release = typeof slot === 'function' ? slot : await slot;
+  } catch (error) {
+    if (wait.aborted) throw new PlatterError('service_unavailable', busy, { retryable: true });
+    throw error;
+  }
+  try {
+    // Bound admission only. Never abandon, replay or infer the result of
+    // an operation that has entered the database.
+    return await prisma.$transaction(work);
+  } finally {
+    release();
+  }
+}
 
 let loggingAttached = false;
 

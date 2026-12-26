@@ -2,7 +2,7 @@ import { isIP } from 'node:net';
 import type { Allocation, Node as NodeRow, Server as ServerRow } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import { LIMITS, PlatterError, type Blueprint, type ServerAllocation } from '@platter/shared';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import { allocationBinding, toServerAllocation } from './allocations.js';
 import { badRequest, invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { canProbeHostBindings, panelOnlyAddress } from '../net/host.js';
@@ -476,7 +476,7 @@ export async function changeServerPort(
       }
     }
     try {
-      await prisma.$transaction(async (tx) => {
+      await writeTransaction(async (tx) => {
         const existing = await tx.allocation.findMany({
           where: { nodeId: node.id, hostPort, id: { notIn: moving.map((row) => row.id) } },
         });

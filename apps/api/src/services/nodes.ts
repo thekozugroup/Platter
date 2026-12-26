@@ -10,7 +10,7 @@ import {
   type NodeStatus,
 } from '@platter/shared';
 import { config } from '../config.js';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import { alreadyExists, badRequest, conflict, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { DockerDriver, parseDockerEndpoint } from '../orchestration/docker.js';
@@ -226,7 +226,7 @@ export interface UpdateNodeInput {
 }
 
 export async function updateNode(id: string, input: UpdateNodeInput): Promise<Node> {
-  return prisma.$transaction(async (tx) => {
+  return writeTransaction(async (tx) => {
     const node = await tx.node.findUnique({ where: { id } });
     if (!node) throw notFound('node');
 
