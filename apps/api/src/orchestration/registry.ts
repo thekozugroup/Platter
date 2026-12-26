@@ -182,7 +182,8 @@ async function probe(node: NodeRow): Promise<void> {
 
   try {
     await prisma.node.updateMany({
-      where: { id: node.id },
+      // A probe for the previous engine may finish after an endpoint edit.
+      where: { id: node.id, endpoint: node.endpoint, driver: node.driver },
       data: {
         status,
         // A node that has gone away keeps the last version we saw; blanking it would lose

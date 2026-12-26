@@ -1,5 +1,5 @@
 import { statfs } from 'node:fs/promises';
-import type { Node as NodeRow } from '@prisma/client';
+import type { Node as NodeRow, Prisma } from '@prisma/client';
 import {
   NODE_DRIVERS,
   NODE_STATUSES,
@@ -67,8 +67,9 @@ function toNodeDto(
 
 async function aggregateServers(
   nodeId: string,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<{ count: number; memoryMb: number; diskMb: number }> {
-  const totals = await prisma.server.aggregate({
+  const totals = await db.server.aggregate({
     where: { nodeId },
     _count: { _all: true },
     _sum: { memoryMb: true, diskMb: true },
@@ -225,42 +226,56 @@ export interface UpdateNodeInput {
 }
 
 export async function updateNode(id: string, input: UpdateNodeInput): Promise<Node> {
-  const node = await prisma.node.findUnique({ where: { id } });
-  if (!node) throw notFound('node');
+  return prisma.$transaction(async (tx) => {
+    const node = await tx.node.findUnique({ where: { id } });
+    if (!node) throw notFound('node');
 
-  if (input.name !== undefined && input.name !== node.name) {
-    if (await prisma.node.findUnique({ where: { name: input.name }, select: { id: true } })) {
-      throw alreadyExists('name');
+    if (input.name !== undefined && input.name !== node.name) {
+      if (await tx.node.findUnique({ where: { name: input.name }, select: { id: true } })) {
+        throw alreadyExists('name');
+      }
     }
-  }
 
-  const nextStart = input.portRangeStart ?? node.portRangeStart;
-  const nextEnd = input.portRangeEnd ?? node.portRangeEnd;
-  if (nextEnd < nextStart) {
-    throw badRequest('Port range end must be at or above the start.', {
-      portRangeEnd: ['Must be at or above the start.'],
+    const nextStart = input.portRangeStart ?? node.portRangeStart;
+    const nextEnd = input.portRangeEnd ?? node.portRangeEnd;
+    if (nextEnd < nextStart) {
+      throw badRequest('Port range end must be at or above the start.', {
+        portRangeEnd: ['Must be at or above the start.'],
+      });
+    }
+
+    // A node can acquire its first server while an operator has this form
+    // open. Serialize the ownership check with the actual placement claim.
+    const totals = await aggregateServers(id, tx);
+    const changingDriver =
+      (input.driver !== undefined && input.driver !== node.driver) ||
+      (input.endpoint !== undefined && input.endpoint !== node.endpoint);
+    if (changingDriver && totals.count) {
+      throw conflict(
+        'Only empty nodes can change driver or endpoint. To reconnect this host, restore access at its current endpoint.',
+      );
+    }
+
+    const updated = await tx.node.update({
+      where: { id },
+      data: {
+        ...(changingDriver ? { status: 'unknown', driverVersion: null, lastSeenAt: null } : {}),
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        ...(input.driver !== undefined ? { driver: input.driver } : {}),
+        ...(input.endpoint !== undefined ? { endpoint: input.endpoint } : {}),
+        ...(input.publicHost !== undefined ? { publicHost: input.publicHost } : {}),
+        ...(input.portRangeStart !== undefined ? { portRangeStart: input.portRangeStart } : {}),
+        ...(input.portRangeEnd !== undefined ? { portRangeEnd: input.portRangeEnd } : {}),
+        ...(input.memoryTotalMb !== undefined ? { memoryTotalMb: input.memoryTotalMb } : {}),
+        ...(input.diskTotalMb !== undefined ? { diskTotalMb: input.diskTotalMb } : {}),
+        ...(input.cpuCores !== undefined ? { cpuCores: input.cpuCores } : {}),
+        ...(input.overcommitRatio !== undefined ? { overcommitRatio: input.overcommitRatio } : {}),
+      },
     });
-  }
 
-  const updated = await prisma.node.update({
-    where: { id },
-    data: {
-      ...(input.name !== undefined ? { name: input.name } : {}),
-      ...(input.description !== undefined ? { description: input.description } : {}),
-      ...(input.driver !== undefined ? { driver: input.driver } : {}),
-      ...(input.endpoint !== undefined ? { endpoint: input.endpoint } : {}),
-      ...(input.publicHost !== undefined ? { publicHost: input.publicHost } : {}),
-      ...(input.portRangeStart !== undefined ? { portRangeStart: input.portRangeStart } : {}),
-      ...(input.portRangeEnd !== undefined ? { portRangeEnd: input.portRangeEnd } : {}),
-      ...(input.memoryTotalMb !== undefined ? { memoryTotalMb: input.memoryTotalMb } : {}),
-      ...(input.diskTotalMb !== undefined ? { diskTotalMb: input.diskTotalMb } : {}),
-      ...(input.cpuCores !== undefined ? { cpuCores: input.cpuCores } : {}),
-      ...(input.overcommitRatio !== undefined ? { overcommitRatio: input.overcommitRatio } : {}),
-    },
+    return toNodeDto(updated, totals.count, totals.memoryMb, totals.diskMb);
   });
-
-  const totals = await aggregateServers(id);
-  return toNodeDto(updated, totals.count, totals.memoryMb, totals.diskMb);
 }
 
 export async function deleteNode(id: string): Promise<void> {
@@ -330,6 +345,7 @@ export async function getNodeCapacity(nodeId: string): Promise<NodeCapacity> {
   const node = await prisma.node.findUnique({ where: { id: nodeId } });
   if (!node) throw notFound('node');
 
+  const driver = getDriverForNode(node);
   const [allocated, allocations] = await Promise.all([
     aggregateServers(nodeId),
     listAllocations(nodeId),
@@ -346,7 +362,6 @@ export async function getNodeCapacity(nodeId: string): Promise<NodeCapacity> {
     select: { id: true },
   });
 
-  const driver = getDriverForNode(node);
   const [health, usages, disk] = await Promise.all([
     driver.health(),
     Promise.all(
@@ -421,14 +436,17 @@ export async function testNode(nodeId: string): Promise<NodeTestResult> {
     : health.error === null
       ? 'online'
       : 'degraded';
-  await prisma.node.updateMany({
-    where: { id: nodeId },
+  const saved = await prisma.node.updateMany({
+    where: { id: nodeId, endpoint: node.endpoint, driver: node.driver },
     data: {
       status,
       ...(health.version !== null ? { driverVersion: health.version } : {}),
       ...(health.reachable ? { lastSeenAt: new Date() } : {}),
     },
   });
+
+  if (!saved.count)
+    throw conflict('The node changed during the connection test. Refresh and try again.');
 
   return {
     reachable: health.reachable,

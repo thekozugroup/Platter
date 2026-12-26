@@ -49,7 +49,7 @@ import {
 import { newId } from '../lib/ids.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import { withDataEdit } from '../lib/restore-guard.js';
-import { getDriver } from '../orchestration/registry.js';
+import { getDriver, getDriverForNode } from '../orchestration/registry.js';
 import {
   allocatePorts,
   toServerAllocation,
@@ -764,6 +764,7 @@ async function checkReservation(
     throw new PlatterError('insufficient_resources', problem + ' Refresh capacity and try again.', {
       retryable: true,
     });
+  return node;
 }
 
 /**
@@ -980,9 +981,15 @@ export async function createServer(
   const node = await selectNode(input.nodeId, limits);
   // Files are available as soon as creation returns, even if the operator
   // defers installation to prepare an existing world.
-  await (await getDriver(node.id)).assertDataMount();
+  await getDriverForNode(node).assertDataMount();
 
-  const allocations = await allocatePorts(node.id, input.ports, blueprint.ports, blueprint.key);
+  const allocations = await allocatePorts(
+    node.id,
+    input.ports,
+    blueprint.ports,
+    blueprint.key,
+    node,
+  );
 
   const serverId = newId('srv');
   // A provisioning row is visible to other requests before the first install is
@@ -992,7 +999,21 @@ export async function createServer(
       // The initial placement preceded port probes and mount checks. Only
       // the database transaction may reserve capacity and claim these ports.
       await prisma.$transaction(async (tx) => {
-        await checkReservation(tx, node.id, limits);
+        const current = await checkReservation(tx, node.id, limits);
+        // Neither an earlier engine's mount proof nor an obsolete automatic
+        // port selection can authorize a new assignment.
+        if (
+          current.driver !== node.driver ||
+          current.endpoint !== node.endpoint ||
+          current.portRangeStart !== node.portRangeStart ||
+          current.portRangeEnd !== node.portRangeEnd
+        ) {
+          throw new PlatterError(
+            'conflict',
+            'The node or its port range changed during placement. Refresh and try again.',
+            { retryable: true },
+          );
+        }
         await tx.server.create({
           data: {
             id: serverId,

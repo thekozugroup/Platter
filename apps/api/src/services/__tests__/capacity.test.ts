@@ -1,9 +1,10 @@
 import Fastify from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-import { createServerRequestSchema } from '@platter/shared';
+import { createServerRequestSchema, updateNodeRequestSchema } from '@platter/shared';
 import { prisma } from '../../db.js';
 import { Deferred } from '../../lib/async.js';
-import { resetDrivers } from '../../orchestration/registry.js';
+import { getDriver, pollHealthOnce, resetDrivers } from '../../orchestration/registry.js';
+import { testNode as probeNode, updateNode } from '../nodes.js';
 import * as allocations from '../allocations.js';
 import { createServer, updateServer } from '../servers.js';
 
@@ -251,4 +252,108 @@ it('rolls back a partial claim without clearing a replacement binding', async ()
     hostIp: '127.0.0.1',
   });
   await create(25000);
+});
+
+it('keeps endpoint changes off assigned nodes without blocking ordinary admin saves', async () => {
+  const { id } = await create(25000);
+  const before = await prisma.allocation.findMany({ where: { serverId: id } });
+  const driver = await getDriver(node.id);
+  for (const status of ['offline', 'running', 'provisioning']) {
+    await prisma.server.update({ where: { id }, data: { status } });
+    for (const change of [{ endpoint: 'tcp://next.invalid:2375' }, { driver: 'docker' }]) {
+      const input = updateNodeRequestSchema.parse({ ...change, name: 'Should roll back' });
+      await expect(updateNode(node.id, input)).rejects.toMatchObject({ code: 'conflict' });
+      expect(await prisma.node.findUniqueOrThrow({ where: { id: node.id } })).toMatchObject(node);
+    }
+  }
+  const patch = updateNodeRequestSchema.parse({ publicHost: 'updated.invalid' });
+  expect(patch).toEqual({ publicHost: 'updated.invalid' });
+  await updateNode(node.id, patch);
+  const saved = await updateNode(
+    node.id,
+    updateNodeRequestSchema.parse({
+      driver: node.driver,
+      endpoint: node.endpoint,
+      description: 'new',
+      memoryTotalMb: 512,
+      portRangeStart: 25001,
+    }),
+  );
+  expect(saved).toMatchObject({
+    driver: node.driver,
+    endpoint: node.endpoint,
+    publicHost: 'updated.invalid',
+    memoryTotalMb: 512,
+    description: 'new',
+    serverCount: 1,
+    portRangeStart: 25001,
+    memoryAllocatedMb: 1024,
+  });
+  expect(await getDriver(node.id)).toBe(driver);
+  expect(await prisma.allocation.findMany({ where: { serverId: id } })).toEqual(before);
+});
+
+it.each(['poll', 'manual'])(
+  'ignores a stale %s result after switching an empty node',
+  async (mode) => {
+    const driver = await getDriver(node.id);
+    const old = await driver.health();
+    await prisma.node.update({
+      where: { id: node.id },
+      data: { status: 'online', lastSeenAt: new Date(), driverVersion: 'old' },
+    });
+    const endpoint = 'tcp://other.invalid:2375';
+    vi.spyOn(driver, 'health').mockImplementationOnce(async () => {
+      await updateNode(node.id, { endpoint });
+      return old;
+    });
+    if (mode === 'poll') await pollHealthOnce();
+    else await expect(probeNode(node.id)).rejects.toMatchObject({ code: 'conflict' });
+    expect(await prisma.node.findUniqueOrThrow({ where: { id: node.id } })).toMatchObject({
+      endpoint,
+      status: 'unknown',
+      driverVersion: null,
+      lastSeenAt: null,
+    });
+    expect(await getDriver(node.id)).not.toBe(driver);
+  },
+);
+
+it.each([
+  { endpoint: 'tcp://changed.invalid:2375' },
+  { driver: 'docker' as const },
+  { portRangeStart: 25001 },
+])('abandons a stale placement when the node changes after probing (%j)', async (changes) => {
+  const allocate = allocations.allocatePorts;
+  vi.spyOn(allocations, 'allocatePorts').mockImplementationOnce(async (...args) => {
+    const reserved = await allocate(...args);
+    await updateNode(node.id, changes);
+    return reserved;
+  });
+  await expect(createServer(request, owner, app.log)).rejects.toMatchObject({
+    code: 'conflict',
+    retryable: true,
+  });
+  expect(await prisma.server.count()).toBe(0);
+  expect(await prisma.allocation.findFirstOrThrow()).toMatchObject({
+    serverId: null,
+    portName: null,
+    primary: false,
+  });
+  const retry = await createServer(request, owner, app.log);
+  expect(retry.allocations[0]?.hostPort).toBe('portRangeStart' in changes ? 25001 : 25000);
+});
+
+it('serializes concurrent range edits and still honors an explicit port outside the auto range', async () => {
+  const outcomes = await Promise.allSettled([
+    updateNode(node.id, { portRangeStart: 25006 }),
+    updateNode(node.id, { portRangeEnd: 25005 }),
+  ]);
+  expect(outcomes.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+  expect(outcomes.find((r) => r.status === 'rejected')).toMatchObject({
+    reason: { code: 'bad_request' },
+  });
+  const after = await prisma.node.findUniqueOrThrow({ where: { id: node.id } });
+  expect(after.portRangeEnd).toBeGreaterThanOrEqual(after.portRangeStart);
+  expect((await create(25110)).allocations[0]?.hostPort).toBe(25110);
 });

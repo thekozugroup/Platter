@@ -374,8 +374,11 @@ export async function allocatePorts(
   requested: Record<string, number>,
   blueprintPorts: readonly BlueprintPort[],
   blueprintKey?: string,
+  selected?: NodeRow,
 ): Promise<Allocation[]> {
-  const node = await prisma.node.findUnique({ where: { id: nodeId } });
+  // During placement use the very same node that passed the mount check.
+  const node =
+    selected?.id === nodeId ? selected : await prisma.node.findUnique({ where: { id: nodeId } });
   if (!node) throw notFound('node');
   if (blueprintPorts.length === 0) return [];
 
