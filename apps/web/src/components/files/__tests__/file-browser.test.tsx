@@ -67,6 +67,17 @@ const nextPage = () => pages().getByRole('button', { name: 'Next page' });
 const search = () => screen.getByRole('searchbox', { name: 'Search this folder' });
 const selected = () => screen.queryByRole('group', { name: 'Actions for the selected files' });
 
+async function expectSafeDialogFocus(dialog: HTMLElement) {
+  // Ark installs the dismissible layer and its Escape handler on a later frame.
+  // Focus can arrive first, and in jsdom the focus trap can select the dialog itself.
+  await waitFor(() => {
+    expect(dialog.style.pointerEvents).toBe('auto');
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  });
+  expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+  expect(within(dialog).getByRole('button', { name: /Replace file|Extract/ })).not.toHaveFocus();
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -280,10 +291,7 @@ describe('Folder pages', () => {
     } else {
       expect(dialog).not.toHaveTextContent('Bedrock');
     }
-    // jsdom has no layout, so the focus trap can fall back to the dialog body.
-    await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
-    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-    expect(within(dialog).getByRole('button', { name: /Replace file|Extract/ })).not.toHaveFocus();
+    await expectSafeDialogFocus(dialog);
     expect(post).not.toHaveBeenCalled();
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
@@ -652,10 +660,7 @@ describe('Folder pages', () => {
     expect(sent[0]?.searchParams.get('createOnly')).toBe('true');
     await user.click(replace);
     const dialog = await screen.findByRole('alertdialog');
-    // jsdom has no layout, so the focus trap can fall back to the dialog body.
-    await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
-    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-    expect(within(dialog).getByRole('button', { name: /Replace file|Extract/ })).not.toHaveFocus();
+    await expectSafeDialogFocus(dialog);
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     expect(sent).toHaveLength(1);

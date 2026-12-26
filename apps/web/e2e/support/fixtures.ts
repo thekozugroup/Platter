@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import type { Backup, Server } from '@platter/shared';
+import { createHash, randomUUID } from 'node:crypto';
+import type { Backup, Server, ServerPermission } from '@platter/shared';
 import {
   expect,
   request as playwrightRequest,
@@ -111,10 +111,13 @@ export function copyFieldValue(page: Page, label: string): Locator {
  * Exported because the mobile journey needs its own context at 390px and cannot share the
  * desktop one.
  */
-export async function signIn(page: Page): Promise<void> {
+export async function signIn(
+  page: Page,
+  credentials: { email: string; password: string } = OWNER,
+): Promise<void> {
   await page.goto('/login');
-  await page.getByLabel('Email').fill(OWNER.email);
-  await page.getByLabel('Password', { exact: true }).fill(OWNER.password);
+  await page.getByLabel('Email').fill(credentials.email);
+  await page.getByLabel('Password', { exact: true }).fill(credentials.password);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
 }
@@ -189,6 +192,35 @@ export class PlatterApi {
       throw new Error(`create server failed: ${response.status()} ${await response.text()}`);
     }
     return ((await response.json()) as { id: string }).id;
+  }
+
+  async createMember() {
+    const username = 'player' + randomUUID().slice(0, 8);
+    const email = username + '@platter.test';
+    const password = randomUUID() + 'Q2!';
+    const response = await this.http.post('/api/v1/users', {
+      headers: this.headers,
+      data: { username, email, password, displayName: 'Server viewer' },
+    });
+    if (!response.ok()) throw new Error('Create member failed with status ' + response.status());
+    const { id } = (await response.json()) as { id: string };
+    return {
+      email,
+      password,
+      remove: async () => {
+        const deleted = await this.http.delete('/api/v1/users/' + id, { headers: this.headers });
+        if (!deleted.ok()) throw new Error('Remove member failed with status ' + deleted.status());
+      },
+    };
+  }
+
+  /** An edit from a separate owner session while a permission form is open. */
+  async setGrant(serverId: string, grantId: string, permissions: readonly ServerPermission[]) {
+    const response = await this.http.patch('/api/v1/servers/' + serverId + '/subusers/' + grantId, {
+      headers: this.headers,
+      data: { permissions },
+    });
+    if (!response.ok()) throw new Error('Grant change failed with status ' + response.status());
   }
 
   async createFactory(): Promise<string> {
