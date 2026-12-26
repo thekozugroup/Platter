@@ -9,6 +9,11 @@ change behaviour — the entry will say so.
 
 ## [Unreleased]
 
+> [!WARNING]
+> **Terraria operators** should [check for saves in a separate Docker volume](docs/DEPLOYMENT.md#recover-existing-terraria-worlds)
+> before restarting or replacing an existing container. Backups of the host
+> directory alone can miss worlds in that volume.
+
 ### Added
 
 - Search Modrinth for Minecraft Java modpacks, paste an exact version link,
@@ -71,6 +76,9 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Keep the game's original working directory so relative launch scripts work.
+  Bind Terraria storage at the volume declared by the image. Check that
+  nested Docker mounts cannot hide game files before backup or replacement.
 - Distinguish a failed schedule from an interrupted run whose outcome is
   unknown. Ask before repeating the latter. Restrict scheduled command text
   to users with console write access and omit raw failure details.

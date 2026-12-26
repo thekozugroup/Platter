@@ -449,6 +449,27 @@ describe('renderFileTemplates', () => {
     expect(file?.content).not.toContain('{{');
   });
 
+  it('keeps Terraria worlds and config in the host bind across upgrades', () => {
+    const oldRoot = '/root/.local/share/Terraria';
+    const env = buildEnvironment(
+      terraria,
+      {
+        WORLD_NAME: 'My old world',
+        WORLDPATH: oldRoot + '/Worlds',
+        CONFIGPATH: oldRoot + '/config',
+      },
+      serverContext(),
+    );
+    const [file] = renderFileTemplates(terraria, env);
+    const destination = terraria.dataPath;
+    expect(destination).toBe(oldRoot + '/Worlds');
+    expect(env['WORLDPATH']).toBe(destination + '/Worlds');
+    expect(env['WORLD_FILENAME']).toBeUndefined();
+    expect(env['CONFIGPATH'] + '/' + env['CONFIG_FILENAME']).toBe(destination + '/' + file!.path);
+    expect(file!.content).toContain('world=' + destination + '/Worlds/My old world.wld\n');
+    expect(file!.content).toContain('worldpath=' + destination + '/Worlds\n');
+  });
+
   it('renders a declared placeholder with no value as empty', () => {
     const { values } = validateVariables(terraria, {});
     const [file] = renderFileTemplates(terraria, values);

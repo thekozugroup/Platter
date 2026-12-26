@@ -31,7 +31,11 @@ directory. A driver writes a random marker and asks the daemon to read it in a
 temporary, network-isolated container. Concurrent requests share the check.
 Successful checks live with the driver. Changing the node connection replaces
 the driver. For an existing game, a mount-sensitive operation also checks the
-actual bind source and game working directory.
+actual bind source and destination and rejects nested mounts that could hide
+saves. The `platter.data.path` label records the destination. Containers from
+older releases used the bind as their working directory, so the driver can
+check those too. New containers keep the image's working directory for launch
+scripts that use relative paths.
 
 On startup, Platter reconciles persisted status with the daemon before enabling
 crash recovery. Power, backup and restore jobs acquire a per-server lock. The

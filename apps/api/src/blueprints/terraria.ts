@@ -9,7 +9,11 @@ import type { BlueprintDefinition } from './index.js';
  * whole configuration lives with the world.
  */
 
-const WORLD_DIR = '/root/.local/share/Terraria/Worlds';
+// Bind directly over the image's declared Worlds VOLUME. Binding only its
+// parent lets Docker hide the saves on an anonymous volume. Keep the host
+// layout unchanged (Worlds/*.wld and config/serverconfig.txt).
+const DATA_DIR = '/root/.local/share/Terraria/Worlds';
+const WORLD_DIR = DATA_DIR + '/Worlds';
 
 export const terrariaBlueprint: BlueprintDefinition = {
   key: 'terraria',
@@ -128,7 +132,7 @@ export const terrariaBlueprint: BlueprintDefinition = {
       key: 'CONFIGPATH',
       label: 'Config directory',
       type: 'string',
-      default: '/root/.local/share/Terraria/config',
+      default: DATA_DIR + '/config',
       hidden: true,
     },
     {
@@ -186,7 +190,7 @@ export const terrariaBlueprint: BlueprintDefinition = {
     signal: 'SIGTERM',
     timeoutSeconds: 60,
   },
-  dataPath: '/root/.local/share/Terraria',
+  dataPath: DATA_DIR,
   features: { console: true, rcon: false, mods: false, worldUpload: true, playerList: true },
   docsUrl: 'https://github.com/ryansheehan/terraria',
 };

@@ -546,6 +546,9 @@ Recovery of lost files requires a separate copy.
 
 ## Upgrades and migrations
 
+If you run Terraria, [check where Docker stores the worlds](#recover-existing-terraria-worlds)
+before you replace a container or rely on a backup.
+
 Back up the complete installation first. Keep the previous image or the exact source
 revision and its matching database. The container applies checked-in SQLite
 migrations at startup. Pointing older code at a migrated database is unsafe.
@@ -574,6 +577,68 @@ and confirm the expected servers are present before opening player access.
 **If an existing install shows first-run setup, stop.** Check the active Compose
 project, bind source, any missing disk mount, the storage marker and SQLite path.
 Creating another owner in a new empty database will not recover the original state.
+
+### Recover existing Terraria worlds
+
+**Check this before upgrading, restarting or deleting an existing Terraria
+server.** The [Terraria image](https://github.com/ryansheehan/terraria/blob/vanilla-1.4.5.6/vanilla/Dockerfile)
+declares a volume for `/root/.local/share/Terraria/Worlds`. Earlier Platter
+versions mounted the host folder one level above it. Docker can then keep
+the current world in a separate volume. A backup of the host folder alone
+may contain an older save, or no world at all.
+
+1. Pause schedules, stop the game in Platter and keep the container and its
+   volumes. Prevent other operators and automation from starting the server.
+   On the Docker host, set `server_id` to the full `srv_…` ID in the panel URL.
+   Identify the **stopped** game container and set `container` to its exact ID.
+
+   ```sh
+   docker ps -a --filter "label=platter.server.id=$server_id"
+   docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source "->" .Destination}}{{end}}' "$container"
+   ```
+
+2. Look for a **bind** at `/root/.local/share/Terraria` and a separate
+   **volume** at `/root/.local/share/Terraria/Worlds`. Record the volume name
+   and bind source. If the only relevant mount is already a bind at
+   `…/Terraria/Worlds`, verify that the host folder contains your current saves
+   before continuing with the normal upgrade. If a container is missing or the
+   mounts differ, investigate before starting a new game. A detached volume
+   might hold the only copy. Do not prune volumes.
+
+3. For the two-mount layout, back up the whole installation and copy both
+   sources to a fresh, private recovery directory outside Platter. Set `bind`
+   to the host source shown by `docker inspect`. Check that it matches
+   `$PLATTER_DATA_DIR/servers/$server_id`. Run these commands as a user who
+   can read all the files and check each command for errors. The example assumes the server has a
+   `config/` folder and your home directory is outside Platter.
+
+   ```sh
+   test -d "${bind:?Set bind to the server directory}/config" &&
+     recovery=$(mktemp -d "$HOME/terraria-recovery.XXXXXXXX") &&
+     mkdir "$recovery/host" "$recovery/volume" &&
+     cp -a "$bind/." "$recovery/host/" &&
+     docker cp "${container:?Set the stopped container ID}:/root/.local/share/Terraria/Worlds/." "$recovery/volume/" &&
+     printf 'Recovery copies in %s\n' "$recovery"
+   ```
+
+4. Compare the world names, modification times and contents in
+   `$recovery/host/Worlds` and `$recovery/volume`. Keep both copies, including
+   `.wld` and `.bak` files. Restore the correct saves to `$bind/Worlds/` with
+   the same ownership and permissions as the server files. Resolve any
+   conflicting names before copying. Keep the original configuration under
+   `$bind/config/`.
+5. Once you have verified the independent copies and the recovered files,
+   remove **only the stopped container** with `docker rm "$container"`.
+   Omit `-v` to keep its volume. Do not delete the server in Platter.
+   Upgrade Platter, then start the game through the panel. Verify the world
+   in game and confirm that a fresh backup contains the current save before
+   resuming schedules. Keep the old volume until you have tested recovery.
+
+New containers bind the host server directory directly at the image's volume
+path. The game writes to `Worlds/` within that bind. The host directory layout
+stays the same. Platter refuses to start or replace a container, or back it up,
+when a nested mount hides part of its data. It cannot discover saves left in
+detached volumes automatically.
 
 ## Reverse proxy and TLS
 

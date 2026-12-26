@@ -47,7 +47,8 @@ account, select **New server** and choose a game. For a remote host, use an
 By default, `platter/` holds the generated Compose file, private `.env` and
 `data/` directory. Run `sh ./install.sh --help` to change the install location,
 panel port or player address. For upgrades, back up the **whole installation**,
-then rerun the original command from the updated checkout.
+then rerun the original command from the updated checkout. **Existing Terraria
+servers** may keep saves in a separate Docker volume. [Check the worlds first](docs/DEPLOYMENT.md#recover-existing-terraria-worlds).
 
 [Manual Compose setup](docs/DEPLOYMENT.md#install-with-docker-compose) ·
 [Backup and recovery](docs/DEPLOYMENT.md#backing-up-platter-itself) ·
