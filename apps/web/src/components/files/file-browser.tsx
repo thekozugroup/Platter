@@ -1326,6 +1326,12 @@ interface RowProps {
 
 // Ark supports a single menu with many triggers. Paths, unlike row indexes, stay
 // associated with the same file if a refresh reorders a page.
+const triggerIcon = <MoreVertical aria-hidden className="size-4" />;
+const triggerStyle = cn(
+  buttonVariants({ variant: 'ghost', size: 'icon-lg' }),
+  'size-11 text-label-secondary hover:text-label',
+);
+
 function ActionTrigger({
   entry,
   button,
@@ -1333,18 +1339,27 @@ function ActionTrigger({
   entry: FileEntry;
   button?: RefObject<HTMLButtonElement | null>;
 }) {
+  // Keep Ark's event handlers and a single menu. The overflow icon does not
+  // depend on popup placement. Updating those attributes on every trigger
+  // would write to all 100 rows when one menu opens or flips direction.
+  const menu = useMenu();
+  const value = encodeURIComponent(entry.path);
+  const trigger = menu.getTriggerProps({ value });
+  const active = menu.open && menu.triggerValue === value;
   return (
-    <MenuTrigger
-      value={encodeURIComponent(entry.path)}
+    <button
+      {...trigger}
+      data-slot="menu-trigger"
+      data-side={undefined}
+      data-placement={undefined}
+      data-state={active ? 'open' : 'closed'}
+      aria-controls={active ? trigger['aria-controls'] : undefined}
       ref={button}
       aria-label={`Actions for ${entry.name}`}
-      className={cn(
-        buttonVariants({ variant: 'ghost', size: 'icon-lg' }),
-        'size-11 text-label-secondary hover:text-label',
-      )}
+      className={triggerStyle}
     >
-      <MoreVertical aria-hidden className="size-4" />
-    </MenuTrigger>
+      {triggerIcon}
+    </button>
   );
 }
 
@@ -1375,12 +1390,22 @@ function RowActions({
   onExtract,
   copyPath,
 }: RowActionsProps) {
-  const menu = useMenu();
-  const value = menu.triggerValue;
+  const { triggerValue: value, getTriggerProps, open, setOpen } = useMenu();
+  const triggerId = value ? getTriggerProps({ value }).id : null;
+  useEffect(() => {
+    if (!open || !triggerId) return;
+    const origin = document.getElementById(triggerId);
+    // A right-click menu stays at its pointer coordinates. Dismiss it and
+    // ordinary menus when their owning list moves, but let tall menus scroll.
+    const dismiss = (event: Event) => {
+      if (event.target instanceof Node && event.target.contains(origin)) setOpen(false);
+    };
+    document.addEventListener('scroll', dismiss, true);
+    return () => document.removeEventListener('scroll', dismiss, true);
+  }, [open, setOpen, triggerId]);
   if (!value) return null;
   const entry = entries.find((item) => encodeURIComponent(item.path) === value);
   if (!entry) return null;
-  const triggerId = menu.getTriggerProps({ value }).id;
   const trigger = () => (triggerId ? document.getElementById(triggerId) : null);
   const copyName = async () => {
     const ok = await copyToClipboard(entry.name);

@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FileEntry, ListFilesResponse } from '@platter/shared';
@@ -347,6 +347,28 @@ describe('Folder pages', () => {
     const next = await screen.findByRole('menuitem', { name: /Copy name/ });
     expect(next).toHaveTextContent('first.txt');
     expect(next).not.toHaveTextContent(name);
+  });
+
+  it('keeps only the active trigger expanded and dismisses a menu when its list moves', async () => {
+    const { user } = setup(() => listing(['north.txt', 'south.txt']), true);
+    const first = await screen.findByRole('button', { name: 'Actions for north.txt' });
+    const second = screen.getByRole('button', { name: 'Actions for south.txt' });
+    first.focus();
+    await user.keyboard('{ArrowDown}');
+    const menu = await screen.findByRole('menu');
+    expect(first).toHaveAttribute('aria-expanded', 'true');
+    expect(first).toHaveAttribute('aria-controls', menu.id);
+    expect(second).toHaveAttribute('aria-expanded', 'false');
+    expect(second).not.toHaveAttribute('aria-controls');
+    fireEvent.scroll(menu);
+    expect(first).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.scroll(screen.getByRole('table').parentElement!);
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(first).not.toHaveAttribute('aria-controls');
+    await user.click(second);
+    expect(await screen.findByRole('menu')).toHaveAccessibleName('Actions for south.txt');
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(second).toHaveFocus());
   });
 
   it('withholds cached actions until a revisited page has been verified', async () => {
