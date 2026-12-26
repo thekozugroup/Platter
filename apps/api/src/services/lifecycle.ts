@@ -1,6 +1,7 @@
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { writeNativeFile } from '../lib/file-stream.js';
-import path from 'node:path';
+import { withSnapshotGuard } from '../lib/restore-guard.js';
+import { removeServerStorage } from '../lib/storage.js';
 import type { Allocation, Node as NodeRow, Prisma, Server as ServerRow } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import {
@@ -18,8 +19,8 @@ import {
 import { config } from '../config.js';
 import { prisma } from '../db.js';
 import { sleep } from '../lib/async.js';
-import { serverBackupDir, serverDataDir } from '../lib/paths.js';
-import { badRequest, conflict, internal, invalidState, notFound } from '../lib/errors.js';
+import { serverDataDir } from '../lib/paths.js';
+import { badRequest, conflict, invalidState, notFound } from '../lib/errors.js';
 import { DRIVER_LABELS, deriveStatus } from '../orchestration/driver.js';
 import type {
   ContainerSpec,
@@ -555,10 +556,22 @@ export async function setStatus(
   // updateMany rather than update: the supervisor can be mid-write when a delete lands,
   // and a P2025 thrown out of a timer callback is not a useful way to learn that.
   const written = await prisma.server.updateMany({
-    where: { id: serverId, status: update.expectedStatus },
+    where: {
+      id: serverId,
+      status: update.expectedStatus,
+      // Claims can be queued for an archive slot before taking the lifecycle
+      // lock. Test them in the same write that closes the server to new ones.
+      ...(status === 'deleting' && {
+        backups: { none: { status: { in: ['pending', 'running', 'restoring'] } } },
+      }),
+    },
     data,
   });
-  if (written.count === 0) return;
+  if (written.count === 0) {
+    if (status === 'deleting')
+      throw invalidState('Wait for the backup or restore to finish before deleting the server.');
+    return;
+  }
 
   const hub = getLogHub(serverId);
   if (update.message !== undefined) hub.system(update.message);
@@ -1257,68 +1270,43 @@ export async function sendCommand(
 // Delete
 // ---------------------------------------------------------------------------
 
-/** A recursive delete that refuses to run outside the root it was told to stay in. */
-async function removeUnder(root: string, dir: string, what: string): Promise<void> {
-  const resolved = path.resolve(dir);
-  const prefix = path.resolve(root) + path.sep;
-  // The path is derived, not user input — but this is a recursive delete, and the cost of
-  // being wrong once is the whole data directory.
-  if (!resolved.startsWith(prefix)) {
-    throw internal(`refusing to delete a path outside the ${what} root`);
-  }
-  await rm(resolved, { recursive: true, force: true });
-}
-
-async function removeDataDir(serverId: string): Promise<void> {
-  await removeUnder(config.serversDir, serverDataDir(serverId), 'server data');
-}
-
-/**
- * The archives, which the database is about to forget exist.
- *
- * `Backup` rows cascade off the server's foreign key, so without this the `.tar.gz` files
- * survive with nothing pointing at them: unbounded disk growth, and a retention failure —
- * a backup contains the world *and* the rendered blueprint files, which for Minecraft means
- * `server.properties` with the RCON password in cleartext.
- */
-async function removeBackupDir(serverId: string): Promise<void> {
-  await removeUnder(config.backupDir, serverBackupDir(serverId), 'backup');
-}
-
 export async function deleteServer(serverId: string, actorId: string | null = null): Promise<void> {
-  await withServerLock(serverId, async () => {
-    const { server, driver } = await loadServer(serverId);
-    const who = await actorLabel(actorId);
+  await withServerLock(serverId, () =>
+    withSnapshotGuard(serverId, () => deleteServerHeld(serverId, actorId)),
+  );
+}
 
-    cancelRunWatcher(serverId);
-    clearCrashRecord(serverId);
-    await setStatus(serverId, 'deleting', { message: withActor(`Deleting ${server.name}…`, who) });
+async function deleteServerHeld(serverId: string, actorId: string | null): Promise<void> {
+  const { server, driver } = await loadServer(serverId);
+  const who = await actorLabel(actorId);
+  await setStatus(serverId, 'deleting', { message: withActor(`Deleting ${server.name}…`, who) });
+  clearCrashRecord(serverId);
 
-    try {
-      await driver.remove(serverId, { removeVolume: true });
-    } catch (error) {
-      // Deliberately fatal. Dropping the row now would leave a container running with
-      // nothing in Platter pointing at it, and no way to find it from the UI. The row
-      // stays at `deleting`, and the delete can simply be retried.
-      if (!(error instanceof PlatterError && error.code === 'not_found')) throw error;
-    }
+  try {
+    await driver.remove(serverId, { removeVolume: true });
+  } catch (error) {
+    // Deliberately fatal. Dropping the row now would leave a container running with
+    // nothing in Platter pointing at it, and no way to find it from the UI. The row
+    // stays at `deleting`, and the delete can simply be retried.
+    if (!(error instanceof PlatterError && error.code === 'not_found')) throw error;
+  }
 
-    await removeDataDir(serverId);
-    await removeBackupDir(serverId);
-    // Ports go back to the free pool before the row goes, so a failure here cannot strand
-    // an allocation pointing at a server that no longer exists.
-    await releasePorts(serverId);
+  // Removing the row cascades its Backup rows. Do not forget the archives,
+  // release ports or publish success before both directories have gone.
+  await removeServerStorage(config.serversDir, config.backupDir, serverId);
+  // Ports go back to the free pool before the row goes, so a failure here cannot strand
+  // an allocation pointing at a server that no longer exists.
+  await releasePorts(serverId);
 
-    // Player history and mod proposals live in `Setting` rows keyed by server id, which
-    // no foreign key reaches — without this they survive the server forever and the id is
-    // never reused, so nothing would ever collect them.
-    await forgetPlayerHistory(serverId);
-    await purgeServerProposals(serverId);
+  // Player history and mod proposals live in `Setting` rows keyed by server id, which
+  // no foreign key reaches — without this they survive the server forever and the id is
+  // never reused, so nothing would ever collect them.
+  await forgetPlayerHistory(serverId);
+  await purgeServerProposals(serverId);
 
-    await prisma.server.delete({ where: { id: serverId } });
-    dropLogHub(serverId);
-    withdrawServer(serverId, logger ?? undefined);
-  });
+  await prisma.server.delete({ where: { id: serverId } });
+  dropLogHub(serverId);
+  withdrawServer(serverId, logger ?? undefined);
 }
 
 // ---------------------------------------------------------------------------

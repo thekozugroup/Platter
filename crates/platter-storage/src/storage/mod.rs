@@ -12,6 +12,7 @@ pub(crate) mod roster;
 mod stage;
 pub(crate) mod stream;
 mod sync;
+mod teardown;
 mod verify;
 mod walk;
 mod zip;
@@ -235,6 +236,11 @@ pub fn run(request: Request) -> Result<Output> {
             receipt,
             publish,
         } => backup::finish(&root, &id, &receipt, publish),
+        Request::Removeserver {
+            servers_root,
+            backups_root,
+            server_id,
+        } => teardown::remove(&servers_root, &backups_root, &server_id),
         Request::Removebackup { root, id } => backup::remove(&root, &id),
         Request::Verifybackup {
             root,

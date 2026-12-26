@@ -1407,6 +1407,73 @@ describe('reconcile', () => {
 });
 
 describe('deleteServer', () => {
+  it('retains the row, archives and ports on failure, then retries without the container or data root', async () => {
+    const id = await seed({ id: 'srv_retry' });
+    await lifecycle.installServer(id);
+    const driver = await driverFor();
+    const game = lifecycle.serverDataDir(id);
+    const archives = path.join(dataDir, 'backups', id);
+    const neighbor = path.join(dataDir, 'unrelated');
+    await mkdir(neighbor, { recursive: true });
+    await writeFile(path.join(neighbor, 'keep'), 'unchanged');
+    await mkdir(path.dirname(archives), { recursive: true });
+    await symlink(neighbor, archives);
+    await prisma.backup.create({
+      data: { id: 'bak_retry', name: 'Keep', serverId: id, status: 'completed' },
+    });
+    await expect(lifecycle.deleteServer(id)).rejects.toMatchObject({ code: 'conflict' });
+    expect((await driver.inspect(id)).exists).toBe(false);
+    expect((await prisma.server.findUniqueOrThrow({ where: { id } })).status).toBe('deleting');
+    expect(await prisma.backup.count({ where: { serverId: id } })).toBe(1);
+    expect(await prisma.allocation.count({ where: { serverId: id } })).toBe(1);
+    expect((await stat(game)).isDirectory()).toBe(true);
+    expect(await readFile(path.join(neighbor, 'keep'), 'utf8')).toBe('unchanged');
+    await rm(archives);
+    // A previous attempt may have finished the data tree before encountering an I/O error.
+    await rm(game, { recursive: true });
+    await mkdir(archives);
+    await writeFile(path.join(archives, 'bak_retry.tar.gz'), 'archive');
+    await lifecycle.deleteServer(id);
+    expect(await prisma.server.findUnique({ where: { id } })).toBeNull();
+    expect(await prisma.allocation.count({ where: { serverId: id } })).toBe(0);
+    expect(await prisma.backup.count({ where: { serverId: id } })).toBe(0);
+    await expect(stat(archives)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each(['pending', 'running', 'restoring'])(
+    'does not remove a server while a backup is %s',
+    async (status) => {
+      const id = await seed({ status: 'offline' });
+      await prisma.backup.create({ data: { id: 'bak_busy', name: 'Busy', serverId: id, status } });
+      await expect(lifecycle.deleteServer(id)).rejects.toMatchObject({ code: 'invalid_state' });
+      expect((await prisma.server.findUniqueOrThrow({ where: { id } })).status).toBe('offline');
+      expect(await prisma.backup.count({ where: { serverId: id } })).toBe(1);
+    },
+  );
+
+  it('excludes active file edits before touching the driver and through teardown', async () => {
+    const { withDataEdit } = await import('../../lib/restore-guard.js');
+    const id = await seed({ status: 'offline' });
+    const driver = await driverFor();
+    const remove = vi.spyOn(driver, 'remove');
+    await withDataEdit(id, async () => {
+      await expect(lifecycle.deleteServer(id)).rejects.toMatchObject({
+        code: 'invalid_state',
+        retryable: true,
+      });
+    });
+    expect(remove).not.toHaveBeenCalled();
+    expect((await prisma.server.findUniqueOrThrow({ where: { id } })).status).toBe('offline');
+    remove.mockImplementationOnce(async () => {
+      await expect(withDataEdit(id, async () => undefined)).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+    });
+    await lifecycle.deleteServer(id);
+    expect(remove).toHaveBeenCalledTimes(1);
+    remove.mockRestore();
+  });
+
   it('removes the container, the data and the row, and frees the ports', async () => {
     await seed();
     await lifecycle.installServer(SERVER_ID);

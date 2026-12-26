@@ -171,24 +171,33 @@ export async function createBackup(
       throw notFound('server data directory');
     }
 
-    const existing = await prisma.backup.count({ where: { serverId } });
-    if (existing >= MAX_BACKUPS_PER_SERVER) {
-      throw conflict(
-        `${server.name} already has ${MAX_BACKUPS_PER_SERVER} backups, which is the most Platter keeps. Delete one before making another.`,
-      );
-    }
-
     checkShutdown();
-    const row = await prisma.backup.create({
-      data: {
-        id: newId('bak'),
-        serverId,
-        name: options.name?.trim() || defaultBackupName(),
-        status: 'pending',
-        automatic: options.automatic ?? false,
-        locked: options.locked ?? false,
-        createdById: options.actorId ?? null,
-      },
+    const row = await prisma.$transaction(async (tx) => {
+      // A mount check can race a delete. Serialize this claim with the
+      // lifecycle transition that refuses pending and active backups.
+      const ready = await tx.server.findUnique({
+        where: { id: serverId, status: server.status, nodeId: server.nodeId },
+        select: { id: true },
+      });
+      if (!ready) throw invalidState('The server changed. Refresh it before taking a backup.');
+      const existing = await tx.backup.count({ where: { serverId } });
+      if (existing >= MAX_BACKUPS_PER_SERVER) {
+        throw conflict(
+          `${server.name} already has ${MAX_BACKUPS_PER_SERVER} backups, which is the most Platter keeps. Delete one before making another.`,
+        );
+      }
+      checkShutdown();
+      return tx.backup.create({
+        data: {
+          id: newId('bak'),
+          serverId,
+          name: options.name?.trim() || defaultBackupName(),
+          status: 'pending',
+          automatic: options.automatic ?? false,
+          locked: options.locked ?? false,
+          createdById: options.actorId ?? null,
+        },
+      });
     });
 
     await recordAudit({
@@ -813,9 +822,9 @@ export async function restoreBackup(
 async function claimAndRestore(backupId: string, options: RestoreOptions): Promise<RestoreResult> {
   // Claims the row atomically: only a `completed` backup can move to `restoring`, so two
   // concurrent restores of the same backup — or a restore racing its own deletion — see
-  // exactly one winner.
+  // exactly one winner. A server already marked for deletion rejects the claim.
   const claimed = await prisma.backup.updateMany({
-    where: { id: backupId, status: 'completed' },
+    where: { id: backupId, status: 'completed', server: { status: { not: 'deleting' } } },
     data: { status: 'restoring' },
   });
   if (claimed.count === 0) {

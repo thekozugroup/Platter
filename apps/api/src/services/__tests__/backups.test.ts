@@ -288,6 +288,38 @@ describe('read-only backup checks', () => {
 });
 
 describe('creating a backup', () => {
+  it('does not queue a snapshot when deletion wins during the mount check', async () => {
+    await seedServer();
+    const mount = vi
+      .spyOn(MockDriver.prototype, 'assertDataMount')
+      .mockImplementationOnce(async () => {
+        await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'deleting' } });
+      });
+    try {
+      await expect(backups.createBackup(SERVER_ID)).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      expect(await prisma.backup.count()).toBe(0);
+    } finally {
+      mount.mockRestore();
+    }
+  });
+
+  it('does not claim a completed archive after server deletion starts', async () => {
+    await seedServer();
+    const { id } = await backups.createBackup(SERVER_ID);
+    expect(await settle(id)).toBe('completed');
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'deleting' } });
+    const slot = vi.spyOn(storage, 'withArchiveSlot');
+    try {
+      await expect(backups.restoreBackup(id)).rejects.toMatchObject({ code: 'invalid_state' });
+      expect(slot).not.toHaveBeenCalled();
+      expect((await backups.getBackup(id)).status).toBe('completed');
+    } finally {
+      slot.mockRestore();
+    }
+  });
+
   it('writes an archive and honours the ignore list', async () => {
     await seedServer();
     const row = await backups.createBackup(SERVER_ID, { ignore: ['*.log'] });

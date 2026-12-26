@@ -104,6 +104,20 @@ export const withArchiveSlot = workerPool(
   'Too many archive, backup and restore jobs are pending. Try again later.',
 );
 
+// Deletion already holds the lifecycle lock. It must never queue behind
+// an archive job waiting for that lock. Keep the worker through process exit.
+const teardown = workerPool(2, 16, 'Too many servers are being removed. Retry deletion shortly.');
+export function removeServerStorage(serversRoot: string, backupsRoot: string, serverId: string) {
+  return teardown(() =>
+    runNative(
+      'platter-storage',
+      [JSON.stringify({ op: 'removeserver', serversRoot, backupsRoot, serverId })],
+      statsSchema,
+      { timeoutMs: 0 },
+    ),
+  );
+}
+
 const editSlot = workerPool(4, 24, 'Too many file edits are queued. Try again shortly.');
 const editedSchema = writtenSchema.extend({
   type: z.enum(['file', 'directory', 'symlink']),

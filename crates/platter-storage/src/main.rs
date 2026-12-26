@@ -96,6 +96,9 @@
 //! opening the server tree. It returns expanded bytes and entries, including
 //! implicit parents. It cannot predict free space or conflicts in a merge.
 //! Restore checks its own stream again, even after successful verification.
+//! Removeserver accepts two configured parents and one srv_ id. Preflight both
+//! trees, then unlink without following links. Missing roots allow safe retries.
+//! Linux requires openat2(NO_XDEV) or statx mount IDs. macOS checks devices.
 //! Recovery checks only the trusted servers parent at API startup. It counts
 //! retained restore, upload and JAR directories without touching their contents.
 //! Log data.warning for an admin on recovery or when a committed restore
@@ -194,6 +197,14 @@ enum Request {
         id: String,
         receipt: String,
         publish: bool,
+    },
+    Removeserver {
+        #[serde(rename = "serversRoot")]
+        servers_root: PathBuf,
+        #[serde(rename = "backupsRoot")]
+        backups_root: PathBuf,
+        #[serde(rename = "serverId")]
+        server_id: String,
     },
     Removebackup {
         root: PathBuf,
