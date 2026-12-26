@@ -30,7 +30,7 @@ export type StatTileSize = 'sm' | 'md';
 
 const VALUE_SIZE: Record<StatTileSize, string> = {
   sm: 'text-title-2',
-  md: 'text-title-1',
+  md: 'text-title-1 @max-[8rem]:text-title-2 @max-[6rem]:text-title-3',
 };
 
 const LABEL_SIZE: Record<StatTileSize, string> = {
@@ -94,7 +94,7 @@ export function StatTile({
     <div
       className={cn(
         'flex flex-col rounded-md border border-separator-strong bg-surface',
-        size === 'sm' ? 'gap-1.5 p-4' : 'gap-3 p-5',
+        size === 'sm' ? 'gap-1.5 p-4' : '@container gap-3 p-5 px-[min(1.25rem,10%)]',
         className,
       )}
     >
@@ -111,8 +111,8 @@ export function StatTile({
 
       {isLoading ? (
         <>
-          <Skeleton className="h-9 w-24 rounded-sm" />
-          <Skeleton className="h-4 w-40 rounded-sm" />
+          <Skeleton className="h-9 w-24 max-w-full rounded-sm" />
+          <Skeleton className="h-4 w-40 max-w-full rounded-sm" />
         </>
       ) : unavailable ? (
         <>
@@ -127,7 +127,7 @@ export function StatTile({
           */}
           <p
             className={cn(
-              'font-mono font-semibold leading-none tabular',
+              'font-mono font-semibold leading-none tabular wrap-anywhere',
               VALUE_SIZE[size],
               TONE_VALUE[tone],
             )}

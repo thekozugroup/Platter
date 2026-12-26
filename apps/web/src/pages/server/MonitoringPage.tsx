@@ -1,10 +1,17 @@
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Button } from '@/components/ui/button';
+import { api } from '@/lib/api-client';
+import type { ConnectionState } from '@/lib/console-socket';
+import { queryKeys } from '@/lib/query';
 import {
   formatBytes,
   formatCpu,
   formatDuration,
   formatPercent,
   formatRelativeTime,
+  type ServerStats,
+  type ServerStatus,
 } from '@platter/shared';
 import { Clock } from 'pixelarticons/react/Clock.js';
 import { Cpu } from 'pixelarticons/react/Cpu.js';
@@ -41,10 +48,10 @@ import { SECTION_HEADING, useServerScope } from '@/pages/server/ServerLayout';
  *
  * There is no `PageHeader` and no status pill: `ServerLayout` owns the server's name, status,
  * power controls and tabs, and repeating any of that here would read as a bug. Live usage
- * comes from that layout's console socket rather than a poll on `/stats`, so opening this tab
- * costs no extra connection and never shows numbers a few seconds adrift from the header's.
+ * comes from that layout's socket. Without a live feed a viewer can request one snapshot.
  */
 
+const MONITORING_HEADING = `${SECTION_HEADING} @max-[8.5rem]:text-title-3`;
 const MB = 1024 * 1024;
 
 const NOT_REPORTING_TPS =
@@ -68,7 +75,7 @@ const HEALTH_UNAVAILABLE: Record<HealthUnavailableReason, string> = {
 function tickRateUnavailable(health: ServerHealth | undefined, isRunning: boolean): string {
   const reason = health?.unavailable;
   if (reason && reason !== 'offline') return HEALTH_UNAVAILABLE[reason] ?? NOT_REPORTING_TPS;
-  return isRunning ? NOT_REPORTING_TPS : NOT_RUNNING;
+  return isRunning ? HEALTH_UNAVAILABLE.unreadable : NOT_RUNNING;
 }
 
 /** Sample values out of a series response, oldest first, for a sparkline. */
@@ -76,23 +83,163 @@ function historyOf(response: MetricSeries | undefined): number[] {
   return (response?.points ?? []).map((point) => point.avg);
 }
 
+// Allow four missed five-second samples. Expire even if the socket stays open
+// but quiet, and recheck on waking a tab where timers may have been suspended.
+const SAMPLE_TTL = 20_000;
+function useRecent(at: number, ttl: number) {
+  const [, tick] = useReducer((n: number) => n + 1, 0);
+  const age = Date.now() - at;
+  const recent = age >= -ttl && age < ttl;
+  useEffect(() => {
+    if (!recent) return;
+    const timeout = window.setTimeout(tick, Math.max(0, at + ttl - Date.now()));
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearTimeout(timeout);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [at, recent, ttl]);
+  return recent;
+}
+
+const HistoryChart = memo(ResourceChart);
+
 export function MonitoringPage() {
-  const { server, status, console: consoleState } = useServerScope();
-  const serverId = server.id;
+  const { server, status, console: stream } = useServerScope();
+  if (!server.permissions.includes('server.view')) {
+    return (
+      <PageBody>
+        <p role="status">You do not have access to this server’s readings.</p>
+      </PageBody>
+    );
+  }
+  return (
+    <MonitoringView
+      key={server.id}
+      serverId={server.id}
+      status={status}
+      startedAt={server.startedAt}
+      lastCrashAt={server.lastCrashAt}
+      limits={server.limits}
+      canStream={server.permissions.includes('console.read')}
+      connection={stream.connectionState}
+      reading={stream.stats}
+    />
+  );
+}
+
+// The layout also receives every console log batch. Only actual readings,
+// lifecycle events and history updates should redraw the monitoring charts.
+const MonitoringView = memo(function MonitoringView({
+  serverId,
+  status,
+  startedAt,
+  lastCrashAt,
+  limits,
+  canStream,
+  connection,
+  reading,
+}: {
+  serverId: string;
+  status: ServerStatus;
+  startedAt: string | null;
+  lastCrashAt: string | null;
+  limits: { cpuCores: number; memoryMb: number; diskMb: number };
+  canStream: boolean;
+  connection: ConnectionState;
+  reading: ServerStats | null;
+}) {
   const [metric, setMetric] = useState<ChartMetric>('cpu');
   const [range, setRange] = useState<ChartRange>('6h');
-
   const isRunning = status === 'running';
-  // Live usage arrives on the layout's console socket. Polling `/stats` alongside it would
-  // be a second source of the same numbers, drifting a few seconds apart.
-  const sample = consoleState.connectionState === 'open' ? consoleState.stats : null;
+  const refetchInterval = isRunning ? 30_000 : (false as const);
+  const cpuHour = useMetricSeries(serverId, 'cpu', { range: '1h', refetchInterval });
+
+  // For a preset range the API sets 'to' from its unrounded wall clock
+  // just before reading the series. React Query dates that same response
+  // locally on receipt. Their difference includes the query + return trip,
+  // but remains anchored to that response even while reading from cache.
+  // Never infer clock skew from when an old stats sample reached this tab.
+  const to = Date.parse(cpuHour.data?.to ?? '');
+  const offset =
+    cpuHour.data?.serverId === serverId && cpuHour.dataUpdatedAt > 0 && Number.isFinite(to)
+      ? cpuHour.dataUpdatedAt - to
+      : 0;
+  const localTime = (stamp: string | undefined) => Date.parse(stamp ?? '') + offset;
+  const current = reading?.serverId === serverId && reading.status === status ? reading : null;
+  const fresh = useRecent(localTime(current?.sampledAt), SAMPLE_TTL);
+  const live = canStream && connection === 'open' && fresh ? current : null;
+  const client = useQueryClient();
+  // A new live stream or a changed lifecycle retires the snapshot observer.
+  // Consuming the abort signal also cancels an outstanding one-off request.
+  const snapshot = useQuery({
+    queryKey: [...queryKeys.servers.stats(serverId), 'snapshot', status, Boolean(live)],
+    queryFn: async ({ signal }) => {
+      const result = await api.get<ServerStats>(`/servers/${serverId}/stats`, { signal });
+      if (result.serverId !== serverId || result.status !== status) {
+        if (!signal.aborted)
+          void client.invalidateQueries({
+            queryKey: queryKeys.servers.detail(serverId),
+            exact: true,
+          });
+        throw new Error('Server status changed.');
+      }
+      return result;
+    },
+    enabled: false,
+    retry: false,
+    gcTime: 0,
+  });
+  const recentSnapshot = useRecent(localTime(snapshot.data?.sampledAt), SAMPLE_TTL);
+  const sample = live ?? (recentSnapshot && !snapshot.isError ? snapshot.data : null);
   const stats = isRunning ? sample : null;
+  const heading = useRef<HTMLHeadingElement>(null);
+  const recover = useCallback((button: HTMLButtonElement | null) => {
+    if (button)
+      return () => {
+        if (document.activeElement === button) heading.current?.focus({ preventScroll: true });
+      };
+  }, []);
+  const unavailable = isRunning ? 'Waiting for a current reading.' : NOT_RUNNING;
+  const feed = !canStream
+    ? 'Live readings need console access.'
+    : connection === 'reconnecting' || connection === 'closed'
+      ? 'Live readings disconnected.'
+      : current && !fresh
+        ? 'Live readings paused.'
+        : 'Waiting for the first sample.';
+  const notice = live
+    ? 'Live readings are available.'
+    : snapshot.isFetching
+      ? 'Checking usage…'
+      : snapshot.isError
+        ? 'Could not read usage. Check your connection or access and try again.'
+        : sample
+          ? 'One-time reading. Live updates are unavailable.'
+          : snapshot.data
+            ? 'Reading expired. Check usage again.'
+            : feed;
 
   const health = useServerHealth(serverId, { refetchInterval: isRunning ? 15_000 : false });
 
+  const healthFresh = useRecent(health.dataUpdatedAt, 45_000);
+  const healthData =
+    isRunning &&
+    !health.isError &&
+    healthFresh &&
+    (!startedAt || health.dataUpdatedAt >= localTime(startedAt))
+      ? health.data
+      : undefined;
+  const tps = healthData?.tps;
+  const tickHint = !isRunning
+    ? NOT_RUNNING
+    : health.isError
+      ? 'Could not read the tick rate. Platter will try again.'
+      : !healthData
+        ? 'Waiting for a current tick reading.'
+        : tickRateUnavailable(healthData, isRunning);
+
   // The sparklines all read the last hour, which is what "recently" means on this page.
-  const refetchInterval = isRunning ? 30_000 : (false as const);
-  const cpuHour = useMetricSeries(serverId, 'cpu', { range: '1h', refetchInterval });
   const memoryHour = useMetricSeries(serverId, 'memory', { range: '1h', refetchInterval });
   const diskHour = useMetricSeries(serverId, 'disk', {
     range: '1h',
@@ -116,12 +263,11 @@ export function MonitoringPage() {
       from,
       to,
       segments: 48,
-      crashedAt: server.lastCrashAt ? Date.parse(server.lastCrashAt) : null,
+      crashedAt: lastCrashAt ? Date.parse(lastCrashAt) : null,
     });
-  }, [cpuRange.data, range, server.lastCrashAt]);
+  }, [cpuRange.data, range, lastCrashAt]);
 
-  const limits = server.limits;
-  const memoryLimitBytes = stats?.memoryLimitBytes ?? limits.memoryMb * MB;
+  const memoryLimitBytes = stats?.memoryLimitBytes || limits.memoryMb * MB;
   const diskLimitBytes = limits.diskMb * MB;
   const diskPending = diskHour.isPending && !sample;
   const diskFailed = sample?.diskUsageAvailable === false || (!sample && diskHour.isError);
@@ -140,20 +286,39 @@ export function MonitoringPage() {
 
   return (
     <PageBody>
-      <div className="flex flex-col gap-12 lg:gap-16">
+      <div className="@container flex flex-col gap-12 lg:gap-16">
         {/* ---------------------------------------------------------------- Right now */}
         <section aria-labelledby="monitoring-now" className="flex flex-col gap-5">
           <div className="flex flex-wrap items-baseline justify-between gap-3">
-            <h2 className={SECTION_HEADING} id="monitoring-now">
+            <h2 ref={heading} tabIndex={-1} className={MONITORING_HEADING} id="monitoring-now">
               Right now
             </h2>
-            <p aria-live="polite" className="text-caption text-label-tertiary" role="status">
-              {sample && (isRunning || !diskFailed)
-                ? `Sampled ${formatRelativeTime(sample.sampledAt)}`
-                : isRunning
-                  ? 'Waiting for the first sample'
-                  : null}
+            {sample ? (
+              <p className="text-caption text-label-tertiary">
+                Sampled{' '}
+                <time className="inline-block" dateTime={sample.sampledAt}>
+                  {new Date(sample.sampledAt).toLocaleTimeString()}
+                </time>
+              </p>
+            ) : null}
+          </div>
+          <div className={live ? 'sr-only' : 'flex flex-wrap items-center justify-between gap-3'}>
+            <p role="status" className="text-caption text-label-secondary">
+              {notice}
             </p>
+            {!live ? (
+              <Button
+                ref={recover}
+                variant="outline"
+                className="min-h-11 h-auto max-w-full whitespace-normal"
+                isLoading={snapshot.isFetching}
+                onClick={() => {
+                  if (!snapshot.isFetching) void snapshot.refetch({ cancelRefetch: false });
+                }}
+              >
+                Check usage
+              </Button>
+            ) : null}
           </div>
 
           {offlineNote ? (
@@ -162,13 +327,13 @@ export function MonitoringPage() {
             </p>
           ) : null}
 
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
             <StatTile
               detail={`${formatCpu(limits.cpuCores)} allocated. ${describeDelta(historyOf(cpuHour.data), (value) => formatPercent(value))}`}
               history={historyOf(cpuHour.data)}
               icon={<Cpu />}
               label="CPU"
-              {...(stats ? {} : { unavailable: 'Nothing is running to measure.' })}
+              {...(stats ? {} : { unavailable })}
               value={stats ? formatPercent(stats.cpuPercent) : null}
             />
 
@@ -181,7 +346,7 @@ export function MonitoringPage() {
               history={historyOf(memoryHour.data)}
               icon={<MemoryStick />}
               label="Memory"
-              {...(stats ? {} : { unavailable: 'Nothing is running to measure.' })}
+              {...(stats ? {} : { unavailable })}
               value={stats ? formatBytes(stats.memoryBytes) : null}
             />
 
@@ -210,9 +375,7 @@ export function MonitoringPage() {
               label="Players"
               {...(stats?.playersOnline === null || stats?.playersOnline === undefined
                 ? {
-                    unavailable: isRunning
-                      ? 'This server is not reporting a player count. Turn RCON on in Settings to read it.'
-                      : NOT_RUNNING,
+                    unavailable: stats ? 'The server did not report a player count.' : unavailable,
                   }
                 : {})}
               value={
@@ -224,25 +387,23 @@ export function MonitoringPage() {
 
             <StatTile
               detail={
-                health.data?.tps
-                  ? `20 is a healthy tick rate.${health.data.tps.estimated ? ' Estimated from the console rather than read directly.' : ''}`
+                tps
+                  ? `20 is a healthy tick rate.${tps.estimated ? ' Estimated from the console rather than read directly.' : ''}`
                   : 'Ticks the server manages per second.'
               }
               icon={<SpeedFast />}
               isLoading={isRunning && health.isPending}
               label="Ticks per second"
-              tone={health.data?.tps && health.data.tps.oneMinute < 15 ? 'warning' : 'default'}
-              {...(health.data?.tps
-                ? {}
-                : { unavailable: tickRateUnavailable(health.data, isRunning) })}
-              value={health.data?.tps ? health.data.tps.oneMinute.toFixed(1) : null}
+              tone={tps && tps.oneMinute < 15 ? 'warning' : 'default'}
+              {...(tps ? {} : { unavailable: tickHint })}
+              value={tps ? tps.oneMinute.toFixed(1) : null}
             />
 
             <StatTile
               detail="Since the container last started."
               icon={<Clock />}
               label="Uptime"
-              {...(stats ? {} : { unavailable: 'The server is not running.' })}
+              {...(stats ? {} : { unavailable })}
               value={stats ? formatDuration(stats.uptimeSeconds) : null}
             />
           </div>
@@ -250,16 +411,16 @@ export function MonitoringPage() {
 
         {/* ------------------------------------------------------------------- History */}
         <section aria-labelledby="monitoring-history" className="flex flex-col gap-5">
-          <h2 className={SECTION_HEADING} id="monitoring-history">
+          <h2 className={MONITORING_HEADING} id="monitoring-history">
             History
           </h2>
-          <ResourceChart
+          <HistoryChart
             {...(metric === 'disk'
               ? {
                   emptyHint:
                     'Platter checks server files every minute, even while the server is stopped.',
                 }
-              : server.startedAt === null
+              : startedAt === null
                 ? {
                     emptyHint:
                       'This server has not started yet. History begins the first time it runs.',
@@ -276,16 +437,16 @@ export function MonitoringPage() {
 
         {/* -------------------------------------------------------------------- Limits */}
         <section aria-labelledby="monitoring-limits" className="flex flex-col gap-5">
-          <h2 className={SECTION_HEADING} id="monitoring-limits">
+          <h2 className={MONITORING_HEADING} id="monitoring-limits">
             Limits
           </h2>
-          <div className="grid gap-8 rounded-md border border-separator-strong bg-surface p-6 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-8 rounded-md border border-separator-strong bg-surface p-6 px-[min(1.5rem,10%)] sm:grid-cols-2">
             <LiveMeter
               description="The kernel kills the container if it goes past this. Raise it in Settings."
               format={(value) => formatBytes(value)}
               label="Memory"
               limit={memoryLimitBytes}
-              {...(stats ? {} : { unavailable: 'Measured only while the server is running.' })}
+              {...(stats ? {} : { unavailable })}
               value={stats?.memoryBytes ?? 0}
             />
             <LiveMeter
@@ -302,7 +463,7 @@ export function MonitoringPage() {
 
         {/* -------------------------------------------------------------- Availability */}
         <section aria-labelledby="monitoring-uptime" className="flex flex-col gap-5">
-          <h2 className={SECTION_HEADING} id="monitoring-uptime">
+          <h2 className={MONITORING_HEADING} id="monitoring-uptime">
             Availability
           </h2>
           <UptimeStrip
@@ -317,4 +478,4 @@ export function MonitoringPage() {
       </div>
     </PageBody>
   );
-}
+});

@@ -46,6 +46,13 @@ function series(
   };
 }
 
+const grouped = series([], {
+  points: [
+    { timestamp: new Date(BASE).toISOString(), avg: 6, min: 4, max: 8, samples: 4 },
+    { timestamp: new Date(BASE + MINUTE).toISOString(), avg: 18, min: 3, max: 33, samples: 2 },
+  ],
+});
+
 function inputs(response: MetricSeries | undefined): SeriesInput[] {
   return [{ key: 'cpu', response }];
 }
@@ -167,6 +174,14 @@ describe('buildSeries', () => {
     expect(built.gapCount).toBe(0);
   });
 
+  it('keeps the plotted averages but summarizes all underlying readings', () => {
+    const built = buildSeries(inputs(grouped));
+    expect(built.rows.map((row) => row.cpu)).toEqual([6, 18]);
+    expect(built.pointCount).toBe(2);
+    expect(built.sampleCount).toBe(6);
+    expect(built.stats.cpu).toEqual({ min: 3, max: 33, avg: 10, latest: 18 });
+  });
+
   it('summarises the window in figures the readout can print', () => {
     const built = buildSeries(
       inputs(
@@ -201,6 +216,17 @@ describe('buildSeries in rate mode', () => {
     // The first sample has nothing to differentiate against, so it is not a data point.
     expect(built.pointCount).toBe(2);
     expect(built.rows.map((row) => row.rx)).toEqual([1000, 1000]);
+  });
+
+  it('uses rates, not counter extrema or sample counts, for the network summary', () => {
+    const response = series([
+      [0, 0],
+      [MINUTE, 60_000],
+      [2 * MINUTE, 90_000],
+    ]);
+    response.points[1]!.samples = 2;
+    const built = buildSeries([{ key: 'rx', response }], 'rate');
+    expect(built.stats.rx).toEqual({ min: 500, max: 1000, avg: 750, latest: 500 });
   });
 
   it('treats a counter that went backwards as a container restart, not a negative spike', () => {
@@ -350,6 +376,14 @@ describe('ResourceChart', () => {
     ).toBeInTheDocument();
   });
 
+  it('labels the latest interval and reports sample lows, weighted average and peaks', async () => {
+    renderChart(grouped);
+    expect(await screen.findByText('Latest 1-minute average')).toBeVisible();
+    expect(screen.getByText('18.0%')).toBeVisible();
+    expect(screen.getByText('Low 3.0% · Average 10.0% · Peak 33.0%')).toBeVisible();
+    expect(screen.getByText('6 samples over the last hour.')).toBeVisible();
+  });
+
   it('says a break is missing history rather than leaving it unexplained', async () => {
     renderChart(
       series([
@@ -380,7 +414,8 @@ describe('ResourceChart', () => {
     for (const label of ['1h', '6h', '24h', '7d']) {
       expect(await screen.findByRole('radio', { name: label })).toBeInTheDocument();
     }
-    // One sample cannot be a line, and the readout says so rather than showing a blank chart.
+    // Six samples in one bucket still produce a single dot.
+    expect(await screen.findByText(/6 samples over the last hour/)).toBeVisible();
     expect(await screen.findByText(/not enough history to draw a line/i)).toBeInTheDocument();
   });
 });

@@ -122,9 +122,11 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
   const serverQuery = useServer(serverId);
   const server = serverQuery.data;
   const blueprintQuery = useBlueprint(server?.blueprintKey);
-  // Mounted unconditionally: hooks cannot be called behind a branch, and the socket is
-  // wanted from the moment the route opens rather than after the detail query settles.
-  const consoleState = useConsole(serverId);
+  // A viewer can read usage without receiving a single console line.
+  const consoleState = useConsole(
+    serverId,
+    serverQuery.isSuccess && serverQuery.data.permissions.includes('console.read'),
+  );
   // The Network tab issues the same query under the same key, so opening it is a cache hit
   // rather than a second request. It is worth one query here because the allocation on the
   // server record only carries the *bind* address — `0.0.0.0` — and this header sits next

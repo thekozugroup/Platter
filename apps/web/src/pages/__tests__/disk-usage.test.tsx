@@ -15,12 +15,23 @@ vi.mock('@/pages/server/ServerLayout', () => ({
   useServerScope: () => ({
     server: {
       id: 'srv_offline',
+      permissions: ['server.view', 'console.read'],
       limits: { diskMb: 1024, memoryMb: 1024, cpuCores: 1 },
       startedAt: null,
       lastCrashAt: null,
     },
     status: 'offline',
-    console: { stats: fixture.sample(), connectionState: 'open' },
+    console: {
+      stats: fixture.sample()
+        ? {
+            serverId: 'srv_offline',
+            status: 'offline',
+            sampledAt: new Date().toISOString(),
+            ...fixture.sample(),
+          }
+        : null,
+      connectionState: 'open',
+    },
   }),
 }));
 vi.mock('@/hooks/use-players.js', () => ({ useServerHealth: () => ({}) }));
@@ -60,7 +71,12 @@ it('distinguishes a failed live scan from an empty disk and marks historical rea
     data: { points: [{ avg: 999, timestamp: new Date().toISOString() }] },
   });
   fixture.sample.mockReturnValue({ diskUsageAvailable: false, diskBytes: 0 });
-  const { rerender } = render(<MonitoringPage />);
+  const client = createQueryClient();
+  const { rerender } = render(<MonitoringPage />, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
   expect(screen.getAllByText(/could not measure disk usage/i)).toHaveLength(2);
   expect(screen.queryByRole('meter', { name: 'Disk' })).toBeNull();
   expect(screen.queryByText('0 B')).toBeNull();

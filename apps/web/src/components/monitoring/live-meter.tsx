@@ -84,9 +84,9 @@ export function LiveMeter({
   if (isLoading) {
     return (
       <div className={cn('flex flex-col gap-3', className)}>
-        <Skeleton className="h-5 w-32 rounded-sm" />
+        <Skeleton className="h-5 w-32 max-w-full rounded-sm" />
         <Skeleton className="h-2.5 w-full rounded-pill" />
-        <Skeleton className="h-4 w-48 rounded-sm" />
+        <Skeleton className="h-4 w-48 max-w-full rounded-sm" />
       </div>
     );
   }

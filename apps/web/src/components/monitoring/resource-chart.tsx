@@ -1,6 +1,6 @@
 import { useId, useMemo } from 'react';
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts';
-import { formatBytes, formatPercent } from '@platter/shared';
+import { formatBytes, formatCount, formatPercent } from '@platter/shared';
 import { ErrorState } from '@/components/common/error-state';
 import {
   ChartContainer,
@@ -128,8 +128,10 @@ export interface SeriesStats {
 
 export interface BuiltSeries {
   rows: ChartRow[];
-  /** Real samples plotted, excluding the synthetic rows inserted to break a line. */
+  /** Plotted timestamps, excluding breaks. */
   pointCount: number;
+  /** Individual gauge readings contributing to the plotted averages. */
+  sampleCount: number;
   /** Breaks inserted because samples are missing. Surfaced in words, not just drawn. */
   gapCount: number;
   bucketMs: number;
@@ -166,9 +168,28 @@ export function buildSeries(
   // recharts renders by lifting the pen rather than joining the two sides.
   const perKey = new Map<string, Map<number, number | null>>();
 
+  const stats: Record<string, SeriesStats | null> = {};
+  let sampleCount = 0;
   for (const { key, response } of inputs) {
     const values = new Map<number, number | null>();
     const points = response?.points ?? [];
+    let sum = 0;
+    let count = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    let latest = 0;
+
+    // The line plots averages. A partial interval contributes only its
+    // own readings to the summary, including any short-lived peaks.
+    // Rates are computed here and each valid interval yields one rate.
+    function plot(at: number, value: number, samples = 1, low = value, high = value) {
+      values.set(at, value);
+      sum += value * samples;
+      count += samples;
+      min = Math.min(min, low);
+      max = Math.max(max, high);
+      latest = value;
+    }
 
     if (mode === 'rate') {
       for (let index = 1; index < points.length; index += 1) {
@@ -192,16 +213,19 @@ export function buildSeries(
           continue;
         }
 
-        values.set(end, ((current.avg - previous.avg) / deltaMs) * 1000);
+        plot(end, ((current.avg - previous.avg) / deltaMs) * 1000);
       }
     } else {
       for (const point of points) {
         const at = Date.parse(point.timestamp);
-        if (Number.isFinite(at)) values.set(at, point.avg);
+        if (!Number.isFinite(at) || point.samples <= 0) continue;
+        plot(at, point.avg, point.samples, point.min, point.max);
       }
     }
 
     perKey.set(key, values);
+    if (mode === 'value') sampleCount += count;
+    stats[key] = count ? { min, max, avg: sum / count, latest } : null;
   }
 
   const stamps = [...new Set([...perKey.values()].flatMap((values) => [...values.keys()]))].sort(
@@ -227,30 +251,12 @@ export function buildSeries(
     previous = at;
   }
 
-  const stats: Record<string, SeriesStats | null> = {};
-  for (const key of keys) {
-    const values = [...(perKey.get(key)?.values() ?? [])].filter(
-      (value): value is number => value !== null,
-    );
-    if (values.length === 0) {
-      stats[key] = null;
-      continue;
-    }
-    const total = values.reduce((sum, value) => sum + value, 0);
-    stats[key] = {
-      min: Math.min(...values),
-      max: Math.max(...values),
-      avg: total / values.length,
-      latest: values[values.length - 1] ?? 0,
-    };
-  }
-
   // A row with nothing in it is a break, whether this function inserted it or a counter
   // reset produced it. That count is what the readout turns into a sentence.
   const gapCount = rows.filter((row) => keys.every((key) => row[key] === null)).length;
   const pointCount = rows.filter((row) => keys.some((key) => row[key] !== null)).length;
 
-  return { rows, pointCount, gapCount, bucketMs, stats };
+  return { rows, pointCount, sampleCount, gapCount, bucketMs, stats };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -319,7 +325,7 @@ export const CHART_METRICS: Record<ChartMetric, MetricDefinition> = {
     caption: 'Players connected at each sample.',
     mode: 'value',
     series: [{ key: 'players', metric: 'players', label: 'Players', color: 'var(--chart-1)' }],
-    format: (value) => (value === 1 ? '1 player' : `${Math.round(value)} players`),
+    format: (value) => formatCount(Math.round(value * 10) / 10, 'player'),
     tick: (value) => String(Math.round(value)),
   },
   tps: {
@@ -448,7 +454,7 @@ export function ResourceChart({
           <div className="flex flex-wrap items-center gap-2">
             <SegmentGroup
               aria-label="Time range"
-              className="rounded-md"
+              className="flex-wrap rounded-md"
               onValueChange={({ value }) => onRangeChange(value as ChartRange)}
               value={range}
             >
@@ -635,6 +641,11 @@ function ChartReadout({ built, definition, range, isPending }: ChartReadoutProps
 
   const present = definition.series.filter((series) => built.stats[series.key]);
   if (present.length === 0) return null;
+  const interval = built.bucketMs < 60_000 ? '10-second' : `${built.bucketMs / 60_000}-minute`;
+  const observations =
+    definition.mode === 'rate'
+      ? formatCount(built.pointCount, 'data point')
+      : formatCount(built.sampleCount, 'sample');
 
   return (
     <div className="flex flex-col gap-3">
@@ -650,7 +661,7 @@ function ChartReadout({ built, definition, range, isPending }: ChartReadoutProps
                   className="size-2 shrink-0 rounded-[2px]"
                   style={{ backgroundColor: series.color }}
                 />
-                {definition.series.length > 1 ? `${series.label} now` : 'Now'}
+                {definition.mode === 'rate' ? `${series.label} now` : `Latest ${interval} average`}
               </dt>
               <dd className="mt-1 font-mono text-title-3 font-semibold text-label tabular">
                 {definition.format(stats.latest)}
@@ -665,9 +676,8 @@ function ChartReadout({ built, definition, range, isPending }: ChartReadoutProps
       </dl>
 
       <p className="text-caption text-label-tertiary">
-        {built.pointCount === 1
-          ? `One sample in ${describeRange(range)}. There is not enough history to draw a line yet.`
-          : `${built.pointCount.toLocaleString()} samples over ${describeRange(range)}.`}
+        {observations} over {describeRange(range)}.
+        {built.pointCount === 1 ? ' There is not enough history to draw a line yet.' : null}
         {built.gapCount > 0
           ? ` The line breaks ${built.gapCount === 1 ? 'once' : `${built.gapCount} times`}: nothing was recorded there, because the server was not running or Platter was not either.`
           : null}

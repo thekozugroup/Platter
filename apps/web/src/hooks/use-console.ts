@@ -83,7 +83,7 @@ export interface UseConsoleResult extends BufferState {
   clear: () => void;
 }
 
-export function useConsole(serverId: string): UseConsoleResult {
+export function useConsole(serverId: string, enabled = true): UseConsoleResult {
   const queryClient = useQueryClient();
   const [historyGap, setHistoryGap] = useState(false);
   const [buffer, setBuffer] = useState(emptyBuffer);
@@ -126,6 +126,11 @@ export function useConsole(serverId: string): UseConsoleResult {
     setStats(null);
     setNotice(null);
     setCanWrite(false);
+
+    if (!enabled) {
+      setConnectionState('closed');
+      return;
+    }
 
     const socket = new ConsoleSocket(serverId, {
       onLog: (line) => {
@@ -173,6 +178,7 @@ export function useConsole(serverId: string): UseConsoleResult {
       },
       onStatus: (status, exitCode) => {
         setServerStatus(status);
+        setStats((previous) => (previous?.status === status ? previous : null));
         setLastExitCode(exitCode);
         // Keeps every other screen reading this server's status (the header pill, the
         // dashboard grid) in sync without waiting for their own next poll.
@@ -185,11 +191,16 @@ export function useConsole(serverId: string): UseConsoleResult {
         void queryClient.invalidateQueries({ queryKey: queryKeys.servers.lists });
       },
       onStats: (nextStats) => {
+        if (nextStats.serverId !== serverId) return;
         setStats(nextStats);
         queryClient.setQueryData(queryKeys.servers.stats(serverId), nextStats);
       },
       onStateChange: (state, detail) => {
         setConnectionState(state);
+        if (state !== 'open') {
+          setStats(null);
+          setServerStatus(null);
+        }
         setCanWrite(state === 'open' ? (detail?.canWrite ?? false) : false);
       },
       onError: (message) => setNotice(message),
@@ -204,7 +215,7 @@ export function useConsole(serverId: string): UseConsoleResult {
       socket.close();
       socketRef.current = null;
     };
-  }, [serverId, queryClient, flush]);
+  }, [serverId, queryClient, flush, enabled]);
 
   const sendCommand = useCallback(
     (command: string) => socketRef.current?.sendCommand(command) ?? false,
@@ -223,14 +234,14 @@ export function useConsole(serverId: string): UseConsoleResult {
   const dismissNotice = useCallback(() => setNotice(null), []);
 
   return {
-    ...buffer,
-    historyGap,
-    connectionState,
-    serverStatus,
-    lastExitCode,
-    canWrite,
-    stats,
-    notice,
+    ...(enabled ? buffer : emptyBuffer()),
+    historyGap: enabled && historyGap,
+    connectionState: enabled ? connectionState : 'closed',
+    serverStatus: enabled ? serverStatus : null,
+    lastExitCode: enabled ? lastExitCode : null,
+    canWrite: enabled && canWrite,
+    stats: enabled ? stats : null,
+    notice: enabled ? notice : null,
     dismissNotice,
     sendCommand,
     requestBacklog,

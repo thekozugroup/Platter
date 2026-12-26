@@ -104,3 +104,62 @@ it('keeps cleared output hidden on automatic replay while accepting new lines an
   expect(result.current.lines).toEqual([line(1)]);
   expect(result.current.historyGap).toBe(true);
 });
+
+it('waits for console access and forgets its readings on disconnect or revocation', () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('WebSocket', Wire);
+  api.setAccessToken('fixture');
+  const client = createQueryClient();
+  const { rerender, result } = renderHook((enabled) => useConsole('srv_first', enabled), {
+    initialProps: false,
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  expect(connections).toHaveLength(0);
+  rerender(true);
+  const first = connections[0]!;
+  const stats = {
+    serverId: 'srv_first',
+    status: 'running',
+    cpuPercent: 17,
+    memoryBytes: 100,
+    memoryLimitBytes: 300,
+    diskBytes: 30,
+    networkRxBytes: 0,
+    networkTxBytes: 0,
+    uptimeSeconds: 10,
+    playersOnline: null,
+    playersMax: null,
+    sampledAt: new Date().toISOString(),
+  };
+  act(() => {
+    first.frame({ type: 'ready', serverId: 'srv_first', status: 'running', canWrite: true });
+    first.frame({ type: 'stats', stats: { ...stats, serverId: 'srv_other' } });
+  });
+  expect(result.current.stats).toBeNull();
+  act(() => first.frame({ type: 'stats', stats }));
+  expect(result.current.stats?.cpuPercent).toBe(17);
+  act(() => first.dispatchEvent(new CloseEvent('close', { code: 1006 })));
+  expect(result.current.stats).toBeNull();
+  expect(result.current.connectionState).toBe('reconnecting');
+  rerender(false);
+  act(() => {
+    vi.advanceTimersByTime(60000);
+  });
+  expect(connections).toHaveLength(1);
+  rerender(true);
+  const next = connections[1]!;
+  act(() => {
+    next.frame({ type: 'ready', serverId: 'srv_first', status: 'running', canWrite: true });
+    next.frame({ type: 'stats', stats });
+    next.frame({ type: 'logs', lines: [line(1)] });
+  });
+  expect(result.current.lines).toHaveLength(1);
+  rerender(false);
+  expect(next.close).toHaveBeenCalledOnce();
+  expect(result.current.stats).toBeNull();
+  expect(result.current.lines).toEqual([]);
+  expect(result.current.canWrite).toBe(false);
+  expect(result.current.connectionState).toBe('closed');
+});
