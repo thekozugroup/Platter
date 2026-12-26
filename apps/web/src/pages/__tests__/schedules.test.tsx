@@ -19,7 +19,10 @@ import { toast } from '@/components/ui/toast';
 import { scheduleRefreshDelay, useSchedules } from '@/hooks/use-schedules';
 import { SchedulesPage } from '@/pages/server/SchedulesPage';
 
-const scope = vi.hoisted(() => ({ server: { id: 'srv_a', permissions: [] as string[] } }));
+const scope = vi.hoisted(() => ({
+  blueprint: { features: { console: true } },
+  server: { id: 'srv_a', permissions: [] as string[] },
+}));
 vi.mock('@/pages/server/ServerLayout', () => ({
   SECTION_HEADING: '',
   useServerScope: () => scope,
@@ -81,6 +84,7 @@ const actions = () =>
   screen.findByRole('button', { name: 'Actions for Nightly restart' }, { timeout: 5000 });
 const refresh = () => screen.getByRole('button', { name: 'Refresh' });
 afterEach(() => {
+  scope.blueprint.features.console = true;
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -571,4 +575,37 @@ it('removes cached command text from the list and dialog as soon as console perm
   expect(await screen.findByRole('dialog')).not.toHaveTextContent(/hidden-test/);
   expect(screen.queryByDisplayValue('say hidden-test')).toBeNull();
   expect(post).not.toHaveBeenCalled();
+});
+
+it('can pause but never run or resume legacy commands on images that only provide logs', async () => {
+  scope.blueprint.features.console = false;
+  const command = job({ action: 'command', payload: 'save-off' });
+  const { user, patch, get, post } = setup([command], [...grants, 'console.write']);
+  const trigger = await actions();
+  expect(screen.getByText(/cannot run scheduled commands/)).toBeVisible();
+  expect(screen.queryByText(/Next run/)).toBeNull();
+  get.mockResolvedValue({ data: [{ ...command, enabled: false, nextRunAt: null }] });
+  await user.click(screen.getByLabelText('Pause Nightly restart'));
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith(
+      '/servers/srv_a/schedules/sch_1',
+      { enabled: false },
+      condition,
+    ),
+  );
+  expect(await screen.findByText('Paused')).toBeVisible();
+  expect(screen.queryByLabelText('Resume Nightly restart')).toBeNull();
+  await user.click(trigger);
+  expect(await screen.findByRole('menuitem', { name: /Delete/ })).toBeVisible();
+  expect(screen.queryByRole('menuitem', { name: 'Run it now' })).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+it('removes the command-only creation option as soon as blueprint capability resolves', async () => {
+  const access = [read, write, 'console.write'];
+  const { update } = setup([], access);
+  expect(await screen.findByRole('button', { name: 'New schedule' })).toBeVisible();
+  scope.blueprint.features.console = false;
+  update(access);
+  expect(screen.queryByRole('button', { name: 'New schedule' })).toBeNull();
+  expect(await screen.findByText('Schedule a restart or a backup.')).toBeVisible();
 });

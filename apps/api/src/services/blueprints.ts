@@ -14,7 +14,7 @@ import {
   type BlueprintDefinition,
   type BlueprintServerContext,
 } from '../blueprints/index.js';
-import { internal, notFound, zodDetails } from '../lib/errors.js';
+import { internal, invalidState, notFound, zodDetails } from '../lib/errors.js';
 
 /**
  * The catalogue, parsed once at import.
@@ -311,6 +311,19 @@ export function getBlueprint(key: string): Blueprint {
   const blueprint = CATALOGUE.get(key);
   if (!blueprint) throw notFound('blueprint');
   return blueprint;
+}
+
+// An older custom definition may be missing. Keep its existing console usable
+// and honour an explicit opt-out on any blueprint still in the catalogue.
+export function supportsConsoleInput(key: string): boolean {
+  return CATALOGUE.get(key)?.features.console !== false;
+}
+
+export const READ_ONLY_CONSOLE =
+  'This game has a read-only console. You can view logs but cannot send commands.';
+
+export function assertConsoleInput(key: string): void {
+  if (!supportsConsoleInput(key)) throw invalidState(READ_ONLY_CONSOLE);
 }
 
 export function hasBlueprint(key: string): boolean {

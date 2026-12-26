@@ -26,6 +26,7 @@ import {
 } from '../plugins/auth.js';
 import { badRequest, conflict, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
+import { assertConsoleInput, READ_ONLY_CONSOLE } from '../services/blueprints.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
   computeNextRun,
@@ -80,7 +81,7 @@ function revisionOf(row: ScheduleRow) {
 
 // Runtime exceptions can contain file paths or commands. Only fixed
 // scheduler explanations belong on the wire, including mutation replies.
-const publicReasons = new Set<string>(Object.values(SCHEDULE_RUN_REASONS));
+const publicReasons = new Set<string>([...Object.values(SCHEDULE_RUN_REASONS), READ_ONLY_CONSOLE]);
 
 function toScheduleWire(row: ScheduleRow, permissions: ReadonlySet<ServerPermission>): Schedule {
   return {
@@ -143,8 +144,10 @@ async function loadOwnedSchedule(
 async function assertMayScheduleAction(
   request: Parameters<typeof assertServerPermission>[0],
   action: ScheduleAction,
+  pauseOnly = false,
 ): Promise<void> {
   await assertServerPermission(request, SCHEDULE_ACTION_PERMISSION[action]);
+  if (action === 'command' && !pauseOnly) assertConsoleInput(requireServer(request).blueprintKey);
 }
 
 const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
@@ -302,7 +305,10 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       // The resulting action, which is the one this schedule will fire. Not also the action
       // it is replacing: `DELETE` needs only `schedules.write`, so demanding permission for
       // the outgoing action would add friction without closing anything.
-      await assertMayScheduleAction(request, merged.action);
+      // A legacy command may still need pausing after a game becomes
+      // read-only. Never let an edit or an activation use this exception.
+      const pauseOnly = patch.enabled === false && Object.keys(patch).length === 1;
+      await assertMayScheduleAction(request, merged.action, pauseOnly);
 
       const nextRunAt = merged.enabled
         ? computeNextRun(merged.cron, merged.timezone, new Date())

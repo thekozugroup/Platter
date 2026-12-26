@@ -52,7 +52,7 @@ const CONNECTION_COPY: Record<
 };
 
 export function ConsolePage() {
-  const { server, console: live, status } = useServerScope();
+  const { server, blueprint, console: live, status } = useServerScope();
   const { notice, dismissNotice } = live;
 
   /*
@@ -66,6 +66,16 @@ export function ConsolePage() {
     toast.create({ title: 'Console', description: notice, type: 'warning' });
     dismissNotice();
   }, [notice, dismissNotice]);
+
+  if (!server.permissions.includes('console.read')) {
+    return (
+      <PageBody>
+        <p className="max-w-prose text-subhead text-label-secondary" role="status">
+          You need permission to read this server’s console. Ask the server owner for access.
+        </p>
+      </PageBody>
+    );
+  }
 
   const connection = CONNECTION_COPY[live.connectionState] ?? CONNECTION_COPY.closed;
   const stats = live.stats;
@@ -144,14 +154,20 @@ export function ConsolePage() {
         serverName={server.name}
       />
 
-      <ConsoleInput
-        canWrite={live.canWrite}
-        connectionState={live.connectionState}
-        onSubmit={live.sendCommand}
-        serverId={server.id}
-        serverName={server.name}
-        serverStatus={status}
-      />
+      {blueprint?.features.console === false ? (
+        <p className="max-w-prose text-subhead text-label-secondary">
+          This server image provides logs only. It cannot accept commands through the console.
+        </p>
+      ) : (
+        <ConsoleInput
+          canWrite={live.canWrite}
+          connectionState={live.connectionState}
+          onSubmit={live.sendCommand}
+          serverId={server.id}
+          serverName={server.name}
+          serverStatus={status}
+        />
+      )}
     </PageBody>
   );
 }

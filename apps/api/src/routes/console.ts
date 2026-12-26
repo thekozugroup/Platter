@@ -18,7 +18,7 @@ import { getLogHub } from '../orchestration/log-buffer.js';
 import { getDriverForNode } from '../orchestration/registry.js';
 import { parseServerPermissions, presentStatus, getServerStats } from '../services/servers.js';
 import { recordAudit } from '../services/audit.js';
-import { getBlueprint } from '../services/blueprints.js';
+import { getBlueprint, supportsConsoleInput } from '../services/blueprints.js';
 import { sendCommand } from '../services/lifecycle.js';
 import { websocketConnections } from '../services/metrics.js';
 import type { AuthContext } from '../plugins/auth.js';
@@ -116,8 +116,9 @@ async function resolveAccess(
   if (!server) return null;
 
   const status = presentStatus(server);
+  const acceptsInput = supportsConsoleInput(server.blueprintKey);
   if (roleAtLeast(auth.user.role, 'admin') || server.ownerId === auth.user.id) {
-    return { status, canWrite: true };
+    return { status, canWrite: acceptsInput };
   }
 
   const subuser = await prisma.serverSubuser.findUnique({
@@ -128,7 +129,7 @@ async function resolveAccess(
 
   const granted = parseServerPermissions(subuser.permissions, serverId, log);
   if (!granted.includes('console.read')) return null;
-  return { status, canWrite: granted.includes('console.write') };
+  return { status, canWrite: acceptsInput && granted.includes('console.write') };
 }
 
 const consoleRoutes: FastifyPluginAsync = async (fastify) => {

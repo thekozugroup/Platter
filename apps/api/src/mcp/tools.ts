@@ -1046,8 +1046,8 @@ const sendConsoleCommandTool = defineTool({
   name: 'send_console_command',
   title: 'Send a console command',
   description:
-    'Sends one command to a running server, exactly as typing it into the web console would. ' +
-    'The server must be running.\n' +
+    'Sends one command to a running server whose blueprint accepts console input. ' +
+    'Use get_logs to read output from a read-only console.\n' +
     "When the game speaks RCON and Platter can reach it, the command goes over RCON and the game's " +
     "reply comes back in `output`. Otherwise it is written to the container's stdin, which is " +
     'fire-and-forget: `output` is null and the result only shows up in the log — read it with ' +

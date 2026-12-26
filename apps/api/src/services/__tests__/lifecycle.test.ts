@@ -328,6 +328,30 @@ describe('installServer', () => {
   });
 });
 
+describe('game console capabilities', () => {
+  it('signals the Zomboid wrapper once and refuses direct commands including scheduled ones', async () => {
+    await seed({ blueprintKey: 'project-zomboid', autoStart: true });
+    const driver = await driverFor();
+    const create = vi.spyOn(driver, 'recreate');
+    const write = vi.spyOn(driver, 'writeStdin');
+    const signal = vi.spyOn(driver, 'stop');
+    await lifecycle.installServer(SERVER_ID);
+    getLogHub(SERVER_ID).append({ stream: 'stdout', content: 'SERVER STARTED' });
+    await waitForStatus('running');
+    expect(create.mock.calls[0]![0].interactive).toBe(false);
+    await expect(lifecycle.sendCommand(SERVER_ID, 'players')).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    await lifecycle.stopServer(SERVER_ID);
+    expect(signal).toHaveBeenCalledExactlyOnceWith(SERVER_ID, {
+      signal: 'SIGTERM',
+      timeoutSeconds: 120,
+    });
+    expect(write).not.toHaveBeenCalled();
+    expect(await statusOf()).toBe('offline');
+  });
+});
+
 describe('power actions', () => {
   beforeEach(async () => {
     await seed();

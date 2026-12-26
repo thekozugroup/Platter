@@ -49,7 +49,7 @@ export const projectZomboidBlueprint: BlueprintDefinition = {
     'Platter sizes the Java heap from the container limit and leaves headroom outside it, which',
     'is what stops the kernel killing the server without warning. Workshop mods are listed by id',
     'below and downloaded at start; the ids and the mod names both have to be right or the',
-    'server starts without them.',
+    'server starts without them. The console shows logs only. Use Stop to save and exit.',
   ].join(' '),
   category: 'survival',
   image: 'renegademaster/zomboid-dedicated-server:2.5.0',
@@ -103,7 +103,7 @@ export const projectZomboidBlueprint: BlueprintDefinition = {
     {
       key: 'RCON_PASSWORD',
       label: 'RCON password',
-      description: 'Required for the console, scheduled commands and the player list.',
+      description: 'The server wrapper uses RCON to save and quit when you stop the game.',
       type: 'password',
       default: null,
       required: true,
@@ -224,22 +224,21 @@ export const projectZomboidBlueprint: BlueprintDefinition = {
       'Segmentation fault',
       'Address already in use',
     ],
-    // Zomboid's console output does not name players reliably across versions. The player list
-    // comes from the RCON `players` command instead, which is exact.
+    // Logs do not name players reliably and the panel has no Zomboid RCON parser.
     playerJoin: [],
     playerLeave: [],
   },
   stop: {
-    // `quit` is Zomboid's own save-and-exit. Signalling the JVM instead leaves the world at the
-    // last autosave, which by default is fifteen minutes of play ago.
-    strategy: 'command',
-    command: 'quit',
+    // v2.5.0 run_server.sh backgrounds the game without stdin. Its SIGTERM
+    // trap sends the game's save-and-quit command over the wrapper's own RCON.
+    strategy: 'signal',
+    command: null,
     signal: 'SIGTERM',
     timeoutSeconds: 120,
   },
   // The saves, config and logs live here; the game install itself is disposable and is
   // re-downloaded by SteamCMD.
   dataPath: '/home/steam/Zomboid',
-  features: { console: true, rcon: true, mods: false, worldUpload: true, playerList: true },
+  features: { console: false, rcon: true, mods: false, worldUpload: true, playerList: false },
   docsUrl: 'https://github.com/Renegade-Master/zomboid-dedicated-server',
 };

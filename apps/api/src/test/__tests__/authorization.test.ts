@@ -1088,6 +1088,78 @@ describe('manual scheduler dispatch', () => {
     return { add, run, read, edit, list, url, owner };
   }
 
+  it('keeps old command schedules manageable on a read-only console without allowing new commands', async () => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    const base = BASE + '/servers/' + serverId;
+    const url = base + '/schedules';
+    const headers = authHeaders(owner);
+    const add = () =>
+      app.inject({
+        method: 'POST',
+        url,
+        headers,
+        payload: { name: 'Broadcast', cron: '0 4 * * *', action: 'command', payload: 'say hello' },
+      });
+    const first = await add();
+    const second = await add();
+    expect(first.statusCode).toBe(201);
+    expect(second.statusCode).toBe(201);
+    const item = url + '/' + first.json<{ id: string }>().id;
+    const other = url + '/' + second.json<{ id: string }>().id;
+    await prisma.server.update({
+      where: { id: serverId },
+      data: { blueprintKey: 'project-zomboid', status: 'running' },
+    });
+    const writer = await addCollaborator(serverId, ['server.view', 'schedules.write']);
+    const editor = await addCollaborator(serverId, [
+      'server.view',
+      'schedules.write',
+      'console.write',
+    ]);
+    const patch = (payload: Record<string, unknown>, user = owner) =>
+      app.inject({ method: 'PATCH', url: item, headers: authHeaders(user), payload });
+    const send = await app.inject({
+      method: 'POST',
+      url: base + '/command',
+      headers,
+      payload: { command: 'say hello' },
+    });
+    expect(send.statusCode).toBe(409);
+    expect(send.body).toContain('read-only');
+    const denied = await app.inject({
+      method: 'POST',
+      url: base + '/command',
+      headers: authHeaders(writer),
+      payload: { command: 'say hello' },
+    });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.body).not.toContain('read-only');
+    // Existing timers bypass the REST guard. The dispatcher must leave a
+    // specific, public reason without reporting a successful delivery.
+    await scheduler.runScheduleNow(second.json<{ id: string }>().id);
+    await scheduler.drainScheduleRuns();
+    const skipped = await app.inject({ method: 'GET', url: other, headers });
+    expect(skipped.json()).toMatchObject({
+      lastRunStatus: 'skipped',
+      lastRunError: expect.stringContaining('read-only'),
+    });
+    expect((await add()).statusCode).toBe(409);
+    expect((await app.inject({ method: 'POST', url: item + '/run', headers })).statusCode).toBe(
+      409,
+    );
+    expect((await patch({ enabled: false }, writer)).statusCode).toBe(403);
+    expect((await patch({ enabled: false, payload: 'save' }, editor)).statusCode).toBe(409);
+    const pause = await patch({ enabled: false }, editor);
+    expect(pause.statusCode).toBe(200);
+    expect(pause.json()).toMatchObject({ enabled: false, payload: 'say hello', lastRunAt: null });
+    expect((await patch({ enabled: true })).statusCode).toBe(409);
+    expect((await patch({ action: 'backup' })).statusCode).toBe(200);
+    expect(
+      (await app.inject({ method: 'DELETE', url: other, headers: authHeaders(writer) })).statusCode,
+    ).toBe(200);
+  });
+
   it('rejects a changed schedule after the original action was authorized', async () => {
     const { add, run } = await fixture();
     const id = await add('backup');

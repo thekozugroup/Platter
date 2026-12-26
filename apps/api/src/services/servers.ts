@@ -51,7 +51,7 @@ import {
   releasePorts,
   releaseReservations,
 } from './allocations.js';
-import { getBlueprint } from './blueprints.js';
+import { assertConsoleInput, getBlueprint } from './blueprints.js';
 import { liveDiskUsage } from './disk-usage.js';
 import { installServer, withServerLock, withStoppedServer } from './lifecycle.js';
 import { resolveConnectStrings } from './network.js';
@@ -1174,6 +1174,7 @@ export async function getServerStats(server: ServerRecord): Promise<ServerStats>
  * audited. Rejected rather than trimmed for exactly that reason.
  */
 export function assertSendableCommand(server: ServerRecord, command: string): void {
+  assertConsoleInput(server.blueprintKey);
   if (/[\r\n]/.test(command)) throw badRequest('A console command cannot span multiple lines.');
   if (command.trim().length === 0) throw badRequest('Enter a command to send.');
 

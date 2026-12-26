@@ -656,7 +656,8 @@ function toRequest(form: FormState): CreateScheduleRequest {
 // =======================================================================================
 
 export function SchedulesPage() {
-  const { server } = useServerScope();
+  const { server, blueprint } = useServerScope();
+  const supportsCommands = blueprint?.features.console !== false;
   if (
     !server.permissions.includes('schedules.read') &&
     !server.permissions.includes('schedules.write')
@@ -668,7 +669,8 @@ export function SchedulesPage() {
     );
   return (
     <ScheduleBoard
-      key={server.id + ':' + server.permissions.join(',')}
+      key={server.id + ':' + server.permissions.join(',') + ':' + supportsCommands}
+      supportsCommands={supportsCommands}
       serverId={server.id}
       permissions={server.permissions}
     />
@@ -680,9 +682,11 @@ export function SchedulesPage() {
 const ScheduleBoard = memo(function ScheduleBoard({
   serverId,
   permissions,
+  supportsCommands,
 }: {
   serverId: string;
   permissions: readonly ServerPermission[];
+  supportsCommands: boolean;
 }) {
   const canRead = permissions.includes('schedules.read');
   const schedules = useSchedules(serverId, canRead);
@@ -692,7 +696,10 @@ const ScheduleBoard = memo(function ScheduleBoard({
   const remove = useDeleteSchedule(serverId);
   const canWrite = permissions.includes('schedules.write');
   const allowed = (Object.keys(ACTION_LABELS) as ScheduleAction[]).filter(
-    (action) => canWrite && permissions.includes(SCHEDULE_ACTION_PERMISSION[action]),
+    (action) =>
+      canWrite &&
+      (action !== 'command' || supportsCommands) &&
+      permissions.includes(SCHEDULE_ACTION_PERMISSION[action]),
   );
   const pending = useMutationState({
     filters: { mutationKey: [...queryKeys.schedules.all(serverId), 'run'], status: 'pending' },
@@ -901,7 +908,11 @@ const ScheduleBoard = memo(function ScheduleBoard({
         {canRead && schedules.isSuccess && rows.length === 0 && !showForm ? (
           <EmptyState
             className="px-0 wrap-anywhere"
-            description="Schedules run a restart, a backup, or a console command at times you choose."
+            description={
+              supportsCommands
+                ? 'Schedule a restart, a backup or a console command.'
+                : 'Schedule a restart or a backup.'
+            }
             icon={<Clock />}
             size="sm"
             title="Nothing is scheduled"
@@ -938,6 +949,8 @@ const ScheduleBoard = memo(function ScheduleBoard({
                 stale={stale}
                 canWrite={canWrite}
                 canRun={allowed.includes(schedule.action)}
+                unsupportedCommand={!supportsCommands && schedule.action === 'command'}
+                canPauseCommand={canSeeCommands}
                 canEdit={allowed.length > 0}
                 runPending={pending.includes(schedule.id)}
                 schedule={schedule}
@@ -1331,6 +1344,8 @@ function ScheduleRow({
   stale,
   canWrite,
   canRun,
+  unsupportedCommand,
+  canPauseCommand,
   canEdit,
   onEdit,
   onDelete,
@@ -1340,6 +1355,8 @@ function ScheduleRow({
   stale: boolean;
   canWrite: boolean;
   canRun: boolean;
+  unsupportedCommand: boolean;
+  canPauseCommand: boolean;
   canEdit: boolean;
   onEdit: () => void;
   onDelete: () => void;
@@ -1429,7 +1446,14 @@ function ScheduleRow({
             <code className="text-caption text-label-secondary">{schedule.cron}</code>
           </AdvancedOnly>
         ) : null}
-        {schedule.enabled && schedule.nextRunAt ? (
+        {unsupportedCommand ? (
+          <p className="text-caption text-label">
+            This server image cannot run scheduled commands.
+            {schedule.enabled && canWrite && canPauseCommand
+              ? ' Pause this schedule to stop further attempts.'
+              : null}
+          </p>
+        ) : schedule.enabled && schedule.nextRunAt ? (
           <p className="text-caption text-label-secondary tabular">
             Next run <time dateTime={schedule.nextRunAt}>{localDate(schedule.nextRunAt)}</time>
           </p>
@@ -1466,7 +1490,7 @@ function ScheduleRow({
       </div>
       {canWrite ? (
         <div className="flex flex-wrap max-w-full items-center gap-3">
-          {canRun ? (
+          {canRun || (unsupportedCommand && canPauseCommand && schedule.enabled) ? (
             <div className="flex items-center gap-2">
               <Switch
                 aria-label={`${schedule.enabled ? 'Pause' : 'Resume'} ${schedule.name}`}
@@ -1475,7 +1499,7 @@ function ScheduleRow({
                 readOnly={blocked}
                 aria-disabled={blocked}
                 onCheckedChange={({ checked }) => {
-                  if (blocked) return;
+                  if (blocked || (unsupportedCommand && checked)) return;
                   toggle.mutate(
                     { ...target(schedule), enabled: checked === true },
                     {

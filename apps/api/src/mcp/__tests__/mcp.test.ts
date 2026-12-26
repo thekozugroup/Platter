@@ -481,6 +481,37 @@ describe('destructive tools', () => {
     }
   });
 
+  it('refuses commands for a read-only console even if the game speaks RCON', async () => {
+    await prisma.server.update({
+      where: { id: SERVER_ID },
+      data: { status: 'running', blueprintKey: 'project-zomboid' },
+    });
+    const session = await connect(fullKey.token);
+    try {
+      const result = await call(session.client, 'send_console_command', {
+        serverId: SERVER_ID,
+        command: 'players',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.text).toMatch(/read-only/i);
+      const reader = await connect(viewOnlyKey.token);
+      try {
+        const denied = await call(reader.client, 'send_console_command', {
+          serverId: SERVER_ID,
+          command: 'players',
+        });
+        expect(denied.isError).toBe(true);
+        expect(denied.text).toContain('forbidden');
+        expect(denied.text).not.toContain('read-only');
+      } finally {
+        await reader.close();
+      }
+      expect(await prisma.auditLog.count({ where: { action: 'server.command' } })).toBe(0);
+    } finally {
+      await session.close();
+    }
+  });
+
   it('refuses a stop without confirmation', async () => {
     await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'running' } });
     const session = await connect(fullKey.token);

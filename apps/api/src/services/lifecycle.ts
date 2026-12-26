@@ -31,7 +31,12 @@ import type {
 import { dropLogHub, getLogHub } from '../orchestration/log-buffer.js';
 import { getDriver, getDriverForNode } from '../orchestration/registry.js';
 import { reconcileBindAddresses, releasePorts, toServerAllocation } from './allocations.js';
-import { buildEnvironment, getBlueprint, renderFileTemplates } from './blueprints.js';
+import {
+  assertConsoleInput,
+  buildEnvironment,
+  getBlueprint,
+  renderFileTemplates,
+} from './blueprints.js';
 import { advertiseServer, withdrawServer } from './network.js';
 import { forgetPlayerHistory } from './players.js';
 import { purgeServerProposals } from './proposals.js';
@@ -1284,6 +1289,9 @@ export async function sendCommand(
   actorId: string | null = null,
 ): Promise<void> {
   const { server, driver } = await loadServer(serverId);
+
+  // Scheduled commands can outlive a blueprint's support for stdin.
+  assertConsoleInput(server.blueprintKey);
 
   // stdin is line-oriented: a newline inside the value is a second command that nobody
   // authorised and nothing audited. Rejected rather than trimmed for that reason.

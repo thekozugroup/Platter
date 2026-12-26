@@ -115,7 +115,7 @@ describe('console socket handshake', () => {
 const wait = (check: () => void | Promise<void>) =>
   vi.waitFor(check, { timeout: 5000, interval: 10 });
 
-async function viewer() {
+async function viewer(accessToken = token) {
   const previous = new Set(app.websocketServer.clients);
   const frames: ServerMessage[] = [];
   const client = open();
@@ -128,7 +128,7 @@ async function viewer() {
   });
   const peer = [...app.websocketServer.clients].find((current) => !previous.has(current));
   if (!peer) throw new Error('missing console transport');
-  const authenticate = () => client.send(JSON.stringify({ type: 'auth', token }));
+  const authenticate = () => client.send(JSON.stringify({ type: 'auth', token: accessToken }));
   const ready = async () => {
     authenticate();
     await wait(() => expect(frames.some((f) => f.type === 'logs')).toBe(true));
@@ -338,6 +338,51 @@ describe('console flow control', () => {
     expect(getLogHub(serverId).subscriberCount).toBe(0);
     await wait(() => expect(connection.client.readyState).toBe(WebSocket.CLOSED));
   });
+
+  it.each(['owner', 'writer', 'reader'])(
+    'keeps a %s connected to logs when a blueprint disables input',
+    async (role) => {
+      let accessToken = token;
+      if (role !== 'owner') {
+        const member = await createTestUser('member');
+        const permissions = ['server.view', 'console.read'];
+        if (role === 'writer') permissions.push('console.write');
+        await prisma.serverSubuser.create({
+          data: {
+            id: 'sub_console_' + role,
+            userId: member.id,
+            serverId,
+            permissions: JSON.stringify(permissions),
+          },
+        });
+        accessToken = member.accessToken;
+      }
+      await prisma.server.update({ where: { id: serverId }, data: { blueprintKey: 'valheim' } });
+      try {
+        const command = vi.spyOn(lifecycle, 'sendCommand');
+        const connection = await viewer(accessToken);
+        await connection.ready();
+        expect(connection.frames.find((f) => f.type === 'ready')).toMatchObject({
+          canWrite: false,
+        });
+        connection.client.send(JSON.stringify({ type: 'command', command: 'hello' }));
+        await wait(() =>
+          expect(connection.frames).toContainEqual(
+            expect.objectContaining({ type: 'error', code: 'forbidden' }),
+          ),
+        );
+        expect(command).not.toHaveBeenCalled();
+        expect(connection.client.readyState).toBe(WebSocket.OPEN);
+        getLogHub(serverId).system('still listening');
+        await wait(() => expect(JSON.stringify(connection.frames)).toContain('still listening'));
+      } finally {
+        await prisma.server.update({
+          where: { id: serverId },
+          data: { blueprintKey: 'minecraft-java' },
+        });
+      }
+    },
+  );
 
   it('declines excess commands during an outstanding write without closing the viewer', async () => {
     const connection = await viewer();
