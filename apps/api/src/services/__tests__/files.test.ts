@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import {
   chmod,
@@ -17,6 +18,7 @@ import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { create as tarCreate } from 'tar';
+import { LIMITS } from '@platter/shared';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -348,10 +350,12 @@ describe('listing and metadata', () => {
 
   it('caps a read at the byte limit and flags it as truncated', async () => {
     const big = 'A'.repeat(8 * 1024 * 1024 + 100);
-    await files.writeServerFile(SERVER_ID, 'huge.log', big);
+    await writeFile(path.join(root(), 'huge.log'), big);
 
     const result = await files.readServerFile(SERVER_ID, 'huge.log');
     expect(result.truncated).toBe(true);
+    expect(result.editable).toBe(false);
+    expect(result.sha256).toBeUndefined();
     expect(result.content).toHaveLength(8 * 1024 * 1024);
   });
 });
@@ -834,5 +838,103 @@ describe('symlinks are objects, not the things they point at', () => {
     expect(entries).toContain('moved');
     expect(entries).not.toContain('link');
     expect(await readdir(path.join(root(), 'realdir'))).toEqual(['keep.txt']);
+  });
+});
+
+describe('text editor revisions', () => {
+  const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+  const save = (content: string, ifSha256?: string, createOnly = false) =>
+    files.writeServerFile(SERVER_ID, 'edit.txt', content, createOnly, undefined, ifSha256);
+
+  it('round trips exact bytes including BOM, CRLF, Unicode and the empty file', async () => {
+    const content = '\uFEFFfirst\r\n世界 🌎\r\n';
+    await writeFile(path.join(root(), 'edit.txt'), content);
+    const snapshot = await files.readServerFile(SERVER_ID, 'edit.txt');
+    expect(snapshot).toMatchObject({
+      content,
+      sha256: digest(content),
+      editable: true,
+      sizeBytes: Buffer.byteLength(content),
+    });
+    const update = await save('', snapshot.sha256);
+    expect(update.sha256).toBe(digest(''));
+    expect((await files.readServerFile(SERVER_ID, 'edit.txt')).sha256).toBe(update.sha256);
+    const next = await save('now edited', update.sha256);
+    expect(next.sha256).toBe(digest('now edited'));
+    expect(await readFile(path.join(root(), 'edit.txt'), 'utf8')).toBe('now edited');
+  });
+
+  it('refuses stale and missing revisions and never combines them with createOnly', async () => {
+    const previous = await save('old', undefined, true);
+    await writeFile(path.join(root(), 'edit.txt'), 'new');
+    await expect(save('edit', previous.sha256)).rejects.toMatchObject({ code: 'conflict' });
+    expect(await readFile(path.join(root(), 'edit.txt'), 'utf8')).toBe('new');
+    await rm(path.join(root(), 'edit.txt'));
+    await expect(save('edit', previous.sha256)).rejects.toMatchObject({ code: 'conflict' });
+    await expect(save('edit', previous.sha256, true)).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    await expect(save('edit', 'invalid')).rejects.toMatchObject({ code: 'bad_request' });
+    expect(await readdir(root())).toEqual([]);
+    await save('old client');
+    await save('updated unconditionally');
+    expect(await readFile(path.join(root(), 'edit.txt'), 'utf8')).toBe('updated unconditionally');
+  });
+
+  it('allows only one of two different saves from the same revision', async () => {
+    const initial = await save('initial');
+    const results = await Promise.allSettled([
+      save('A', initial.sha256),
+      save('B', initial.sha256),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find((r) => r.status === 'rejected')).toMatchObject({
+      reason: { code: 'conflict' },
+    });
+    expect(await readFile(path.join(root(), 'edit.txt'), 'utf8')).toBe(
+      results[0]?.status === 'fulfilled' ? 'A' : 'B',
+    );
+  });
+
+  it('makes a preview read-only when invalid bytes or a NUL appear after the sniff prefix', async () => {
+    for (const invalid of [[0xff], [0], [0xe2, 0x82]]) {
+      const bytes = Buffer.concat([Buffer.alloc(513, 65), Buffer.from(invalid)]);
+      await writeFile(path.join(root(), 'edit.txt'), bytes);
+      const preview = await files.readServerFile(SERVER_ID, 'edit.txt');
+      expect(preview).toMatchObject({ editable: false, truncated: false });
+      expect(preview.sha256).toBeUndefined();
+      expect((await readFile(path.join(root(), 'edit.txt'))).equals(bytes)).toBe(true);
+    }
+    for (const invalid of ['nul\0', '\ud800']) {
+      await expect(save(invalid)).rejects.toMatchObject({ code: 'bad_request' });
+    }
+  });
+
+  it('enforces the byte cap on decoded text, while a complete larger preview still has a revision', async () => {
+    const exact = '😀'.repeat(LIMITS.maxFileEditBytes / 4);
+    expect((await save(exact)).sizeBytes).toBe(LIMITS.maxFileEditBytes);
+    await expect(save(exact + '!')).rejects.toMatchObject({ code: 'payload_too_large' });
+    expect((await lstat(path.join(root(), 'edit.txt'))).size).toBe(LIMITS.maxFileEditBytes);
+    const input = exact + '!';
+    await writeFile(path.join(root(), 'edit.txt'), input);
+    const read = await files.readServerFile(SERVER_ID, 'edit.txt');
+    expect(read).toMatchObject({ editable: false, truncated: false, sha256: digest(input) });
+  });
+
+  it('leaves an oversized properties file or mod manifest read-only', async () => {
+    await mkdir(path.join(root(), '.platter'));
+    for (const [name, limit] of [
+      ['server.properties', 256 * 1024],
+      ['.platter/mods.json', 2 * 1024 * 1024],
+    ] as const) {
+      const large = 'x'.repeat(limit + 1);
+      await writeFile(path.join(root(), name), large);
+      const read = await files.readServerFile(SERVER_ID, name);
+      expect(read).toMatchObject({ editable: false, truncated: false, sha256: digest(large) });
+      await expect(
+        files.writeServerFile(SERVER_ID, name, 'small', false, undefined, read.sha256),
+      ).rejects.toMatchObject({ code: 'conflict' });
+      expect((await lstat(path.join(root(), name))).size).toBe(limit + 1);
+    }
   });
 });

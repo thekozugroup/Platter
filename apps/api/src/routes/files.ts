@@ -76,8 +76,7 @@ function sanitiseUploadName(rawName: string): string {
 
 const fileRoutes: FastifyPluginAsync = async (fastify) => {
   // Registered in this plugin's own encapsulation only: every other route keeps the 2 MiB
-  // JSON body limit from `plugins/security.ts`, and only the upload route below needs the
-  // much larger, streamed one.
+  // JSON body limit from `plugins/security.ts` unless explicitly raised for text edits.
   await fastify.register(fastifyMultipart, {
     limits: { fileSize: LIMITS.maxUploadBytes, files: 1 },
   });
@@ -146,6 +145,9 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
   app.put(
     '/content',
     {
+      // Allow JSON quoting and the path alongside a full-sized text edit.
+      // The service independently checks the decoded UTF-8 byte count.
+      bodyLimit: 2 * LIMITS.maxFileEditBytes + 16 * 1024,
       preHandler: app.requireServerAccess('files.write'),
       schema: {
         tags: ['files'],
@@ -163,6 +165,7 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         request.body.content,
         request.body.createOnly,
         clientAbortSignal(reply),
+        request.body.ifSha256,
       );
       await recordAuditFromRequest(request, {
         action: 'file.written',

@@ -500,3 +500,82 @@ fn property_revisions_require_an_exact_complete_match_on_an_existing_regular_fil
     assert_eq!(write(edit, b"invalid")["code"], "bad_request");
     f.clean();
 }
+
+fn conditional(f: &Files, path: &str, original: &[u8]) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut request = f.write(path);
+    request["ifSha256"] = json!(format!("{:x}", Sha256::digest(original)));
+    request
+}
+
+#[test]
+fn text_revisions_cover_every_chunk_and_reject_a_late_edit() {
+    let f = Files::new();
+    fs::create_dir(f.root.join("config")).unwrap();
+    let name = "config/settings.conf";
+    let path = f.root.join(name);
+    let original = vec![b'a'; 128 * 1024 + 17];
+    let edit = conditional(&f, name, &original);
+    let mut changed = original.clone();
+    *changed.last_mut().unwrap() = b'b';
+    fs::write(&path, &changed).unwrap();
+    assert_eq!(write(edit.clone(), b"new")["code"], "conflict");
+    assert_eq!(fs::read(&path).unwrap(), changed);
+    fs::write(&path, &original).unwrap();
+    let pending = f.start_upload(edit.clone());
+    fs::write(&path, &changed).unwrap();
+    assert_eq!(finish(pending, &[0; 4]).0["code"], "conflict");
+    assert_eq!(fs::read(&path).unwrap(), changed);
+    fs::write(&path, &original).unwrap();
+    assert_eq!(write(edit.clone(), b"new")["ok"], true);
+    assert_eq!(write(edit, b"stale")["code"], "conflict");
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    f.clean();
+}
+
+#[test]
+fn manifest_conditional_writes_cannot_create_missing_parents_or_replace_stale_bytes() {
+    let f = Files::new();
+    let name = ".platter/mods.json";
+    let path = f.root.join(name);
+    let mut request = conditional(&f, name, b"{}");
+    request["blueprint"] = json!(true);
+    assert_eq!(write(request.clone(), b"new")["code"], "conflict");
+    assert!(!f.root.join(".platter").exists());
+    fs::create_dir(f.root.join(".platter")).unwrap();
+    assert_eq!(write(request.clone(), b"new")["code"], "conflict");
+    assert!(!path.exists());
+    fs::write(&path, b"{}").unwrap();
+    assert_eq!(
+        write(request.clone(), &vec![b'A'; 2 * 1024 * 1024 + 1])["code"],
+        "payload_too_large"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"{}");
+    assert_eq!(write(request.clone(), b"new")["ok"], true);
+    assert_eq!(write(request, b"stale")["code"], "conflict");
+    assert_eq!(fs::read(path).unwrap(), b"new");
+    f.clean();
+}
+
+#[test]
+fn revisions_reject_disallowed_options_and_do_not_hash_large_files() {
+    let f = Files::new();
+    let mut request = conditional(&f, "text", b"");
+    request["createOnly"] = json!(true);
+    assert_eq!(write(request.clone(), b"new")["code"], "bad_request");
+    request["createOnly"] = json!(false);
+    request["blueprint"] = json!(true);
+    assert_eq!(write(request.clone(), b"new")["code"], "bad_request");
+    request["blueprint"] = json!(false);
+    request["jar"] = json!({"expected":fingerprint(b"new")});
+    assert_eq!(write(request, b"new")["code"], "bad_request");
+    let path = f.root.join("text");
+    let length = 8 * 1024 * 1024 + 1;
+    File::create(&path).unwrap().set_len(length).unwrap();
+    assert_eq!(
+        write(conditional(&f, "text", b""), b"short")["code"],
+        "conflict"
+    );
+    assert_eq!(path.metadata().unwrap().len(), length);
+    f.clean();
+}

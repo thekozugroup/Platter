@@ -1,8 +1,9 @@
+import { isUtf8 } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { lstat, realpath as fsRealpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { readNativeFile, writeNativeFile, type Upload } from '../lib/file-stream.js';
-import type { z } from 'zod';
 import {
   type FileArchive,
   type FileChange,
@@ -17,7 +18,7 @@ import {
   LIMITS,
   PlatterError,
   serverPathSchema,
-  type readFileResponseSchema,
+  type ReadFileResponse,
   type FileEntry,
   type ListFilesQuery,
   type ListFilesResponse,
@@ -27,10 +28,6 @@ import { assertFilesIdle, withDataEdit, withSnapshotGuard } from '../lib/restore
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { withServerLock } from './lifecycle.js';
 import { badRequest, conflict, internal, notFound } from '../lib/errors.js';
-
-// Not exported by `packages/shared` alongside its schema (unlike `ListFilesResponse`) — the
-// response shape is still the schema's, just inferred locally rather than left `unknown`.
-type ReadFileResponse = z.infer<typeof readFileResponseSchema>;
 
 // The canonical parent is trusted operator configuration. Preserve the server
 // root's own name so a replacement symlink is never promoted to a trusted root.
@@ -158,7 +155,7 @@ function editedEntry(
     editable:
       type === 'file' &&
       result.text &&
-      result.sizeBytes <= LIMITS.maxFileEditBytes &&
+      result.sizeBytes <= editLimit(relative) &&
       !Object.hasOwn(BINARY_EXTENSIONS, extensionOf(name)),
   };
 }
@@ -217,18 +214,34 @@ export async function listServerFiles(
     unavailable: page.unavailable,
     offset,
     limit,
-    entries: page.entries.map(({ modifiedMs, ...entry }) => ({
-      ...entry,
-      path: posixJoin(resolved.relative, entry.name),
-      modifiedAt: new Date(modifiedMs).toISOString(),
-      mimeType: mimeTypeOf(entry.name, entry.type),
-    })),
+    entries: page.entries.map(({ modifiedMs, ...entry }) => {
+      const relative = posixJoin(resolved.relative, entry.name);
+      return {
+        ...entry,
+        path: relative,
+        editable: entry.editable && entry.sizeBytes <= editLimit(relative),
+        modifiedAt: new Date(modifiedMs).toISOString(),
+        mimeType: mimeTypeOf(entry.name, entry.type),
+      };
+    }),
   };
 }
 
 /** Read is capped independently of the write cap: a log a human wants to *view* is
  * routinely bigger than one Platter will let them save back through the editor. */
 const MAX_READ_BYTES = 8 * 1024 * 1024;
+
+// These two files have dedicated parsers with smaller limits. A conditional
+// editor save must fit the same bound as the revision the worker checks.
+function editLimit(relative: string) {
+  if (relative === 'server.properties') return 256 * 1024;
+  if (relative === '.platter/mods.json') return 2 * 1024 * 1024;
+  return LIMITS.maxFileEditBytes;
+}
+
+function revision(data: string | Buffer) {
+  return createHash('sha256').update(data).digest('hex');
+}
 
 export async function readServerFile(
   serverId: string,
@@ -248,12 +261,22 @@ export async function readServerFile(
     read += (chunk as Buffer).copy(content, read);
   }
   signal?.throwIfAborted();
+  const bytes = content.subarray(0, read);
+  const truncated = sizeBytes > read;
+  const text = !truncated && !bytes.includes(0) && isUtf8(bytes);
+  const name = path.basename(resolved.absolute);
   return {
     path: resolved.relative,
-    content: content.toString('utf8', 0, read),
+    // Buffer.toString preserves a UTF-8 BOM. Never hash a lossy preview.
+    content: bytes.toString('utf8'),
     sizeBytes,
-    truncated: sizeBytes > read,
-    mimeType: mimeTypeOf(path.basename(resolved.absolute), 'file'),
+    truncated,
+    editable:
+      text &&
+      sizeBytes <= editLimit(resolved.relative) &&
+      !Object.hasOwn(BINARY_EXTENSIONS, extensionOf(name)),
+    ...(text ? { sha256: revision(bytes) } : {}),
+    mimeType: mimeTypeOf(name, 'file'),
   };
 }
 
@@ -302,16 +325,23 @@ async function saveFile(
   content: string | Upload,
   createOnly: boolean,
   signal?: AbortSignal,
+  ifSha256?: string,
 ): Promise<FileEntry> {
   // Preserve the lexical leaf. Resolving a link first would silently edit or
   // overwrite its target. Rust opens every component relative to a pinned root.
   const relative = normalizedPath(relPath);
   if (!relative) throw badRequest('The server root cannot be written to as a file.');
   const root = await serverRoot(serverId);
-  const result = await writeNativeFile({ root, path: relative, createOnly }, content, signal);
+  const result = await writeNativeFile(
+    { root, path: relative, createOnly, ifSha256 },
+    content,
+    signal,
+  );
   invalidateDiskUsage(serverDataDir(serverId));
   if (result.warning) getLogHub(serverId).system(result.warning);
-  return editedEntry(relative, result);
+  const entry = editedEntry(relative, result);
+  if (typeof content === 'string') entry.sha256 = revision(content);
+  return entry;
 }
 
 export const writeServerFile = fileEdit(
@@ -321,7 +351,28 @@ export const writeServerFile = fileEdit(
     content: string,
     createOnly: boolean = false,
     signal?: AbortSignal,
-  ) => saveFile(serverId, relPath, content, createOnly, signal),
+    ifSha256?: string,
+  ) => {
+    if (ifSha256 !== undefined && (createOnly || !/^[a-f0-9]{64}$/.test(ifSha256))) {
+      throw badRequest('Use a valid SHA-256 revision only when updating an existing file.');
+    }
+    const limit =
+      ifSha256 === undefined ? LIMITS.maxFileEditBytes : editLimit(normalizedPath(relPath));
+    if (Buffer.byteLength(content, 'utf8') > limit) {
+      throw new PlatterError(
+        'payload_too_large',
+        'Text edits are limited to ' +
+          limit.toLocaleString('en-US') +
+          ' UTF-8 bytes. Trim the file or upload a replacement.',
+      );
+    }
+    if (content.includes('\0') || /[\ud800-\udfff]/u.test(content)) {
+      throw badRequest(
+        'Text edits require valid UTF-8 without NUL bytes. Use an upload for binary files.',
+      );
+    }
+    return saveFile(serverId, relPath, content, createOnly, signal, ifSha256);
+  },
 );
 
 export async function writeServerFileStream(

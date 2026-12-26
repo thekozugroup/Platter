@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockDriver } from '../../orchestration/mock.js';
-import { API_PREFIX } from '@platter/shared';
+import { API_PREFIX, LIMITS } from '@platter/shared';
 import {
   authHeaders,
   buildTestApp,
@@ -164,6 +165,41 @@ describe('blueprints', () => {
 });
 
 describe('file manager over HTTP', () => {
+  it('round trips a full-size UTF-8 edit and refuses stale saves', async () => {
+    const headers = authHeaders(await createTestUser('owner'));
+    const server = await app.inject({
+      method: 'POST',
+      url: BASE + '/servers',
+      headers,
+      payload: paperBody(),
+    });
+    expect(server.statusCode, server.body).toBe(201);
+    const url = BASE + '/servers/' + server.json().id + '/files/content';
+    const path = 'notes.txt';
+    const read = () => app.inject({ url: url + '?path=' + path, headers });
+    const save = (content: string, ifSha256?: string, createOnly = false) =>
+      app.inject({ method: 'PUT', url, headers, payload: { path, content, ifSha256, createOnly } });
+
+    const content = '😀'.repeat(LIMITS.maxFileEditBytes / 4);
+    const sha256 = createHash('sha256').update(content).digest('hex');
+    const first = await save(content, undefined, true);
+    expect(first.statusCode, first.body).toBe(200);
+    expect(first.json()).toMatchObject({ sha256, sizeBytes: LIMITS.maxFileEditBytes });
+    const loaded = await read();
+    expect(loaded.statusCode).toBe(200);
+    expect(loaded.json()).toMatchObject({ sha256, editable: true, truncated: false, content });
+
+    expect((await save(content + '!', sha256)).statusCode).toBe(413);
+    expect((await save('a'.repeat(LIMITS.maxFileEditBytes + 1), sha256)).statusCode).toBe(413);
+    expect((await save('wrong', sha256, true)).statusCode).toBe(422);
+    expect((await save('wrong', 'invalid')).statusCode).toBe(422);
+    const next = await save('newer', sha256);
+    expect(next.statusCode, next.body).toBe(200);
+    const stale = await save('older', sha256);
+    expect(stale.statusCode, stale.body).toBe(409);
+    expect((await read()).json()).toMatchObject({ sha256: next.json().sha256, content: 'newer' });
+  });
+
   it('archives only authorized files and reports conflicts without stopping the game', async () => {
     const owner = await createTestUser('owner');
     const headers = authHeaders(owner);

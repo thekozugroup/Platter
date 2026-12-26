@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { LIMITS } from '../domain.js';
 import { isoDateSchema } from './common.js';
 
 /**
@@ -17,6 +16,8 @@ export const serverPathSchema = z
     'Paths cannot traverse outside the server directory',
   );
 
+const revisionSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
 export const fileEntrySchema = z.object({
   name: z.string(),
   /** Path relative to the data volume root, without a leading slash. */
@@ -30,6 +31,8 @@ export const fileEntrySchema = z.object({
   mimeType: z.string().nullable(),
   /** True when the file is small enough and looks like text — i.e. the editor can open it. */
   editable: z.boolean(),
+  /** Sent after text saves so the next edit can use the same revision check. */
+  sha256: revisionSchema.optional(),
 });
 export type FileEntry = z.infer<typeof fileEntrySchema>;
 
@@ -64,14 +67,28 @@ export const readFileResponseSchema = z.object({
   sizeBytes: z.number().int(),
   /** True when the file was cut off at the read limit. */
   truncated: z.boolean(),
+  /** Full text only. The digest covers the exact bytes on disk. */
+  sha256: revisionSchema.optional(),
+  editable: z.boolean().optional(),
   mimeType: z.string().nullable(),
 });
 
-export const writeFileRequestSchema = z.object({
-  path: serverPathSchema,
-  content: z.string().max(LIMITS.maxFileEditBytes),
-  createOnly: z.boolean().optional(),
-});
+export type ReadFileResponse = z.infer<typeof readFileResponseSchema>;
+
+export const writeFileRequestSchema = z
+  .object({
+    path: serverPathSchema,
+    // The API enforces the decoded UTF-8 byte limit. String.length counts
+    // UTF-16 units and would give different errors for ASCII and Unicode.
+    content: z.string(),
+    createOnly: z.boolean().optional(),
+    /** Only overwrite the revision that was loaded into the editor. */
+    ifSha256: revisionSchema.optional(),
+  })
+  .refine((input) => !input.createOnly || !input.ifSha256, {
+    message: 'Choose either a new file or an existing revision.',
+  });
+export type WriteFileRequest = z.infer<typeof writeFileRequestSchema>;
 
 export const createDirectoryRequestSchema = z.object({
   path: serverPathSchema,

@@ -33,8 +33,11 @@
 //! a big-endian u32 length and 1..=1048576 bytes. Only a zero length followed
 //! by EOF commits. Never send that marker on abort or a truncated multipart
 //! upload. Only blueprint writes may create missing parent directories.
-//! A server.properties edit can include ifSha256, the digest of the
-//! complete original file. A disappeared or stale revision is a conflict.
+//! A write may include ifSha256 for the complete original file. The worker
+//! streams the digest immediately before publication. The limit is 8 MiB,
+//! 256 KiB for server.properties and 2 MiB for .platter/mods.json. Only
+//! the manifest accepts blueprint=true with this field. A disappeared or
+//! stale revision is a conflict, never permission to create a new file.
 //! An optional write field jar:{expected,previous?} limits managed artifacts
 //! to 256 MiB. Each fingerprint is {sizeBytes,sha512,sha1}. A zero size means
 //! unknown. All supplied digests must match. A previous fingerprint is

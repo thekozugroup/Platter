@@ -17,9 +17,10 @@ const PREVIEW: u64 = 8 * 1024 * 1024;
 const UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_PROPERTIES: u64 = 256 * 1024;
+const MAX_MANIFEST: u64 = 2 * 1024 * 1024;
 const STALE: Error = Error::new(
     "conflict",
-    "server.properties changed since it was opened. Reload it and apply your changes again.",
+    "The file changed or was removed since you opened it. Reload before saving.",
 );
 pub(super) const EXISTS: Error =
     Error::new("already_exists", "That file or folder already exists.");
@@ -29,8 +30,10 @@ const TOO_LARGE: Error = Error::new(
     "payload_too_large",
     "That file is larger than the upload limit.",
 );
+// The winner of the exchange is uncertain. The API must not try to undo
+// a second write on the assumption this one never reached the live tree.
 const RETAINED: Error = Error::new(
-    "conflict",
+    "service_unavailable",
     "The destination changed during the save. Check the file and the retained .platter-write-* folder before retrying.",
 );
 
@@ -189,11 +192,58 @@ pub(super) fn unchanged(old: &Stat, now: &Stat) -> bool {
     same(old, now) && old.st_ctime == now.st_ctime && old.st_ctime_nsec == now.st_ctime_nsec
 }
 
+fn revision_limit(opts: &WriteOptions) -> Result<Option<u64>> {
+    let Some(digest) = &opts.if_sha256 else {
+        return Ok(None);
+    };
+    if opts.jar.is_some()
+        || opts.create_only
+        || digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Error::REQUEST);
+    }
+    let cap = match opts.path.to_str() {
+        Some(".platter/mods.json") => MAX_MANIFEST,
+        _ if opts.blueprint => return Err(Error::REQUEST),
+        Some("server.properties") => MAX_PROPERTIES,
+        _ => PREVIEW,
+    };
+    Ok(Some(cap))
+}
+
+// Check the original bytes through the same regular inode observed before
+// transfer. A growing file cannot extend this scan past the original size.
+fn verify_revision(root: &File, path: &Path, old: &Stat, expected: &str) -> Result<()> {
+    let (file, _) = browser::source(root, path)
+        .map_err(|err| if err.code == "not_found" { STALE } else { err })?;
+    if !unchanged(old, &fs::fstat(&file)?) {
+        return Err(STALE);
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut input = (&file).take(old.st_size as u64);
+    while input.limit() != 0 {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            return Err(STALE);
+        }
+        hash.update(&buffer[..n]);
+    }
+    if !expected.eq_ignore_ascii_case(&format!("{:x}", hash.finalize()))
+        || !unchanged(old, &fs::fstat(&file)?)
+    {
+        return Err(STALE);
+    }
+    Ok(())
+}
+
 pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
     if !(1..=UPLOAD).contains(&opts.max_bytes) {
         return Err(Error::REQUEST);
     }
     browser::validate(&opts.path)?;
+    let cap = revision_limit(&opts)?;
     if let Some(install) = &opts.jar {
         install.check(&opts.path, opts.create_only, opts.blueprint)?;
     }
@@ -201,6 +251,7 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
     let root = browser::server(&opts.root)?;
     let original = match browser::folder(&root, parent) {
         Ok(dir) => Some(dir),
+        Err(e) if cap.is_some() && e.code == "not_found" => return Err(STALE),
         Err(e) if opts.blueprint && e.code == "not_found" => None,
         Err(e) => return Err(e),
     };
@@ -208,36 +259,12 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
         Some(dir) => existing(dir, name, &opts)?,
         None => None,
     };
-    // The editor's original revision must still be current when the write
-    // starts. The normal identity checks below also protect the transfer.
-    let mut limit = opts.max_bytes;
-    if let Some(digest) = &opts.if_sha256 {
-        if opts.path != Path::new("server.properties")
-            || opts.jar.is_some()
-            || opts.create_only
-            || opts.blueprint
-            || digest.len() != 64
-            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(Error::REQUEST);
-        }
-        let old = previous.as_ref().ok_or(STALE)?;
-        if old.st_size as u64 > MAX_PROPERTIES {
-            return Err(STALE);
-        }
-        let (source, _) = browser::source(&root, &opts.path)?;
-        if !unchanged(old, &fs::fstat(&source)?) {
-            return Err(STALE);
-        }
-        let mut bytes = Vec::new();
-        source.take(MAX_PROPERTIES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != old.st_size as u64
-            || !digest.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(&bytes)))
-        {
-            return Err(STALE);
-        }
-        limit = limit.min(MAX_PROPERTIES);
+    if let Some(max) = cap
+        && previous.as_ref().is_none_or(|old| old.st_size as u64 > max)
+    {
+        return Err(STALE);
     }
+    let limit = opts.max_bytes.min(cap.unwrap_or(UPLOAD));
     // The game cannot inspect, rename or replace a partially written file.
     let stage = tempfile::Builder::new()
         .prefix(".platter-write-")
@@ -290,6 +317,9 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
         Ok(())
     };
     same_folder(&root, &current)?;
+    if let (Some(old), Some(expected)) = (&previous, &opts.if_sha256) {
+        verify_revision(&current, &opts.path, old, expected)?;
+    }
     let dir = browser::open_folder(&current, parent, opts.blueprint && original.is_none())?;
     if let Some(before) = &original {
         same_folder(before, &dir)?;
