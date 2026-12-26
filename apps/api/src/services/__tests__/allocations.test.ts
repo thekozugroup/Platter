@@ -33,30 +33,24 @@ const QUERY: BlueprintPort = {
   primary: false,
 };
 
-/** An unused port, found the only way that is not a guess: by asking the kernel for one. */
-async function freePort(): Promise<number> {
-  const server = createServer();
-  return new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '0.0.0.0', () => {
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        server.close(() => reject(new Error('no port assigned')));
-        return;
-      }
-      const { port } = address;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-async function listenOn(port: number): Promise<NetServer> {
+async function listenOn(port: number) {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '0.0.0.0', resolve);
   });
-  return server;
+  const address = server.address();
+  if (address === null || typeof address === 'string') {
+    await close(server);
+    throw new Error('no port assigned');
+  }
+  return { server, port: address.port };
+}
+
+async function freePort(): Promise<number> {
+  const { server, port } = await listenOn(0);
+  await close(server);
+  return port;
 }
 
 async function close(server: NetServer): Promise<void> {
@@ -265,15 +259,15 @@ describe('allocatePorts', () => {
   });
 
   it('honours an explicit port', async () => {
-    const base = await freePort();
-    await setRange(base, base + 10);
+    const port = await freePort();
+    await setRange(port - 5, Math.min(port + 5, 65535));
 
-    const rows = await allocatePorts(NODE_ID, { game: base + 5 }, [GAME]);
-    expect(rows[0]?.hostPort).toBe(base + 5);
+    const rows = await allocatePorts(NODE_ID, { game: port }, [GAME]);
+    expect(rows[0]?.hostPort).toBe(port);
   });
 
   it('skips a port that is owned by another server', async () => {
-    const base = await freePort();
+    const base = (await freePort()) - 1;
     await setRange(base, base + 1);
     await createServerRow('srv_taken');
     await prisma.allocation.create({
@@ -330,14 +324,21 @@ describe('allocatePorts', () => {
   });
 
   it('detects a port that something outside Platter is already listening on', async () => {
-    const base = await freePort();
-    await setRange(base, base + 1);
-    const squatter = await listenOn(base);
-
+    // The kernel guarantees the port it chooses, never the number
+    // immediately after it. Hold a second real socket until the probe.
+    const first = await listenOn(0);
+    const second = await listenOn(0).catch(async (error: unknown) => {
+      await close(first.server);
+      throw error;
+    });
+    const [occupied, available] = first.port < second.port ? [first, second] : [second, first];
+    const base = occupied.port;
     try {
-      // Auto-allocation walks past it rather than handing out a port that cannot bind.
+      await setRange(base, available.port);
+      await close(available.server);
       const rows = await allocatePorts(NODE_ID, {}, [GAME]);
-      expect(rows[0]?.hostPort).toBe(base + 1);
+      expect(rows[0]?.hostPort).toBeGreaterThan(base);
+      expect(rows[0]?.hostPort).toBeLessThanOrEqual(available.port);
       await prisma.allocation.deleteMany();
 
       // Asked for by name, it is a refusal that names the field.
@@ -348,7 +349,8 @@ describe('allocatePorts', () => {
       expect((rejected as PlatterError).code).toBe('no_allocation_available');
       expect((rejected as PlatterError).details?.['ports.game']).toBeDefined();
     } finally {
-      await close(squatter);
+      if (available.server.listening) await close(available.server);
+      await close(occupied.server);
     }
   });
 
