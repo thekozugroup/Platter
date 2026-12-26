@@ -1,5 +1,6 @@
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { LIMITS, type Server, type ServerAllocation } from '@platter/shared';
+import { isPrivatePort } from '@/components/network/port-guidance';
 import { describeReachability } from '@/components/network/reachability-check';
 import { ErrorState } from '@/components/common/error-state';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -67,13 +68,33 @@ const PURPOSE: Record<string, PortPurpose> = {
     label: 'Reliable messaging',
     hint: 'Player connections also need this separate TCP port.',
   },
+  restapi: {
+    label: 'REST API',
+    hint: 'Administration on the server host. Keep this port private.',
+  },
+  direct: {
+    label: 'Direct connection',
+    hint: 'Project Zomboid also uses this UDP port for direct connections.',
+  },
+  crossplay: {
+    label: 'Crossplay',
+    hint: 'Connections from other platforms.',
+  },
+  app: {
+    label: 'Companion app',
+    hint: 'Connects paired Rust+ mobile devices.',
+  },
+  caves: {
+    label: 'Caves',
+    hint: 'Connections to the caves shard.',
+  },
   rcon: {
     label: 'RCON',
-    hint: 'Remote console, used internally by Platter. Do not expose it to the internet.',
+    hint: 'Remote administration. Keep this port private.',
   },
   query: {
     label: 'Query',
-    hint: 'Server-list pings: the player count and MOTD shown before joining.',
+    hint: 'Server-list information such as player counts.',
   },
   voice: {
     label: 'Voice',
@@ -86,7 +107,9 @@ const PURPOSE: Record<string, PortPurpose> = {
 };
 
 function purposeFor(name: string): PortPurpose {
-  return PURPOSE[name] ?? { label: name, hint: 'Declared by this server’s blueprint.' };
+  return Object.hasOwn(PURPOSE, name)
+    ? PURPOSE[name]!
+    : { label: name, hint: 'Declared by this server’s blueprint.' };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -208,6 +231,12 @@ function PortRows({
   const { advanced } = useAdvancedMode();
   const isWide = useMediaQuery('(min-width: 768px)');
   const [editing, setEditing] = useState<ServerAllocation | null>(null);
+
+  const origin = useRef<HTMLButtonElement>(null);
+  const openPort = (allocation: ServerAllocation, trigger: HTMLButtonElement) => {
+    origin.current = trigger;
+    setEditing(allocation);
+  };
 
   if (query.isPending) {
     return (
@@ -345,7 +374,7 @@ function PortRows({
                         aria-label={`Change port for ${purpose.label}`}
                         className="h-11 rounded-button px-4 text-subhead font-medium"
                         disabled={satisfactory && (!game || !api)}
-                        onClick={() => setEditing(allocation)}
+                        onClick={(event) => openPort(allocation, event.currentTarget)}
                         variant="ghost"
                       >
                         Change
@@ -368,14 +397,14 @@ function PortRows({
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 basis-36 [overflow-wrap:anywhere]">
-                    <h4 className="font-sans text-subhead font-semibold text-label">
+                    <h3 className="font-sans text-subhead font-semibold text-label">
                       {purpose.label}
                       {allocation.primary ? (
                         <span className="ms-2 rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption-2 font-medium text-label-secondary">
                           Primary
                         </span>
                       ) : null}
-                    </h4>
+                    </h3>
                     <p className="mt-0.5 text-caption text-label-tertiary">{purpose.hint}</p>
                   </div>
                   <code className="tabular shrink-0 font-mono text-body text-label">
@@ -391,7 +420,7 @@ function PortRows({
                     aria-label={`Change port for ${purpose.label}`}
                     className="min-h-11 h-auto w-full whitespace-normal rounded-button text-subhead font-medium"
                     disabled={satisfactory && (!game || !api)}
-                    onClick={() => setEditing(allocation)}
+                    onClick={(event) => openPort(allocation, event.currentTarget)}
                     variant="outline"
                   >
                     Change port
@@ -405,12 +434,13 @@ function PortRows({
 
       {hiddenCount > 0 ? (
         <AdvancedHint
-          hidden={`${hiddenCount} internal ${hiddenCount === 1 ? 'port is' : 'ports are'} hidden — Platter manages them and they should not be forwarded.`}
+          hidden={`${hiddenCount} additional ${hiddenCount === 1 ? 'port is' : 'ports are'} hidden. Check your game’s networking guide before sharing additional ports.`}
         />
       ) : null}
 
       <ChangePortDialog
         allocation={editing}
+        finalFocusEl={() => origin.current}
         paired={paired}
         onClose={() => setEditing(null)}
         serverId={serverId}
@@ -425,15 +455,20 @@ function ChangePortDialog({
   serverId,
   allocation,
   paired,
+  finalFocusEl,
   onClose,
 }: {
   serverId: string;
   allocation: ServerAllocation | null;
   paired: ServerAllocation | undefined;
   onClose: () => void;
+  finalFocusEl: () => HTMLElement | null;
 }) {
+  const input = useRef<HTMLInputElement>(null);
   return (
     <Dialog
+      initialFocusEl={() => input.current}
+      finalFocusEl={finalFocusEl}
       onOpenChange={(details) => {
         if (!details.open) onClose();
       }}
@@ -447,6 +482,7 @@ function ChangePortDialog({
         */}
         {allocation ? (
           <ChangePortForm
+            input={input}
             allocation={allocation}
             paired={paired}
             key={allocation.name}
@@ -459,16 +495,23 @@ function ChangePortDialog({
 }
 
 function ChangePortForm({
+  input,
   serverId,
   allocation,
   paired,
 }: {
   serverId: string;
   allocation: ServerAllocation;
+  input: RefObject<HTMLInputElement | null>;
   paired: ServerAllocation | undefined;
 }) {
   const change = useChangeAllocationPort(serverId);
   const submitting = useRef(false);
+  const close = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (change.isSuccess) close.current?.focus();
+    else if (change.isError) input.current?.focus();
+  }, [change.isSuccess, change.isError, input]);
   const gamePort = paired?.name === 'game' ? paired.hostPort : allocation.hostPort;
   const [value, setValue] = useState(String(gamePort));
   const [touched, setTouched] = useState(false);
@@ -547,6 +590,7 @@ function ChangePortForm({
             <Field invalid={shownError !== null}>
               <FieldLabel>New port</FieldLabel>
               <Input
+                ref={input}
                 aria-describedby={helpId}
                 className="h-11"
                 disabled={change.isPending}
@@ -569,13 +613,13 @@ function ChangePortForm({
             </Field>
 
             <p className="text-caption text-label-tertiary" id={helpId}>
-              {paired
-                ? 'If you use port forwarding, update both UDP and TCP. Keep messaging on its own TCP port.'
-                : allocation.name === 'rcon'
-                  ? 'Keep the remote console private. Never forward this port to the internet.'
+              {isPrivatePort(allocation) || (paired && isPrivatePort(paired))
+                ? 'Keep this service private. Never forward this port to the internet.'
+                : paired
+                  ? 'If you use port forwarding, update both UDP and TCP. Keep messaging on its own TCP port.'
                   : allocation.name === 'messaging'
                     ? 'Choose a different number from the game port. Update any TCP forwarding rule for messaging.'
-                    : allocation.primary
+                    : allocation.primary && allocation.name === 'game'
                       ? 'Share the new address with players. Update any existing forwarding rule for this port.'
                       : purposeFor(allocation.name).hint}
             </p>
@@ -585,7 +629,11 @@ function ChangePortForm({
 
       <DialogFooter>
         <DialogClose asChild>
-          <Button className="h-11 rounded-button px-5 text-subhead font-medium" variant="outline">
+          <Button
+            ref={close}
+            className="h-11 rounded-button px-5 text-subhead font-medium"
+            variant="outline"
+          >
             {change.isSuccess ? 'Done' : 'Cancel'}
           </Button>
         </DialogClose>

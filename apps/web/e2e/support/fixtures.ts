@@ -191,6 +191,22 @@ export class PlatterApi {
     return ((await response.json()) as { id: string }).id;
   }
 
+  async createFactory(): Promise<string> {
+    const response = await this.http.post('/api/v1/servers', {
+      headers: this.headers,
+      data: {
+        name: 'Network test ' + Date.now().toString(36),
+        blueprintKey: 'satisfactory',
+        limits: { memoryMb: 8192, cpuCores: 2, diskMb: 25600 },
+        autoStart: false,
+        autoRestart: false,
+        startOnCreate: false,
+      },
+    });
+    if (!response.ok()) throw new Error(`Could not create test factory (${response.status()})`);
+    return ((await response.json()) as Server).id;
+  }
+
   async writeNote(serverId: string, content: string, path = 'travel-notes.txt') {
     const response = await this.http.put(`/api/v1/servers/${serverId}/files/content`, {
       headers: this.headers,

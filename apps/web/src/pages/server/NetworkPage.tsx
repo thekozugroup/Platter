@@ -54,7 +54,11 @@ export function NetworkPage() {
               outside your network.
             </p>
           </div>
-          <ReachabilityCheck allocations={server.allocations} serverId={server.id} />
+          <ReachabilityCheck
+            allocations={server.allocations}
+            blueprintKey={server.blueprintKey}
+            serverId={server.id}
+          />
         </section>
 
         {isAdmin ? <ZoneRecords /> : null}

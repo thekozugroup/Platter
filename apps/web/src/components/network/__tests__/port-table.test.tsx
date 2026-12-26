@@ -178,7 +178,7 @@ it('ignores a mismatched probe and submits only once on repeated form events', a
       detail: 'Old API',
     });
   });
-  expect(screen.queryByText('Reachable on your local network')).toBeNull();
+  expect(screen.queryByText('Answered from Platter')).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Change port for Game' }));
   const dialog = within(await screen.findByRole('dialog'));
   const form = dialog.getByRole('spinbutton').closest('form')!;
@@ -186,5 +186,5 @@ it('ignores a mismatched probe and submits only once on repeated form events', a
   fireEvent.submit(form);
   await dialog.findByText('Game and API ports changed to 7777');
   expect(patch).toHaveBeenCalledTimes(1);
-  expect(screen.queryByText('Reachable on your local network')).toBeNull();
+  expect(screen.queryByText('Answered from Platter')).toBeNull();
 });

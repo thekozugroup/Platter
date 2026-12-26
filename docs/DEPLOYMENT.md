@@ -789,12 +789,22 @@ query  0.0.0.0     25001  udp    ← server-list pings
 rcon   127.0.0.1   25002  tcp    ← admin channel, loopback only
 ```
 
-That `127.0.0.1` on RCON is not a typo and is not configurable per install: RCON is a plaintext
-protocol where a successful auth is arbitrary console execution, so blueprints that expose it
-mark the port `bindLocal`, and on a node that shares this machine's network stack Platter binds
-it to loopback. Platter reaches it from inside the same host; nothing else on your network can.
-(On a _remote_ node the port has to be bound normally, because otherwise Platter itself could not
-reach it — a reason to think carefully before adding remote nodes.)
+> [!WARNING]
+> **Keep administration ports private.** RCON sends passwords and commands
+> in plaintext. Never forward RCON or the Palworld REST API to the internet.
+> Check existing firewall and router rules, especially on remote game hosts.
+> A successful port check does not make a service safe to publish.
+
+Platter binds RCON to `127.0.0.1` on a game host managed through a local
+Docker socket. A remote daemon reached over `tcp://`, `http://` or `https://`
+still publishes RCON on all host interfaces. Restrict that port to the
+panel over a private network or VPN **before starting the game**.
+
+The Palworld REST API stays on the game host's loopback address even on
+remote nodes. The next Platter start of an existing game applies the new
+binding. If another allocation occupies that private port, choose a free
+number in **Network** and start again. A running container keeps its old
+bindings until it is recreated.
 
 ### Satisfactory ports
 
@@ -827,18 +837,20 @@ leaves both assignments intact. During creation you can specify just one of
 
 ### Forwarding
 
-For friends outside your network, forward the **game** port — and the query port if you want the
-server visible to server-list sites — from your router to `PUBLIC_HOST:same port`. Do not forward
-RCON. Do not forward Platter's own `8080` without TLS and a considered read of
-[SECURITY.md](SECURITY.md).
+Give players the game address in **Network**. For internet access through
+a router, forward only the player ports your game requires to the game
+host's LAN address. Match the listed TCP or UDP transport. Keep the same
+external port number, since Minecraft SRV records and some game browsers
+advertise it. Consult the game's guide before enabling additional public
+services such as server-list queries.
 
-Keeping the host port equal to the external port matters for Minecraft: the SRV record Platter
-publishes names the port it knows about.
+Keep the panel private during setup. Read [SECURITY.md](SECURITY.md) before
+giving other people remote access to Platter.
 
 ### What the reachability probe is telling you
 
-`GET /api/v1/servers/:serverId/network/reachability`, and the **Check** button next to the
-address in the UI:
+Choose a port under **Network → Reachability** and select **Run the check**.
+The panel calls `GET /api/v1/servers/:serverId/network/reachability`.
 
 ```json
 {
@@ -848,32 +860,25 @@ address in the UI:
   "listening": false,
   "connected": false,
   "reachability": "unreachable",
-  "detail": "Nothing is listening on this port yet — the server may still be starting.",
+  "detail": "Connection refused — nothing is listening on this port.",
   "latencyMs": 3,
   "checkedAt": "2026-08-08T20:26:46.450Z"
 }
 ```
 
-Read it honestly, because it is written honestly:
+| Field          | Meaning                                                                                                                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `listening`    | A local bind test. `false` means the OS allowed Platter to bind the port, `true` means it did not and `null` means Platter skipped the test. Docker can forward traffic even when a local port appears free. |
+| `connected`    | A TCP connection succeeded or the selected UDP endpoint replied.                                                                                                                                             |
+| `reachability` | `lan` means a reply reached Platter. `unreachable` means the connection failed. `unknown` means the check was inconclusive.                                                                                  |
 
-| Field          | Meaning                                                                                                                                                                                                                                     |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `listening`    | Result of a _local bind test_: Platter tried to bind the port itself. `false` means the port was free — nothing is listening. `true` means something holds it. `null` means the node is not local to this process, so the test was skipped. |
-| `connected`    | A TCP connect succeeded, or a UDP datagram drew a real reply.                                                                                                                                                                               |
-| `reachability` | `unreachable`, `lan`, or `unknown`.                                                                                                                                                                                                         |
+A reply confirms access from the panel's network only. Test player access
+with a game client outside your network. Many UDP servers ignore traffic
+that isn't from a game client. A remote host's loopback address also can't
+be tested from the panel.
 
-**`lan` is the strongest answer this probe can ever give, and that is a deliberate limit.**
-Proving the _internet_ can reach a port requires a vantage point outside your network, which
-Platter does not have and will not pretend to. If you need that answer, ask a friend to connect,
-or use an external port checker.
-
-`unknown` is almost always UDP. UDP has no handshake: a healthy Valheim server that only replies
-to its own protocol looks exactly like one that is not running. Only two UDP outcomes are
-conclusive — an actual reply, or the OS returning "port unreachable" — and silence is neither.
-`unknown` means _not testable_, never _down_.
-
-The same logic is available to an agent through the `check_reachability` MCP tool, which probes
-every allocated port at once and appends the same caveat to its summary.
+The MCP tool `check_reachability` checks multiple ports and uses a Minecraft
+status query for supported query ports. Other UDP ports return `null`.
 
 ---
 

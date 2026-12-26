@@ -1,6 +1,7 @@
 import { expect, signIn, test } from './support/fixtures';
 import { scheduledBackup } from './support/scheduled-backup';
 import { exerciseModpack } from './support/modpack';
+import { changeFactoryPorts } from './support/satisfactory';
 
 /**
  * The same app on a 390px phone.
@@ -31,6 +32,12 @@ test.describe('on a phone', () => {
     await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
     await signIn(page);
     await scheduledBackup(page, platter, true);
+  });
+
+  test('an operator can move both Satisfactory ports by touch', async ({ page, platter }) => {
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+    await signIn(page);
+    await changeFactoryPorts(page, platter, true);
   });
 
   test('the server list fits a small phone at double text size', async ({ page, platter }) => {
