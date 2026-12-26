@@ -372,8 +372,10 @@ describe('Folder pages', () => {
     await waitFor(() => expect(screen.getByRole('menu')).toHaveFocus());
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    search().focus();
     finish(row('archive.tar.gz'));
     await waitFor(() => expect(selected()).toBeNull());
+    expect(search()).toHaveFocus();
     expect(post).toHaveBeenCalledTimes(1);
   });
 
@@ -413,8 +415,10 @@ describe('Folder pages', () => {
     await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(compress).toHaveAttribute('aria-busy', 'false'));
     expect(selected()).toHaveTextContent('1 item selected');
-    await user.click(compress);
+    compress.focus();
+    await user.keyboard('{Enter}');
     await waitFor(() => expect(selected()).toBeNull());
+    expect(screen.getByRole('status')).toHaveFocus();
     expect(post).toHaveBeenCalledTimes(2);
   });
 
@@ -437,6 +441,7 @@ describe('Folder pages', () => {
     expect(clear).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(selected()).toBeNull();
+    expect(screen.getByRole('status')).toHaveFocus();
     expect(post).not.toHaveBeenCalled();
   });
 

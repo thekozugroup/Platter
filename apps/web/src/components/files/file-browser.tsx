@@ -575,6 +575,15 @@ const FolderBrowser = memo(function FolderBrowser({
   );
   const searchBox = useRef<HTMLInputElement>(null);
   const status = useRef<HTMLParagraphElement>(null);
+  // When a completed archive removes this bar, keyboard users
+  // need a visible focus target. Leave pointer use and moved focus alone.
+  const archiveButton = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      if (button === document.activeElement && button.matches(':focus-visible'))
+        status.current?.focus();
+    };
+  }, []);
   const [selected, setSelected] = useState<ReadonlySet<FileEntry>>(new Set());
   const [renaming, setRenaming] = useState<FileEntry | null>(null);
   const [creating, setCreating] = useState<'file' | 'folder' | null>(null);
@@ -1028,6 +1037,7 @@ const FolderBrowser = memo(function FolderBrowser({
           <Button
             className={BULK_ACTION}
             disabled={!canWrite}
+            ref={archiveButton}
             isLoading={compress.isPending}
             onClick={() => void createArchive()}
             variant="outline"
@@ -1044,7 +1054,14 @@ const FolderBrowser = memo(function FolderBrowser({
           >
             Delete
           </Button>
-          <Button className={BULK_ACTION} onClick={() => setSelected(new Set())} variant="ghost">
+          <Button
+            className={BULK_ACTION}
+            onClick={(event) => {
+              setSelected(new Set());
+              if (event.detail === 0) status.current?.focus();
+            }}
+            variant="ghost"
+          >
             Clear
           </Button>
           {!canDelete ? (
