@@ -157,7 +157,8 @@ process.on('exit', cleanup);
 process.stdout.write(`e2e api: database ${databaseUrl}\n`);
 await run(prisma, ['migrate', 'deploy']);
 
-api = spawn(tsx, ['src/main.ts'], { cwd: apiDir, env, stdio: 'inherit' });
+const testCdn = new URL('./modrinth-cdn.mjs', import.meta.url).href;
+api = spawn(tsx, ['--import', testCdn, 'src/main.ts'], { cwd: apiDir, env, stdio: 'inherit' });
 api.on('exit', (code) => {
   cleanup();
   process.exit(code ?? 1);

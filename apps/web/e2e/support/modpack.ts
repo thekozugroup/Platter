@@ -82,6 +82,17 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await expect(review).toBeDisabled();
     await expect(review).toHaveAccessibleDescription(/Stop the server/);
     await fits(picker);
+    const compare = button('Compare pack files');
+    await fits(compare);
+    await activate(compare);
+    await expect(picker.getByText('1 removed · 1 changed · 1 added · 2 unchanged')).toBeVisible();
+    await activate(picker.getByText('Removed (1)', { exact: true }));
+    await expect(picker.getByText('mods/old-villages.jar')).toBeVisible();
+    await expect(picker).not.toContainText('summit-shaders');
+    await expect(review).toBeDisabled();
+    expect((await platter.server(id)).variables.MODRINTH_VERSION).toBe('Trail100');
+    await fits(picker);
+    await activate(button('Hide comparison'));
 
     await activate(power('Stop'));
     await expect(review).toBeEnabled({ timeout: 90_000 });

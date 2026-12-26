@@ -22,6 +22,8 @@
  */
 
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { storedZip } from '../../../../scripts/fixtures/stored-zip.mjs';
 
 const PORT = Number(process.env.MODRINTH_STUB_PORT ?? 8793);
 
@@ -151,8 +153,43 @@ const pack = {
   server_side: 'required',
 };
 
+const archives = new Map();
+
+// Only the indexes are needed. The panel never requests their dependencies.
+function packArchive(id, loader, minecraft) {
+  const original = id === 'Trail100';
+  const entry = (path, size, seed, server = 'required') => ({
+    path,
+    fileSize: size,
+    hashes: { sha512: createHash('sha512').update(seed).digest('hex') },
+    env: { server },
+    downloads: ['https://example.invalid/alpine'],
+  });
+  const files = [
+    entry('mods/rope-bridges.jar', 875000, 'bridges'),
+    entry('mods/climbing-tools.jar', 340000, id),
+    entry('mods/waypoints.jar', 480000, 'map', 'optional'),
+    entry('mods/summit-shaders.jar', 510000, id, 'unsupported'),
+    original
+      ? entry('mods/old-villages.jar', 620000, 'old')
+      : entry('mods/mountain-villages.jar', 920000, 'new'),
+  ];
+  const index = {
+    formatVersion: 1,
+    game: 'minecraft',
+    name: pack.title,
+    versionId: id,
+    dependencies: { minecraft, [loader === 'fabric' ? 'fabric-loader' : loader]: '1.0.0' },
+    files,
+  };
+  return storedZip('modrinth.index.json', Buffer.from(JSON.stringify(index)));
+}
+
 function packBuild(id, number, day, loader, channel = 'release', games = ['26.1.1']) {
   const filename = `alpine-trails-${number}.mrpack`;
+  const path = `/data/${pack.id}/versions/${id}/${filename}`;
+  const bytes = packArchive(id, loader, games[0]);
+  archives.set(path, bytes);
   return {
     id,
     project_id: pack.id,
@@ -165,9 +202,10 @@ function packBuild(id, number, day, loader, channel = 'release', games = ['26.1.
     files: [
       {
         filename,
-        url: `https://cdn.modrinth.com/data/${pack.id}/versions/${id}/${filename}`,
+        url: `https://cdn.modrinth.com${path}`,
         primary: true,
-        size: 528040,
+        hashes: { sha512: createHash('sha512').update(bytes).digest('hex') },
+        size: bytes.length,
       },
     ],
   };
@@ -220,6 +258,14 @@ const server = createServer((request, response) => {
   const path = url.pathname.replace(/^\/v2/, '');
 
   if (path === '/health') return send(response, 200, { ok: true });
+  const archive = archives.get(path);
+  if (archive) {
+    response.writeHead(200, {
+      'content-type': 'application/zip',
+      'content-length': archive.length,
+    });
+    return response.end(archive);
+  }
 
   if (path === '/search') {
     const query = (url.searchParams.get('query') ?? '').toLowerCase();
