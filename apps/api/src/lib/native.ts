@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { PlatterError } from '@platter/shared';
+import { modpackCheckProblemSchema, PlatterError } from '@platter/shared';
 import { z } from 'zod';
 
 type Worker = 'platter-modpacks' | 'platter-storage';
@@ -17,6 +17,7 @@ const workerFailure = z.object({
     'internal_error',
   ]),
   message: z.string().min(1).max(512),
+  packCheck: modpackCheckProblemSchema.optional(),
 });
 
 /**
@@ -93,7 +94,12 @@ export function nativeResult<T>(output: string, schema: z.ZodType<T>): T {
     .safeParse(result);
   if (!envelope.success) throw nativeUnavailable();
   if (!envelope.data.ok) {
-    const { code, message } = envelope.data;
+    const { code, message, packCheck } = envelope.data;
+    if (code === 'service_unavailable' && packCheck)
+      throw new PlatterError(code, message, {
+        details: { packCheck: [packCheck] },
+        retryable: packCheck === 'scratch' || packCheck === 'integrity',
+      });
     throw new PlatterError(code, message);
   }
   return envelope.data.data;

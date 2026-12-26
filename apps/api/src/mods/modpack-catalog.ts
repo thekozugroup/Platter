@@ -192,7 +192,8 @@ async function archiveFor(
   if (!pin.archive)
     throw new PlatterError(
       'service_unavailable',
-      'This release needs a published SHA-512 checksum to check its files.',
+      'File checks need a published SHA-512 checksum and a direct Modrinth release download.',
+      { details: { packCheck: ['metadata'] }, retryable: false },
     );
   return { ...pin.archive, size: pin.size, gameVersion: pin.gameVersion, loader: pin.loader };
 }

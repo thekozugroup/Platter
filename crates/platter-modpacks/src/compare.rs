@@ -22,7 +22,8 @@ const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 const INVALID_INDEX: Error = Error::new(
     "service_unavailable",
     "The modpack index is invalid, ambiguous or too large to compare.",
-);
+)
+.pack_check(crate::PackCheck::Index);
 
 // Derived serde structs also accept positional arrays. Require JSON objects
 // on this boundary while permitting extra fields in the Modrinth format.

@@ -49,6 +49,17 @@ export const modrinthPackSchema = z.object({
 });
 export type ModrinthPack = z.infer<typeof modrinthPackSchema>;
 
+/** Stable failure categories for optional checks, independent of upstream text. */
+export const modpackCheckProblemSchema = z.enum([
+  'metadata',
+  'index',
+  'integrity',
+  'limits',
+  'overrides',
+  'scratch',
+]);
+export type ModpackCheckProblem = z.infer<typeof modpackCheckProblemSchema>;
+
 export const modpackVersionSchema = z.object({
   id: modpackVersionIdSchema,
   name: z.string(),
@@ -59,6 +70,8 @@ export const modpackVersionSchema = z.object({
   loaders: z.array(loaderSchema).min(1),
   /** Size of the .mrpack manifest archive, not a memory or disk recommendation. */
   size: z.number().int().positive(),
+  /** Whether the registry supplied a verifiable direct download. Older panels omit it. */
+  fileChecksAvailable: z.boolean().optional(),
 });
 export type ModpackVersion = z.infer<typeof modpackVersionSchema>;
 

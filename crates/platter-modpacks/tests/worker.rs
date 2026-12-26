@@ -525,8 +525,10 @@ fn only_pin_returns_the_exact_selected_archives_metadata() {
         json!({"url":primary["url"],"sha512":"ab".repeat(64)})
     );
     assert!(!pin["version"].to_string().contains(".mrpack"));
+    assert_eq!(pin["version"]["fileChecksAvailable"], true);
     request["op"] = json!("detail");
     request["currentVersion"] = request["versionId"].take();
+    assert_eq!(data(&request)["current"]["fileChecksAvailable"], true);
     let detail = data(&request).to_string();
     for private in ["archive", "sha512", ".mrpack"] {
         assert!(!detail.contains(private));
@@ -544,7 +546,9 @@ fn only_pin_returns_the_exact_selected_archives_metadata() {
         json!({"sha1":"f".repeat(40)}),
     ] {
         request["versions"][1]["files"][1]["hashes"] = hashes;
-        assert_eq!(data(&request).get("archive"), Some(&Value::Null));
+        let value = data(&request);
+        assert_eq!(value.get("archive"), Some(&Value::Null));
+        assert_eq!(value["version"]["fileChecksAvailable"], false);
     }
 }
 

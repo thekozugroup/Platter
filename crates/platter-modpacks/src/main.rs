@@ -58,11 +58,24 @@ struct Request<'a> {
     legacy: bool,
 }
 
+/// Stable hints for an operator. Archive data never becomes an error message.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PackCheck {
+    Index,
+    Overrides,
+    Limits,
+    Integrity,
+    Scratch,
+}
+
 #[derive(Serialize)]
 struct Error {
     ok: bool,
     code: &'static str,
     message: &'static str,
+    #[serde(rename = "packCheck", skip_serializing_if = "Option::is_none")]
+    pack_check: Option<PackCheck>,
 }
 
 impl Error {
@@ -71,6 +84,14 @@ impl Error {
             ok: false,
             code,
             message,
+            pack_check: None,
+        }
+    }
+
+    const fn pack_check(self, reason: PackCheck) -> Self {
+        Self {
+            pack_check: Some(reason),
+            ..self
         }
     }
 

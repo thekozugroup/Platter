@@ -809,6 +809,57 @@ describe('Modrinth file comparison', () => {
         },
       });
     }
+    it('advertises unavailable checks before transferring an archive and rechecks on POST', async () => {
+      const { id } = await server();
+      expect((await check(id)).json().current.fileChecksAvailable).toBe(true);
+      rows = [
+        { ...old, files: old.files.map((entry) => ({ ...entry, size: fixture.length })) },
+        published(next, proposed),
+      ];
+      const catalog = await check(id);
+      expect(catalog.json()).toMatchObject({
+        current: { id: old.id, fileChecksAvailable: false },
+        update: { id: next.id, fileChecksAvailable: true },
+      });
+      expect(catalog.body).not.toMatch(/sha512|\.mrpack/);
+      const result = await verify(id);
+      expect(result.statusCode, result.body).toBe(503);
+      expect(result.json().error.details).toEqual({ packCheck: ['metadata'] });
+      expect(downloads).toHaveLength(0);
+    });
+
+    it('distinguishes limits, ambiguous contents and a digest failure without exposing the index', async () => {
+      const { id } = await server();
+      const huge = indexArchive(
+        Array.from({ length: 17 }, (_, i) => ({
+          ...row('private-' + i),
+          fileSize: 256 * 1024 ** 2,
+        })),
+      );
+      const invalid = indexArchive([row('private'), row('private')]);
+      const mixed = indexArchive(
+        [row('private')],
+        [
+          ['overrides/mods/private.jar', content],
+          ['overrides/mods/private.jar', content],
+        ],
+      );
+      for (const [reason, bytes] of [
+        ['limits', huge],
+        ['index', invalid],
+        ['overrides', mixed],
+        ['integrity', fixture],
+      ] as const) {
+        rows = [published(old, bytes), published(next, proposed)];
+        fetchFile = () => file(reason === 'integrity' ? Buffer.alloc(bytes.length) : bytes);
+        const result = await verify(id, { currentSize: bytes.length });
+        expect(result.statusCode, result.body).toBe(503);
+        expect(result.json().error.details, result.body).toEqual({ packCheck: [reason] });
+        expect(result.body).not.toMatch(/private|\.jar|https:|sha512|\.mrpack/);
+      }
+      expect(downloads).toHaveLength(4);
+    });
+
     it('reports only required indexed JARs, does not follow links or change the running server', async () => {
       const { id, dir } = await server();
       const before = await prisma.server.update({ where: { id }, data: { status: 'running' } });

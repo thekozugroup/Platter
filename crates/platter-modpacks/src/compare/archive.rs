@@ -15,11 +15,13 @@ const MAX_INDEX: u64 = 4 * 1024 * 1024;
 const BAD_ARCHIVE: Error = Error::new(
     "service_unavailable",
     "The modpack archive is incomplete or does not match its published checksum.",
-);
+)
+.pack_check(crate::PackCheck::Integrity);
 const TEMP_SPACE: Error = Error::new(
     "service_unavailable",
     "Temporary storage is unavailable for this modpack comparison.",
-);
+)
+.pack_check(crate::PackCheck::Scratch);
 
 pub(super) fn receive(input: &mut impl Read, meta: &Metadata) -> Result<Directory> {
     let mut file = tempfile::tempfile().map_err(|_| TEMP_SPACE)?;

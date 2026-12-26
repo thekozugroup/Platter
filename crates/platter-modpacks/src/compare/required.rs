@@ -17,11 +17,13 @@ const MAX_TOTAL: u64 = 4 * 1024 * 1024 * 1024;
 const TOO_LARGE: Error = Error::new(
     "service_unavailable",
     "This pack exceeds the verification limit of 2,048 required mod JARs or 4 GiB.",
-);
+)
+.pack_check(crate::PackCheck::Limits);
 const BAD_OVERRIDES: Error = Error::new(
     "service_unavailable",
     "The bundled files cannot be checked safely for replacements of indexed mods.",
-);
+)
+.pack_check(crate::PackCheck::Overrides);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -340,7 +340,7 @@ struct File {
 impl File {
     // Hash metadata is optional for installation. A malformed digest can
     // only disable comparison, never invalidate an existing pin.
-    fn archive(&self) -> Option<Archive> {
+    fn archive(&self, project: &str, version: &str) -> Option<Archive> {
         #[derive(Deserialize)]
         struct Hashes {
             sha512: String,
@@ -348,7 +348,9 @@ impl File {
         let hashes = upstream::<Hashes>(self.hashes.as_deref()).ok()?;
         let path = self
             .url
-            .strip_prefix("https://cdn.modrinth.com/")?
+            .strip_prefix(&format!(
+                "https://cdn.modrinth.com/data/{project}/versions/{version}/"
+            ))?
             .split('?')
             .next()?;
         if !valid_digest(&hashes.sha512, 128)
@@ -400,6 +402,7 @@ pub struct Version {
     size: u64,
     #[serde(skip)]
     pub archive: Option<Archive>,
+    file_checks_available: bool,
     #[serde(skip)]
     location: Option<ReleaseLocation>,
 }
@@ -443,6 +446,9 @@ impl Release {
         if !valid_game(&game_versions[0]) || !valid_loader(&loaders[0]) {
             return None;
         }
+        // The panel checks only canonical release-ID downloads. A legacy
+        // version-number URL can still be installed by the server image.
+        let archive = file.archive(&project.id, &self.id);
         Some(Version {
             location: release_location(
                 &file.url,
@@ -464,7 +470,8 @@ impl Release {
             game_versions,
             loaders,
             size: file.size,
-            archive: file.archive(),
+            file_checks_available: archive.is_some(),
+            archive,
         })
     }
 }
