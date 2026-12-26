@@ -205,6 +205,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "platter-net"
+version = "0.1.0"
+
+[[package]]
 name = "platter-storage"
 version = "0.1.0"
 dependencies = [
