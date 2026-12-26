@@ -1,0 +1,106 @@
+import {
+  modpackVersionIdSchema,
+  parseModrinthReference,
+  type ModpackDetail,
+  type PinModpackRequest,
+} from '@platter/shared';
+import type { FastifyBaseLogger } from 'fastify';
+import { badRequest, conflict, invalidState } from '../lib/errors.js';
+import { inspectModpack, resolveModpackPin, type PackSelection } from '../mods/modpack-catalog.js';
+import type { ServerRecord } from '../plugins/auth.js';
+import { parseServerVariables } from '../lib/server-variables.js';
+import { stageModrinthPack, type ModrinthPackPin } from './servers.js';
+
+function selection(variables: Record<string, string>): PackSelection {
+  const reference = parseModrinthReference(variables['MODRINTH_MODPACK'] ?? '');
+  if (!reference)
+    throw badRequest('Choose a Modrinth pack or enter a Modrinth project ID or link.');
+  const version = variables['MODRINTH_VERSION']?.trim();
+  if (reference.version && version && reference.version !== version) {
+    throw badRequest('The Modrinth link and pack version specify different releases.');
+  }
+  const game = variables['VERSION']?.trim();
+  const loader = variables['MODRINTH_LOADER']?.trim().toLowerCase();
+  return {
+    projectRef: reference.ref,
+    currentVersion: version || reference.version || null,
+    ...(game && !['SNAPSHOT', 'LATEST'].includes(game) && { gameVersion: game }),
+    ...(loader && { loader }),
+  };
+}
+
+/** Existing create clients may send a public link or an unambiguous release number. */
+export async function resolveNewPack(
+  variables: Record<string, string>,
+  signal: AbortSignal,
+): Promise<ModrinthPackPin> {
+  if (variables['EULA'] !== 'true')
+    throw badRequest('Accept the Minecraft EULA before creating this server.');
+  const { currentVersion, ...pack } = selection(variables);
+  return resolveModpackPin(
+    {
+      ...pack,
+      versionId: currentVersion ?? null,
+      legacy: !modpackVersionIdSchema.safeParse(currentVersion).success,
+    },
+    signal,
+  );
+}
+
+function configuredPack(server: ServerRecord, log: FastifyBaseLogger) {
+  const variables = parseServerVariables(server.variables, server.id, log);
+  if (
+    server.blueprintKey !== 'minecraft-java' ||
+    variables['TYPE']?.trim().toUpperCase() !== 'MODRINTH'
+  ) {
+    throw badRequest('This server does not use a Modrinth modpack.');
+  }
+  return { pack: selection(variables), expected: variables['MODRINTH_VERSION'] || null };
+}
+
+export async function checkPackVersions(
+  server: ServerRecord,
+  log: FastifyBaseLogger,
+  signal: AbortSignal,
+): Promise<ModpackDetail> {
+  const { pack } = configuredPack(server, log);
+  return inspectModpack(pack, signal);
+}
+
+export async function changePackVersion(
+  server: ServerRecord,
+  input: PinModpackRequest,
+  log: FastifyBaseLogger,
+  signal: AbortSignal,
+) {
+  const { pack, expected } = configuredPack(server, log);
+  if (
+    server.suspended ||
+    !['offline', 'provisioning', 'install_failed', 'crashed'].includes(server.status)
+  ) {
+    throw invalidState('Stop the server before changing its modpack.');
+  }
+  if (input.expectedVersion !== expected)
+    throw conflict('The configured modpack changed. Check for updates again.');
+  if (input.versionId === expected) throw conflict('This version is already configured.');
+  if (
+    (pack.gameVersion && input.gameVersion && pack.gameVersion !== input.gameVersion) ||
+    (pack.loader && input.loader && pack.loader !== input.loader)
+  ) {
+    throw badRequest('A pack update must keep the current Minecraft version and loader.');
+  }
+  const pin = await resolveModpackPin(
+    {
+      ...pack,
+      ...(input.gameVersion && { gameVersion: input.gameVersion }),
+      ...(input.loader && { loader: input.loader }),
+      versionId: input.versionId,
+      legacy: false,
+    },
+    signal,
+  );
+  if (pin.projectId !== input.projectId)
+    throw conflict('The configured project changed. Check for updates again.');
+  await stageModrinthPack(server, pin, log);
+  return pin;
+}

@@ -1,12 +1,14 @@
-import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
-// Type-only, so these are erased: the modules themselves are imported after the
-// environment is configured, further down.
+import Fastify from 'fastify';
+import {
+  PlatterError,
+  blueprintSchema,
+  createServerRequestSchema,
+  type Blueprint,
+} from '@platter/shared';
+import { testPaths } from '../../test/setup.js';
 import type { MockDriver } from '../../orchestration/mock.js';
 import type * as Blueprints from '../blueprints.js';
 
@@ -19,21 +21,7 @@ import type * as Blueprints from '../blueprints.js';
  * belongs to another module.
  */
 
-const apiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const workdir = await mkdtemp(path.join(tmpdir(), 'platter-lifecycle-'));
-const dataDir = path.join(workdir, 'data');
-
-process.env['NODE_ENV'] = 'test';
-process.env['DATABASE_URL'] = `file:${path.join(workdir, 'test.db')}`;
-process.env['DATA_DIR'] = dataDir;
-process.env['DEFAULT_NODE_DRIVER'] = 'mock';
-process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
-
-execFileSync(path.join(apiRoot, 'node_modules/.bin/prisma'), ['db', 'push', '--skip-generate'], {
-  cwd: apiRoot,
-  env: process.env,
-  stdio: 'ignore',
-});
+const dataDir = path.join(testPaths.workdir, 'data');
 
 const catalogue = vi.hoisted(() => new Map<string, unknown>());
 
@@ -55,6 +43,7 @@ const { getDriver, resetDrivers } = await import('../../orchestration/registry.j
 const { getLogHub, resetLogHubs } = await import('../../orchestration/log-buffer.js');
 const { isMockDriver } = await import('../../orchestration/mock.js');
 const lifecycle = await import('../lifecycle.js');
+const { createServer, stageModrinthPack, updateServer } = await import('../servers.js');
 
 const NODE_ID = 'nod_test';
 const OWNER_ID = 'usr_test';
@@ -234,7 +223,6 @@ afterEach(async () => {
 
 afterAll(async () => {
   await prisma.$disconnect();
-  await rm(workdir, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -375,6 +363,350 @@ describe('a server created without starting it', () => {
     expect(row?.status).toBe('running');
     expect(row?.installedAt).not.toBeNull();
   });
+});
+
+describe('Modrinth pack lifecycle', () => {
+  const app = Fastify({ logger: false });
+  const owner = { id: OWNER_ID, role: 'owner' } as const;
+  const pin = {
+    projectId: 'Pack2026',
+    versionId: 'First123',
+    gameVersion: '1.21.1',
+    loader: 'fabric',
+  };
+  const next = { ...pin, versionId: 'Next1234' };
+  const request = createServerRequestSchema.parse({
+    name: 'Test pack',
+    blueprintKey: 'minecraft-java',
+    variables: {
+      TYPE: 'MODRINTH',
+      EULA: 'true',
+      RCON_PASSWORD: 'unchanged',
+      MODRINTH_MODPACK: 'submitted-slug',
+      MODRINTH_VERSION: 'latest',
+      MODRINTH_LOADER: 'forge',
+      MODRINTH_FORCE_SYNCHRONIZE: 'true',
+    },
+    autoStart: false,
+    startOnCreate: false,
+  });
+  const row = (id: string) => prisma.server.findUniqueOrThrow({ where: { id } });
+  const create = () => createServer(request, owner, app.log, pin);
+
+  afterAll(() => app.close());
+
+  it('requires a verified pin on create and cannot activate pack fields under another type', async () => {
+    await expect(createServer(request, owner, app.log)).rejects.toMatchObject({
+      code: 'forbidden',
+    });
+    const other = { ...request, variables: { ...request.variables, TYPE: 'PAPER' } };
+    await expect(createServer(other, owner, app.log, pin)).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    await expect(createServer(other, owner, app.log)).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    for (const invalid of [
+      { versionId: 'latest' },
+      { loader: '' },
+      { gameVersion: 'LATEST' },
+      { projectId: '../local' },
+    ]) {
+      await expect(
+        createServer(request, owner, app.log, { ...pin, ...invalid }),
+      ).rejects.toMatchObject({ code: 'bad_request' });
+    }
+    expect(await prisma.server.count()).toBe(0);
+    expect(await prisma.allocation.count()).toBe(0);
+  });
+
+  it('stages only the reviewed pin and carries it through a real start, with the world and secrets intact', async () => {
+    const created = await create();
+    expect(created.variables).toMatchObject({
+      TYPE: 'MODRINTH',
+      VERSION: pin.gameVersion,
+      MODRINTH_MODPACK: pin.projectId,
+      MODRINTH_VERSION: pin.versionId,
+      MODRINTH_LOADER: pin.loader,
+      RCON_PASSWORD: '[redacted]',
+    });
+    expect(created.variables).not.toHaveProperty('MODRINTH_FORCE_SYNCHRONIZE');
+    const { id } = created;
+    await lifecycle.installServer(id);
+    const driver = await driverFor();
+    const recreate = vi.spyOn(driver, 'recreate');
+    const before = await row(id);
+    const save = path.join(lifecycle.serverDataDir(id), 'level.dat');
+    await writeFile(save, 'operator world');
+    await stageModrinthPack(before, next, app.log);
+    expect(recreate).not.toHaveBeenCalled();
+    expect(await row(id)).toMatchObject({ status: 'offline', containerId: before.containerId });
+    await lifecycle.startServer(id);
+    expect(recreate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        dataHostPath: lifecycle.serverDataDir(id),
+        dataPath: '/data',
+        env: expect.objectContaining({
+          TYPE: 'MODRINTH',
+          MODRINTH_MODPACK: pin.projectId,
+          MODRINTH_VERSION: next.versionId,
+          VERSION: pin.gameVersion,
+          MODRINTH_LOADER: pin.loader,
+          RCON_PASSWORD: 'unchanged',
+        }),
+      }),
+    );
+    expect(await readFile(save, 'utf8')).toBe('operator world');
+    await expect(stageModrinthPack(await row(id), pin, app.log)).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+  });
+
+  it('can return to the previous pin after container replacement fails partway through', async () => {
+    const { id } = await create();
+    await lifecycle.installServer(id);
+    const save = path.join(lifecycle.serverDataDir(id), 'server.properties');
+    await writeFile(save, 'manual edits');
+    const driver = await driverFor();
+    await stageModrinthPack(await row(id), next, app.log);
+    // Docker can lose the old container before the replacement is created.
+    const recreate = vi.spyOn(driver, 'recreate').mockImplementationOnce(async () => {
+      await driver.remove(id);
+      throw new PlatterError('driver_error', 'image unavailable');
+    });
+    await expect(lifecycle.startServer(id)).rejects.toMatchObject({ code: 'driver_error' });
+    expect(await statusOf(id)).toBe('offline');
+    await stageModrinthPack(await row(id), pin, app.log);
+    await lifecycle.startServer(id);
+    expect(recreate.mock.lastCall?.[0].env['MODRINTH_VERSION']).toBe(pin.versionId);
+    expect(await readFile(save, 'utf8')).toBe('manual edits');
+    expect((await driver.inspect(id)).running).toBe(true);
+  });
+
+  it('pins legacy URLs without changing operator settings or booting the deferred server', async () => {
+    const { id } = await create();
+    const legacy = await prisma.server.update({
+      where: { id },
+      data: {
+        variables: JSON.stringify({
+          TYPE: 'modrinth',
+          EULA: 'true',
+          MODRINTH_MODPACK: 'https://modrinth.com/modpack/old-pack',
+          VERSION: 'LATEST',
+          MOTD: 'Old save',
+        }),
+      },
+    });
+    await expect(
+      updateServer(legacy, { variables: { TYPE: 'PAPER' } }, [], app.log),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    await stageModrinthPack(legacy, next, app.log);
+    const staged = await row(id);
+    expect(staged.status).toBe('provisioning');
+    expect(staged.containerId).toBeNull();
+    expect(JSON.parse(staged.variables)).toMatchObject({
+      TYPE: 'MODRINTH',
+      MODRINTH_MODPACK: pin.projectId,
+      MODRINTH_VERSION: next.versionId,
+      MODRINTH_LOADER: pin.loader,
+      VERSION: pin.gameVersion,
+      MOTD: 'Old save',
+    });
+  });
+
+  it('accepts a replacement after a failed first install and uses it on retry', async () => {
+    const driver = await driverFor();
+    driver.failNext('pullImage');
+    const { id } = await createServer({ ...request, startOnCreate: true }, owner, app.log, pin);
+    // Joining the queue waits for the created server's background install to settle.
+    expect(await lifecycle.withServerLock(id, () => statusOf(id))).toBe('install_failed');
+    const recreate = vi.spyOn(driver, 'recreate');
+    await stageModrinthPack(await row(id), next, app.log);
+    expect(recreate).not.toHaveBeenCalled();
+    await lifecycle.startServer(id);
+    expect(recreate.mock.lastCall?.[0].env['MODRINTH_VERSION']).toBe(next.versionId);
+    expect((await driver.inspect(id)).running).toBe(true);
+  });
+
+  it.each(['21', undefined])(
+    'repairs Java %s on a legacy 26.1 pack without repinning',
+    async (java) => {
+      const { id } = await create();
+      const variables = {
+        TYPE: 'modrinth',
+        EULA: 'true',
+        VERSION: '26.1',
+        MODRINTH_MODPACK: 'old-slug',
+        MODRINTH_VERSION: 'legacy-pin',
+        MODRINTH_LOADER: 'Fabric',
+        JAVA_VERSION: java,
+      };
+      const legacy = await prisma.server.update({
+        where: { id },
+        data: { variables: JSON.stringify(variables) },
+      });
+      await expect(
+        updateServer(
+          legacy,
+          { variables: { JAVA_VERSION: '25', MODRINTH_VERSION: next.versionId } },
+          [],
+          app.log,
+        ),
+      ).rejects.toMatchObject({ code: 'forbidden' });
+      await updateServer(legacy, { variables: { JAVA_VERSION: '25' } }, [], app.log);
+      expect(JSON.parse((await row(id)).variables)).toMatchObject({
+        ...variables,
+        TYPE: 'MODRINTH',
+        MODRINTH_LOADER: 'fabric',
+        JAVA_VERSION: '25',
+      });
+    },
+  );
+
+  it('uses the Java 25 image for Minecraft 26.1 packs and rejects an incompatible runtime edit', async () => {
+    const modern = { ...pin, gameVersion: '26.1' };
+    const created = await createServer(request, owner, app.log, modern);
+    expect(created.variables['JAVA_VERSION']).toBe('25');
+    const current = await row(created.id);
+    await expect(
+      updateServer(current, { variables: { JAVA_VERSION: '21' } }, [], app.log),
+    ).rejects.toMatchObject({
+      code: 'validation_failed',
+      details: { 'variables.JAVA_VERSION': expect.any(Array) },
+    });
+    // A pre-existing pack may still be on the old default when the operator first pins it.
+    const legacy = await prisma.server.update({
+      where: { id: created.id },
+      data: {
+        variables: JSON.stringify({
+          TYPE: 'MODRINTH',
+          EULA: 'true',
+          MODRINTH_MODPACK: pin.projectId,
+          JAVA_VERSION: '21',
+        }),
+      },
+    });
+    await stageModrinthPack(legacy, modern, app.log);
+    const driver = await driverFor();
+    const recreate = vi.spyOn(driver, 'recreate');
+    await lifecycle.startServer(created.id);
+    expect(recreate.mock.lastCall?.[0].image).toMatch(/-java25$/);
+  });
+
+  it('blocks generic settings bypass in both directions and protects against stale writes', async () => {
+    const created = await create();
+    const server = await row(created.id);
+    for (const variables of [
+      { TYPE: 'PAPER' },
+      { VERSION: 'LATEST' },
+      { MODRINTH_MODPACK: 'Other123' },
+      { MODRINTH_VERSION: '' },
+      { MODRINTH_LOADER: 'quilt' },
+    ]) {
+      await expect(updateServer(server, { variables }, [], app.log)).rejects.toMatchObject({
+        code: 'forbidden',
+      });
+    }
+    const paper = await createServer(
+      { ...request, variables: { TYPE: 'PAPER', EULA: 'true' } },
+      owner,
+      app.log,
+    );
+    const other = await row(paper.id);
+    await expect(
+      updateServer(other, { variables: created.variables }, [], app.log),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(stageModrinthPack(other, next, app.log)).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+
+    await stageModrinthPack(server, next, app.log);
+    await expect(stageModrinthPack(server, pin, app.log)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    const patch = { variables: { MOTD: 'Hello' } };
+    await expect(updateServer(server, patch, [], app.log)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    const fresh = await row(server.id);
+    const updated = await updateServer(fresh, patch, [], app.log);
+    expect(updated.variables).toMatchObject({
+      MODRINTH_VERSION: next.versionId,
+      MOTD: 'Hello',
+      RCON_PASSWORD: '[redacted]',
+    });
+  });
+
+  it('rejects busy, suspended and unexpectedly running servers and fails closed on inspection errors', async () => {
+    const { id } = await create();
+    const deferred = await row(id);
+    const installing = lifecycle.installServer(id);
+    await expect(stageModrinthPack(deferred, next, app.log)).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    await installing;
+    const before = await row(id);
+    const driver = await driverFor();
+    driver.failNext('inspect', new PlatterError('node_unreachable', 'offline'));
+    await expect(stageModrinthPack(before, next, app.log)).rejects.toMatchObject({
+      code: 'node_unreachable',
+    });
+    await driver.start(id);
+    await expect(stageModrinthPack(before, next, app.log)).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    await driver.kill(id);
+    await prisma.server.update({ where: { id }, data: { suspended: true } });
+    await expect(stageModrinthPack(before, next, app.log)).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    expect((await row(id)).variables).toBe(before.variables);
+  });
+
+  it('does not overwrite a settings edit that lands between inspecting the runtime and committing', async () => {
+    const { id } = await create();
+    const before = await row(id);
+    const driver = await driverFor();
+    const state = await driver.inspect(id);
+    vi.spyOn(driver, 'inspect').mockImplementationOnce(async () => {
+      await updateServer(before, { variables: { MOTD: 'Concurrent edit' } }, [], app.log);
+      return state;
+    });
+    await expect(stageModrinthPack(before, next, app.log)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    expect(JSON.parse((await row(id)).variables)).toMatchObject({
+      MOTD: 'Concurrent edit',
+      MODRINTH_VERSION: pin.versionId,
+    });
+  });
+
+  it.each([true, false])(
+    'handles a pending crash restart when staging succeeds = %s',
+    async (success) => {
+      const { id } = await create();
+      await lifecycle.startServer(id);
+      const driver = await driverFor();
+      // A silent exit, so the periodic supervisor is the sole source of the crash record.
+      driver.crash(id, { message: 'Process exited' });
+      const now = Date.now();
+      await lifecycle.superviseOnce(now);
+      expect(await statusOf(id)).toBe('crashed');
+      const crashed = await row(id);
+      if (success) {
+        await stageModrinthPack(crashed, next, app.log);
+      } else {
+        driver.failNext('inspect');
+        await expect(stageModrinthPack(crashed, next, app.log)).rejects.toMatchObject({
+          code: 'driver_error',
+        });
+        expect((await row(id)).variables).toBe(crashed.variables);
+      }
+      await lifecycle.superviseOnce(now + 10_000);
+      expect((await driver.inspect(id)).running).toBe(!success);
+      expect(await statusOf(id)).toBe(success ? 'crashed' : 'starting');
+    },
+  );
 });
 
 describe('boot signals', () => {

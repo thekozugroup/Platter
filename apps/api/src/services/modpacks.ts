@@ -1,3 +1,6 @@
+import { parseModrinthReference } from '@platter/shared';
+import { readBoundedBody } from '../lib/read-body.js';
+import { modrinthClient } from '../mods/modrinth.js';
 import type { FastifyBaseLogger } from 'fastify';
 import { z } from 'zod';
 import { getModProvider, isModSourceAvailable, type ModSource } from '../mods/registry.js';
@@ -29,23 +32,6 @@ export interface ModpackArtwork extends ModpackRef {
   iconUrl: string | null;
 }
 
-/**
- * Turns a Modrinth project URL into the slug the API wants.
- *
- * The blueprint's own help text says this field accepts "a project slug, project id or a
- * full modrinth.com URL", and people paste the URL, because that is what is in their
- * address bar when they decide on a pack.
- */
-function modrinthRef(raw: string): string | null {
-  const value = raw.trim();
-  if (value.length === 0) return null;
-  if (!value.includes('/')) return value;
-
-  // `https://modrinth.com/modpack/cobblemon-fabric?foo=1` → `cobblemon-fabric`
-  const match = /modrinth\.com\/(?:modpack|mod|project)\/([A-Za-z0-9!@$()`.+,_"~-]+)/.exec(value);
-  return match?.[1] ?? null;
-}
-
 /** `https://www.curseforge.com/minecraft/modpacks/all-the-mods-10` → `all-the-mods-10` */
 function curseforgeRef(slug: string, pageUrl: string): string | null {
   const direct = slug.trim();
@@ -68,7 +54,7 @@ export function detectModpack(variables: Readonly<Record<string, string>>): Modp
   const type = (variables['TYPE'] ?? '').trim().toUpperCase();
 
   if (type === 'MODRINTH') {
-    const ref = modrinthRef(variables['MODRINTH_MODPACK'] ?? '');
+    const ref = parseModrinthReference(variables['MODRINTH_MODPACK'] ?? '')?.ref;
     return ref ? { source: 'modrinth', ref } : null;
   }
   if (type === 'AUTO_CURSEFORGE') {
@@ -115,6 +101,13 @@ interface CacheEntry {
 }
 
 const cache = new Map<string, CacheEntry>();
+const pending = new Map<string, Promise<ModpackArtwork | null>>();
+const CACHE_LIMIT = 512;
+const CONCURRENCY_LIMIT = 8;
+const artworkSchema = z.object({
+  title: z.string().trim().min(1).max(256),
+  icon_url: z.string().max(2048).nullable().default(null),
+});
 
 function cacheKey(pack: ModpackRef): string {
   return `${pack.source}:${pack.ref}`;
@@ -123,16 +116,25 @@ function cacheKey(pack: ModpackRef): string {
 /** Exposed for tests, which must not inherit another case's answer. */
 export function resetModpackCache(): void {
   cache.clear();
+  pending.clear();
 }
 
 async function resolveFtb(ref: string, signal: AbortSignal): Promise<ModpackArtwork | null> {
   const response = await fetch(`${FTB_BASE}/${encodeURIComponent(ref)}`, {
     headers: { accept: 'application/json' },
     signal,
+    redirect: 'error',
   });
-  if (!response.ok) return null;
-
-  const parsed = ftbPackSchema.safeParse(await response.json());
+  if (!response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  const bytes = await readBoundedBody(
+    response,
+    2 * 1024 * 1024,
+    () => new Error('FTB response too large.'),
+  );
+  const parsed = ftbPackSchema.safeParse(JSON.parse(bytes.toString('utf8')));
   if (!parsed.success) return null;
 
   const square = parsed.data.art.find((art) => art.type === 'square') ?? parsed.data.art[0];
@@ -153,6 +155,16 @@ async function resolveRegistry(
   signal: AbortSignal,
 ): Promise<ModpackArtwork | null> {
   if (!isModSourceAvailable(source)) return null;
+  if (source === 'modrinth') {
+    // The full provider also fetches the team and gallery, neither needed here.
+    const project = await modrinthClient().get(
+      '/project/' + encodeURIComponent(ref),
+      null,
+      artworkSchema,
+      signal,
+    );
+    return { source, ref, title: project.title, iconUrl: project.icon_url };
+  }
   const project = await getModProvider(source).getProject(ref, signal);
   return { source, ref, title: project.title, iconUrl: project.iconUrl };
 }
@@ -175,18 +187,39 @@ export async function resolveModpack(
     if (Date.now() - hit.at < ttl) return hit.value;
   }
 
-  let value: ModpackArtwork | null = null;
+  const existing = pending.get(key);
+  if (existing) return existing;
+  if (pending.size >= CONCURRENCY_LIMIT) return null;
+  const lookup = loadArtwork(pack, key, log);
+  pending.set(key, lookup);
+  try {
+    const value = await lookup;
+    if (pending.get(key) === lookup) {
+      cache.delete(key);
+      if (cache.size >= CACHE_LIMIT) {
+        const first = cache.keys().next();
+        if (!first.done) cache.delete(first.value);
+      }
+      cache.set(key, { value, at: Date.now() });
+    }
+    return value;
+  } finally {
+    if (pending.get(key) === lookup) pending.delete(key);
+  }
+}
+
+async function loadArtwork(
+  pack: ModpackRef,
+  key: string,
+  log?: FastifyBaseLogger,
+): Promise<ModpackArtwork | null> {
   try {
     const signal = AbortSignal.timeout(TIMEOUT_MS);
-    value =
-      pack.source === 'ftb'
-        ? await resolveFtb(pack.ref, signal)
-        : await resolveRegistry(pack.source, pack.ref, signal);
+    return await (pack.source === 'ftb'
+      ? resolveFtb(pack.ref, signal)
+      : resolveRegistry(pack.source, pack.ref, signal));
   } catch (error) {
     log?.debug({ err: error, pack: key }, 'could not resolve modpack artwork');
-    value = null;
+    return null;
   }
-
-  cache.set(key, { value, at: Date.now() });
-  return value;
 }

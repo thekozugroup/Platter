@@ -1,0 +1,138 @@
+import type { FastifyPluginAsync } from 'fastify';
+import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import { z } from 'zod';
+import {
+  modpackDetailSchema,
+  modpackProjectRefSchema,
+  modpackSearchQuerySchema,
+  modpackSearchSchema,
+  pinModpackRequestSchema,
+  serverSchema,
+} from '@platter/shared';
+import { forbidden } from '../lib/errors.js';
+import { inspectModpack, searchModpacks } from '../mods/modpack-catalog.js';
+import {
+  assertServerPermission,
+  effectiveServerPermissions,
+  requireServer,
+} from '../plugins/auth.js';
+import { recordAuditFromRequest } from '../services/audit.js';
+import { changePackVersion, checkPackVersions } from '../services/modpack-versions.js';
+import { loadServerDto } from '../services/servers.js';
+import { clientAbortSignal, withProxiedIcon } from './mods.js';
+
+const serverParams = z.object({ serverId: z.string().min(1).max(64) });
+const config = { rateLimit: { max: 40, timeWindow: '1 minute' } };
+// The image proxy verifies signed scopes and public CDN origins. The catalog
+// has its own scope because no server exists yet during creation.
+const catalogScope = 'modpack-catalog';
+
+const modpackRoutes: FastifyPluginAsync = async (fastify) => {
+  const app = fastify.withTypeProvider<ZodTypeProvider>();
+  app.get(
+    '/modpacks/modrinth',
+    {
+      config,
+      preHandler: app.requireScope('server.create'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Find server-compatible Modrinth packs',
+        querystring: modpackSearchQuerySchema,
+        response: { 200: modpackSearchSchema },
+      },
+    },
+    async (request, reply) => {
+      const result = await searchModpacks(request.query, clientAbortSignal(reply));
+      return { ...result, hits: result.hits.map((hit) => withProxiedIcon(catalogScope, hit)) };
+    },
+  );
+
+  app.get(
+    '/modpacks/modrinth/:project',
+    {
+      config,
+      preHandler: app.requireScope('server.create'),
+      schema: {
+        tags: ['mods'],
+        summary: 'List installable releases of a Modrinth pack',
+        params: z.object({ project: modpackProjectRefSchema }),
+        querystring: z.object({ requestedVersion: z.string().trim().min(1).max(64).optional() }),
+        response: { 200: modpackDetailSchema },
+      },
+    },
+    async (request, reply) => {
+      const result = await inspectModpack(
+        {
+          projectRef: request.params.project,
+          ...(request.query.requestedVersion && {
+            requestedVersion: request.query.requestedVersion,
+          }),
+        },
+        clientAbortSignal(reply),
+      );
+      return { ...result, project: withProxiedIcon(catalogScope, result.project) };
+    },
+  );
+
+  app.get(
+    '/servers/:serverId/modpack/versions',
+    {
+      config,
+      preHandler: app.requireServerAccess('server.view'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Check for compatible updates to the configured Modrinth pack',
+        params: serverParams,
+        response: { 200: modpackDetailSchema },
+      },
+    },
+    async (request, reply) => {
+      const server = requireServer(request);
+      const result = await checkPackVersions(server, request.log, clientAbortSignal(reply));
+      return { ...result, project: withProxiedIcon(server.id, result.project) };
+    },
+  );
+
+  app.post(
+    '/servers/:serverId/modpack/version',
+    {
+      config,
+      preHandler: app.requireServerAccess('server.update'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Stage a verified Modrinth release for the next start',
+        params: serverParams,
+        body: pinModpackRequestSchema,
+        response: { 200: serverSchema },
+      },
+    },
+    async (request, reply) => {
+      if (request.auth?.via !== 'jwt')
+        throw forbidden('Confirm a modpack version from the Platter web interface.');
+      await assertServerPermission(request, 'files.write');
+      await assertServerPermission(request, 'server.view');
+      const server = requireServer(request);
+      const pin = await changePackVersion(
+        server,
+        request.body,
+        request.log,
+        clientAbortSignal(reply),
+      );
+      await recordAuditFromRequest(request, {
+        action: 'server.updated',
+        targetType: 'server',
+        targetId: server.id,
+        targetName: server.name,
+        metadata: {
+          fields: ['modpack'],
+          projectId: pin.projectId,
+          versionId: pin.versionId,
+          previousVersion: request.body.expectedVersion,
+        },
+      });
+      const permissions = await effectiveServerPermissions(request.auth, server, request.log);
+      return loadServerDto(server.id, [...permissions], request.log);
+    },
+  );
+};
+export default modpackRoutes;

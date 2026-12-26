@@ -350,6 +350,29 @@ describe('protocol errors', () => {
 });
 
 describe('authorisation', () => {
+  it('cannot install a Modrinth pack through create_server even with a full key', async () => {
+    const session = await connect(fullKey.token);
+    try {
+      const result = await call(session.client, 'create_server', {
+        name: 'Unreviewed',
+        blueprintKey: 'minecraft-java',
+        nodeId: NODE_ID,
+        variables: {
+          EULA: 'true',
+          TYPE: 'MODRINTH',
+          MODRINTH_MODPACK: 'Pack1234',
+          MODRINTH_VERSION: 'Older123',
+        },
+        startOnCreate: false,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('forbidden');
+      expect(await prisma.server.count()).toBe(1);
+    } finally {
+      await session.close();
+    }
+  });
+
   it('lets a full key read the servers it owns', async () => {
     const session = await connect(fullKey.token);
     try {

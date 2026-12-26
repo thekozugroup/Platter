@@ -199,6 +199,43 @@ export async function withServerLock<T>(serverId: string, fn: () => Promise<T>):
   }
 }
 
+/**
+ * Stage settings for the next deliberate start. Refuse a server in transition instead
+ * of queuing behind an install or stop and applying an earlier decision to a new state.
+ * A server created without a first install is idle too. Creation holds this same lock
+ * until it has either queued its first install or returned the uninstalled server.
+ */
+export async function withStoppedServer(
+  serverId: string,
+  stage: (server: ServerRow) => Promise<void>,
+): Promise<void> {
+  if (operations.has(serverId)) {
+    throw invalidState('The server is busy. Wait for the current operation to finish.');
+  }
+  await withServerLock(serverId, async () => {
+    const { server, driver } = await loadServer(serverId);
+    if (server.suspended) {
+      throw invalidState('A suspended server cannot change its modpack.');
+    }
+    if (!['offline', 'provisioning', 'install_failed', 'crashed'].includes(server.status)) {
+      throw invalidState('Stop the server before changing its modpack.');
+    }
+    // The database can lag the daemon, including after an out-of-band start.
+    const state = await driver.inspect(serverId);
+    if (
+      state.running ||
+      state.restarting ||
+      !['absent', 'created', 'exited'].includes(state.state)
+    ) {
+      throw invalidState('The server container must be stopped before changing its modpack.');
+    }
+    await stage(server);
+    // A pending crash retry would otherwise boot the new version without a human start.
+    // Only cancel it once the write succeeds, while the supervisor is still excluded.
+    if (server.status === 'crashed') clearCrashRecord(serverId);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------

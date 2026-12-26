@@ -30,6 +30,8 @@ import {
 } from '../plugins/auth.js';
 import { proxiedIconUrl } from '../mods/icon-proxy.js';
 import { recordAuditFromRequest } from '../services/audit.js';
+import { clientAbortSignal } from './mods.js';
+import { resolveNewPack } from '../services/modpack-versions.js';
 import { resolveModpack } from '../services/modpacks.js';
 import {
   deleteServer,
@@ -164,13 +166,26 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      const created = await createServer(request.body, actor(request), request.log);
+      const wantsPack =
+        request.body.blueprintKey === 'minecraft-java' &&
+        request.body.variables['TYPE'] === 'MODRINTH';
+      if (wantsPack && request.auth?.via !== 'jwt') {
+        throw forbidden('Confirm a modpack version from the Platter web interface.');
+      }
+      const pin = wantsPack
+        ? await resolveNewPack(request.body.variables, clientAbortSignal(reply))
+        : undefined;
+      const created = await createServer(request.body, actor(request), request.log, pin);
       await recordAuditFromRequest(request, {
         action: 'server.created',
         targetType: 'server',
         targetId: created.id,
         targetName: created.name,
-        metadata: { blueprintKey: created.blueprintKey, nodeId: created.nodeId },
+        metadata: {
+          blueprintKey: created.blueprintKey,
+          nodeId: created.nodeId,
+          ...(pin && { projectId: pin.projectId, versionId: pin.versionId }),
+        },
       });
       return reply.code(201).send(created);
     },

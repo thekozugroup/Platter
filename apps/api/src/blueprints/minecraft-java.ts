@@ -366,7 +366,7 @@ export const MINECRAFT_SERVER_TYPES: readonly MinecraftServerTypeInfo[] = [
     rcon: true,
     query: true,
     variables: ['MODRINTH_MODPACK', 'MODRINTH_VERSION', 'MODRINTH_LOADER'],
-    note: 'Installs a Modrinth pack from its project slug or URL.',
+    note: 'Installs the selected server-compatible Modrinth pack release on startup.',
   }),
   entry({
     type: 'FTBA',
@@ -1005,7 +1005,8 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
     {
       key: 'MODRINTH_MODPACK',
       label: 'Modrinth pack',
-      description: 'Modrinth modpack type. A project slug, project id or a full modrinth.com URL.',
+      description:
+        'The selected Modrinth project ID. Choose a server-compatible pack before creating the server.',
       type: 'string',
       default: '',
       max: 400,
@@ -1015,7 +1016,7 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
       key: 'MODRINTH_VERSION',
       label: 'Modrinth pack version',
       description:
-        'Modrinth modpack type. A version number or id; empty tracks the newest release.',
+        'The selected release ID. Change releases from the modpack controls while stopped.',
       type: 'string',
       default: '',
       max: 64,
@@ -1024,8 +1025,7 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
     {
       key: 'MODRINTH_LOADER',
       label: 'Modrinth loader',
-      description:
-        'Modrinth modpack type. Only needed when a pack publishes builds for several loaders.',
+      description: 'The mod loader selected for this Modrinth release.',
       type: 'enum',
       default: '',
       options: [
@@ -1107,7 +1107,7 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
       default: '21',
       options: [
         { value: '21', label: 'Java 21 — what almost everything targets' },
-        { value: '25', label: 'Java 25 — needed by some newer plugins (WorldEdit 7.4+)' },
+        { value: '25', label: 'Java 25 — required for Minecraft 26.1+ and some newer plugins' },
       ],
       advanced: true,
     },

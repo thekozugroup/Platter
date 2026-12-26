@@ -6,6 +6,9 @@ import {
   SERVER_STATUSES,
   formatAddress,
   formatMegabytes,
+  modpackProjectIdSchema,
+  modpackVersionIdSchema,
+  requiresJava25,
   roleAtLeast,
   type Blueprint,
   type BlueprintVariable,
@@ -24,12 +27,21 @@ import {
   type UserRole,
 } from '@platter/shared';
 import { prisma } from '../db.js';
-import { alreadyExists, badRequest, conflict, notFound, validationFailed } from '../lib/errors.js';
+import {
+  alreadyExists,
+  badRequest,
+  conflict,
+  forbidden,
+  isPrismaKnownError,
+  notFound,
+  validationFailed,
+} from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
+import { parseServerVariables } from '../lib/server-variables.js';
 import { getDriver } from '../orchestration/registry.js';
 import { allocatePorts, releasePorts } from './allocations.js';
 import { getBlueprint } from './blueprints.js';
-import { installServer } from './lifecycle.js';
+import { installServer, withServerLock, withStoppedServer } from './lifecycle.js';
 import { resolveConnectStrings } from './network.js';
 import { detectModpack, type ModpackRef } from './modpacks.js';
 import { getPlayerCount } from './players.js';
@@ -75,39 +87,17 @@ export function presentStatus(row: { status: string; suspended: boolean }): Serv
   return isServerStatus(row.status) ? row.status : 'offline';
 }
 
-function parseVariables(
-  raw: string,
-  serverId: string,
-  log?: FastifyBaseLogger,
-): Record<string, string> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    log?.error({ serverId }, 'server variables column is not valid JSON');
-    return {};
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
-
-  const values: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    // Non-string values would become `[object Object]` in the container environment.
-    if (typeof value === 'string') values[key] = value;
-  }
-  return values;
-}
-
 /**
  * The modpack this server is configured to run, or null.
  *
  * Here rather than in `modpacks.ts` so the variables column is parsed by the one function
- * that knows how it is stored, and `parseVariables` stays private to this module.
+ * that knows how it is stored.
  */
 export function modpackFor(
   server: Pick<ServerRecord, 'id' | 'variables'>,
   log?: FastifyBaseLogger,
 ): ModpackRef | null {
-  return detectModpack(parseVariables(server.variables, server.id, log));
+  return detectModpack(parseServerVariables(server.variables, server.id, log));
 }
 
 /**
@@ -259,7 +249,7 @@ export function toServerDto(
   log?: FastifyBaseLogger,
 ): Server {
   const { variables, redacted } = redactVariables(
-    parseVariables(row.variables, row.id, log),
+    parseServerVariables(row.variables, row.id, log),
     blueprint,
   );
   return {
@@ -707,6 +697,89 @@ async function selectNode(nodeId: string | undefined, limits: ResourceLimits): P
 }
 
 // ---------------------------------------------------------------------------
+// Modrinth pack selection
+// ---------------------------------------------------------------------------
+
+/** Derived from a verified release by the human-facing routes, never from raw variables. */
+export interface ModrinthPackPin {
+  projectId: string;
+  versionId: string;
+  loader: string;
+  gameVersion: string;
+}
+
+const MODRINTH_FIELDS = ['MODRINTH_MODPACK', 'MODRINTH_VERSION', 'MODRINTH_LOADER'];
+
+function pinnedVariables(
+  values: Record<string, string>,
+  pin: ModrinthPackPin,
+): Record<string, string> {
+  // The image interprets anything other than an eight-character ID as a version
+  // number or selector. An empty field falls back to the latest release.
+  if (
+    !modpackProjectIdSchema.safeParse(pin.projectId).success ||
+    !modpackVersionIdSchema.safeParse(pin.versionId).success ||
+    !pin.loader ||
+    !pin.gameVersion ||
+    ['LATEST', 'SNAPSHOT'].includes(pin.gameVersion)
+  ) {
+    throw badRequest('Choose a specific Modrinth release, loader and Minecraft version.');
+  }
+  return {
+    ...values,
+    MODRINTH_MODPACK: pin.projectId,
+    MODRINTH_VERSION: pin.versionId,
+    MODRINTH_LOADER: pin.loader,
+    VERSION: pin.gameVersion,
+    ...(requiresJava25(pin.gameVersion) && { JAVA_VERSION: '25' }),
+  };
+}
+
+/**
+ * A start already rebuilds the container around the existing data directory. Staging
+ * needs just one conditional write. Never reinstall, edit files or start the game here.
+ */
+export async function stageModrinthPack(
+  server: ServerRecord,
+  pin: ModrinthPackPin,
+  log: FastifyBaseLogger,
+): Promise<void> {
+  await withStoppedServer(server.id, async (fresh) => {
+    const changed = () => conflict('The server settings changed. Review the modpack again.');
+    if (fresh.variables !== server.variables || fresh.nodeId !== server.nodeId) throw changed();
+    const stored = parseServerVariables(fresh.variables, fresh.id, log);
+    if (fresh.blueprintKey !== 'minecraft-java' || detectModpack(stored)?.source !== 'modrinth') {
+      throw badRequest(
+        'Only Minecraft Java servers running a Modrinth pack can change its version.',
+      );
+    }
+    const blueprint = await getBlueprint(fresh.blueprintKey);
+    // Older rows can use a slug, a URL or a mixed-case type. Keep reading them until
+    // the operator chooses a verified release and writes canonical values.
+    const values = resolveVariables(
+      blueprint,
+      {
+        ...pinnedVariables(stored, pin),
+        TYPE: 'MODRINTH',
+      },
+      log,
+    );
+    const result = await prisma.server.updateMany({
+      where: {
+        id: server.id,
+        nodeId: fresh.nodeId,
+        blueprintKey: fresh.blueprintKey,
+        suspended: false,
+        status: fresh.status,
+        variables: fresh.variables,
+      },
+      data: { variables: JSON.stringify(values) },
+    });
+    if (result.count !== 1) throw changed();
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Creation
 // ---------------------------------------------------------------------------
 
@@ -716,11 +789,9 @@ async function selectNode(nodeId: string | undefined, limits: ResourceLimits): P
  * rejected promise is never unhandled.
  */
 function startInstall(serverId: string, log: FastifyBaseLogger): void {
-  void Promise.resolve()
-    .then(() => installServer(serverId))
-    .catch((error: unknown) => {
-      log.error({ err: error, serverId }, 'install could not be started');
-    });
+  void installServer(serverId).catch((error: unknown) => {
+    log.error({ err: error, serverId }, 'install could not be started');
+  });
 }
 
 /**
@@ -770,6 +841,7 @@ export async function createServer(
   input: CreateServerRequest,
   owner: Pick<AuthenticatedUser, 'id' | 'role'>,
   log: FastifyBaseLogger,
+  pin?: ModrinthPackPin,
 ): Promise<Server> {
   let blueprint: Blueprint;
   try {
@@ -784,59 +856,75 @@ export async function createServer(
 
   const limits = resolveLimits(blueprint, input.limits);
   assertMeetsBlueprintMinimums(blueprint, limits);
-  const variables = resolveVariables(blueprint, input.variables, log);
+  const variables = resolveVariables(
+    blueprint,
+    pin ? pinnedVariables(input.variables, pin) : input.variables,
+    log,
+  );
+  const isJava = blueprint.key === 'minecraft-java';
+  const isPack = isJava && variables['TYPE'] === 'MODRINTH';
+  if (isPack && !pin) {
+    throw forbidden('Select and confirm the Modrinth pack in the Platter web interface.');
+  }
+  if (!isPack && (pin || (isJava && MODRINTH_FIELDS.some((key) => variables[key])))) {
+    throw badRequest('Modrinth pack settings require the Modrinth server type.');
+  }
   const node = await selectNode(input.nodeId, limits);
 
   const allocations = await allocatePorts(node.id, input.ports, blueprint.ports);
 
   const serverId = newId('srv');
-  await prisma.server.create({
-    data: {
-      id: serverId,
-      name: input.name,
-      description: input.description,
-      blueprintKey: blueprint.key,
-      nodeId: node.id,
-      ownerId: owner.id,
-      status: 'provisioning',
-      memoryMb: limits.memoryMb,
-      diskMb: limits.diskMb,
-      cpuCores: limits.cpuCores,
-      swapMb: limits.swapMb,
-      ioWeight: limits.ioWeight,
-      variables: JSON.stringify(variables),
-      autoStart: input.autoStart,
-      autoRestart: input.autoRestart,
-    },
-  });
-
-  // Everything from here on has a created row behind it, so every failure has to undo it.
-  try {
-    await claimAllocations(
-      serverId,
-      allocations.map((allocation) => allocation.id),
-    );
-
-    const created = await prisma.server.findUnique({
-      where: { id: serverId },
-      include: { allocations: true },
+  // A provisioning row is visible to other requests before the first install is
+  // queued. Keep it busy throughout so it cannot be mistaken for a deferred install.
+  return withServerLock(serverId, async () => {
+    await prisma.server.create({
+      data: {
+        id: serverId,
+        name: input.name,
+        description: input.description,
+        blueprintKey: blueprint.key,
+        nodeId: node.id,
+        ownerId: owner.id,
+        status: 'provisioning',
+        memoryMb: limits.memoryMb,
+        diskMb: limits.diskMb,
+        cpuCores: limits.cpuCores,
+        swapMb: limits.swapMb,
+        ioWeight: limits.ioWeight,
+        variables: JSON.stringify(variables),
+        autoStart: input.autoStart,
+        autoRestart: input.autoRestart,
+      },
     });
-    if (!created) throw notFound('server');
 
-    // The creator is the owner, so the full vocabulary applies without a lookup.
-    const dto = toServerDto(
-      created,
-      blueprint,
-      await connectStringFor(created),
-      ALL_SERVER_PERMISSIONS,
-      log,
-    );
-    if (input.startOnCreate) startInstall(serverId, log);
-    return dto;
-  } catch (error) {
-    await rollbackCreate(serverId, log);
-    throw error;
-  }
+    // Everything from here on has a created row behind it, so every failure has to undo it.
+    try {
+      await claimAllocations(
+        serverId,
+        allocations.map((allocation) => allocation.id),
+      );
+
+      const created = await prisma.server.findUnique({
+        where: { id: serverId },
+        include: { allocations: true },
+      });
+      if (!created) throw notFound('server');
+
+      // The creator is the owner, so the full vocabulary applies without a lookup.
+      const dto = toServerDto(
+        created,
+        blueprint,
+        await connectStringFor(created),
+        ALL_SERVER_PERMISSIONS,
+        log,
+      );
+      if (input.startOnCreate) startInstall(serverId, log);
+      return dto;
+    } catch (error) {
+      await rollbackCreate(serverId, log);
+      throw error;
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -901,16 +989,51 @@ export async function updateServer(
     }
     // Merged with what is stored: a form that only submits the fields it rendered must
     // not silently clear the variables it did not.
-    const stored = parseVariables(server.variables, server.id, log);
+    const stored = parseServerVariables(server.variables, server.id, log);
     const merged = { ...stored, ...withoutEchoedSecrets(input.variables, stored, blueprint) };
-    data.variables = JSON.stringify(resolveVariables(blueprint, merged, log));
+    if (blueprint.key === 'minecraft-java') {
+      // Older rows can use the image's case-insensitive spelling. A runtime-only
+      // repair must pass blueprint validation without changing the pack or pin.
+      for (const variables of [stored, merged]) {
+        if (variables['TYPE']?.trim().toUpperCase() !== 'MODRINTH') continue;
+        variables['TYPE'] = 'MODRINTH';
+        const loader = variables['MODRINTH_LOADER'];
+        if (loader) variables['MODRINTH_LOADER'] = loader.trim().toLowerCase();
+      }
+    }
+    const values = resolveVariables(blueprint, merged, log);
+    if (blueprint.key === 'minecraft-java') {
+      const pack = stored['TYPE'] === 'MODRINTH' || values['TYPE'] === 'MODRINTH';
+      if (
+        MODRINTH_FIELDS.some((key) => (values[key] ?? '') !== (stored[key] ?? '')) ||
+        (pack &&
+          (values['TYPE'] !== stored['TYPE'] ||
+            values['VERSION'] !== (stored['VERSION'] || 'LATEST')))
+      ) {
+        throw forbidden('Use the Modrinth pack controls to change the server pack or version.');
+      }
+      if (pack && requiresJava25(values['VERSION'] ?? '') && values['JAVA_VERSION'] !== '25') {
+        throw validationFailed({
+          'variables.JAVA_VERSION': ['This Modrinth pack requires Java 25.'],
+        });
+      }
+    }
+    data.variables = JSON.stringify(values);
   }
 
-  const updated = await prisma.server.update({
-    where: { id: server.id },
-    data,
-    include: { allocations: true },
-  });
+  const updated = await prisma.server
+    .update({
+      // A PATCH that started before a pack update must never put the old version back.
+      where: { id: server.id, ...(input.variables ? { variables: server.variables } : {}) },
+      data,
+      include: { allocations: true },
+    })
+    .catch((error: unknown) => {
+      if (input.variables && isPrismaKnownError(error) && error.code === 'P2025') {
+        throw conflict('The server settings changed. Refresh before saving again.');
+      }
+      throw error;
+    });
   // New limits and variables reach the container when it is next created; the lifecycle
   // service recreates from the row on start, so nothing is applied behind the operator.
   return toServerDto(updated, blueprint, await connectStringFor(updated), permissions, log);

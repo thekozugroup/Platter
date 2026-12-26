@@ -805,6 +805,7 @@ const createServerTool = defineTool({
     'Provisions a new game server from a blueprint. Goes through exactly the service the web UI ' +
     'uses — the same validation, the same node placement, the same port allocation — so there is no ' +
     'agent-only shortcut and no way to exceed a limit a human could not.\n' +
+    'Modrinth modpacks require review in the Platter web interface. Other server types can be created here.\n' +
     'Arguments mirror the HTTP create request. `blueprintKey` is required (see list_blueprints). ' +
     '`variables` sets blueprint variables by key; unknown keys are dropped and invalid values are ' +
     'refused with a per-field message. `limits` overrides memory/disk/CPU — omit it to take the ' +

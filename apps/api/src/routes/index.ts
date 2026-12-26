@@ -6,6 +6,7 @@ import blueprintRoutes from './blueprints.js';
 import fileRoutes from './files.js';
 import mcpRoutes from './mcp.js';
 import metricsRoutes from './metrics.js';
+import modpackRoutes from './modpacks.js';
 import modRoutes from './mods.js';
 import networkRoutes from './network.js';
 import nodeRoutes from './nodes.js';
@@ -30,6 +31,7 @@ const routes: FastifyPluginAsync = async (app) => {
   await app.register(backupRoutes, { prefix: '/servers/:serverId/backups' });
   await app.register(scheduleRoutes, { prefix: '/servers/:serverId/schedules' });
   await app.register(playerRoutes, { prefix: '/servers/:serverId/players' });
+  await app.register(modpackRoutes);
   await app.register(modRoutes, { prefix: '/servers/:serverId/mods' });
   await app.register(proposalRoutes, { prefix: '/servers/:serverId/proposals' });
   await app.register(metricsRoutes, { prefix: '/servers/:serverId/metrics' });
