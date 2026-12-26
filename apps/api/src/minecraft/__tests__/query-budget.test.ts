@@ -1,6 +1,6 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, expect, it, vi } from 'vitest';
 import { Deferred } from '../../lib/async.js';
-import { tryQueryBasic, tryQueryFull } from '../query.js';
+import { closeAllQueries, tryQueryBasic, tryQueryFull } from '../query.js';
 
 const lookup = vi.hoisted(() => vi.fn());
 vi.mock('node:dns/promises', () => ({ lookup }));
@@ -11,6 +11,7 @@ const options = {
   timeoutMs: 5000,
   denyLoopback: true,
 };
+afterAll(closeAllQueries);
 afterEach(() => {
   lookup.mockReset();
 });

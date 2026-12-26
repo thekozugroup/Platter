@@ -1,4 +1,5 @@
 import type { FastifyBaseLogger } from 'fastify';
+import { closeAllQueries } from '../minecraft/query.js';
 import { closeAllRcon } from '../minecraft/rcon.js';
 import { stopMdns } from '../net/mdns.js';
 import { prisma } from '../db.js';
@@ -129,6 +130,7 @@ export async function stopBackgroundServices(logger: FastifyBaseLogger): Promise
 
   closeTimeseriesDb();
   closeAllRcon();
+  await closeAllQueries();
   stopMdns();
   resetDrivers();
 }

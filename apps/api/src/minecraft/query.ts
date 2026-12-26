@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { z } from 'zod';
-import { runNative } from '../lib/native.js';
+import { closeQueryWorkers, runQuery } from './query-worker.js';
 import { workerPool } from '../lib/worker-pool.js';
 
 /**
@@ -34,6 +34,14 @@ const reportSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('unavailable'), reason: failures }),
 ]);
 const jobs = workerPool(8, 16, 'Too many Minecraft status checks are in progress.');
+
+let shutdown = new AbortController();
+
+export function closeAllQueries() {
+  shutdown.abort();
+  shutdown = new AbortController();
+  return closeQueryWorkers();
+}
 
 export type QueryBasicStat = z.infer<typeof basicSchema>;
 export type QueryFullStat = z.infer<typeof fullSchema>;
@@ -70,7 +78,11 @@ async function request(options: QueryOptions, full: boolean): Promise<Report> {
     ? Math.max(100, Math.min(Math.floor(timeout), 5000))
     : 2000;
   const budget = AbortSignal.timeout(timeoutMs);
-  const signal = options.signal ? AbortSignal.any([budget, options.signal]) : budget;
+  const signal = AbortSignal.any([
+    budget,
+    shutdown.signal,
+    ...(options.signal ? [options.signal] : []),
+  ]);
   if (signal.aborted) throw new QueryError('timeout');
   const deadline = performance.now() + timeoutMs;
   const pending = jobs(async () => {
@@ -89,21 +101,18 @@ async function request(options: QueryOptions, full: boolean): Promise<Report> {
     signal.throwIfAborted();
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) throw new QueryError('timeout');
-    return runNative(
-      'platter-query',
-      [
-        JSON.stringify({
-          host,
-          port: options.port,
-          full,
-          // Java retains only each byte's lower nibble.
-          session: randomBytes(4).readUInt32BE(0) & 0x0f0f0f0f,
-          timeoutMs: remaining,
-          denyLoopback: options.denyLoopback ?? false,
-        }),
-      ],
+    return runQuery(
+      {
+        host,
+        port: options.port,
+        full,
+        // Java retains only each byte's lower nibble.
+        session: randomBytes(4).readUInt32BE(0) & 0x0f0f0f0f,
+        timeoutMs: remaining,
+        denyLoopback: options.denyLoopback ?? false,
+      },
       reportSchema,
-      { timeoutMs: remaining + 250, signal },
+      signal,
     );
   }, signal);
 

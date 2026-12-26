@@ -1,11 +1,11 @@
-//! A single read of the configured Minecraft Java query allocation.
-//! Read one bounded JSON request from the API. No shell, environment, DNS,
-//! password or file access. Never send commands or listen for new clients.
+//! Read one configured Minecraft Java query allocation at a time.
+//! No shell, environment, DNS, password or file access. Never send commands
+//! or listen for new clients. Each job gets a fresh, connected UDP socket.
 mod protocol;
 
 use protocol::{Basic, Full};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -148,18 +148,81 @@ fn read_request(input: impl Read) -> Result<Request> {
     serde_json::from_slice(&bytes).map_err(|_| Failure::Malformed)
 }
 
-fn main() {
-    let data = read_request(io::stdin().lock())
+fn answer(input: impl Read) -> Envelope {
+    let data = read_request(input)
         .and_then(query)
         .unwrap_or_else(|reason| Report::Unavailable { reason });
     // A missing answer is an ordinary observation. Never reflect addresses,
     // raw datagrams or system diagnostics in a failure.
-    let _ = serde_json::to_writer(io::stdout().lock(), &Envelope { ok: true, data });
+    Envelope { ok: true, data }
+}
+
+// One compact request per line. The panel owns ordering and permits only
+// one outstanding job. Prefix each reply with the job number so that a late
+// or duplicated frame can never be silently used for a subsequent caller.
+fn stream(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut frame = Vec::new();
+    for number in 1..=256 {
+        frame.clear();
+        input
+            .by_ref()
+            .take(MAX_INPUT + 1)
+            .read_until(b'\n', &mut frame)?;
+        if frame.is_empty() {
+            return Ok(());
+        }
+        if frame.pop() != Some(b'\n') {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        write!(output, "{number} ")?;
+        serde_json::to_writer(&mut output, &answer(&frame[..]))?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let input = io::stdin().lock();
+    let output = io::stdout().lock();
+    match std::env::args_os().nth(1).as_deref() {
+        Some(mode) if mode == "--stream" => stream(input, output),
+        Some(_) => Err(io::ErrorKind::InvalidInput.into()),
+        None => Ok(serde_json::to_writer(output, &answer(input))?),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_separates_jobs_and_refuses_partial_or_oversized_lines() {
+        let mut replies = Vec::new();
+        stream(&b"{}\nnull\n"[..], &mut replies).unwrap();
+        let lines = std::str::from_utf8(&replies)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        for (number, reply) in lines.iter().enumerate() {
+            let (prefix, frame) = reply.split_once(' ').unwrap();
+            assert_eq!(prefix, (number + 1).to_string());
+            let value: serde_json::Value = serde_json::from_str(frame).unwrap();
+            assert_eq!(value["data"]["reason"], "malformed");
+        }
+        for bad in [
+            "{}".to_string(),
+            format!("{}\n", " ".repeat(MAX_INPUT as usize + 1)),
+        ] {
+            replies.clear();
+            assert!(stream(bad.as_bytes(), &mut replies).is_err());
+            assert!(replies.is_empty());
+        }
+        replies.clear();
+        stream("{}\n".repeat(260).as_bytes(), &mut replies).unwrap();
+        assert_eq!(replies.iter().filter(|c| **c == b'\n').count(), 256);
+    }
 
     fn sample() -> Request {
         Request {

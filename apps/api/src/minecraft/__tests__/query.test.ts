@@ -1,9 +1,16 @@
 import { createSocket, type RemoteInfo } from 'node:dgram';
-import { afterEach, expect, it } from 'vitest';
-import { queryBasicStat, queryFullStat, tryQueryBasic, tryQueryFull } from '../query.js';
+import { afterAll, afterEach, expect, it } from 'vitest';
+import {
+  closeAllQueries,
+  queryBasicStat,
+  queryFullStat,
+  tryQueryBasic,
+  tryQueryFull,
+} from '../query.js';
 
 // Disposable, loopback-only Java query peer. Each response echoes the
 // client's session. Keep a transcript of the two packets and source ports.
+afterAll(closeAllQueries);
 const sockets = new Set<ReturnType<typeof createSocket>>();
 afterEach(() => {
   for (const socket of sockets) socket.close();

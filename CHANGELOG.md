@@ -129,7 +129,7 @@ change behaviour — the entry will say so.
 ### Fixed
 
 - [Minecraft Query](docs/DEPLOYMENT.md#player-counts-without-rcon)
-  uses one UDP socket and checks each reply before reporting a live count.
+  uses one UDP socket per check and reuses idle Rust workers between checks.
   The Players page flags incomplete lists and unavailable commands.
   Late replies no longer overwrite newer history, and log messages quoting
   a join or departure no longer change the roster.

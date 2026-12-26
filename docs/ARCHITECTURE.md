@@ -74,9 +74,9 @@ only the root index. It never unpacks the rest of the archive.
 The API launches a fixed executable without a shell or inherited environment.
 A job receives its input over stdin. Replies use a bounded JSON envelope,
 validated again at the [API boundary](../apps/api/src/lib/native.ts). The
-process exits after each job, releasing its buffers. This costs a process
-launch. It also keeps large registry JSON trees and filesystem walks out of
-the API's JavaScript heap. A worker runs with the panel user's filesystem
+storage and registry workers exit after each job, releasing their buffers.
+This keeps large registry JSON trees and filesystem walks out of the API's
+JavaScript heap. A worker runs with the panel user's filesystem
 permissions. Process separation alone provides no filesystem sandbox.
 
 A Modrinth **pack** catalog query accepts up to 12 MiB of input and returns at most 1 MiB.
@@ -233,6 +233,11 @@ packet. A player roster can request names. The API bounds the work to
 eight active jobs and sixteen waiting. A single deadline includes the
 queue, DNS lookup and both packets. A caller can cancel during DNS. The
 slot stays occupied until the lookup returns.
+
+The API reuses an idle Query process for up to 256 checks. Each process
+retires after 30 seconds of inactivity. Each request gets a new UDP socket.
+One job at a time uses each pipe, with a sequence number on each bounded
+reply. A cancellation kills that process before its slot returns to the pool.
 
 The Rust worker receives one numeric address and a random session ID.
 A connected UDP socket keeps the client port stable across the challenge
