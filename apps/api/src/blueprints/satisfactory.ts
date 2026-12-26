@@ -40,15 +40,12 @@ export const satisfactoryBlueprint: BlueprintDefinition = {
   key: 'satisfactory',
   name: 'Satisfactory',
   game: 'Satisfactory',
-  summary: 'First-person factory building. Heavy: 8 GB minimum, more once the factory grows.',
+  summary: 'Build a factory together. Reserve at least 8 GB of memory.',
   description: [
-    'A Satisfactory dedicated server. Coffee Stain are direct about the requirements and so is',
-    'this blueprint: 8 GB is the floor, 12–16 GB is what a mature save actually uses, and the',
-    'server does not start well below that.',
-    '',
-    'There is no console and no RCON. After the first start, open the game, add the server by',
-    'address, and claim it — that is where the name, password and session live. Platter still',
-    'handles the world backups, which is the part that matters.',
+    'Start with 8 GB for a new factory. Large saves may need 12–16 GB or more.',
+    'After the first start, add the server by address in the game and claim it there.',
+    'You manage the name, password and session in game. Platter handles backups.',
+    'Players need the game port over UDP and TCP plus a separate TCP messaging port.',
   ].join(' '),
   category: 'simulation',
   image: 'wolveix/satisfactory-server:v1.9.10',
@@ -118,7 +115,8 @@ export const satisfactoryBlueprint: BlueprintDefinition = {
     {
       key: 'SKIPUPDATE',
       label: 'Skip the update check on start',
-      description: 'Pins the server to the installed build so a patch cannot lock players out.',
+      description:
+        'Keep the installed game build on restart. First setup still downloads the server.',
       type: 'boolean',
       default: false,
       advanced: true,
@@ -133,8 +131,8 @@ export const satisfactoryBlueprint: BlueprintDefinition = {
     },
     {
       key: 'TIMEOUT',
-      label: 'Shutdown timeout (seconds)',
-      description: "How long the image's wrapper waits for the server to save and exit.",
+      label: 'Client timeout (seconds)',
+      description: 'How long to wait for a player to connect or respond before disconnecting.',
       type: 'number',
       default: 30,
       min: 5,
@@ -143,9 +141,9 @@ export const satisfactoryBlueprint: BlueprintDefinition = {
     },
     {
       key: 'VMOVERRIDE',
-      label: 'Skip the CPU feature check',
+      label: 'Skip the virtual CPU model check',
       description:
-        'Only for virtual machines that hide AVX from the guest. The server refuses to start without it there.',
+        'Only for compatible virtual machines reporting a generic KVM or QEMU CPU. Skipping the check can cause crashes.',
       type: 'boolean',
       default: false,
       advanced: true,
@@ -171,8 +169,8 @@ export const satisfactoryBlueprint: BlueprintDefinition = {
     playerLeave: [],
   },
   stop: {
-    // No console. The server saves on SIGTERM; the wrapper's own TIMEOUT is set well inside
-    // this one so the wrapper, not Docker, decides when to give up.
+    // v1.9.10 run.sh forwards SIGTERM as SIGINT to the game. Docker
+    // controls the shutdown grace period independently of client TIMEOUT.
     strategy: 'signal',
     command: null,
     signal: 'SIGTERM',
