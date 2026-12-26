@@ -13,7 +13,7 @@ import {
   variableErrors,
 } from '@/components/servers/variable-fields';
 import { AdvancedModeProvider } from '@/lib/advanced-mode.js';
-import { AuthProvider } from '@/lib/auth.js';
+import { AuthProvider, useAuth } from '@/lib/auth.js';
 import { createQueryClient } from '@/lib/query.js';
 import { api } from '@/lib/api-client';
 import { CreateServerPage } from '@/pages/CreateServerPage';
@@ -265,13 +265,21 @@ function renderComponent(ui: React.ReactNode) {
   );
 }
 
+// RequireAuth normally withholds these screens until the browser has
+// restored its session and mounted the account's private query cache.
+function SignedInScreen({ children }: { children: React.ReactNode }) {
+  return useAuth().status === 'authenticated' ? children : null;
+}
+
 /** Whole screens, which read the session. */
 function renderScreen(ui: React.ReactNode) {
   return render(
     <AdvancedModeProvider>
       <QueryClientProvider client={createQueryClient()}>
         <AuthProvider>
-          <MemoryRouter>{ui}</MemoryRouter>
+          <SignedInScreen>
+            <MemoryRouter>{ui}</MemoryRouter>
+          </SignedInScreen>
         </AuthProvider>
       </QueryClientProvider>
     </AdvancedModeProvider>,
