@@ -295,6 +295,9 @@ importers:
       jsdom:
         specifier: ^30.0.1
         version: 30.0.1(@noble/hashes@2.2.0)
+      otpauth:
+        specifier: ^9.5.1
+        version: 9.5.1
       tailwindcss:
         specifier: ^4.3.3
         version: 4.3.3
