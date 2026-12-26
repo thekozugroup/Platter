@@ -268,7 +268,7 @@ export function ModCard({ mod, gameVersion, installedVersion, onOpen, className 
         constraint that failed rather than saying "incompatible".
       */}
       {compatibility.reason ? (
-        <span className="flex w-full items-start gap-1.5 @max-[13rem]/mod-card:flex-col rounded-sm bg-warning-subtle px-2.5 py-1.5 text-caption leading-snug text-warning">
+        <span className="flex w-full items-start gap-1.5 @max-[13rem]/mod-card:flex-col rounded-sm bg-warning-subtle px-2.5 py-1.5 text-caption leading-snug text-label">
           <span className="font-medium">Won’t run here.</span>
           <span className="min-w-0 flex-1">{compatibility.reason}</span>
         </span>

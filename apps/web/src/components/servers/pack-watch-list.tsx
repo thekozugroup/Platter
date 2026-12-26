@@ -58,13 +58,13 @@ export function PackWatchList({
         {rows.slice(0, expanded ? rows.length : limit).map(({ server, badge }) => (
           <li key={server.id}>
             <Link
-              className="group flex min-h-11 min-w-0 flex-wrap items-center gap-x-5 gap-y-1 rounded-xs py-3 text-subhead wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              className="flex min-h-11 min-w-0 flex-wrap items-center gap-x-5 gap-y-1 rounded-xs py-3 text-subhead wrap-anywhere lg:grid lg:grid-cols-[repeat(3,minmax(0,1fr))_auto] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               to={`/servers/${server.id}/mods#pack-checks`}
             >
-              <span className="min-w-0 flex-auto basis-52 font-medium text-label underline-offset-4 group-hover:underline">
+              <span className="min-w-0 flex-auto basis-52 font-medium text-label">
                 {server.name}
                 {duplicates.has(server.name) ? (
-                  <span className="ms-2 font-mono text-footnote text-label-secondary">
+                  <span className="block font-mono text-footnote text-label-secondary" dir="ltr">
                     {server.id}
                   </span>
                 ) : null}
@@ -78,7 +78,9 @@ export function PackWatchList({
                   {new Date(badge.checkedAt).toLocaleString()}
                 </time>
               ) : null}
-              <span className="sr-only">Open Mods</span>
+              <span className="min-w-0 font-medium text-label underline underline-offset-4 lg:col-start-4">
+                Open Mods
+              </span>
             </Link>
           </li>
         ))}

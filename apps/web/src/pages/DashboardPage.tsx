@@ -243,7 +243,10 @@ export function DashboardPage() {
     <>
       <PageHeader
         actions={
-          <PageAction to="/servers/new">
+          <PageAction
+            to="/servers/new"
+            className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
+          >
             <Plus aria-hidden />
             New server
           </PageAction>

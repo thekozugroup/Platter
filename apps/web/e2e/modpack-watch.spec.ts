@@ -48,11 +48,18 @@ test('daily checks need consent for each pack release and never stage the update
   };
   const reloadOff = async () => {
     const [response] = await Promise.all([
-      page.waitForResponse(
-        (r) => r.url().endsWith(route + 'watch') && r.request().method() === 'GET',
-      ),
+      // A development remount can cancel the first GET after its
+      // headers arrive. Wait for the request whose body the panel read.
+      page.waitForResponse(async (r) => {
+        if (!r.url().endsWith(route + 'watch') || r.request().method() !== 'GET') return false;
+        return r.body().then(
+          () => true,
+          () => false,
+        );
+      }),
       page.reload(),
     ]);
+    expect(response.status()).toBe(200);
     const watch = (await response.json()) as ModpackWatch;
     expect(watch).toMatchObject({
       serverId: id,
