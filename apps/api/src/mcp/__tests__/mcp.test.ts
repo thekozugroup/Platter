@@ -406,6 +406,7 @@ describe('authorisation', () => {
         status: 'running',
         playersOnline: 8,
         playersMax: 60,
+        usageAvailable: false,
       });
       expect(count).toHaveBeenCalledTimes(1);
       const second = await call(session.client, 'get_server_status', { serverId: SERVER_ID });
@@ -1714,6 +1715,26 @@ describe('diagnostic resources', () => {
       }
     },
   );
+
+  it('retains the independent disk reading without reporting unavailable memory as zero', async () => {
+    const session = await connect(fullKey.token);
+    const { usage } = await fixture();
+    usage.mockResolvedValueOnce(null);
+    try {
+      const result = await call(session.client, 'diagnose_crash', { serverId: SERVER_ID });
+      expect(result.isError).toBe(false);
+      expect(result.structured['resources']).toMatchObject({
+        memoryLimitMb: 4096,
+        memoryBytes: null,
+        diskBytes: 5678,
+      });
+      expect(result.structured['observations']).toContainEqual(
+        expect.objectContaining({ code: 'resources_unavailable' }),
+      );
+    } finally {
+      await session.close();
+    }
+  });
 
   it('distinguishes verified zero disk bytes from an unavailable passive scan', async () => {
     const session = await connect(fullKey.token);

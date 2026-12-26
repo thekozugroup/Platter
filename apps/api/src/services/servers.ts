@@ -61,6 +61,8 @@ import {
   releaseReservations,
 } from './allocations.js';
 import { assertConsoleInput, getBlueprint } from './blueprints.js';
+import { workerPool } from '../lib/worker-pool.js';
+import { sharedSnapshot, measured } from './live-read.js';
 import { liveDiskUsage } from './disk-usage.js';
 import {
   installServer,
@@ -70,6 +72,7 @@ import {
 } from './lifecycle.js';
 import { bedrockPlayerIp, resolveConnectStrings } from './network.js';
 import { detectModpack, type ModpackRef } from './modpacks.js';
+import type { ContainerUsage } from '../orchestration/driver.js';
 import { getPlayerCount } from './players.js';
 import {
   activeFamily,
@@ -1363,18 +1366,46 @@ export async function updateServer(
 // Stats
 // ---------------------------------------------------------------------------
 
-export async function getServerStats(server: ServerRecord): Promise<ServerStats> {
+// Separate from fleet sampling so a large capacity view cannot consume
+// every live slot. Allow the console's next five-second poll to proceed.
+const statsUsage = workerPool(16, 32, 'Live server readings are busy.');
+const statsPlayers = workerPool(4, 16, 'Live player readings are busy.');
+const liveStats = sharedSnapshot<{
+  usage: ContainerUsage | null;
+  disk: Awaited<ReturnType<typeof liveDiskUsage>>;
+  players: Awaited<ReturnType<typeof getPlayerCount>>;
+}>(4000);
+
+export async function getServerStats(
+  server: ServerRecord,
+  client?: AbortSignal,
+): Promise<ServerStats> {
+  client?.throwIfAborted();
   const status = presentStatus(server);
   const driver = await getDriver(server.nodeId);
-
-  const [usage, disk, players] = await Promise.all([
-    driver.usage(server.id),
-    liveDiskUsage(driver, [server]),
-    // One live query (RCON, else the game's query port) against one server. Affordable
-    // here in a way it is not in the list endpoint. A failure means "we could not ask",
-    // which stays null rather than being reported as an empty server.
-    status === 'running' ? getPlayerCount(server.id).catch(() => null) : Promise.resolve(null),
+  const identity = JSON.stringify([
+    server.id,
+    server.createdAt,
+    server.containerId,
+    server.startedAt,
+    status,
   ]);
+  const { usage, disk, players } = await liveStats(driver, identity, client, async (signal) => {
+    const [usage, disk, players] = await Promise.all([
+      measured(
+        statsUsage(() => driver.usage(server.id, signal), signal),
+        signal,
+      ),
+      liveDiskUsage(driver, [server], signal),
+      status === 'running' && server.blueprintKey === 'minecraft-java'
+        ? measured(
+            statsPlayers(() => getPlayerCount(server.id, signal), signal),
+            signal,
+          )
+        : null,
+    ]);
+    return { usage, disk, players };
+  });
 
   const startedAt = server.startedAt;
   const uptimeSeconds =
@@ -1385,6 +1416,7 @@ export async function getServerStats(server: ServerRecord): Promise<ServerStats>
   return {
     serverId: server.id,
     status,
+    usageAvailable: usage !== null,
     cpuPercent: usage?.cpuPercent ?? 0,
     memoryBytes: usage?.memoryBytes ?? 0,
     memoryLimitBytes: usage?.memoryLimitBytes ?? server.memoryMb * 1024 * 1024,

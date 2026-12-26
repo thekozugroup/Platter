@@ -6,10 +6,12 @@ import {
   idSchema,
   isoDateSchema,
   nodeCapacitySchema,
+  nodeResourceWarningSchema,
   nodeSchema,
   okSchema,
   updateNodeRequestSchema,
 } from '@platter/shared';
+import { clientAbortSignal } from '../lib/client-abort.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
   createNode,
@@ -30,6 +32,7 @@ const testResultSchema = z.object({
   cpuCores: z.number().nullable(),
   memoryTotalMb: z.number().int().nullable(),
   containersRunning: z.number().int().nullable(),
+  resourceWarnings: z.array(nodeResourceWarningSchema).optional(),
   error: z.string().nullable(),
   latencyMs: z.number().int(),
   testedAt: isoDateSchema,
@@ -78,7 +81,7 @@ const nodeRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: nodeCapacitySchema },
       },
     },
-    async (request) => getNodeCapacity(request.params.id),
+    async (request, reply) => getNodeCapacity(request.params.id, clientAbortSignal(reply)),
   );
 
   app.post(

@@ -1,51 +1,36 @@
 import { withTimeout } from '../lib/async.js';
+import { workerPool } from '../lib/worker-pool.js';
 import type { OrchestrationDriver } from '../orchestration/driver.js';
+import { measurementPass, measured } from './live-read.js';
 
-// Local walks share a bounded queue in storage.ts. Limit Docker inspections and
-// remote du calls too, including when the collector samples a large fleet.
-export async function forEachDisk<T>(
-  servers: readonly T[],
-  sample: (server: T) => Promise<void>,
-  signal?: AbortSignal,
-): Promise<void> {
-  const pending = servers.values();
-  async function worker() {
-    while (!signal?.aborted) {
-      const next = pending.next();
-      if (next.done) return;
-      await sample(next.value);
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(4, servers.length) }, worker));
-}
+// Bound live requests across readers in addition to storage's per-walk limits.
+const sampleDisks = measurementPass(4);
+const disks = workerPool(8, 32, 'Disk measurements are busy.');
 
-// A live snapshot should finish before the next five-second console tick.
-// A slower local scan can still populate the worker cache for the next poll.
+// A slower shared scan can still populate the cache for the next poll.
 export async function liveDiskUsage(
   driver: Pick<OrchestrationDriver, 'diskUsage'>,
   servers: readonly { id: string }[],
+  client?: AbortSignal,
 ): Promise<{ bytes: number; available: boolean }> {
   let bytes = 0;
-  let measured = 0;
+  let measuredCount = 0;
   const controller = new AbortController();
-  const work = forEachDisk(
-    servers,
-    async ({ id }) => {
-      try {
-        const reading = await driver.diskUsage(id, controller.signal);
-        if (controller.signal.aborted) return;
-        bytes += reading;
-        measured++;
-      } catch {
-        // An incomplete subtotal must never be presented as the full reading.
-      }
-    },
-    controller.signal,
-  );
+  const signal = client ? AbortSignal.any([client, controller.signal]) : controller.signal;
+  const work = sampleDisks(driver, servers, signal, async ({ id }) => {
+    try {
+      const reading = await disks(() => driver.diskUsage(id, signal), signal);
+      if (signal.aborted) return;
+      bytes += reading;
+      measuredCount++;
+    } catch {
+      // An incomplete subtotal must never be presented as a full reading.
+    }
+  });
   try {
-    await withTimeout(work, 4_000, 'Disk measurements are still pending.');
+    await withTimeout(measured(work, signal), 4000, 'Disk measurements are still pending.');
   } catch {
     controller.abort();
   }
-  return { bytes, available: measured === servers.length };
+  return { bytes, available: measuredCount === servers.length };
 }

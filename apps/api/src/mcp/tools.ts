@@ -1126,6 +1126,7 @@ const getServerStatusTool = defineTool({
     'A point-in-time reading of one running server: lifecycle status, uptime, CPU percent, memory ' +
     'and disk bytes, network counters, and the player count when the game exposes one. Read-only ' +
     'and cheap enough to poll while waiting for an install or a boot to finish.\n' +
+    'Ignore CPU, memory use and network counters if usageAvailable is false. In that case memoryLimitBytes is the configured allocation.\n' +
     'Ignore diskBytes if diskUsageAvailable is false. The server files could not be measured.\n' +
     '`playersOnline` is null when the count could not be read — the server is off, or the game has ' +
     'no way to report it. Null is not zero. For history rather than a single sample use get_metrics.',
@@ -1138,6 +1139,7 @@ const getServerStatusTool = defineTool({
     memoryBytes: z.number(),
     memoryLimitBytes: z.number(),
     diskBytes: z.number(),
+    usageAvailable: z.boolean(),
     diskUsageAvailable: z.boolean(),
     networkRxBytes: z.number(),
     networkTxBytes: z.number(),
@@ -1155,7 +1157,7 @@ const getServerStatusTool = defineTool({
   },
   handler: async (args, context) => {
     const server = await authorizeServer(context.principal, args.serverId, 'server.view');
-    const stats = await getServerStats(server);
+    const stats = await getServerStats(server, context.signal);
 
     // A status sample already includes its one live count attempt. A
     // failed read stays unknown and must not double the timeout window.
@@ -1167,6 +1169,7 @@ const getServerStatusTool = defineTool({
       memoryBytes: stats.memoryBytes,
       memoryLimitBytes: stats.memoryLimitBytes,
       diskBytes: stats.diskBytes,
+      usageAvailable: stats.usageAvailable !== false,
       diskUsageAvailable: stats.diskUsageAvailable !== false,
       networkRxBytes: stats.networkRxBytes,
       networkTxBytes: stats.networkTxBytes,

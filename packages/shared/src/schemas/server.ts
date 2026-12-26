@@ -179,6 +179,9 @@ export const consoleCommandRequestSchema = z.object({
 
 /** Point-in-time resource usage, streamed over the console socket and polled by the grid. */
 export const serverStatsSchema = z.object({
+  /** False means CPU, memory use and network counters could not be measured.
+   * The configured memory limit and the independent disk reading still apply. */
+  usageAvailable: z.boolean().optional(),
   serverId: idSchema,
   status: z.enum(SERVER_STATUSES),
   cpuPercent: z.number(),

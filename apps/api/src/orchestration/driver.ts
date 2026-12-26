@@ -1,5 +1,5 @@
 import type { Duplex, Readable } from 'node:stream';
-import type { ServerStatus } from '@platter/shared';
+import type { NodeResourceWarning, ServerStatus } from '@platter/shared';
 
 /**
  * The contract between Platter and whatever actually runs containers.
@@ -93,6 +93,7 @@ export interface DriverHealth {
   cpuCores: number | null;
   memoryTotalMb: number | null;
   containersRunning: number | null;
+  resourceWarnings?: NodeResourceWarning[];
   error: string | null;
 }
 
@@ -149,7 +150,7 @@ export interface OrchestrationDriver {
   readonly nodeId: string;
 
   /** Probe the runtime. Never throws — an unreachable node is a value, not an exception. */
-  health(): Promise<DriverHealth>;
+  health(signal?: AbortSignal): Promise<DriverHealth>;
 
   /** Verify shared storage before provisioning, backup or restore. */
   assertDataMount(serverId?: string): Promise<void>;

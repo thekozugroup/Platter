@@ -245,6 +245,60 @@ describe('live console permissions', () => {
     expect(command).not.toHaveBeenCalled();
   });
 
+  it('retains logs but only polls resources with server.view', async () => {
+    const member = await createTestUser('member');
+    const row = await prisma.serverSubuser.create({
+      data: {
+        id: 'sub_stats_only',
+        serverId,
+        userId: member.id,
+        permissions: '["console.read"]',
+      },
+    });
+    const stats = vi.spyOn(servers, 'getServerStats');
+    const grants = vi.spyOn(prisma.serverSubuser, 'findUnique');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { ready, frames } = await viewer(member.accessToken);
+    await ready();
+    await wait(() => expect(grants.mock.calls.length).toBeGreaterThanOrEqual(2));
+    getLogHub(serverId).emitStatus('running', null);
+    await wait(() => expect(frames.some((f) => f.type === 'status')).toBe(true));
+    expect(stats).not.toHaveBeenCalled();
+    await prisma.serverSubuser.update({
+      where: { id: row.id },
+      data: { permissions: '["console.read","server.view"]' },
+    });
+    vi.advanceTimersByTime(6000);
+    await wait(() => expect(frames.some((f) => f.type === 'stats')).toBe(true));
+  });
+
+  it('withholds a pending reading if server.view is revoked while preserving console access', async () => {
+    const hold = new Deferred<void>();
+    const original = servers.getServerStats;
+    const stats = vi.spyOn(servers, 'getServerStats').mockImplementationOnce(async (s, signal) => {
+      const reading = await original(s, signal);
+      await hold.promise;
+      return reading;
+    });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const { row, frames } = await writer('view-change');
+      await wait(() => expect(stats).toHaveBeenCalledTimes(1));
+      await prisma.serverSubuser.update({
+        where: { id: row.id },
+        data: { permissions: '["console.read","console.write"]' },
+      });
+      const grants = vi.spyOn(prisma.serverSubuser, 'findUnique');
+      hold.resolve();
+      await wait(() => expect(grants).toHaveBeenCalled());
+      getLogHub(serverId).emitStatus('running', null);
+      await wait(() => expect(frames.some((f) => f.type === 'status')).toBe(true));
+      expect(frames.some((f) => f.type === 'stats')).toBe(false);
+    } finally {
+      hold.resolve();
+    }
+  });
+
   it('rechecks readers during a stalled stats request', async () => {
     const hold = new Deferred<void>();
     const original = servers.getServerStats;
@@ -261,6 +315,7 @@ describe('live console permissions', () => {
       vi.advanceTimersByTime(6000);
       expect(await closed).toBe(WS_CLOSE.gone);
       expect(stats).toHaveBeenCalledTimes(1);
+      expect(stats.mock.calls[0]?.[1]?.aborted).toBe(true);
     } finally {
       hold.resolve();
     }

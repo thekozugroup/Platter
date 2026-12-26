@@ -59,12 +59,23 @@ export const updateNodeRequestSchema = z
   .object(patchShape(nodeInputSchema))
   .refine((body) => Object.keys(body).length > 0, 'Nothing to update');
 
+/** Explicit daemon limitations. An omitted warning does not establish support. */
+export const nodeResourceWarningSchema = z.enum([
+  'cgroups_disabled',
+  'memory_limit_unsupported',
+  'cpu_quota_unsupported',
+]);
+export type NodeResourceWarning = z.infer<typeof nodeResourceWarningSchema>;
+
 /** Live capacity snapshot used by the admin dashboard and the placement algorithm. */
 export const nodeCapacitySchema = z.object({
   nodeId: idSchema,
   status: z.enum(NODE_STATUSES),
   memoryTotalMb: z.number().int(),
   memoryAllocatedMb: z.number().int(),
+  /** When false, CPU and memory use cover only the games that could be measured. */
+  usageAvailable: z.boolean().optional(),
+  resourceWarnings: z.array(nodeResourceWarningSchema).optional(),
   memoryUsedMb: z.number().int(),
   diskTotalMb: z.number().int(),
   diskAllocatedMb: z.number().int(),
@@ -75,6 +86,8 @@ export const nodeCapacitySchema = z.object({
   cpuPercent: z.number(),
   portsTotal: z.number().int(),
   portsUsed: z.number().int(),
+  /** False means Docker could not supply the host-wide container count. */
+  containersRunningAvailable: z.boolean().optional(),
   containersRunning: z.number().int(),
   sampledAt: isoDateSchema,
 });

@@ -29,6 +29,7 @@ async function engine(
     calls.push(url);
     res.setHeader('Content-Type', 'application/json');
     if (url.pathname === intercept) handle(url, res);
+    else if (intercept && url.pathname === '/info') res.end('{}');
     else if (url.pathname === '/containers/json') res.end(JSON.stringify([{ Id: 'game' }]));
     else if (url.pathname === '/containers/game/json')
       res.end(
@@ -224,3 +225,177 @@ it('never starts a probe container or game process on a passive disk request', a
   expect(exec).not.toHaveBeenCalled();
   expect(calls.map((url) => url.pathname)).toEqual(['/containers/json', '/containers/game/json']);
 });
+
+it.each(['/version', '/info'])(
+  'closes a stalled host health socket at %s',
+  async (path) => {
+    const opened = new Deferred<void>();
+    const closed = new Deferred<void>();
+    const { driver, calls } = await engine((url, res) => {
+      if (url.pathname !== path) {
+        res.end(JSON.stringify({ Version: 'test' }));
+        return;
+      }
+      res.on('close', () => closed.resolve());
+      res.write('{');
+      opened.resolve();
+    });
+    const controller = new AbortController();
+    const read = driver.health(controller.signal);
+    await opened.promise;
+    controller.abort();
+    await expect(read).resolves.toMatchObject({ reachable: false, containersRunning: null });
+    await closed.promise;
+    expect(calls.at(-1)?.pathname).toBe(path);
+  },
+  5000,
+);
+
+const realCounters = {
+  cpu_stats: { cpu_usage: { total_usage: 2 }, system_cpu_usage: 1000, online_cpus: 1 },
+  precpu_stats: { cpu_usage: { total_usage: 1 }, system_cpu_usage: 900 },
+  memory_stats: { limit: 1024, usage: 512 },
+  networks: { eth0: { rx_bytes: 100, tx_bytes: 50 } },
+};
+const enabled = { OSType: 'linux', CgroupDriver: 'systemd', MemoryLimit: true, CpuCfsQuota: true };
+const disabled = { OSType: 'linux', CgroupDriver: 'none', MemoryLimit: false, CpuCfsQuota: false };
+const expectedCounters = {
+  memoryBytes: 512,
+  cpuPercent: 1,
+  networkRxBytes: 100,
+  networkTxBytes: 50,
+};
+
+it.each([
+  [{}, []],
+  [enabled, []],
+  [{ ...enabled, MemoryLimit: false }, ['memory_limit_unsupported']],
+  [{ ...enabled, CpuCfsQuota: false }, ['cpu_quota_unsupported']],
+  [
+    { ...enabled, CpuCfsQuota: false, MemoryLimit: false },
+    ['memory_limit_unsupported', 'cpu_quota_unsupported'],
+  ],
+  [{ ...disabled, OSType: 'windows' }, []],
+] as const)(
+  'keeps valid readings when capabilities are missing or limits unsupported (%j)',
+  async (info, resourceWarnings) => {
+    const { driver, calls } = await engine((url, res) => {
+      res.end(
+        JSON.stringify(
+          url.pathname === '/info'
+            ? info
+            : url.pathname === '/version'
+              ? { Version: 'test' }
+              : realCounters,
+        ),
+      );
+    });
+    expect(await driver.health()).toMatchObject({ reachable: true, error: null, resourceWarnings });
+    expect(await driver.usage('srv_test')).toMatchObject(expectedCounters);
+    expect(calls.filter((c) => c.pathname === '/info')).toHaveLength(1);
+  },
+);
+
+it('shares one probe before first health, excludes ancestor counters, expires and rechecks per driver', async () => {
+  let info = disabled;
+  const { driver, calls } = await engine((url, res) => {
+    res.end(
+      JSON.stringify(
+        url.pathname === '/info'
+          ? info
+          : url.pathname === '/version'
+            ? { Version: 'test' }
+            : realCounters,
+      ),
+    );
+  });
+  const second = await engine((url, res) =>
+    res.end(JSON.stringify(url.pathname === '/info' ? enabled : realCounters)),
+  );
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(1000);
+  try {
+    const batch = await Promise.all(Array.from({ length: 64 }, (_, i) => driver.usage('srv_' + i)));
+    expect(batch.every((r) => r === null)).toBe(true);
+    expect(calls.map((c) => c.pathname)).toEqual(['/info']);
+    expect(await second.driver.usage('srv_test')).toMatchObject(expectedCounters);
+    expect(await driver.health()).toMatchObject({
+      reachable: true,
+      error: null,
+      resourceWarnings: ['cgroups_disabled'],
+    });
+    info = enabled;
+    clock.mockReturnValue(30_999);
+    expect(await driver.usage('srv_test')).toBeNull();
+    expect(calls.filter((c) => c.pathname === '/info')).toHaveLength(2);
+    clock.mockReturnValue(31_001);
+    expect(await driver.usage('srv_test')).toMatchObject(expectedCounters);
+    expect(calls.filter((c) => c.pathname === '/info')).toHaveLength(3);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('limits failed daemon probes and never treats a transport failure as a complete reading', async () => {
+  const { driver, calls } = await engine((url, res) => {
+    if (calls.length === 1) {
+      res.statusCode = 500;
+      res.end('{}');
+      return;
+    }
+    res.end(JSON.stringify(url.pathname === '/info' ? enabled : realCounters));
+  });
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  try {
+    expect(await driver.usage('srv_test')).toBeNull();
+    expect(await driver.usage('srv_test')).toBeNull();
+    expect(calls.map((c) => c.pathname)).toEqual(['/info']);
+    clock.mockReturnValue(5001);
+    expect(await driver.usage('srv_test')).toMatchObject(expectedCounters);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('cancels a shared accounting probe on final disconnect and allows a fresh attempt', async () => {
+  const opened = new Deferred<void>(),
+    closed = new Deferred<void>();
+  const { driver, calls } = await engine((url, res) => {
+    if (calls.length !== 1) {
+      res.end(JSON.stringify(url.pathname === '/info' ? enabled : realCounters));
+      return;
+    }
+    res.on('close', () => closed.resolve());
+    res.write('{');
+    opened.resolve();
+  });
+  const first = new AbortController(),
+    last = new AbortController();
+  const a = driver.usage('srv_a', first.signal),
+    b = driver.usage('srv_b', last.signal);
+  await opened.promise;
+  first.abort();
+  await expect(a).rejects.toMatchObject({ name: 'AbortError' });
+  expect(calls.map((c) => c.pathname)).toEqual(['/info']);
+  last.abort();
+  await expect(b).rejects.toMatchObject({ name: 'AbortError' });
+  await closed.promise;
+  expect(await driver.usage('srv_test')).toMatchObject(expectedCounters);
+}, 5000);
+
+it('discards in-flight stats after a health probe detects that cgroups were disabled', async () => {
+  let info = enabled;
+  const delayed = new Deferred<ServerResponse>();
+  const { driver } = await engine((url, res) => {
+    if (url.pathname.endsWith('/stats')) {
+      delayed.resolve(res);
+      return;
+    }
+    res.end(JSON.stringify(url.pathname === '/info' ? info : { Version: 'test' }));
+  });
+  const read = driver.usage('srv_test');
+  const reply = await delayed.promise;
+  info = disabled;
+  expect(await driver.health()).toMatchObject({ resourceWarnings: ['cgroups_disabled'] });
+  reply.end(JSON.stringify(realCounters));
+  expect(await read).toBeNull();
+}, 5000);

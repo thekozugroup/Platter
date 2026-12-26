@@ -100,6 +100,7 @@ interface ConsoleAccess {
   server: ServerRecord;
   status: ServerStatus;
   canWrite: boolean;
+  canViewStats: boolean;
 }
 
 /**
@@ -124,7 +125,7 @@ async function resolveAccess(
   const status = presentStatus(server);
   const acceptsInput = supportsConsoleInput(server.blueprintKey);
   if (roleAtLeast(user.role, 'admin') || server.ownerId === userId) {
-    return { server, status, canWrite: acceptsInput };
+    return { server, status, canViewStats: true, canWrite: acceptsInput };
   }
 
   const subuser = await prisma.serverSubuser.findUnique({
@@ -135,7 +136,12 @@ async function resolveAccess(
 
   const granted = parseServerPermissions(subuser.permissions, serverId, log);
   if (!granted.includes('console.read')) return null;
-  return { server, status, canWrite: acceptsInput && granted.includes('console.write') };
+  return {
+    server,
+    status,
+    canViewStats: granted.includes('server.view'),
+    canWrite: acceptsInput && granted.includes('console.write'),
+  };
 }
 
 const consoleRoutes: FastifyPluginAsync = async (fastify) => {
@@ -170,6 +176,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
     let canWrite = false;
     let unsubscribe: (() => void) | null = null;
     let statsTimer: NodeJS.Timeout | null = null;
+    const session = new AbortController();
     let closed = false;
     /** Cleared exactly once, by whichever happens first: authenticating, or shutdown. */
     let counted = true;
@@ -180,6 +187,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
     const shutdown = (code?: number, reason?: string): void => {
       if (closed) return;
       closed = true;
+      session.abort();
       connections.delete(stop);
       unwatch?.();
       clearTimeout(expiry);
@@ -384,10 +392,26 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
         if (!grantActive()) return;
         if (!current) return shutdown(WS_CLOSE.gone, 'no such server');
         if (current.canWrite !== canWrite) return accessChanged();
-        if (polling) return;
+        if (polling || !current.canViewStats) return;
         polling = true;
         try {
-          send({ type: 'stats', stats: await getServerStats(current.server) });
+          const stats = await getServerStats(current.server, session.signal);
+          if (!grantActive()) return;
+          // A live read can take most of an interval. Preserve a console-only
+          // grant while suppressing stats if access or the process changed.
+          const latest = await resolveAccess(serverId, context, log);
+          if (!grantActive()) return;
+          if (!latest) return shutdown(WS_CLOSE.gone, 'no such server');
+          if (latest.canWrite !== canWrite) return accessChanged();
+          if (
+            !latest.canViewStats ||
+            latest.status !== current.status ||
+            latest.server.nodeId !== current.server.nodeId ||
+            latest.server.containerId !== current.server.containerId ||
+            latest.server.startedAt?.getTime() !== current.server.startedAt?.getTime()
+          )
+            return;
+          send({ type: 'stats', stats });
         } catch (error) {
           log.debug({ err: error, serverId }, 'console stats poll failed');
         } finally {

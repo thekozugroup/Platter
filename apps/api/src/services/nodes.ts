@@ -17,7 +17,8 @@ import { DockerDriver, parseDockerEndpoint } from '../orchestration/docker.js';
 import type { DriverHealth } from '../orchestration/driver.js';
 import { MockDriver, isMockDriver } from '../orchestration/mock.js';
 import { getDriverForNode } from '../orchestration/registry.js';
-import { listAllocations } from './allocations.js';
+import { workerPool } from '../lib/worker-pool.js';
+import { measurementPass, measured, sharedSnapshot } from './live-read.js';
 import { liveDiskUsage } from './disk-usage.js';
 
 /**
@@ -334,6 +335,33 @@ export async function ensureDefaultNode(): Promise<NodeRow> {
 // Capacity
 // ---------------------------------------------------------------------------
 
+// Docker stats normally need about a second per container. Allow 250
+// healthy readings within a ten-second pass and leave independent slots
+// for the single-server view. The web client refreshes every 15 seconds.
+const sampleUsage = measurementPass(32);
+const fleetUsage = workerPool(32, 128, 'Node readings are busy.');
+const fleetHealth = workerPool(4, 16, 'Host readings are busy.');
+const liveCapacity = sharedSnapshot<{
+  memoryUsedBytes: number;
+  cpuPercentSum: number;
+  count: number;
+  containers: number | null;
+  resourceWarnings: DriverHealth['resourceWarnings'];
+  disk: Awaited<ReturnType<typeof liveDiskUsage>>;
+}>(10000);
+
+/** A paired Bedrock or Satisfactory binding consumes a single number.
+ * Explicit assignments outside the automatic range do not reduce it. */
+async function occupiedPorts(node: NodeRow): Promise<number> {
+  const [row] = await prisma.$queryRaw<{ used: bigint }[]>`
+    SELECT COUNT(DISTINCT "hostPort") AS "used"
+    FROM "Allocation"
+    WHERE "nodeId" = ${node.id} AND "serverId" IS NOT NULL
+    AND "hostPort" BETWEEN ${node.portRangeStart} AND ${node.portRangeEnd}
+  `;
+  return Number(row?.used ?? 0);
+}
+
 /**
  * Allocated figures come from the database (the sum of what every server on the node has
  * reserved); used figures come from the driver (what is actually running right now). The
@@ -341,52 +369,68 @@ export async function ensureDefaultNode(): Promise<NodeRow> {
  * and a node can be fully allocated while using very little, which is exactly the gap an
  * operator deciding whether to add a server needs to see.
  */
-export async function getNodeCapacity(nodeId: string): Promise<NodeCapacity> {
+export async function getNodeCapacity(nodeId: string, client?: AbortSignal): Promise<NodeCapacity> {
+  client?.throwIfAborted();
   const node = await prisma.node.findUnique({ where: { id: nodeId } });
   if (!node) throw notFound('node');
 
   const driver = getDriverForNode(node);
-  const [allocated, allocations] = await Promise.all([
+  const [allocated, portsUsed, installed] = await Promise.all([
     aggregateServers(nodeId),
-    listAllocations(nodeId),
+    occupiedPorts(node),
+    prisma.server.findMany({
+      where: { nodeId, status: { notIn: ['provisioning', 'deleting'] } },
+      select: { id: true, status: true, createdAt: true, startedAt: true, containerId: true },
+      orderBy: { id: 'asc' },
+    }),
   ]);
-
-  const runningServers = await prisma.server.findMany({
-    where: { nodeId, status: 'running' },
-    select: { id: true },
-  });
-  // Disk applies to anything that has ever installed, running or not; a stopped server
-  // still occupies its world save.
-  const installedServers = await prisma.server.findMany({
-    where: { nodeId, status: { notIn: ['provisioning', 'deleting'] } },
-    select: { id: true },
-  });
-
-  const [health, usages, disk] = await Promise.all([
-    driver.health(),
-    Promise.all(
-      runningServers.map(async (server) => {
+  const running = installed.filter((row) => row.status === 'running');
+  // Membership and process changes invalidate the shared snapshot. Keep
+  // current reservations independent of any in-progress Docker reads.
+  const identity = JSON.stringify(installed);
+  const { memoryUsedBytes, cpuPercentSum, count, containers, resourceWarnings, disk } =
+    await liveCapacity(driver, identity, client, async (signal) => {
+      let memoryUsedBytes = 0;
+      let cpuPercentSum = 0;
+      let count = 0;
+      const usage = sampleUsage(driver, running, signal, async (server) => {
         try {
-          return await driver.usage(server.id);
+          const sample = await fleetUsage(() => driver.usage(server.id, signal), signal);
+          if (!sample || signal.aborted) return;
+          memoryUsedBytes += sample.memoryBytes;
+          cpuPercentSum += sample.cpuPercent;
+          count++;
         } catch {
-          return null;
+          // Keep valid readings. The response marks incomplete totals.
         }
-      }),
-    ),
-    liveDiskUsage(driver, installedServers),
-  ]);
-
-  const memoryUsedBytes = usages.reduce((sum, usage) => sum + (usage?.memoryBytes ?? 0), 0);
-  // Docker's per-container CPU percent is already scaled to "percent of one host core", so
-  // summing it across containers and dividing by the node's core count turns it into
-  // "percent of this node's total capacity" — the number a capacity gauge needs.
-  const cpuPercentSum = usages.reduce((sum, usage) => sum + (usage?.cpuPercent ?? 0), 0);
+      });
+      const [health, disk] = await Promise.all([
+        measured(
+          fleetHealth(() => driver.health(signal), signal),
+          signal,
+        ),
+        liveDiskUsage(driver, installed, signal),
+        measured(usage, signal),
+      ]);
+      // A health check may discover a changed daemon during this pass.
+      // Never return an earlier aggregate from a shared host cgroup.
+      const disabled = health?.resourceWarnings?.includes('cgroups_disabled');
+      return {
+        memoryUsedBytes: disabled ? 0 : memoryUsedBytes,
+        cpuPercentSum: disabled ? 0 : cpuPercentSum,
+        count: disabled ? 0 : count,
+        containers: health?.reachable ? health.containersRunning : null,
+        resourceWarnings: health?.resourceWarnings,
+        disk,
+      };
+    });
 
   return {
     nodeId: node.id,
     status: isNodeStatus(node.status) ? node.status : 'unknown',
     memoryTotalMb: node.memoryTotalMb,
     memoryAllocatedMb: allocated.memoryMb,
+    usageAvailable: count === running.length && (!count || node.cpuCores > 0),
     memoryUsedMb: Math.round(memoryUsedBytes / MIB),
     diskTotalMb: node.diskTotalMb,
     diskAllocatedMb: allocated.diskMb,
@@ -395,10 +439,12 @@ export async function getNodeCapacity(nodeId: string): Promise<NodeCapacity> {
     cpuCores: node.cpuCores,
     cpuPercent: node.cpuCores > 0 ? cpuPercentSum / node.cpuCores : 0,
     portsTotal: Math.max(0, node.portRangeEnd - node.portRangeStart + 1),
-    portsUsed: allocations.filter((allocation) => allocation.serverId !== null).length,
+    portsUsed,
     // Host-wide, not Platter-scoped: `DriverHealth.containersRunning` comes straight from
     // the daemon and counts every container on it, including ones Platter did not create.
-    containersRunning: health.containersRunning ?? 0,
+    containersRunning: containers ?? 0,
+    containersRunningAvailable: containers !== null,
+    resourceWarnings,
     sampledAt: new Date().toISOString(),
   };
 }
@@ -413,6 +459,7 @@ export interface NodeTestResult {
   cpuCores: number | null;
   memoryTotalMb: number | null;
   containersRunning: number | null;
+  resourceWarnings?: DriverHealth['resourceWarnings'];
   error: string | null;
   latencyMs: number;
 }
@@ -454,6 +501,7 @@ export async function testNode(nodeId: string): Promise<NodeTestResult> {
     cpuCores: health.cpuCores,
     memoryTotalMb: health.memoryTotalMb,
     containersRunning: health.containersRunning,
+    resourceWarnings: health.resourceWarnings,
     error: health.error,
     latencyMs,
   };

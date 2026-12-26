@@ -8,7 +8,9 @@ import path from 'node:path';
 import { Socket } from 'node:net';
 import { Duplex, Readable } from 'node:stream';
 import Docker from 'dockerode';
-import { PlatterError } from '@platter/shared';
+import { PlatterError, type NodeResourceWarning } from '@platter/shared';
+import { sharedSnapshot } from '../services/live-read.js';
+import { workerPool } from '../lib/worker-pool.js';
 import { LogDecoder, collectExecOutput } from './log-decoder.js';
 import { openRconRelay, retryRelayCleanup, stopRelayCleanup } from './rcon-relay.js';
 import { ImagePulls } from './image-pull.js';
@@ -207,11 +209,36 @@ function checkDataSpec(spec: ContainerSpec): void {
   }
 }
 
+// Read only explicit daemon capabilities. Missing keys are common on
+// compatible APIs and do not by themselves indicate disabled controls.
+function resourceWarnings(info: unknown): NodeResourceWarning[] {
+  if (!info || typeof info !== 'object') return [];
+  const data = info as Record<string, unknown>;
+  if (data['OSType'] === 'windows') return [];
+  if (data['CgroupDriver'] === 'none') return ['cgroups_disabled'];
+  const warnings: NodeResourceWarning[] = [];
+  if (data['MemoryLimit'] === false) warnings.push('memory_limit_unsupported');
+  if (data['CpuCfsQuota'] === false) warnings.push('cpu_quota_unsupported');
+  return warnings;
+}
+
+// dockerode forwards these options to the HTTP request. Its ambient
+// types only describe the no-argument overloads for version and info.
+type ProbeEngine = Docker & {
+  version(options: { abortSignal: AbortSignal }): Promise<{ Version: string }>;
+  info(options: { abortSignal: AbortSignal }): Promise<unknown>;
+};
+const sharedInfo = sharedSnapshot<unknown>(HEALTH_TIMEOUT_MS);
+
 export class DockerDriver implements OrchestrationDriver {
   readonly kind = 'docker' as const;
   readonly nodeId: string;
 
   private readonly docker: Docker;
+  private accounting?: { supported: boolean; until: number };
+  // Hold the physical slot until dockerode settles, including after a
+  // cancellation. A reconnect can queue behind the closing transport.
+  private readonly infoProbe = workerPool(1, 1, 'The node is still answering a previous probe.');
   private readonly local: boolean;
   private readonly relayLifetime = new AbortController();
   /** serverId -> container id. Saves a list call per operation; refreshed on any 404. */
@@ -323,18 +350,52 @@ export class DockerDriver implements OrchestrationDriver {
     }
   }
 
-  async health(): Promise<DriverHealth> {
+  // Without cgroups, Linux may give every container the *same ancestor*
+  // usage. Never publish those readings. Share concurrent probes, retain
+  // only this capability for one health interval and retry failures sooner.
+  private async hostInfo(client?: AbortSignal) {
+    return sharedInfo(this, 'info', client, async (abortSignal) => {
+      const info = await withTimeout(
+        this.infoProbe(() => (this.docker as ProbeEngine).info({ abortSignal }), abortSignal),
+        HEALTH_TIMEOUT_MS,
+        'The node did not answer in time.',
+      );
+      abortSignal.throwIfAborted();
+      this.accounting = {
+        supported: !resourceWarnings(info).includes('cgroups_disabled'),
+        until: performance.now() + 30_000,
+      };
+      return info;
+    });
+  }
+
+  private async canMeasure(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.accounting && performance.now() < this.accounting.until)
+      return this.accounting.supported;
     try {
+      await this.hostInfo(signal);
+    } catch {
+      signal?.throwIfAborted();
+      this.accounting = { supported: false, until: performance.now() + 5000 };
+      return false;
+    }
+    return this.accounting?.supported === true;
+  }
+
+  async health(client?: AbortSignal): Promise<DriverHealth> {
+    const engine = this.docker as ProbeEngine;
+    const controller = new AbortController();
+    const abortSignal = client ? AbortSignal.any([client, controller.signal]) : controller.signal;
+    try {
+      abortSignal.throwIfAborted();
       const version = await withTimeout(
-        this.docker.version(),
+        engine.version({ abortSignal }),
         HEALTH_TIMEOUT_MS,
         'The node did not answer in time.',
       );
-      const info: unknown = await withTimeout(
-        this.docker.info(),
-        HEALTH_TIMEOUT_MS,
-        'The node did not answer in time.',
-      );
+      abortSignal.throwIfAborted();
+      const info = await this.hostInfo(abortSignal);
       const memoryBytes = numberAt(info, 'MemTotal');
       return {
         reachable: true,
@@ -342,6 +403,7 @@ export class DockerDriver implements OrchestrationDriver {
         cpuCores: numberAt(info, 'NCPU'),
         memoryTotalMb: memoryBytes === null ? null : Math.round(memoryBytes / MIB),
         containersRunning: numberAt(info, 'ContainersRunning'),
+        resourceWarnings: resourceWarnings(info),
         error: null,
       };
     } catch (error) {
@@ -355,6 +417,8 @@ export class DockerDriver implements OrchestrationDriver {
         containersRunning: null,
         error: this.wrap(error, 'health').message,
       };
+    } finally {
+      controller.abort();
     }
   }
 
@@ -575,6 +639,7 @@ export class DockerDriver implements OrchestrationDriver {
   }
 
   async usage(serverId: string, signal?: AbortSignal): Promise<ContainerUsage | null> {
+    if (!(await this.canMeasure(signal))) return null;
     const stats = await this.withContainer(
       serverId,
       'stats',
@@ -583,7 +648,8 @@ export class DockerDriver implements OrchestrationDriver {
       signal,
     );
     signal?.throwIfAborted();
-    if (!stats) return null;
+    // A newer health check may have disabled accounting during this read.
+    if (!stats || !this.accounting?.supported) return null;
     // A stopped container still answers, with everything zeroed. `null` is the honest
     // answer for "not running" and keeps the caller from charting a flat line.
     if ((numberAt(stats.memory_stats, 'limit') ?? 0) === 0) return null;

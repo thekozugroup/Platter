@@ -430,3 +430,15 @@ it('does not initiate commands or retain listeners after stop during a password 
   expect(io.properties).toHaveBeenCalledTimes(2);
   expect(io.command).not.toHaveBeenCalled();
 });
+
+it('never records missing container counters as zero and still samples disk and game metrics', async () => {
+  fleet(1);
+  io.usage.mockResolvedValue(null);
+  start();
+  await settle();
+  expect(io.usage).toHaveBeenCalledTimes(1);
+  for (const metric of ['cpu', 'memory', 'networkRx', 'networkTx'])
+    expect(readings(metric)).toEqual([]);
+  expect(readings('disk')).toEqual([['srv_0', 256]]);
+  expect(readings('players')).toEqual([['srv_0', 0]]);
+});

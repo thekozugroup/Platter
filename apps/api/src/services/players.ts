@@ -821,7 +821,7 @@ interface LiveOnline {
 async function readOnline(
   context: GameContext,
   includeNames = true,
-  sample?: { resolution: RconResolution; signal: AbortSignal },
+  sample?: { resolution?: RconResolution; signal: AbortSignal },
 ): Promise<LiveOnline> {
   const empty: LiveOnline = {
     source: 'logs',
@@ -837,7 +837,9 @@ async function readOnline(
     return { ...empty, unavailable: 'offline', unavailableMessage: 'This server is not running.' };
   }
 
+  sample?.signal.throwIfAborted();
   const resolution = sample?.resolution ?? (await resolveRcon(context));
+  sample?.signal.throwIfAborted();
   if (resolution.ok) {
     try {
       const parsed = parseListOutput(
@@ -1001,9 +1003,11 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
  */
 export async function getPlayerCount(
   serverId: string,
+  signal?: AbortSignal,
 ): Promise<{ online: number; max: number | null } | null> {
+  signal?.throwIfAborted();
   const context = await loadContext(serverId);
-  const live = await readOnline(context, false);
+  const live = await readOnline(context, false, signal ? { signal } : undefined);
   if (live.onlineCount === null) return null;
   return { online: live.onlineCount, max: live.maxPlayers };
 }

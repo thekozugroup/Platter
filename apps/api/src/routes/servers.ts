@@ -447,7 +447,7 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: serverStatsSchema },
       },
     },
-    async (request) => getServerStats(requireServer(request)),
+    async (request, reply) => getServerStats(requireServer(request), clientAbortSignal(reply)),
   );
 
   /**
