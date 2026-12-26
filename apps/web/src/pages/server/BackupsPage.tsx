@@ -45,7 +45,7 @@ import {
 import { canVerify, useBackupVerification } from '@/hooks/use-backup-verification';
 import { errorMessage } from '@/lib/api-client.js';
 import { SECTION_HEADING, useServerScope } from './ServerLayout';
-import { AdvancedOnly } from '@/components/common/advanced-disclosure';
+import { CopyBlock } from '@/components/common/copy-field';
 import { cn } from '@/lib/utils';
 
 /**
@@ -132,7 +132,6 @@ function ServerBackups() {
   const create = useCreateBackup(server.id);
   const lock = useLockBackup(server.id);
   const remove = useDeleteBackup(server.id);
-  const download = useDownloadBackup(server.id);
   const restore = useRestoreBackup(server.id);
 
   const [name, setName] = useState('');
@@ -158,6 +157,7 @@ function ServerBackups() {
   );
 
   const verification = useBackupVerification(rows);
+  const download = useDownloadBackup(rows);
 
   // Rotation can remove a newer restore. Only compare the visible archives.
   const justRestored = rows.find((row) => row.id === restoredId);
@@ -362,35 +362,13 @@ function ServerBackups() {
                       ? { ...backup, status: 'restoring' }
                       : backup
                   }
-                  downloadPending={download.isPending && download.variables === backup.id}
+                  download={download}
                   key={backup.id}
                   verification={verification}
                   lockPending={lock.isPending && lock.variables?.backupId === backup.id}
                   restored={backup.id === restoredId}
                   note={backup.id === jumpTarget?.id ? restoredNote : null}
                   onDelete={() => setDeleteId(backup.id)}
-                  onDownload={() =>
-                    download.mutate(backup.id, {
-                      // Handoff confirms only that the browser can begin.
-                      // A damaged archive can still end the transfer early.
-                      onSuccess: () =>
-                        toast.create({
-                          title: 'Check your browser’s downloads for progress',
-                          description: canVerify(backup)
-                            ? 'If the download stops early, choose Verify archive before retrying.'
-                            : 'This backup has no checksum. Keep the original until you check your copy.',
-                          type: 'info',
-                        }),
-                      onError: (cause: unknown) =>
-                        toast.create({
-                          title: 'Could not download the backup',
-                          description: canVerify(backup)
-                            ? errorMessage(cause) + ' Use Verify archive to check the backup.'
-                            : errorMessage(cause),
-                          type: 'error',
-                        }),
-                    })
-                  }
                   onRestore={(button) => {
                     origin.current = button;
                     returnToRestored.current = false;
@@ -511,9 +489,8 @@ interface BackupRowProps {
   note: React.RefObject<HTMLParagraphElement | null> | null;
   restoring: boolean;
   lockPending: boolean;
-  downloadPending: boolean;
+  download: ReturnType<typeof useDownloadBackup>;
   onToggleLock: () => void;
-  onDownload: () => void;
   onRestore: (button: HTMLButtonElement) => void;
   onDelete: () => void;
 }
@@ -526,15 +503,20 @@ function BackupRow({
   note,
   restoring,
   lockPending,
-  downloadPending,
+  download,
   onToggleLock,
-  onDownload,
   onRestore,
   onDelete,
 }: BackupRowProps) {
   const { server } = useServerScope();
   const descriptionId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
+  const detailsId = useId();
+  const [showDetails, setShowDetails] = useState(false);
+  // Progress belongs to this one row. A large archive need not update the rest of the list.
+  const [progress, setProgress] = useState<{ bytes: number; total: number | null }>();
+  const transfer = download.result(backup);
+  const preparing = transfer === 'preparing';
   const check = verification.result(backup);
   const checking = check === 'pending';
   const invalidChecksum =
@@ -556,6 +538,29 @@ function BackupRow({
   const showElapsed = inFlight && backup.status !== 'restoring';
   const elapsed = useElapsedSeconds(backup.createdAt, showElapsed);
   const copy = STATUS_COPY[backup.status];
+
+  async function beginDownload() {
+    setProgress(undefined);
+    const result = await download.start(backup, (bytes, total) => setProgress({ bytes, total }));
+    if (result === 'handoff') {
+      setShowDetails(true);
+      toast.create({
+        title: 'Check your browser’s downloads for progress',
+        description: canVerify(backup)
+          ? 'Compare the saved file with the SHA-256 in Download details.'
+          : 'This backup has no checksum. Keep the original until you check your copy.',
+        type: 'info',
+      });
+    } else if (result && typeof result === 'object') {
+      toast.create({
+        title: 'Download not confirmed',
+        description: canVerify(backup)
+          ? result.error + ' Use Verify archive to check the backup.'
+          : result.error,
+        type: 'error',
+      });
+    }
+  }
 
   const lockReason = backup.locked
     ? 'This backup is locked. Unlock it before it can be deleted or rotated out.'
@@ -613,6 +618,18 @@ function BackupRow({
               <span aria-hidden>·</span>
               <span>{formatBytes(backup.sizeBytes)}</span>
             </>
+          ) : null}
+          {backup.status === 'completed' && !invalidChecksum ? (
+            <button
+              type="button"
+              className="hit-target min-w-0 font-sans text-caption font-medium text-label underline underline-offset-4"
+              aria-describedby={descriptionId}
+              aria-expanded={showDetails}
+              aria-controls={showDetails ? detailsId : undefined}
+              onClick={() => setShowDetails((open) => !open)}
+            >
+              Download details
+            </button>
           ) : null}
         </p>
 
@@ -734,19 +751,6 @@ function BackupRow({
             {backup.error}
           </p>
         ) : null}
-
-        {/*
-          Advanced only: a truncated hex digest is vocabulary, not information, for someone
-          who wants their world back. The row already says "Ready" and the restore dialog
-          repeats that the archive is checked, so nothing here goes unexplained without it.
-        */}
-        {canVerify(backup) && backup.checksum ? (
-          <AdvancedOnly>
-            <p className="font-mono text-caption-2 text-label-quaternary">
-              SHA-256 {backup.checksum.slice(0, 16)}… — verified before any restore.
-            </p>
-          </AdvancedOnly>
-        ) : null}
       </div>
 
       <div className="flex max-w-full flex-wrap items-center gap-2">
@@ -797,15 +801,17 @@ function BackupRow({
           </MenuTrigger>
           <MenuContent className="w-60 max-w-[calc(100vw-2rem)] [&_[role=menuitem]]:min-h-11 [&_[role=menuitem]]:whitespace-normal">
             <MenuItem
-              disabled={backup.status !== 'completed' || invalidChecksum || downloadPending}
-              onClick={onDownload}
+              disabled={backup.status !== 'completed' || invalidChecksum || download.busy}
+              onClick={() => void beginDownload()}
               value="download"
             >
               <Download aria-hidden />
               {backup.status === 'completed'
-                ? downloadPending
+                ? preparing
                   ? 'Preparing the download…'
-                  : 'Download the archive'
+                  : download.busy
+                    ? 'Preparing another download…'
+                    : 'Download the archive'
                 : 'Download (not finished yet)'}
             </MenuItem>
             {canVerify(backup) ? (
@@ -846,6 +852,83 @@ function BackupRow({
           </MenuContent>
         </Menu>
       </div>
+      {backup.status === 'completed' && !invalidChecksum ? (
+        <div hidden={!showDetails && !transfer} className="min-w-0 basis-full">
+          <div className="flex max-w-prose flex-col gap-2 text-subhead text-label-secondary">
+            {transfer ? (
+              <p
+                role="status"
+                className={typeof transfer === 'object' ? 'text-danger' : 'text-label'}
+              >
+                <span className="sr-only">{backup.name}. </span>
+                {transfer === 'preparing'
+                  ? progress
+                    ? 'Checking the archive before download…'
+                    : 'Preparing the download…'
+                  : transfer === 'cancelled'
+                    ? 'Preparation cancelled. If the download already started, cancel it in your browser’s downloads.'
+                    : transfer === 'handoff'
+                      ? 'Open your browser’s downloads to track or cancel the transfer.'
+                      : transfer.error}
+              </p>
+            ) : null}
+            {preparing ? (
+              <>
+                {progress ? (
+                  <p className="tabular">
+                    {progress.total !== null
+                      ? progress.bytes.toLocaleString() +
+                        ' of ' +
+                        formatCount(progress.total, 'byte')
+                      : formatCount(progress.bytes, 'byte')}{' '}
+                    checked
+                  </p>
+                ) : null}
+                <Button
+                  className={cn(ACTION, 'self-start')}
+                  variant="outline"
+                  ref={cancelRef}
+                  aria-describedby={descriptionId}
+                  onClick={() => download.cancel(backup)}
+                >
+                  Cancel preparation
+                </Button>
+              </>
+            ) : null}
+            {showDetails ? (
+              <div id={detailsId} className="flex flex-col gap-2">
+                <p className="font-medium text-label tabular">
+                  {backup.sizeBytes === null
+                    ? 'No recorded file size'
+                    : 'Archive size · ' + formatCount(backup.sizeBytes, 'byte')}
+                </p>
+                {backup.checksum ? (
+                  <>
+                    <p>
+                      An incomplete download may look finished. Before trusting your copy, compare
+                      its SHA-256
+                      {backup.sizeBytes === null ? '' : ' and size'} with this record. Verify
+                      archive checks the server’s copy only.
+                    </p>
+                    <CopyBlock
+                      label="SHA-256"
+                      value={backup.checksum}
+                      showLabel
+                      className="@container"
+                      maxHeightClass="max-h-none break-all select-all @max-[11rem]:ps-2 @max-[11rem]:pe-10"
+                    />
+                  </>
+                ) : (
+                  <p>
+                    There is no checksum for this backup. Keep the original until you’ve checked
+                    your saved copy.
+                  </p>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </li>
   );
 }

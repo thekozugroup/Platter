@@ -690,9 +690,14 @@ access. When the browser omits Fetch Metadata, an additional short-lived
 HttpOnly cookie binds the request to that browser. Cross-site submissions
 with Fetch Metadata are rejected.
 
-The API consumes the grant once. It checks the sign-in and permission again
-after opening the file. Sign-out invalidates that sign-in’s pending grants. Transfers that already started can finish. Do not log request
-bodies on the proxy. API keys retain the existing scoped GET endpoints.
+The API consumes the grant once. After that, a checksum check can keep
+the receipt open for up to an hour. The issuing sign-in can read progress
+or cancel preparation. These status requests never renew the one-use
+proof. A renewed session can present a fresh access token when polling.
+The API checks access again after preparation, including on direct GETs
+using API keys. Sign-out cancels pending checks for that session.
+Transfers already handed to the browser can finish. Do not log request
+bodies at the proxy.
 
 **Server deletion.** Platter checks the data and backup directories before
 removing their contents. Rust opens directory components without following
@@ -748,14 +753,14 @@ directory on a supported local filesystem. For rotation and deletion, it
 opens each directory without following links and removes only a regular,
 single-link archive inside the opened backup directory.
 
-For downloads with a stored SHA-256, the worker checks the bytes from
-the same open file it streams. It holds back the last 64 KiB until the
-digest matches. Smaller archives fit in this buffer and can fail before
-the response starts. For larger archives the browser may receive part of
-the file. A short transfer is a failed download. An archive with no
-stored digest can still be downloaded without this check. Run
-[Verify archive](DEPLOYMENT.md#check-a-server-backup) for a full check
-of the archive structure and contents.
+For downloads with a recorded SHA-256, Rust hashes the compressed bytes
+before sending a success header. It keeps up to 64 KiB in memory. For
+larger archives it reads the same open file again during transfer and
+withholds the last 64 KiB until the digest matches. A late change can
+still lead to a short file. [Check the downloaded copy](DEPLOYMENT.md#verify-a-downloaded-backup)
+even if the browser reports success. Older archives with no digest lack
+this protection. [Verify archive](DEPLOYMENT.md#check-a-server-backup)
+also checks archive structure on the server.
 
 A checksum detects damage. An attacker who can replace the archive and the database can replace
 the recorded checksum too. Maintain an independent, access-controlled copy.

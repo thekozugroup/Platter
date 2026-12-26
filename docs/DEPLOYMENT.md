@@ -524,14 +524,6 @@ archive structure and the server's current disk limit. Free space, conflicts
 during a merge and the game's ability to load the world still need separate
 checks. Test a restore on an isolated copy before relying on it.
 
-**Downloading a copy**. If the backup has a recorded SHA-256, Platter
-checks the bytes during transfer. A damaged archive can fail before
-the download starts or partway through. Check the browser’s download
-list, discard any partial copy and use **Verify archive** before retrying.
-For an older archive with no checksum, keep the original until you have
-checked your copy independently. A malformed recorded checksum blocks
-the download.
-
 For an API check, send an empty object to
 `POST /api/v1/servers/:serverId/backups/:id/verify` with `backups.read`
 on that server. The response includes `verifiedAt`, `entries` and expanded
@@ -552,6 +544,32 @@ backup before creating the live directory. If a folder appears there
 while recovery is running, Platter stops and leaves that folder in place.
 The replacement directory belongs to the panel user and starts with
 owner-only permissions. Check that the game runs under the expected UID.
+
+### Verify a downloaded backup
+
+1. In **Backups**, open **Download details** for the archive. Keep the
+   recorded byte count and SHA-256 when available.
+2. Choose **More actions → Download the archive**. With a saved SHA-256,
+   Platter reads the compressed file before starting the transfer. For a
+   large world this can take several minutes. Use **Cancel preparation**
+   to stop the check. Once the browser takes over, track or cancel the
+   transfer in its downloads list.
+3. Compare the saved file's size and SHA-256 with the record, even when
+   the browser reports success. **Verify archive** checks the server's
+   copy. You can check the downloaded copy with these commands, replacing
+   `world.tar.gz` with the name of your file.
+
+   | System             | Size in bytes                                   | SHA-256                                                             |
+   | ------------------ | ----------------------------------------------- | ------------------------------------------------------------------- |
+   | Linux              | `wc -c < "world.tar.gz"`                        | `sha256sum "world.tar.gz"`                                          |
+   | macOS              | `wc -c < "world.tar.gz"`                        | `shasum -a 256 "world.tar.gz"`                                      |
+   | Windows PowerShell | `(Get-Item -LiteralPath "world.tar.gz").Length` | `(Get-FileHash -Algorithm SHA256 -LiteralPath "world.tar.gz").Hash` |
+
+A difference in letter case is fine. If any digit differs or the size is
+wrong, discard the partial copy and verify the server's archive before
+retrying. An older archive without a checksum can still be downloaded.
+Keep the original until you have checked your copy independently. A
+malformed recorded checksum blocks the download.
 
 ### If server deletion stops partway through
 
@@ -579,8 +597,10 @@ Back up the complete installation first. Keep the previous image or the exact so
 revision and its matching database. The container applies checked-in SQLite
 migrations at startup. Pointing older code at a migrated database is unsafe.
 
-Deploy the API and dashboard together. If they run separately, deploy the
-API first. After an upgrade or rollback, reload any open tabs. An old
+Deploy the API and Rust workers together. An older storage worker cannot
+confirm the checksum before a download starts. If you deploy the dashboard
+separately, update it after the API. Reload open tabs after an upgrade
+or rollback. An old
 dashboard can still save without [checking for concurrent edits](#save-server-settings).
 A new dashboard served by an older API shows settings as read-only.
 
@@ -699,6 +719,10 @@ Check these settings before moving players to the new address.
    responses. Keep buffering off for downloads and route each handoff to
    the same API process. In nginx, keep `X-Accel-Buffering` enabled as
    a response control so Platter can turn off buffering for attachments.
+
+Allow time for one complete read of an archive before the first
+download header. The browser handoff can wait up to one hour for a
+checksum check. Shorter proxy timeouts can interrupt a large download.
 
 A successful handoff starts the browser's download manager. Use it to check
 progress or cancel a transfer. If the panel cannot confirm a handoff, check

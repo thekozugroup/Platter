@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -25,7 +25,6 @@ vi.mock('@/pages/server/ServerLayout', () => ({
 }));
 vi.mock('@/hooks', () => import('@/hooks/use-backups'));
 vi.mock('@/components/ui/toast', () => ({ toast: { create: vi.fn() } }));
-vi.mock('@/components/common/advanced-disclosure', () => ({ AdvancedOnly: () => null }));
 
 function archive(id = 'first'): Backup {
   return {
@@ -63,7 +62,7 @@ function setup(permissions: string[], rows = [archive()]) {
     scope.server = { ...scope.server, permissions: access, id };
     view.rerender(page());
   };
-  return { client, get, post, remove, user, update };
+  return { client, get, post, remove, user, update, unmount: view.unmount };
 }
 
 afterEach(() => {
@@ -439,7 +438,7 @@ describe('Archive verification', () => {
   });
 
   it.each([
-    [ready, false, 'info', /If the download stops early.*Verify archive/],
+    [ready, false, 'info', /Compare the saved file.*SHA-256/],
     [ready, true, 'error', /could not start.*Verify archive/i],
     [archive(), false, 'info', /no checksum/],
   ] as const)(
@@ -460,9 +459,158 @@ describe('Archive verification', () => {
         ),
       );
       expect(transfer).toHaveBeenCalledTimes(1);
+      if (fail) {
+        expect(await screen.findByText(/Could not start the download/i)).toBeVisible();
+        expect(screen.queryByText(/track or cancel/)).toBeNull();
+      } else {
+        expect(await screen.findByText(/track or cancel/)).toBeVisible();
+        expect(screen.getByText(/Archive size/)).toHaveTextContent('200 bytes');
+        if (row.checksum) {
+          expect(screen.getByText(row.checksum)).toBeVisible();
+          expect(screen.getByText(/Before trusting your copy/)).toHaveTextContent(
+            /server’s copy only/,
+          );
+        } else {
+          expect(screen.getByText(/Keep the original/)).toBeVisible();
+          expect(screen.queryByRole('button', { name: /copy sha/i })).toBeNull();
+        }
+      }
     },
   );
 
+  it('makes the full recorded size and checksum available without a download', async () => {
+    const digest = 'a1B2c3D4'.repeat(8);
+    const transfer = vi.spyOn(downloads, 'startDownload');
+    const { user } = setup([read], [{ ...ready, sizeBytes: 4294967297, checksum: digest }]);
+    const details = await screen.findByRole('button', { name: 'Download details' });
+    expect(details).toHaveAttribute('aria-expanded', 'false');
+    await user.click(details);
+    expect(details).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(/Archive size/)).toHaveTextContent('4,294,967,297 bytes');
+    expect(document.getElementById(details.getAttribute('aria-controls')!)).toContainElement(
+      screen.getByText(digest),
+    );
+    await user.click(screen.getByRole('button', { name: /copy sha-256/i }));
+    expect(await navigator.clipboard.readText()).toBe(digest);
+    expect(transfer).not.toHaveBeenCalled();
+    await user.click(details);
+    expect(screen.queryByText(digest)).toBeNull();
+    expect(details).not.toHaveAttribute('aria-controls');
+  });
+
+  it('keeps a missing handoff distinct from a confirmed failure', async () => {
+    const warning =
+      'Could not confirm the download started. Check your browser downloads before retrying.';
+    vi.spyOn(downloads, 'startDownload').mockRejectedValue(new Error(warning));
+    const { user } = setup([read], [ready]);
+    await downloadArchive(user);
+    expect(await screen.findByText(warning)).toBeVisible();
+    expect(screen.queryByText(/could not start|download complete|track or cancel/i)).toBeNull();
+  });
+
+  function holdDownload() {
+    let finish!: () => void;
+    const transfer = vi.spyOn(downloads, 'startDownload').mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    return { transfer, options: () => transfer.mock.calls[0]![2]!, finish: () => finish() };
+  }
+
+  async function downloadArchive(user: ReturnType<typeof userEvent.setup>) {
+    const button = await actions();
+    await user.click(button);
+    const menu = await activeMenu(button);
+    await user.click(menu.getByRole('menuitem', { name: 'Download the archive' }));
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    return button;
+  }
+
+  it('shows actual check counts, prevents another transfer, cancels and ignores late progress or handoff', async () => {
+    const pending = holdDownload();
+    const { user } = setup([read], [ready, archive('two')]);
+    const trigger = await downloadArchive(user);
+    expect(pending.transfer).toHaveBeenCalledExactlyOnceWith(
+      '/servers/srv_a/backups/first/download-grant',
+      {},
+      expect.objectContaining({ signal: expect.any(AbortSignal), onCheck: expect.any(Function) }),
+    );
+    expect(await screen.findByText(/Preparing the download/)).toBeVisible();
+    expect(screen.queryByText(/bytes checked/)).toBeNull();
+    await act(() => pending.options().onCheck?.(0, 200));
+    expect(screen.getByText('0 of 200 bytes checked')).toBeVisible();
+    expect(screen.getByText(/Checking the archive before download/)).toBeVisible();
+    await act(() => pending.options().onCheck?.(150, 200));
+    expect(screen.getByText('150 of 200 bytes checked')).toBeVisible();
+    const other = await actions('two');
+    await user.click(other);
+    const menu = await activeMenu(other);
+    expect(menu.getByRole('menuitem', { name: /Preparing another download/ })).toHaveAttribute(
+      'data-disabled',
+    );
+    await dismiss(user, other);
+    const cancel = screen.getByRole('button', { name: 'Cancel preparation' });
+    cancel.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(pending.options().signal?.aborted).toBe(true);
+    expect(await screen.findByText(/Preparation cancelled/)).toHaveTextContent(
+      /browser’s downloads/,
+    );
+    await act(() => {
+      pending.options().onCheck?.(200, 200);
+      pending.finish();
+    });
+    expect(screen.queryByText(/track or cancel|bytes checked/)).toBeNull();
+    expect(pending.transfer).toHaveBeenCalledTimes(1);
+    pending.transfer.mockResolvedValueOnce();
+    await downloadArchive(user);
+    expect(await screen.findByText(/track or cancel/)).toBeVisible();
+    expect(pending.transfer).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps missing measurements unknown and never claims that server verification checked a saved file', async () => {
+    const pending = holdDownload();
+    const { user } = setup([read], [{ ...ready, sizeBytes: null }]);
+    await downloadArchive(user);
+    await act(() => pending.options().onCheck?.(1024, null));
+    expect(screen.getByText('1,024 bytes checked')).toBeVisible();
+    await act(() => pending.finish());
+    expect(await screen.findByText('No recorded file size')).toBeVisible();
+    expect(screen.getByText(/Before trusting your copy/)).toHaveTextContent(
+      /SHA-256 with this record/,
+    );
+    expect(screen.queryByText(/download complete|downloaded successfully/i)).toBeNull();
+  });
+
+  it.each(['permission', 'server', 'replacement', 'session', 'unmount'] as const)(
+    'aborts the check on %s change without displaying a stale result',
+    async (kind) => {
+      const pending = holdDownload();
+      const { user, update, client, unmount } = setup([read], [ready]);
+      await downloadArchive(user);
+      expect(pending.options().signal?.aborted).toBe(false);
+      await act(() => {
+        if (kind === 'unmount') unmount();
+        if (kind === 'permission') update([]);
+        if (kind === 'session') api.setAccessToken(null);
+        if (kind === 'server') update([read], 'srv_b');
+        if (kind === 'replacement')
+          client.setQueryData(queryKeys.backups.all('srv_a'), {
+            data: [{ ...ready, checksum: 'd'.repeat(64) }],
+          });
+      });
+      await waitFor(() => expect(pending.options().signal?.aborted).toBe(true));
+      await act(() => {
+        pending.options().onCheck?.(151, 200);
+        pending.finish();
+      });
+      expect(screen.queryByText(/track or cancel|bytes checked|Preparation cancelled/)).toBeNull();
+      expect(screen.queryByText(ready.checksum)).toBeNull();
+    },
+  );
   it('explains legacy backups and never offers verification without a usable checksum', async () => {
     const { user, post } = setup(
       [read],

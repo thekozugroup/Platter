@@ -112,9 +112,10 @@ change behaviour — the entry will say so.
   before stopping a running game.
 - Download worlds and backups through the browser's download manager. The
   panel no longer buffers the entire file in JavaScript. For backups with
-  a saved checksum, Platter checks the bytes in transit. Discard any
-  partial download and [verify the archive](docs/DEPLOYMENT.md#check-a-server-backup)
-  before retrying.
+  a saved checksum, Platter checks the file before sending it and checks
+  large transfers again as they stream. You can cancel preparation. Use
+  **Download details** to [verify your saved copy](docs/DEPLOYMENT.md#verify-a-downloaded-backup).
+  When upgrading from source, rebuild the Rust workers with the API.
 - Check individual mods in batches. Platter reports unavailable releases
   and lets you continue past the first 60 installed mods.
 - Prepare files before a server's first start. Search and page large directories,

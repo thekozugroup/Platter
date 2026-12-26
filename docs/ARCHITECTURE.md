@@ -167,7 +167,14 @@ For browser downloads, [the API](../apps/api/src/routes/downloads.ts) issues
 a short-lived, single-use grant. A native form POST hands the attachment to
 the browser, so JavaScript only handles the grant and a small status receipt.
 The API streams the length and bytes from one open handle. The receipt
-indicates whether the stream started. The browser reports completion.
+indicates whether the stream started. It cannot confirm the copy on disk.
+
+For a backup with a saved digest, Rust checks the file before returning
+a header. Bounded progress records refresh the idle deadline while the
+browser can still cancel preparation. The API requires the expected
+digest in the final header, so updating the API alone leaves checked
+downloads unavailable until the storage worker is rebuilt. Large files
+get a second hash pass during transfer to catch edits to the open file.
 
 For an editor read, the storage worker captures at most 8 MiB under the same
 file and directory checks as a download. It hashes complete, valid UTF-8

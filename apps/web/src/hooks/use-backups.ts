@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query';
 import { type z } from 'zod';
@@ -6,7 +7,7 @@ import {
   type Backup,
   type CreateBackupRequest,
 } from '@platter/shared';
-import { api } from '@/lib/api-client.js';
+import { api, errorMessage } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
 import { startDownload } from '@/lib/download.js';
 
@@ -139,9 +140,90 @@ export function useRestoreBackup(
   });
 }
 
-export function useDownloadBackup(serverId: string): UseMutationResult<void, Error, string> {
-  return useMutation({
-    mutationFn: (backupId: string) =>
-      startDownload(`/servers/${serverId}/backups/${backupId}/download-grant`, {}),
-  });
+type DownloadResult = 'preparing' | 'handoff' | 'cancelled' | { error: string };
+
+function downloadKey(archive: Backup) {
+  return JSON.stringify([archive.serverId, archive.id, archive.checksum, archive.sizeBytes]);
+}
+
+/** Own the check until the browser takes over. Never hold file data or credentials here. */
+export function useDownloadBackup(rows: readonly Backup[]) {
+  const active = useRef<AbortController | null>(null);
+  const [transfer, setTransfer] = useState<{ key: string; result: DownloadResult }>();
+
+  useLayoutEffect(() => {
+    function abort() {
+      active.current?.abort();
+      active.current = null;
+    }
+    const unsubscribe = api.onTokenChange((token) => {
+      if (!token) {
+        abort();
+        setTransfer(undefined);
+      }
+    });
+    return () => {
+      unsubscribe();
+      abort();
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (
+      transfer &&
+      !rows.some((row) => row.status === 'completed' && downloadKey(row) === transfer.key)
+    ) {
+      active.current?.abort();
+      active.current = null;
+      setTransfer(undefined);
+    }
+  }, [rows, transfer]);
+
+  async function start(archive: Backup, onCheck: (bytes: number, total: number | null) => void) {
+    if (active.current || archive.status !== 'completed' || !rows.includes(archive)) return;
+    const key = downloadKey(archive);
+    const controller = new AbortController();
+    active.current = controller;
+    setTransfer({ key, result: 'preparing' });
+    let result: DownloadResult;
+    try {
+      await startDownload(
+        `/servers/${archive.serverId}/backups/${archive.id}/download-grant`,
+        {},
+        {
+          signal: controller.signal,
+          onCheck(bytes, total) {
+            if (!controller.signal.aborted && active.current === controller) onCheck(bytes, total);
+          },
+        },
+      );
+      result = 'handoff';
+    } catch (error) {
+      result =
+        error instanceof DOMException && error.name === 'AbortError'
+          ? 'cancelled'
+          : { error: errorMessage(error) };
+    }
+    if (active.current !== controller) return;
+    active.current = null;
+    setTransfer({ key, result });
+    return result;
+  }
+
+  function cancel(archive: Backup) {
+    if (!active.current || transfer?.key !== downloadKey(archive)) return;
+    active.current.abort();
+    active.current = null;
+    setTransfer({ key: transfer.key, result: 'cancelled' });
+  }
+
+  return {
+    start,
+    cancel,
+    busy: transfer?.result === 'preparing',
+    result: (archive: Backup) =>
+      transfer && archive.status === 'completed' && transfer.key === downloadKey(archive)
+        ? transfer.result
+        : undefined,
+  };
 }
