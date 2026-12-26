@@ -614,3 +614,235 @@ fn startup_reports_only_retained_directories_and_never_reads_or_removes_their_co
         assert_eq!(fs::read(partial.join("unfinished")).unwrap(), b"partial");
     }
 }
+
+fn listing(tmp: &TempDir) -> Value {
+    json!({
+        "op":"list", "root":tmp.path(), "directory":"", "search":"",
+        "sort":"name", "direction":"asc", "offset":0, "limit":100,
+        "maxEditBytes":5 * 1024 * 1024, "binaryExtensions":[".jar", ".dat"]
+    })
+}
+
+fn names(request: &Value) -> Vec<String> {
+    let response = run(request.clone());
+    assert_eq!(response["ok"], true, "{response}");
+    response["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().into())
+        .collect()
+}
+
+#[test]
+fn list_filters_before_paging_and_keeps_directories_first_in_both_directions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut request = listing(&tmp);
+    for folder in ["World10", "WORLD2"] {
+        fs::create_dir(tmp.path().join(folder)).unwrap();
+    }
+    for (name, size, seconds) in [
+        ("world10.txt", 3, 30),
+        ("world2.txt", 3, 5),
+        ("World02.txt", 1, 20),
+        ("x🌍", 4, 1),
+    ] {
+        let mut file = fs::File::create(tmp.path().join(name)).unwrap();
+        file.write_all(&vec![b'x'; size]).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    }
+    let order = [
+        "WORLD2",
+        "World10",
+        "World02.txt",
+        "world2.txt",
+        "world10.txt",
+        "x🌍",
+    ];
+    assert_eq!(names(&request), order);
+    request["direction"] = json!("desc");
+    assert_eq!(
+        names(&request),
+        [
+            "World10",
+            "WORLD2",
+            "x🌍",
+            "world10.txt",
+            "world2.txt",
+            "World02.txt"
+        ]
+    );
+    request["sort"] = json!("size");
+    assert_eq!(
+        &names(&request)[2..],
+        ["x🌍", "world2.txt", "world10.txt", "World02.txt"]
+    );
+    request["sort"] = json!("modified");
+    assert_eq!(
+        &names(&request)[2..],
+        ["world10.txt", "World02.txt", "world2.txt", "x🌍"]
+    );
+    request["sort"] = json!("name");
+    request["search"] = json!("WoRlD");
+    request["offset"] = json!(1);
+    request["limit"] = json!(2);
+    assert_eq!(names(&request), ["WORLD2", "world10.txt"]);
+    assert_eq!(run(request.clone())["data"]["total"], 5);
+    request["offset"] = json!(1_000_000);
+    assert_eq!(
+        run(request)["data"],
+        json!({"entries":[], "total":5, "unavailable":0})
+    );
+}
+
+#[test]
+fn list_returns_lstat_metadata_and_editor_sniff_compatible_with_the_api() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut request = listing(&tmp);
+    let folder = tmp.path().join("配置");
+    fs::create_dir(&folder).unwrap();
+    request["directory"] = json!("配置");
+    let file = folder.join("🌍.txt");
+    fs::write(&file, b"text").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o751)).unwrap();
+    let ms = 1_700_000_000_123u64;
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_millis(ms))
+        .unwrap();
+    assert_eq!(
+        run(request.clone())["data"],
+        json!({
+            "total":1, "unavailable":0,
+            "entries":[{"name":"🌍.txt","type":"file","sizeBytes":4,"mode":"0751","modifiedMs":ms,"editable":true}]
+        })
+    );
+    let mut prefix = vec![b'a'; 512];
+    prefix.push(0);
+    fs::write(folder.join("prefix"), prefix).unwrap();
+    fs::write(folder.join("empty"), []).unwrap();
+    fs::write(folder.join("null"), b"a\0b").unwrap();
+    fs::write(folder.join("threshold"), b"\x01\x02\x03abcdefg").unwrap();
+    fs::write(folder.join("control"), b"\x01\x02\x03\x04abcdef").unwrap();
+    fs::write(folder.join("a.JAR"), b"text").unwrap();
+    fs::write(folder.join("large"), [b'a'; 514]).unwrap();
+    request["maxEditBytes"] = json!(513);
+    let response = run(request);
+    let rows = response["data"]["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        assert_eq!(
+            row["editable"],
+            matches!(name, "threshold" | "prefix" | "empty" | "🌍.txt"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn list_skips_unusable_names_special_files_and_hard_links_without_opening_targets() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("world");
+    fs::create_dir(&folder).unwrap();
+    fs::write(tmp.path().join("other"), b"sensitive").unwrap();
+    fs::hard_link(tmp.path().join("other"), folder.join("linked")).unwrap();
+    fs::write(folder.join("ambiguous\\file"), []).unwrap();
+    mkfifoat(CWD, folder.join("pipe"), Mode::RWXU).unwrap();
+    symlink("../other", folder.join("shortcut")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(folder.join("socket")).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs::write(folder.join(std::ffi::OsStr::from_bytes(b"bad\xff")), []).unwrap();
+    }
+    let mut request = listing(&tmp);
+    request["directory"] = json!("world");
+    let response = run(request);
+    let page = &response["data"];
+    assert_eq!(page["total"], 1, "{response}");
+    assert_eq!(
+        page["unavailable"],
+        if cfg!(target_os = "linux") { 5 } else { 4 }
+    );
+    let link = &page["entries"][0];
+    assert_eq!(link["type"], "symlink");
+    assert_eq!(link["editable"], false);
+    assert_eq!(link["sizeBytes"], "../other".len());
+}
+
+#[test]
+fn list_rejects_unsafe_folders_invalid_controls_and_noncanonical_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join("actual")).unwrap();
+    fs::write(tmp.path().join("ordinary"), []).unwrap();
+    symlink("actual", tmp.path().join("shortcut")).unwrap();
+    for (field, value) in [
+        ("root", json!("relative")),
+        ("root", json!(tmp.path().join("shortcut"))),
+        ("directory", json!("missing/../other")),
+        ("directory", json!("a/".repeat(128) + "b")),
+        ("directory", json!(".")),
+        ("directory", json!("../other")),
+        ("directory", json!("/actual")),
+        ("directory", json!("actual/")),
+        ("directory", json!("actual//x")),
+        ("directory", json!("actual\\x")),
+        ("directory", json!("ordinary")),
+        ("directory", json!("shortcut")),
+        ("directory", json!("shortcut/x")),
+        ("limit", json!(0)),
+        ("limit", json!(201)),
+        ("limit", json!(4097)),
+        ("offset", json!(-1)),
+        ("offset", json!(1_000_001)),
+        ("maxEditBytes", json!(8_388_609)),
+        ("search", json!("🌍".repeat(65))),
+        ("sort", json!("other")),
+        ("direction", json!("ascending")),
+        ("binaryExtensions", json!(["S"])),
+        ("binaryExtensions", json!([".JAR"])),
+        ("binaryExtensions", json!(vec![".bin"; 129])),
+        ("extra", json!(true)),
+    ] {
+        let mut request = listing(&tmp);
+        request[field] = value;
+        assert_eq!(run(request.clone())["code"], "bad_request", "{request}");
+    }
+    let mut request = listing(&tmp);
+    request["directory"] = json!("missing");
+    assert_eq!(run(request)["code"], "not_found");
+    let mut legacy = listing(&tmp);
+    legacy["limit"] = json!(4096);
+    legacy["offset"] = json!(1);
+    assert_eq!(run(legacy)["code"], "bad_request");
+}
+
+#[test]
+fn list_retains_the_page_across_batches_and_reports_the_full_legacy_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut request = listing(&tmp);
+    for index in (0..4200).rev() {
+        fs::File::create(tmp.path().join(format!("world{index}.dat"))).unwrap();
+    }
+    // More than 4096 + limit entries exercises intermediate partitioning.
+    request["limit"] = json!(100);
+    let page = names(&request);
+    for (index, name) in page.iter().enumerate() {
+        assert_eq!(*name, format!("world{index}.dat"));
+    }
+    assert_eq!(page.len(), 100);
+    request["offset"] = json!(4198);
+    assert_eq!(names(&request), ["world4198.dat", "world4199.dat"]);
+    request["offset"] = json!(0);
+    request["limit"] = json!(4096);
+    let response = run(request);
+    let page = &response["data"];
+    assert_eq!(page["total"], 4200);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 4096);
+    assert_eq!(page["entries"][4095]["name"], "world4095.dat");
+}

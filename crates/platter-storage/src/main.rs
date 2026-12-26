@@ -3,11 +3,21 @@
 //! server's lifecycle lock with the game stopped throughout a restore.
 //!
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
+//!   {"op":"list","root":"/data/servers/srv_abc","directory":"world","search":"",
+//!    "sort":"name","direction":"asc","offset":0,"limit":100,
+//!    "maxEditBytes":5242880,"binaryExtensions":[".jar",".dat"]}
 //!   {"op":"recovery","root":"/data/servers"}
 //!   {"op":"backup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz.part",
 //!    "ignore":["*.log","cache/**"],"maxBytes":2147483648}
 //!   {"op":"restore","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
 //!    "checksum":"<lowercase SHA-256>","truncate":false,"maxBytes":2147483648}
+//!
+//! List accepts a normalized relative directory ("" for root), limits 1–200,
+//! and the legacy first page of 4096. It returns {total,unavailable,entries}
+//! with directory, file and symlink metadata, never file contents. Total counts
+//! matching entries before paging. Unavailable counts unrepresentable names,
+//! unsafe file types and entries lost to concurrent changes. Only list permits
+//! up to 8 MiB of stdout. See storage/list.rs for the ordering and filters.
 //!
 //! Backup requires a private existing destination directory outside the
 //! server tree. Only a complete archive is published, without overwriting.
@@ -33,6 +43,8 @@ use std::path::PathBuf;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    List(storage::list::Options),
     Usage {
         root: PathBuf,
     },
@@ -55,6 +67,14 @@ enum Request {
         #[serde(rename = "maxBytes")]
         max_bytes: u64,
     },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Output {
+    Stats(Stats),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    List(storage::list::Page),
 }
 
 #[derive(Default, Serialize)]
@@ -91,7 +111,7 @@ impl Error {
     );
 }
 
-fn run() -> Result<Stats> {
+fn run() -> Result<Output> {
     // Include room for 50 patterns of 200 JSON-escaped UTF-16 code units.
     const MAX_INPUT: usize = 96 * 1024;
     let mut bytes = Vec::new();
@@ -117,7 +137,7 @@ fn main() -> io::Result<()> {
     #[derive(Serialize)]
     struct Success {
         ok: bool,
-        data: Stats,
+        data: Output,
     }
     let mut output = io::stdout().lock();
     match run() {

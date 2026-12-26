@@ -4,11 +4,12 @@
 mod archive;
 mod backup;
 mod ignore;
+pub(crate) mod list;
 mod stage;
 mod sync;
 mod walk;
 
-use crate::{Error, Request, Result, Stats};
+use crate::{Error, Output, Request, Result, Stats};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{self, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
@@ -150,8 +151,9 @@ fn caller_connected() -> Result<()> {
     Ok(())
 }
 
-pub fn run(request: Request) -> Result<Stats> {
+pub fn run(request: Request) -> Result<Output> {
     match request {
+        Request::List(options) => return list::read(options).map(Output::List),
         Request::Usage { root } => {
             walk::visit(&open_absolute(&root, DIRECTORY)?, walk::Task::Usage)
         }
@@ -213,4 +215,5 @@ pub fn run(request: Request) -> Result<Stats> {
             })
         }
     }
+    .map(Output::Stats)
 }
