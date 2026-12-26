@@ -198,8 +198,20 @@ export async function assertPackAccess(
  */
 export const REDACTED_VALUE = '[redacted]';
 
+// These lists can contain usernames, Xbox XUIDs or Steam IDs. Keep the
+// names explicit so an absent template cannot expose a saved list and
+// public toggles like ENABLE_WHITELIST stay visible.
+const PLAYER_LIST_KEYS = new Set([
+  'OPS',
+  'WHITELIST',
+  'ALLOW_LIST_USERS',
+  'ADMINLIST_IDS',
+  'PERMITTEDLIST_IDS',
+  'BANNEDLIST_IDS',
+]);
+
 /**
- * Replaces the values of `password`-typed blueprint variables before they leave the process.
+ * Protects credentials and player identities before server settings leave the process.
  *
  * Every reader goes through this, not just the agent surface: a `server.view` collaborator
  * reading `GET /servers/:id` was being handed the RCON password *and* the RCON port in one
@@ -209,13 +221,15 @@ export const REDACTED_VALUE = '[redacted]';
 export function redactVariables(
   variables: Record<string, string>,
   blueprint: Blueprint | null,
+  permissions: readonly ServerPermission[] = [],
 ): { variables: Record<string, string>; redacted: string[] } {
   const secrets = isSecretKeyFor(blueprint);
 
+  const showLists = permissions.includes('players.read') || permissions.includes('server.update');
   const safe: Record<string, string> = {};
   const redacted: string[] = [];
   for (const [key, value] of Object.entries(variables)) {
-    if (secrets(key) && value.length > 0) {
+    if (value.length > 0 && (secrets(key) || (!showLists && PLAYER_LIST_KEYS.has(key)))) {
       safe[key] = REDACTED_VALUE;
       redacted.push(key);
     } else {
@@ -284,9 +298,11 @@ export function toServerDto(
   permissions: Iterable<ServerPermission>,
   log?: FastifyBaseLogger,
 ): Server {
+  const granted = [...permissions];
   const { variables, redacted } = redactVariables(
     parseServerVariables(row.variables, row.id, log),
     blueprint,
+    granted,
   );
   return {
     id: row.id,
@@ -300,7 +316,7 @@ export function toServerDto(
     limits: toLimits(row),
     allocations: toAllocations(row.allocations, blueprint),
     connectString,
-    permissions: [...permissions],
+    permissions: granted,
     variables,
     redactedVariables: redacted,
     autoStart: row.autoStart,
@@ -950,6 +966,7 @@ export async function createServer(
   owner: Pick<AuthenticatedUser, 'id' | 'role'>,
   log: FastifyBaseLogger,
   pin?: ModrinthPackPin,
+  permissions: Iterable<ServerPermission> = ALL_SERVER_PERMISSIONS,
 ): Promise<Server> {
   let blueprint: Blueprint;
   try {
@@ -1055,12 +1072,12 @@ export async function createServer(
       });
       if (!created) throw notFound('server');
 
-      // The creator is the owner, so the full vocabulary applies without a lookup.
+      // A creator owns the new server but may be using a limited API key.
       const dto = toServerDto(
         created,
         blueprint,
         await connectStringFor(created),
-        ALL_SERVER_PERMISSIONS,
+        permissions,
         log,
       );
       // Create only a fresh leaf after all fallible database work. Never
@@ -1084,7 +1101,7 @@ export async function createServer(
 // ---------------------------------------------------------------------------
 
 /**
- * Drops a submitted secret that is only the placeholder we handed the client back.
+ * Ignore placeholders echoed from a previous read, including one with fewer permissions.
  *
  * Reads see `[redacted]`, so any form that round-trips its whole variable map submits that
  * string for a password the user never touched. Taking it literally would set the RCON
@@ -1099,7 +1116,13 @@ function withoutEchoedSecrets(
   const secrets = isSecretKeyFor(blueprint);
   const kept: Record<string, string> = {};
   for (const [key, value] of Object.entries(submitted)) {
-    if (secrets(key) && value === REDACTED_VALUE && (stored[key] ?? '').length > 0) continue;
+    // A stale list placeholder must also stay inert after a different editor
+    // clears the list. Explicit empty strings still clear a populated list.
+    if (
+      value === REDACTED_VALUE &&
+      (PLAYER_LIST_KEYS.has(key) || (secrets(key) && (stored[key] ?? '').length > 0))
+    )
+      continue;
     kept[key] = value;
   }
   return kept;

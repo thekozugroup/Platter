@@ -573,9 +573,15 @@ function VariablesCard() {
   );
   const variables = useMemo(() => {
     if (!blueprint) return [];
-    if (server.blueprintKey !== 'minecraft-java') return blueprint.variables;
+    // Only passwords support editing while masked. Never turn a player
+    // list placeholder into an editable value or an implicit clear.
+    const editable = blueprint.variables.filter(
+      (variable) =>
+        variable.type === 'password' || !server.redactedVariables.includes(variable.key),
+    );
+    if (server.blueprintKey !== 'minecraft-java') return editable;
     // A pack changes what runs on the server. Only the version review may change its pin.
-    return blueprint.variables
+    return editable
       .filter((variable) =>
         managedPack
           ? variable.key !== 'TYPE' &&
@@ -593,7 +599,7 @@ function VariablesCard() {
             ? runtime.variable(variable)
             : variable,
       );
-  }, [blueprint, server.blueprintKey, managedPack, runtime]);
+  }, [blueprint, server.blueprintKey, server.redactedVariables, managedPack, runtime]);
 
   const [draft, setValues] = useState<VariableValues>(() => ({ ...server.variables }));
   const values = runtime
@@ -740,8 +746,7 @@ interface PermissionGroup {
   permissions: readonly { key: ServerPermission; label: string; detail: string }[];
 }
 
-const viewerDetail =
-  'See the address, status, usage, limits, non-secret settings and installed mods.';
+const viewerDetail = 'See the address, status, usage, limits, general settings and installed mods.';
 const PERMISSION_GROUPS: readonly PermissionGroup[] = [
   {
     title: 'The server',
@@ -756,7 +761,7 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
         key: 'server.update',
         label: 'Edit',
         detail:
-          'Edit the name, description, startup, limits and game settings. Includes reinstalling the server.',
+          'Edit the name, description, startup, limits and game settings, including player access lists. Reinstall the server.',
       },
       {
         key: 'server.delete',
@@ -773,7 +778,7 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
         key: 'players.read',
         label: 'View records',
         detail:
-          'See who is online, player history, the whitelist and bans, including banned IP addresses.',
+          'See who is online, player history, player access lists and bans, including banned IP addresses.',
       },
     ],
   },

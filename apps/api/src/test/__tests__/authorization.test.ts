@@ -286,6 +286,106 @@ describe('minting a scoped key', () => {
   });
 });
 
+describe('player access lists', () => {
+  it.each([
+    ['minecraft-java', ['OPS', 'WHITELIST']],
+    ['minecraft-bedrock', ['OPS', 'ALLOW_LIST_USERS']],
+    ['valheim', ['ADMINLIST_IDS', 'PERMITTEDLIST_IDS', 'BANNEDLIST_IDS']],
+    ['removed', ['OPS', 'WHITELIST', 'ALLOW_LIST_USERS', 'BANNEDLIST_IDS']],
+  ] as const)('limits %s lists to player readers or editors', async (blueprintKey, fields) => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    const lists = Object.fromEntries(fields.map((key) => [key, 'PrivatePlayer']));
+    const publicFields = { MAX_PLAYERS: '8', ENABLE_WHITELIST: 'true', ALLOW_LIST: 'true' };
+    await prisma.server.update({
+      where: { id: serverId },
+      data: {
+        blueprintKey,
+        variables: JSON.stringify({ ...lists, ...publicFields }),
+      },
+    });
+    const url = `${BASE}/servers/${serverId}`;
+    for (const scope of ['settings.read', 'players.read', 'server.update']) {
+      const key = await issueKey(owner.id, ['server.view', scope]);
+      const response = await app.inject({ method: 'GET', url, headers: apiKeyHeaders(key) });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().variables).toMatchObject(publicFields);
+      if (scope === 'settings.read') {
+        expect(response.body).not.toContain('PrivatePlayer');
+        expect(response.json().redactedVariables).toEqual(fields);
+      } else {
+        expect(response.json().variables).toMatchObject(lists);
+      }
+    }
+  });
+
+  it('preserves player access lists across limited reads, unrelated edits and stale echoes after a clear', async () => {
+    const owner = await createTestUser('owner');
+    const collaborator = await createTestUser('member');
+    const serverId = await createServer(owner);
+    await prisma.serverSubuser.create({
+      data: {
+        id: newId('sub'),
+        serverId,
+        userId: collaborator.id,
+        permissions: JSON.stringify(['server.view']),
+      },
+    });
+    const url = `${BASE}/servers/${serverId}`;
+    const edit = async (variables: Record<string, string>) => {
+      const response = await app.inject({
+        method: 'PATCH',
+        url,
+        headers: authHeaders(owner),
+        payload: { variables },
+      });
+      expect(response.statusCode).toBe(200);
+      return response.json().variables;
+    };
+    await edit({ OPS: 'Ada', WHITELIST: 'Bea' });
+    const key = await issueKey(collaborator.id, ['server.view', 'players.read', 'server.update']);
+    const response = await app.inject({ method: 'GET', url, headers: apiKeyHeaders(key) });
+    expect(response.statusCode).toBe(200);
+    const hidden = { OPS: '[redacted]', WHITELIST: '[redacted]' };
+    expect(response.json().variables).toMatchObject(hidden);
+    expect(await edit({ ...hidden, MOTD: 'Welcome' })).toMatchObject({
+      OPS: 'Ada',
+      WHITELIST: 'Bea',
+    });
+    // Empty optional fields are omitted. Neither omission nor stale
+    // placeholders may put back an old grant or drop a newer one.
+    await edit({ OPS: '', WHITELIST: 'Cam' });
+    await edit({ MOTD: 'New settings' });
+    await edit({ ...hidden, MOTD: 'Welcome back' });
+    const saved = await prisma.server.findUniqueOrThrow({ where: { id: serverId } });
+    const values = JSON.parse(saved.variables);
+    expect(values).not.toHaveProperty('OPS');
+    expect(values).toMatchObject({ WHITELIST: 'Cam', MOTD: 'Welcome back' });
+  });
+
+  it('respects the creator key scopes on the player access lists returned at creation', async () => {
+    const owner = await createTestUser('owner');
+    const token = await issueKey(owner.id, ['server.create', 'server.view']);
+    const response = await app.inject({
+      method: 'POST',
+      url: `${BASE}/servers`,
+      headers: apiKeyHeaders(token),
+      payload: {
+        name: 'Private',
+        blueprintKey: 'minecraft-bedrock',
+        nodeId,
+        variables: { EULA: 'false', ALLOW_LIST: 'true', ALLOW_LIST_USERS: 'PrivatePlayer' },
+        startOnCreate: false,
+      },
+    });
+    expect(response.statusCode).toBe(201);
+    expect(response.body).not.toContain('PrivatePlayer');
+    expect(response.json().permissions).toEqual(['server.view']);
+    const saved = await prisma.server.findUniqueOrThrow({ where: { id: response.json().id } });
+    expect(JSON.parse(saved.variables).ALLOW_LIST_USERS).toBe('PrivatePlayer');
+  });
+});
+
 describe('secret blueprint variables', () => {
   it('never sends a password-typed variable to a read-only collaborator', async () => {
     const owner = await createTestUser('owner');

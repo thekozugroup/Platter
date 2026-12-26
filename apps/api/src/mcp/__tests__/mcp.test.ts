@@ -484,6 +484,44 @@ describe('authorisation', () => {
     }
   });
 
+  it('filters player access lists on the tool and config resource using the effective scopes', async () => {
+    await prisma.server.update({
+      where: { id: SERVER_ID },
+      data: {
+        variables: JSON.stringify({
+          OPS: 'PrivatePlayer',
+          WHITELIST: 'PrivatePlayer',
+          ENABLE_WHITELIST: 'true',
+        }),
+      },
+    });
+    for (const key of [viewOnlyKey, fullKey]) {
+      const session = await connect(key.token);
+      try {
+        const result = await call(session.client, 'get_server', { serverId: SERVER_ID });
+        expect(result.isError).toBe(false);
+        const config = await session.client.readResource({
+          uri: `platter://servers/${SERVER_ID}/config`,
+        });
+        for (const text of [
+          result.text,
+          JSON.stringify(result.structured),
+          String(config.contents[0]?.text),
+        ]) {
+          expect(text).toContain('ENABLE_WHITELIST');
+          if (key === viewOnlyKey) {
+            expect(text).toContain('[redacted]');
+            expect(text).not.toContain('PrivatePlayer');
+          } else {
+            expect(text).toContain('PrivatePlayer');
+          }
+        }
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
   it('redacts password variables from server configuration', async () => {
     const session = await connect(fullKey.token);
     try {

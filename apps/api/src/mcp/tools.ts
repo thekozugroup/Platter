@@ -498,7 +498,8 @@ const getServerTool = defineTool({
     'blueprint variables, and the timestamps of the last install, start and crash. Read-only.\n' +
     'Blueprint variables declared as passwords (RCON passwords, admin passwords) come back as ' +
     '`[redacted]`; their keys are listed in `redactedVariables` so you know they are set. ' +
-    'For live CPU/memory use get_server_status; for the connection string use get_server_address.',
+    'Player access lists are also redacted unless you have players.read or server.update. ' +
+    'Use get_server_status for live CPU and memory and get_server_address for the connection string.',
   input: z.object({ serverId: serverIdArg }),
   output: z.object({
     server: serverSchema,

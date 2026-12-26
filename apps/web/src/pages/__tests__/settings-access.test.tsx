@@ -85,6 +85,67 @@ describe('Settings access', () => {
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(handlers).not.toHaveBeenCalled();
   });
+  it('never edits or echoes a masked player access list, and permits explicit changes once visible', async () => {
+    const user = userEvent.setup();
+    const original = { ...scope.server };
+    const blueprint = scope.blueprint;
+    const patch = vi.spyOn(api, 'patch').mockResolvedValue(scope.server);
+    const variable = (key: string, label: string) => ({
+      key,
+      label,
+      type: 'string',
+      default: '',
+      options: [],
+      max: null,
+      pattern: null,
+    });
+    scope.blueprint = {
+      minMemoryMb: 1024,
+      recommendedMemoryMb: 4096,
+      minDiskMb: 4096,
+      variables: [variable('MOTD', 'Welcome message'), variable('OPS', 'Operators')],
+    };
+    const edit = ['server.view', 'server.update'];
+    try {
+      const redacted = { ...original.variables, OPS: '[redacted]' };
+      scope.server.variables = redacted;
+      scope.server.redactedVariables = ['OPS'];
+      const { update } = setup(edit);
+      const operators = () => screen.queryByRole('textbox', { name: /Operators/ });
+      expect(operators()).toBeNull();
+      await user.type(screen.getByRole('textbox', { name: /Welcome message/ }), '!');
+      await user.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() =>
+        expect(patch).toHaveBeenCalledWith('/servers/srv_1', { variables: { MOTD: 'Hello!' } }),
+      );
+      scope.server.redactedVariables = [];
+      const current = { ...original.variables, OPS: 'Ada' };
+      scope.server.variables = current;
+      update(edit);
+      expect(operators()).toHaveValue('Ada');
+      await user.type(screen.getByRole('textbox', { name: /Operators/ }), ',Bea');
+      scope.server.redactedVariables = ['OPS'];
+      scope.server.variables = redacted;
+      update(['server.view']);
+      expect(screen.getByRole('region', { name: 'Current settings' })).not.toHaveTextContent(
+        /Ada|Bea|redacted/,
+      );
+      scope.server.redactedVariables = [];
+      const changed = { ...original.variables, OPS: 'Cam' };
+      scope.server.variables = changed;
+      update(edit);
+      expect(operators()).toHaveValue('Cam');
+      await user.clear(screen.getByRole('textbox', { name: /Operators/ }));
+      await user.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() =>
+        expect(patch).toHaveBeenLastCalledWith('/servers/srv_1', { variables: { OPS: '' } }),
+      );
+      expect(patch).toHaveBeenCalledTimes(2);
+    } finally {
+      scope.blueprint = blueprint;
+      Object.assign(scope.server, original);
+    }
+  });
   it('gives Edit access to settings and reinstall without granting membership management or deletion', () => {
     const original = scope.blueprint;
     scope.blueprint = undefined;

@@ -55,7 +55,7 @@ export const PLATTER_RESOURCE_TEMPLATES: readonly ResourceTemplate[] = [
     title: 'Server configuration',
     description:
       "One server's stored configuration: status, resource limits, port allocations and blueprint " +
-      'variables. Password variables are redacted. Same data as the get_server tool.',
+      'variables. Passwords are redacted. Player access lists require players.read or server.update.',
     mimeType: 'application/json',
   },
   {

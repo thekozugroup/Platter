@@ -17,6 +17,7 @@ import {
   updateSubuserRequestSchema,
   upsertSubuserRequestSchema,
   POWER_ACTION_PERMISSION,
+  SERVER_PERMISSIONS,
   type ServerPermission,
 } from '@platter/shared';
 import { forbidden, unauthenticated } from '../lib/errors.js';
@@ -168,7 +169,14 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
       const pin = wantsPack
         ? await resolveNewPack(request.body.variables, clientAbortSignal(reply))
         : undefined;
-      const created = await createServer(request.body, actor(request), request.log, pin);
+      const scopes = request.auth?.scopes;
+      const created = await createServer(
+        request.body,
+        actor(request),
+        request.log,
+        pin,
+        scopes ? SERVER_PERMISSIONS.filter((permission) => scopes.has(permission)) : undefined,
+      );
       await recordAuditFromRequest(request, {
         action: 'server.created',
         targetType: 'server',
