@@ -3,6 +3,7 @@ import type { Allocation, Node as NodeRow, Prisma } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   PlatterError,
+  POWER_PERMISSIONS,
   SERVER_PERMISSIONS,
   SERVER_STATUSES,
   formatAddress,
@@ -378,8 +379,10 @@ export async function loadServerDto(
 export async function listServers(
   query: ListServersQuery,
   user: Pick<AuthenticatedUser, 'id' | 'role'>,
+  { includePowerPermissions = false }: { includePowerPermissions?: boolean } = {},
 ): Promise<Paginated<ServerSummary>> {
-  const scope: Prisma.ServerWhereInput = roleAtLeast(user.role, 'admin')
+  const admin = roleAtLeast(user.role, 'admin');
+  const scope: Prisma.ServerWhereInput = admin
     ? {}
     : { OR: [{ ownerId: user.id }, { subusers: { some: { userId: user.id } } }] };
 
@@ -418,6 +421,11 @@ export async function listServers(
       skip: (query.page - 1) * query.perPage,
       take: query.perPage,
       include: {
+        // Load only this viewer's membership in one batch for the page.
+        ...(includePowerPermissions &&
+          !admin && {
+            subusers: { where: { userId: user.id }, select: { permissions: true } },
+          }),
         node: { select: { publicHost: true } },
         allocations: { orderBy: [{ primary: 'desc' }, { hostPort: 'asc' }] },
       },
@@ -436,7 +444,19 @@ export async function listServers(
   );
 
   return {
-    data: rows.map((row) => toServerSummary(row, connectStrings.get(row.id))),
+    data: rows.map((row) => {
+      const summary = toServerSummary(row, connectStrings.get(row.id));
+      if (!includePowerPermissions) return summary;
+      const held =
+        admin || row.ownerId === user.id
+          ? SERVER_PERMISSIONS
+          : parseServerPermissions(row.subusers?.[0]?.permissions ?? '[]', row.id);
+      // All power routes also require server.view.
+      summary.powerPermissions = held.includes('server.view')
+        ? POWER_PERMISSIONS.filter((permission) => held.includes(permission))
+        : [];
+      return summary;
+    }),
     meta: {
       page: query.page,
       perPage: query.perPage,

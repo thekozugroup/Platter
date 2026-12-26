@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { LIMITS, POWER_ACTIONS, SERVER_PERMISSIONS, SERVER_STATUSES } from '../domain.js';
+import {
+  LIMITS,
+  POWER_ACTIONS,
+  POWER_PERMISSIONS,
+  SERVER_PERMISSIONS,
+  SERVER_STATUSES,
+} from '../domain.js';
 import { idSchema, isoDateSchema, patchShape, portSchema } from './common.js';
 
 export const serverNameSchema = z
@@ -57,9 +63,8 @@ export const serverSchema = z.object({
    * 403 — and the second is what Platter did, so a collaborator holding `ai.use` but not
    * `files.write` was shown an Add button that could never work.
    *
-   * It is a statement about the caller, not about the server, so it is never cached across
-   * users and never appears on the list response, where one row would be answering for
-   * whoever asked last.
+   * These are caller-specific. The browser list receives only the power grants needed
+   * by its quick actions.
    */
   permissions: z.array(z.enum(SERVER_PERMISSIONS)),
   variables: z.record(z.string(), z.string()),
@@ -104,6 +109,8 @@ export const serverSummarySchema = z.object({
   blueprintKey: z.string(),
   status: z.enum(SERVER_STATUSES),
   nodeId: idSchema,
+  /** Browser session only. Missing on older panels or API-key requests. */
+  powerPermissions: z.array(z.enum(POWER_PERMISSIONS)).optional(),
   /** Fast local hint for the grid. Older installations omit it. No pack IDs or variables. */
   modpackSource: serverModpackSchema.shape.source.nullable().optional(),
   /** The address a player types — same rule as `serverSchema.connectString`. */

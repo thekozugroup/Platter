@@ -15,7 +15,7 @@ import {
   serverSummarySchema,
   updateServerRequestSchema,
   upsertSubuserRequestSchema,
-  type PowerAction,
+  POWER_ACTION_PERMISSION,
   type ServerPermission,
 } from '@platter/shared';
 import { forbidden, unauthenticated } from '../lib/errors.js';
@@ -76,19 +76,6 @@ const subuserParamSchema = serverIdParamSchema.extend({ subuserId: z.string().mi
 
 const deletedResponseSchema = z.object({ id: z.string(), deleted: z.literal(true) });
 const commandResponseSchema = z.object({ accepted: z.literal(true) });
-
-/**
- * A power action maps onto its own permission, so a collaborator can be trusted to restart
- * a server without being able to stop it for good. `kill` is an escalation of `stop` — it
- * is what you reach for when a graceful stop wedged — so it rides on the same grant rather
- * than inventing a `power.kill` the shared vocabulary does not have.
- */
-const POWER_PERMISSIONS: Record<PowerAction, ServerPermission> = {
-  start: 'power.start',
-  stop: 'power.stop',
-  restart: 'power.restart',
-  kill: 'power.stop',
-};
 
 function actor(request: { auth: { user: AuthenticatedUser } | null }): AuthenticatedUser {
   // Every route here runs behind `authenticate` or `requireServerAccess`, both of which
@@ -151,7 +138,12 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: paginatedSchema(serverSummarySchema) },
       },
     },
-    async (request) => listServers(request.query, actor(request)),
+    async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      return listServers(request.query, actor(request), {
+        includePowerPermissions: request.auth?.via === 'jwt' && request.auth.scopes === null,
+      });
+    },
   );
 
   app.post(
@@ -364,7 +356,7 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
       // got us far enough to read the body and learn which action was asked for. Both the
       // credential's scope and the account's permission have to allow it — an API key
       // scoped for reads must not be able to stop a server just because its owner could.
-      const needed = POWER_PERMISSIONS[action];
+      const needed = POWER_ACTION_PERMISSION[action];
       assertRequestScope(request, needed);
       const granted = await serverPermissionsFor(server, user, request.log);
       if (!granted?.has(needed)) {

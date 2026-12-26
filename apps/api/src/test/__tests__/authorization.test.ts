@@ -385,6 +385,61 @@ async function addCollaborator(
   return user;
 }
 
+describe('browser power grants in server summaries', () => {
+  it('scopes shortcuts to the current member on a mixed page without exposing other grants', async () => {
+    const owner = await createTestUser('owner');
+    const shared = await createServer(owner);
+    const member = await addCollaborator(shared, [
+      'server.view',
+      'server.update',
+      'files.read',
+      'power.restart',
+      'power.invalid',
+    ]);
+    await addCollaborator(shared, ['server.view', 'power.stop']);
+    const own = await createServer(member);
+    const list = async (user: TestUser) => {
+      const response = await app.inject({
+        method: 'GET',
+        url: `${BASE}/servers`,
+        headers: authHeaders(user),
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cache-control']).toContain('no-store');
+      const rows = response.json().data as { id: string; powerPermissions?: string[] }[];
+      for (const row of rows) {
+        expect(row).not.toHaveProperty('permissions');
+        expect(row).not.toHaveProperty('subusers');
+      }
+      return Object.fromEntries(rows.map((row) => [row.id, row.powerPermissions]));
+    };
+    const all = ['power.start', 'power.stop', 'power.restart'];
+    expect(await list(member)).toEqual({ [shared]: ['power.restart'], [own]: all });
+    expect(await list(await createTestUser('admin'))).toEqual({ [shared]: all, [own]: all });
+    const viewer = await addCollaborator(shared, ['server.view', 'files.read']);
+    expect(await list(viewer)).toEqual({ [shared]: [] });
+    await prisma.serverSubuser.updateMany({
+      where: { userId: member.id },
+      data: { permissions: '["power.stop"]' },
+    });
+    expect((await list(member))[shared]).toEqual([]);
+    await prisma.serverSubuser.updateMany({
+      where: { userId: member.id },
+      data: { permissions: 'malformed' },
+    });
+    expect((await list(member))[shared]).toEqual([]);
+    const token = await issueKey(owner.id, ['server.view']);
+    const byKey = await app.inject({
+      method: 'GET',
+      url: `${BASE}/servers`,
+      headers: apiKeyHeaders(token),
+    });
+    expect(byKey.statusCode).toBe(200);
+    expect(byKey.json().data).toHaveLength(2);
+    expect(byKey.body).not.toContain('powerPermissions');
+  });
+});
+
 describe('Satisfactory game and API ports', () => {
   it('requires settings access and reports both changed bindings to the caller and the audit log', async () => {
     const owner = await createTestUser('owner');

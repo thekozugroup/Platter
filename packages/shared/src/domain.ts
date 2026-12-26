@@ -132,6 +132,16 @@ export function roleAtLeast(role: UserRole, minimum: UserRole): boolean {
   return ROLE_RANK[role] >= ROLE_RANK[minimum];
 }
 
+export const POWER_PERMISSIONS = ['power.start', 'power.stop', 'power.restart'] as const;
+
+/** Restart is a distinct grant. Kill is a forced stop. */
+export const POWER_ACTION_PERMISSION = {
+  start: 'power.start',
+  stop: 'power.stop',
+  restart: 'power.restart',
+  kill: 'power.stop',
+} as const satisfies Record<PowerAction, (typeof POWER_PERMISSIONS)[number]>;
+
 /**
  * Fine-grained per-server permissions handed to subusers. Owners and admins
  * implicitly hold all of them.
@@ -140,9 +150,7 @@ export const SERVER_PERMISSIONS = [
   'server.view',
   'server.update',
   'server.delete',
-  'power.start',
-  'power.stop',
-  'power.restart',
+  ...POWER_PERMISSIONS,
   'console.read',
   'console.write',
   'files.read',
