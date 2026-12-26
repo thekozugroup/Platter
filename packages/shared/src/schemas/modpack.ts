@@ -9,6 +9,31 @@ export const modpackProjectRefSchema = z
   .regex(/^[a-zA-Z0-9_.-]{1,128}$/)
   .refine((ref) => ref !== '.' && ref !== '..', 'Choose a Modrinth project ID or slug.');
 
+/** Accept public project/release links, never a destination for an HTTP request. */
+export function parseModrinthReference(raw: string): { ref: string; version?: string } | null {
+  const value = raw.trim();
+  if (!value || value.length > 400) return null;
+  const direct = modpackProjectRefSchema.safeParse(value);
+  if (direct.success) return { ref: direct.data };
+  // Inspect the original path so dot segments and alternate hosts cannot be normalized away.
+  const match =
+    /^https:\/\/(?:www\.)?modrinth\.com\/(?:modpack|project)\/([^/?#]+)(?:\/versions|\/version\/([^/?#]+))?\/?(?:[?#].*)?$/i.exec(
+      value,
+    );
+  if (!match) return null;
+  const project = modpackProjectRefSchema.safeParse(match[1]);
+  if (!project.success) return null;
+  if (!match[2]) return { ref: project.data };
+  try {
+    const version = decodeURIComponent(match[2]);
+    if (version === '.' || version === '..' || !/^[a-zA-Z0-9_.+-]{1,64}$/.test(version))
+      return null;
+    return { ref: project.data, version };
+  } catch {
+    return null;
+  }
+}
+
 const loaderSchema = z.enum(['fabric', 'forge', 'neoforge', 'quilt']);
 const gameVersionSchema = z.string().min(1).max(64);
 

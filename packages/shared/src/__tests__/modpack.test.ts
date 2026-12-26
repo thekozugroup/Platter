@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { requiresJava25 } from '../domain.js';
 import {
   modpackProjectRefSchema,
+  parseModrinthReference,
   modpackSearchQuerySchema,
   pinModpackRequestSchema,
 } from '../schemas/modpack.js';
@@ -57,6 +58,32 @@ describe('Minecraft runtime selection', () => {
   it('leaves older versions and moving aliases alone', () => {
     for (const version of ['1.21.1', '1.21.11', '25w05a', 'LATEST', 'SNAPSHOT', '26.0', 'bad']) {
       expect(requiresJava25(version)).toBe(false);
+    }
+  });
+});
+
+describe('Modrinth project and release links', () => {
+  it('normalizes public pack links, preserving encoded release numbers', () => {
+    expect(parseModrinthReference('  sky-isles ')).toEqual({ ref: 'sky-isles' });
+    expect(
+      parseModrinthReference('https://modrinth.com/modpack/sky-isles/versions?g=1.21.1'),
+    ).toEqual({ ref: 'sky-isles' });
+    expect(
+      parseModrinthReference('https://www.modrinth.com/modpack/sky-isles/version/1.0%2Bgame/#info'),
+    ).toEqual({ ref: 'sky-isles', version: '1.0+game' });
+  });
+  it('rejects unsupported origins, credentials, ambiguous paths and malformed escapes', () => {
+    for (const ref of [
+      'https://wrongmodrinth.com/modpack/sky',
+      'https://modrinth.com@other.example/modpack/sky',
+      'https://modrinth.com:8080/modpack/sky',
+      'https://modrinth.com/mod/sky',
+      'https://modrinth.com/modpack/../modpack/sky',
+      'https://modrinth.com/modpack/sky/version/%2f',
+      'https://modrinth.com/modpack/sky/version/%f',
+      'https://modrinth.com/modpack/sky/version/..',
+    ]) {
+      expect(parseModrinthReference(ref)).toBeNull();
     }
   });
 });
