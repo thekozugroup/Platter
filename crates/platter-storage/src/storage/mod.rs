@@ -22,6 +22,7 @@ mod sync;
 mod teardown;
 mod verify;
 mod walk;
+pub(crate) mod world;
 mod zip;
 
 use crate::{Error, Output, Request, Result, Stats};
@@ -249,6 +250,13 @@ pub fn run(request: Request) -> Result<Output> {
         Request::Inventory(options) => return inventory::read(options).map(Output::Inventory),
         Request::List(options) => return list::read(options).map(Output::List),
         Request::FactorioSave(options) => return factorio::plan(options).map(Output::FactorioSave),
+        Request::WorldVersion {
+            root,
+            level,
+            override_properties,
+        } => {
+            return world::read(&root, &level, override_properties).map(Output::WorldVersion);
+        }
         Request::Roster {
             root,
             scope,

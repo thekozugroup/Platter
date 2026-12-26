@@ -21,6 +21,7 @@
 //!   {"op":"verifyjar","root":"/data/servers/srv_abc","entries":[
 //!    {"path":"mods/a.jar","expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}]}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
+//!   {"op":"worldVersion","root":"/data/servers/srv_abc","level":"world","overrideProperties":true}
 //!   {"op":"factorioSave","root":"/data/servers/srv_abc","saveName":"_autosave1",
 //!    "loadLatest":true,"generateNew":true}
 //!   {"op":"roster","root":"/data/servers/srv_abc","scope":"players"}
@@ -143,6 +144,10 @@
 //! Log data.warning for an admin on recovery or when a committed restore
 //! could not confirm the exchange was durable or clean up the old world.
 //!
+//! worldVersion reads only the selected Java save while stopped. Only known
+//! includes version (a stable numeric label) and dataVersion. Missing, ambiguous,
+//! unsupported or unavailable must not be treated as evidence of compatibility.
+//!
 //! launchRoot checks a server or private mount-probe directory by descriptor.
 //! Only first installation and the probe may request initialization. The
 //! opaque identity is for one operation, never a persistent server identifier.
@@ -168,6 +173,14 @@ enum Request {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serde(rename = "factorioSave")]
     FactorioSave(storage::factorio::Options),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serde(rename = "worldVersion")]
+    WorldVersion {
+        root: PathBuf,
+        level: String,
+        #[serde(rename = "overrideProperties")]
+        override_properties: bool,
+    },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serde(rename = "launchRoot")]
     LaunchRoot {
@@ -318,6 +331,8 @@ enum Output {
     List(storage::list::Page),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     FactorioSave(storage::factorio::Plan),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    WorldVersion(storage::world::Report),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LaunchRoot {
         identity: String,
