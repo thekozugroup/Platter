@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Backup, ModpackDetail, ModpackVersion, Server } from '@platter/shared';
+import { packMemoryHint } from '@/components/mods/pack-runtime';
 import { PackPicker, type PackChoice } from '@/components/mods/pack-picker';
 import { PackUpdates } from '@/components/mods/pack-updates';
 import { BackupPack, backupReview } from '@/components/servers/backup-pack';
@@ -83,7 +84,7 @@ const server: Server = {
 
 function Picker() {
   const [choice, setChoice] = useState<PackChoice | null>(null);
-  return <PackPicker choice={choice} onChange={setChoice} />;
+  return <PackPicker choice={choice} onChange={setChoice} memoryHint={packMemoryHint(4096, {})} />;
 }
 
 // Follow the same cache key as the server page after the API stages a pin.
@@ -96,10 +97,11 @@ function LiveReview({ initial = server }: { initial?: Server }) {
   return <PackUpdates server={data} />;
 }
 
-function renderWithApi(ui: React.ReactNode, data: ModpackDetail = detail) {
+function renderWithApi(ui: React.ReactNode, data: ModpackDetail = detail, backups: Backup[] = []) {
   const client = createQueryClient();
   const get = vi.spyOn(api, 'get').mockImplementation(async (path) => {
     if (path.endsWith('/modpack')) return { modpack: null };
+    if (path.endsWith('/backups')) return { data: backups };
     if (path === '/modpacks/modrinth')
       return { hits: [data.project], total: 1, limit: 6, offset: 0 };
     return data;
@@ -128,6 +130,9 @@ describe('Modrinth pack selection', () => {
     await user.click(choose);
     const versions = await screen.findByRole('combobox', { name: 'Pack version' });
     expect(versions).toHaveValue(update.id);
+    expect(screen.getByText(/Java heap 3.2 GB of 4.0 GB/)).toHaveTextContent(
+      /memory needs on Modrinth/,
+    );
     expect(versions).not.toHaveAccessibleDescription(/Arcadia 1\.3/);
     expect(within(versions).getByRole('option', { name: /1\.3 · Stable/ })).toHaveTextContent(
       'Fabric · 1.21.1',
@@ -230,6 +235,24 @@ describe('Modrinth version review', () => {
     const updated = client.getQueryData<Server>(key)!;
     client.setQueryData(key, { ...updated, status: 'running' });
     await waitFor(() => expect(screen.queryByText(/Start the server to apply/)).toBeNull());
+  });
+
+  it('does not present an automatic heap size when reviewing a custom configuration', async () => {
+    const variables = { ...server.variables, MEMORY: '6G' };
+    const { user, post } = renderWithApi(<PackUpdates server={{ ...server, variables }} />);
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    const hint = await screen.findByText(/Custom Java heap/);
+    expect(hint).toHaveTextContent('below the 4.0 GB limit');
+    expect(hint).not.toHaveTextContent('3.2 GB');
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('keeps heap guidance aligned with small and large servers and explicit JVM options', () => {
+    expect(packMemoryHint(1024, {})).toMatch(/512 MB of 1.0 GB/);
+    expect(packMemoryHint(16384, {})).toMatch(/14 GB of 16 GB/);
+    for (const values of [{ INIT_MEMORY: '1G' }, { MAX_MEMORY: '5G' }, { JVM_OPTS: '-Xmx2G' }]) {
+      expect(packMemoryHint(4096, values)).toMatch(/Custom Java heap/);
+    }
   });
 
   it('keeps keyboard focus and a manual choice on recheck and fails closed after withdrawal', async () => {
@@ -378,6 +401,8 @@ describe('Modrinth version review', () => {
     const review = await screen.findByRole('alertdialog');
     expect(review).toHaveTextContent('Java ' + java);
     if (java !== '8') expect(review).toHaveTextContent('switch from Java 8 to Java ' + java);
+    if (java === '8')
+      expect(review).toHaveTextContent(/bundled Java 8 build lacks recent security fixes/);
     if (java === '16') expect(review).toHaveTextContent(/no longer receives security updates/);
   });
 
@@ -533,10 +558,14 @@ describe('Backups during a pack review', () => {
         <Route path="/servers/srv_1/mods" element={<LiveReview initial={upgraded} />} />
       </Routes>,
       result,
+      [completed],
     );
     expect(screen.getByText(/Configured at backup/)).toHaveTextContent(/ArcadiaX.*old00001/);
-    await harness.user.click(screen.getByRole('link', { name: 'Review pack version' }));
-    expect(screen.getByText(/was configured at backup time/)).toHaveTextContent(/old00001/);
+    await harness.user.click(
+      screen.getByRole('link', { name: /Review pack version for Before a Modrinth pack change/ }),
+    );
+    expect(await screen.findByText(/was configured at backup time/)).toHaveTextContent(/old00001/);
+    expect(screen.getByText(completed.name)).toBeVisible();
     expect(harness.get.mock.calls.some(([path]) => path.endsWith('/versions'))).toBe(false);
     await harness.user.click(screen.getByRole('button', { name: 'Check backup version' }));
     return harness;
@@ -544,7 +573,10 @@ describe('Backups during a pack review', () => {
 
   it('checks the exact backup ID on demand, then requires a separate pin confirmation', async () => {
     const { user, get, post } = await openRecovery();
-    expect(await screen.findByRole('combobox', { name: 'Target version' })).toHaveValue(current.id);
+    const summary = await screen.findByRole('group', { name: 'Backup version' });
+    expect(summary).toHaveTextContent('1.2 · Stable');
+    expect(summary).toHaveTextContent('ID old00001');
+    expect(screen.queryByRole('combobox')).toBeNull();
     expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', {
       query: { requestedVersion: current.id },
       signal: expect.any(AbortSignal),
@@ -591,6 +623,22 @@ describe('Backups during a pack review', () => {
     },
   );
 
+  it('withdraws the hint if the backup disappears or its record changes', async () => {
+    const { user, client, post } = await openRecovery();
+    await user.click(await screen.findByRole('button', { name: 'Review change' }));
+    await screen.findByRole('alertdialog');
+    client.setQueryData(queryKeys.backups.all(upgraded.id), { data: [] });
+    await screen.findByText(/backup could not be verified/);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Check backup version' })).toBeDisabled();
+    expect(screen.getByRole('link', { name: 'Open backups' })).toBeVisible();
+    expect(screen.queryByText(completed.name)).toBeNull();
+    client.setQueryData(queryKeys.backups.all(upgraded.id), { data: [completed] });
+    expect(await screen.findByRole('button', { name: 'Review change' })).toBeEnabled();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('withdraws an open recovery review if backup access changes', async () => {
     const { user, client, post } = await openRecovery();
     await user.click(await screen.findByRole('button', { name: 'Review change' }));
@@ -606,10 +654,17 @@ describe('Backups during a pack review', () => {
   });
 
   it('rejects stale, malformed and unrelated navigation state', () => {
-    const state = { ...pinAtBackup, expectedVersion: update.id, serverId: upgraded.id };
+    const state = {
+      ...pinAtBackup,
+      expectedVersion: update.id,
+      serverId: upgraded.id,
+      backupId: archive.id,
+    };
+    expect(backupReview(upgraded, state)).toEqual(state);
     for (const invalid of [
       null,
       'https://example.com',
+      { ...state, backupId: '../../archives' },
       { ...state, project: 'another1' },
       { ...state, version: update.id },
       { ...state, version: 'snapshot' },

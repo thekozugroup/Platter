@@ -10,6 +10,7 @@ import {
 
 const reviewSchema = backupModpackSchema.extend({
   serverId: idSchema,
+  backupId: idSchema,
   expectedVersion: modpackVersionIdSchema,
 });
 
@@ -67,6 +68,7 @@ export function BackupPack({
     backupReview(server, {
       ...pin,
       serverId: backup.serverId,
+      backupId: backup.id,
       expectedVersion: server.variables.MODRINTH_VERSION,
     });
   return (
@@ -79,6 +81,7 @@ export function BackupPack({
         <Link
           to={`/servers/${server.id}/mods`}
           state={review}
+          aria-label={`Review pack version for ${backup.name} · ${new Date(backup.createdAt).toLocaleString()}`}
           className="inline-flex min-h-11 items-center text-subhead font-medium text-label underline underline-offset-4"
         >
           Review pack version

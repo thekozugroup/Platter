@@ -5,7 +5,7 @@ import { LIMITS, formatMegabytes, type Blueprint, type Node, type Server } from 
 import { GameIcon } from '@/components/common/game-icon';
 import { ErrorState } from '@/components/common/error-state';
 import { PageBody, PageHeader } from '@/components/layout/page-header';
-import { packRuntime } from '@/components/mods/pack-runtime';
+import { packMemoryHint, packRuntime } from '@/components/mods/pack-runtime';
 import { PackPicker, type PackChoice } from '@/components/mods/pack-picker';
 import { BlueprintPicker, useBlueprint } from '@/components/servers/blueprint-picker';
 import {
@@ -610,6 +610,9 @@ export function CreateServerPage() {
                     <PackPicker
                       choice={pack}
                       javaVersion={runtime?.selected}
+                      memoryHint={
+                        limits ? packMemoryHint(limits.memoryMb, settingsValues) : undefined
+                      }
                       onChange={changePack}
                       error={packError}
                     />

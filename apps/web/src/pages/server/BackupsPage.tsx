@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { Backup, BackupStatus } from '@platter/shared';
 import { formatBytes, formatCount, formatDuration, formatRelativeTime } from '@platter/shared';
 import { Archive } from 'pixelarticons/react/Archive.js';
@@ -20,11 +19,11 @@ import {
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogFooter,
-  AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
+import { checkboxVariants } from '@/components/ui/checkbox';
+import { Check } from 'pixelarticons/react/Check.js';
 import { Field, FieldHelper, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/menu';
@@ -41,7 +40,6 @@ import {
   useRestoreBackup,
 } from '@/hooks';
 import { errorMessage } from '@/lib/api-client.js';
-import { queryKeys } from '@/lib/query.js';
 import { SECTION_HEADING, useServerScope } from './ServerLayout';
 import { AdvancedOnly } from '@/components/common/advanced-disclosure';
 import { cn } from '@/lib/utils';
@@ -62,10 +60,8 @@ import { cn } from '@/lib/utils';
  * is moving, so "Completed" appears on its own rather than after a manual refresh.
  */
 
-const ACTION = 'h-11 rounded-button px-4 text-subhead font-medium';
-
-/** How often to re-read the list while a backup is building or restoring. */
-const ACTIVE_POLL_MS = 3000;
+const ACTION =
+  'h-auto min-h-11 max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal wrap-anywhere';
 
 const IN_FLIGHT: readonly BackupStatus[] = ['pending', 'running', 'restoring'];
 
@@ -118,9 +114,17 @@ function useElapsedSeconds(since: string, active: boolean): number {
 
 export function BackupsPage() {
   const { server } = useServerScope();
-  const queryClient = useQueryClient();
+  return <ServerBackups key={server.id} />;
+}
 
-  const backups = useBackups(server.id);
+function ServerBackups() {
+  const { server } = useServerScope();
+  const canRead = server.permissions.includes('backups.read');
+  const canCreate = server.permissions.includes('backups.create');
+  const canRestore = canRead && server.permissions.includes('backups.restore');
+  const canDelete = canRead && server.permissions.includes('backups.delete');
+
+  const backups = useBackups(server.id, { enabled: canRead, pollActive: true });
   const create = useCreateBackup(server.id);
   const lock = useLockBackup(server.id);
   const remove = useDeleteBackup(server.id);
@@ -128,32 +132,58 @@ export function BackupsPage() {
   const restore = useRestoreBackup(server.id);
 
   const [name, setName] = useState('');
-  const [restoring, setRestoring] = useState<Backup | null>(null);
-  const [deleting, setDeleting] = useState<Backup | null>(null);
+  const [restoreId, setRestoreId] = useState<string | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [restoredId, setRestoredId] = useState<string | null>(null);
+  const restoredNote = useRef<HTMLParagraphElement>(null);
+  const origin = useRef<HTMLElement | null>(null);
+  const returnToRestored = useRef(false);
+  // Mutation observers publish pending state asynchronously. Also guard an
+  // immediate second Enter or touch before the button can become disabled.
+  const submitting = useRef({ create: false, restore: false, delete: false });
 
   const rows = useMemo(
     () =>
-      [...(backups.data?.data ?? [])].sort(
-        (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
-      ),
-    [backups.data],
+      canRead && backups.isSuccess
+        ? backups.data.data
+            .filter((row) => row.serverId === server.id)
+            .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+        : [],
+    [canRead, backups.isSuccess, backups.data, server.id],
   );
 
-  const active = rows.filter((backup) => IN_FLIGHT.includes(backup.status));
+  const busy = rows.some((row) => IN_FLIGHT.includes(row.status));
+  const restoring = restore.isPending || rows.some((row) => row.status === 'restoring');
+  const createReason =
+    busy || restoring
+      ? 'Wait for the current backup or restore to finish.'
+      : !['running', 'offline', 'crashed', 'install_failed', 'suspended', 'provisioning'].includes(
+            server.status,
+          )
+        ? 'Wait for the server operation to finish before taking a backup.'
+        : null;
+  const restoreReason =
+    busy || restoring || create.isPending
+      ? 'Wait for the current backup or restore to finish.'
+      : !['running', 'offline', 'crashed', 'install_failed'].includes(server.status)
+        ? 'Restore requires a running, stopped or failed server.'
+        : null;
 
-  /*
-   * `useBackups` has no interval of its own — polling every list in the app forever would be
-   * wasteful — so the page drives it, and only while something is in flight. Invalidating
-   * rather than refetching keeps every other consumer of this key in step.
-   */
-  const activeCount = active.length;
+  // Never confirm a stale row after a refetch, permission change or server switch.
+  const restoreTarget =
+    canRestore && (restore.isPending || !restoreReason)
+      ? rows.find(
+          (row) => row.id === restoreId && (row.status === 'completed' || restore.isPending),
+        )
+      : null;
+  const deleteTarget = canDelete
+    ? rows.find((row) => row.id === deleteId && !row.locked && !IN_FLIGHT.includes(row.status))
+    : null;
   useEffect(() => {
-    if (activeCount === 0) return;
-    const timer = window.setInterval(() => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.backups.all(server.id) });
-    }, ACTIVE_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [activeCount, queryClient, server.id]);
+    if (!restoreTarget) setRestoreId(null);
+    if (!deleteTarget) setDeleteId(null);
+    if (!canRead) setRestoredId(null);
+  }, [restoreTarget, deleteTarget, canRead]);
 
   const totalBytes = rows.reduce((sum, backup) => sum + (backup.sizeBytes ?? 0), 0);
 
@@ -170,65 +200,82 @@ export function BackupsPage() {
           </p>
         </div>
 
-        <form
-          className="flex flex-wrap items-end gap-3"
-          noValidate
-          onSubmit={(event) => {
-            event.preventDefault();
-            create.mutate(
-              { name: name.trim() || undefined, ignore: [], locked: false },
-              {
-                onSuccess: () => {
-                  setName('');
-                  toast.create({
-                    title: 'Backup started',
-                    description: 'It builds in the background. This list updates automatically.',
-                    type: 'success',
-                  });
+        {canCreate ? (
+          <form
+            className="max-w-lg"
+            noValidate
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (createReason || submitting.current.create || create.isPending) return;
+              submitting.current.create = true;
+              create.mutate(
+                { name: name.trim() || undefined, ignore: [], locked: false },
+                {
+                  onSettled: () => {
+                    submitting.current.create = false;
+                  },
+                  onSuccess: () => {
+                    setName('');
+                    toast.create({
+                      title: 'Backup started',
+                      description: canRead
+                        ? 'It builds in the background. This list updates automatically.'
+                        : 'The archive is being created in the background.',
+                      type: 'success',
+                    });
+                  },
+                  onError: (cause: unknown) =>
+                    toast.create({
+                      title: 'Could not start the backup',
+                      description: errorMessage(cause),
+                      type: 'error',
+                    }),
                 },
-                onError: (cause: unknown) =>
-                  toast.create({
-                    title: 'Could not start the backup',
-                    description: errorMessage(cause),
-                    type: 'error',
-                  }),
-              },
-            );
-          }}
-        >
-          <Field className="max-w-xs flex-1 basis-56">
-            <FieldLabel>Name</FieldLabel>
-            <Input
-              className="h-11"
-              maxLength={80}
-              name="backupName"
-              onChange={(event) => setName(event.target.value)}
-              placeholder="Before the 1.21 update"
-              value={name}
-            />
-            <FieldHelper>Optional. Defaults to the time the backup was taken.</FieldHelper>
-          </Field>
-          <Button
-            {...(server.status === 'deleting' ? { 'aria-describedby': 'backup-create-hint' } : {})}
-            className="h-11 rounded-button px-5 text-subhead font-medium"
-            disabled={server.status === 'deleting'}
-            isLoading={create.isPending}
-            size="lg"
-            type="submit"
+              );
+            }}
           >
-            <Archive aria-hidden />
-            Take a backup
-          </Button>
-          {server.status === 'deleting' ? (
-            <p className="text-caption text-label-tertiary" id="backup-create-hint">
-              Backups are unavailable while this server is being deleted.
-            </p>
-          ) : null}
-        </form>
+            <Field className="grid min-w-0 grid-cols-1 gap-x-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+              <FieldLabel>Name</FieldLabel>
+              <Input
+                className="col-start-1 h-11 min-w-0"
+                maxLength={80}
+                name="backupName"
+                onChange={(event) => setName(event.target.value)}
+                placeholder="Before update"
+                readOnly={create.isPending}
+                value={name}
+              />
+              <FieldHelper className="col-start-1">
+                Optional. Leave blank to use the date and time.
+              </FieldHelper>
+              <Button
+                aria-describedby={createReason ? 'backup-create-hint' : undefined}
+                className={cn(ACTION, 'sm:col-start-2 sm:row-start-2')}
+                disabled={!!createReason || create.isPending}
+                isLoading={create.isPending}
+                size="lg"
+                type="submit"
+              >
+                <Archive aria-hidden />
+                Take a backup
+              </Button>
+            </Field>
+            {createReason ? (
+              <p className="mt-2 text-caption text-label-secondary" id="backup-create-hint">
+                {createReason}
+              </p>
+            ) : null}
+          </form>
+        ) : null}
       </section>
 
       <section className="flex flex-col gap-3">
-        {backups.isPending ? (
+        {!canRead ? (
+          <p className="text-subhead text-label-secondary">
+            You need permission to view backups on this server.
+          </p>
+        ) : null}
+        {canRead && backups.isPending ? (
           <div className="flex flex-col gap-2">
             <Skeleton className="h-20 rounded-md" />
             <Skeleton className="h-20 rounded-md" />
@@ -238,7 +285,7 @@ export function BackupsPage() {
           </div>
         ) : null}
 
-        {backups.isError ? (
+        {canRead && backups.isError ? (
           <ErrorState
             error={backups.error}
             onRetry={() => void backups.refetch()}
@@ -247,9 +294,9 @@ export function BackupsPage() {
           />
         ) : null}
 
-        {backups.isSuccess && rows.length === 0 ? (
+        {canRead && backups.isSuccess && rows.length === 0 ? (
           <EmptyState
-            description="A backup archives the entire data volume — world, configuration, mods and plugins — for later restore. Take one before every update."
+            description="Backups save the world, configuration, mods and plugins for later restore."
             icon={<Archive />}
             size="sm"
             title="No backups yet"
@@ -258,14 +305,29 @@ export function BackupsPage() {
 
         {rows.length > 0 ? (
           <>
+            {rows.length > 5 && rows.some((row) => row.id === restoredId) ? (
+              <Button
+                className={cn(ACTION, 'self-start')}
+                variant="outline"
+                onClick={() => restoredNote.current?.focus()}
+              >
+                Show restored backup
+              </Button>
+            ) : null}
             <ul className="flex flex-col divide-y divide-separator border-y border-separator">
               {rows.map((backup) => (
                 <BackupRow
-                  backup={backup}
+                  backup={
+                    restore.isPending && restore.variables.backupId === backup.id
+                      ? { ...backup, status: 'restoring' }
+                      : backup
+                  }
                   downloadPending={download.isPending && download.variables === backup.id}
                   key={backup.id}
                   lockPending={lock.isPending && lock.variables?.backupId === backup.id}
-                  onDelete={() => setDeleting(backup)}
+                  restored={backup.id === restoredId}
+                  note={restoredNote}
+                  onDelete={() => setDeleteId(backup.id)}
                   onDownload={() =>
                     download.mutate(backup.id, {
                       onError: (cause: unknown) =>
@@ -276,7 +338,11 @@ export function BackupsPage() {
                         }),
                     })
                   }
-                  onRestore={() => setRestoring(backup)}
+                  onRestore={(button) => {
+                    origin.current = button;
+                    returnToRestored.current = false;
+                    setRestoreId(backup.id);
+                  }}
                   onToggleLock={() =>
                     lock.mutate(
                       { backupId: backup.id, locked: !backup.locked },
@@ -290,8 +356,8 @@ export function BackupsPage() {
                       },
                     )
                   }
-                  serverBusy={server.status === 'deleting'}
-                  restoring={restore.isPending || active.some((row) => row.status === 'restoring')}
+                  unavailable={restoreReason}
+                  restoring={restoring}
                 />
               ))}
             </ul>
@@ -308,21 +374,32 @@ export function BackupsPage() {
       </section>
 
       <RestoreDialog
-        backup={restoring}
+        backup={restoreTarget ?? null}
+        finalFocusEl={() => (returnToRestored.current ? restoredNote.current : origin.current)}
         isPending={restore.isPending}
-        onClose={() => setRestoring(null)}
+        onClose={() => setRestoreId(null)}
         onConfirm={(truncate) => {
-          if (!restoring) return;
+          if (!restoreTarget || restoreReason || submitting.current.restore) return;
+          submitting.current.restore = true;
+          // The trigger is replaced while the restore runs. Closing the dialog
+          // early should return to the same row, without waiting for success.
+          origin.current = origin.current?.closest('li') ?? null;
+          setRestoredId(null);
           restore.mutate(
-            { backupId: restoring.id, truncate },
+            { backupId: restoreTarget.id, truncate },
             {
+              onSettled: () => {
+                submitting.current.restore = false;
+              },
               onSuccess: (result) => {
-                setRestoring(null);
+                returnToRestored.current = true;
+                setRestoredId(restoreTarget.id);
+                setRestoreId(null);
                 toast.create({
-                  title: `Restored ${restoring.name}`,
+                  title: `Restored ${restoreTarget.name}`,
                   description:
                     result.warning ??
-                    (backupPin(restoring)
+                    (backupPin(restoreTarget)
                       ? 'Review the configured pack version and restored files before starting the server.'
                       : result.stoppedServer
                         ? 'The server was stopped for the restore. Start it again manually.'
@@ -344,15 +421,19 @@ export function BackupsPage() {
       />
 
       <DeleteDialog
-        backup={deleting}
+        backup={deleteTarget ?? null}
         isPending={remove.isPending}
-        onClose={() => setDeleting(null)}
+        onClose={() => setDeleteId(null)}
         onConfirm={() => {
-          if (!deleting) return;
-          remove.mutate(deleting.id, {
+          if (!deleteTarget || remove.isPending || submitting.current.delete) return;
+          submitting.current.delete = true;
+          remove.mutate(deleteTarget.id, {
+            onSettled: () => {
+              submitting.current.delete = false;
+            },
             onSuccess: () => {
-              setDeleting(null);
-              toast.create({ title: `Deleted ${deleting.name}`, type: 'success' });
+              setDeleteId(null);
+              toast.create({ title: `Deleted ${deleteTarget.name}`, type: 'success' });
             },
             onError: (cause: unknown) =>
               toast.create({
@@ -371,19 +452,23 @@ export function BackupsPage() {
 
 interface BackupRowProps {
   backup: Backup;
-  serverBusy: boolean;
+  unavailable: string | null;
+  restored: boolean;
+  note: React.RefObject<HTMLParagraphElement | null>;
   restoring: boolean;
   lockPending: boolean;
   downloadPending: boolean;
   onToggleLock: () => void;
   onDownload: () => void;
-  onRestore: () => void;
+  onRestore: (button: HTMLButtonElement) => void;
   onDelete: () => void;
 }
 
 function BackupRow({
   backup,
-  serverBusy,
+  unavailable,
+  restored,
+  note,
   restoring,
   lockPending,
   downloadPending,
@@ -393,8 +478,12 @@ function BackupRow({
   onDelete,
 }: BackupRowProps) {
   const { server } = useServerScope();
+  const descriptionId = useId();
+  const canDelete = server.permissions.includes('backups.delete');
+  const canRestore = server.permissions.includes('backups.restore');
   const inFlight = IN_FLIGHT.includes(backup.status);
-  const elapsed = useElapsedSeconds(backup.createdAt, inFlight);
+  const showElapsed = inFlight && backup.status !== 'restoring';
+  const elapsed = useElapsedSeconds(backup.createdAt, showElapsed);
   const copy = STATUS_COPY[backup.status];
 
   const lockReason = backup.locked
@@ -403,16 +492,20 @@ function BackupRow({
   const restoreReason =
     backup.status !== 'completed'
       ? `Only a finished backup can be restored. This one is ${copy.label.toLowerCase()}.`
-      : serverBusy
-        ? 'Restore is unavailable while this server is being deleted.'
-        : null;
+      : unavailable;
 
   return (
-    <li className="flex flex-wrap items-start gap-x-4 gap-y-3 py-4">
+    <li
+      tabIndex={-1}
+      className="flex min-w-0 flex-wrap items-start gap-x-4 gap-y-3 py-4 wrap-anywhere focus-visible:outline-2 focus-visible:outline-ring"
+    >
+      <span className="sr-only" id={descriptionId}>
+        {backup.name}, {new Date(backup.createdAt).toLocaleString()}
+      </span>
       <div className="flex min-w-0 flex-1 basis-64 flex-col gap-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span
-            className="min-w-0 truncate text-subhead font-medium text-label"
+            className="min-w-0 text-subhead font-medium text-label wrap-anywhere"
             title={backup.name}
           >
             {backup.name}
@@ -452,6 +545,20 @@ function BackupRow({
           ) : null}
         </p>
 
+        {restored ? (
+          <p
+            ref={note}
+            role="status"
+            tabIndex={-1}
+            onFocus={(event) => event.currentTarget.scrollIntoView?.({ block: 'center' })}
+            className="rounded-sm text-subhead font-medium text-label focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
+            Restored “{backup.name}”.{' '}
+            {backupPin(backup)
+              ? 'Check the pack version and files before starting the server.'
+              : 'Check the files before starting the server.'}
+          </p>
+        ) : null}
         <BackupPack server={server} backup={backup} busy={restoring} />
 
         {inFlight ? (
@@ -468,7 +575,11 @@ function BackupRow({
             />
             <p aria-live="polite" className="text-caption text-label-secondary" role="status">
               {copy.hint}{' '}
-              <span className="tabular font-mono">{formatDuration(elapsed)} elapsed.</span>
+              {showElapsed ? (
+                <span aria-hidden className="tabular font-mono">
+                  {formatDuration(elapsed)} elapsed.
+                </span>
+              ) : null}
             </p>
           </div>
         ) : null}
@@ -494,11 +605,12 @@ function BackupRow({
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
-        {restoreReason ? (
+      <div className="flex max-w-full flex-wrap items-center gap-2">
+        {!canRestore ? null : restoreReason ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <span
+                aria-describedby={descriptionId}
                 aria-label={`Restore — unavailable. ${restoreReason}`}
                 className="inline-flex"
                 tabIndex={0}
@@ -514,7 +626,12 @@ function BackupRow({
             <TooltipContent className="max-w-64 text-pretty">{restoreReason}</TooltipContent>
           </Tooltip>
         ) : (
-          <Button className={ACTION} onClick={onRestore} variant="outline">
+          <Button
+            className={ACTION}
+            aria-describedby={descriptionId}
+            onClick={(event) => onRestore(event.currentTarget)}
+            variant="outline"
+          >
             <Reload aria-hidden />
             Restore
           </Button>
@@ -531,7 +648,7 @@ function BackupRow({
               <MoreVertical aria-hidden />
             </Button>
           </MenuTrigger>
-          <MenuContent className="w-60">
+          <MenuContent className="w-60 max-w-[calc(100vw-2rem)] [&_[role=menuitem]]:min-h-11 [&_[role=menuitem]]:whitespace-normal">
             <MenuItem
               disabled={backup.status !== 'completed' || downloadPending}
               onClick={onDownload}
@@ -544,28 +661,27 @@ function BackupRow({
                   : 'Download the archive'
                 : 'Download (not finished yet)'}
             </MenuItem>
-            <MenuItem disabled={lockPending} onClick={onToggleLock} value="lock">
-              {backup.locked ? <Unlock aria-hidden /> : <Lock aria-hidden />}
-              {backup.locked ? 'Unlock' : 'Lock against rotation'}
-            </MenuItem>
-            <MenuSeparator />
-            <MenuItem
-              disabled={backup.locked || backup.status === 'restoring'}
-              onClick={onDelete}
-              value="delete"
-              variant="destructive"
-            >
-              {/*
-                A disabled control always says why. Locked was covered and mid-restore was
-                not, so the item greyed out during the one operation where somebody is most
-                likely to be clicking around waiting for something to finish.
-              */}
-              {backup.locked
-                ? 'Delete (unlock it first)'
-                : backup.status === 'restoring'
-                  ? 'Delete (restoring from it)'
-                  : 'Delete backup'}
-            </MenuItem>
+            {canDelete ? (
+              <>
+                <MenuItem disabled={lockPending || restoring} onClick={onToggleLock} value="lock">
+                  {backup.locked ? <Unlock aria-hidden /> : <Lock aria-hidden />}
+                  {backup.locked ? 'Unlock' : 'Lock against rotation'}
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem
+                  disabled={backup.locked || inFlight || restoring || lockPending}
+                  onClick={onDelete}
+                  value="delete"
+                  variant="destructive"
+                >
+                  {backup.locked
+                    ? 'Delete (unlock it first)'
+                    : inFlight || restoring
+                      ? 'Delete (backup is busy)'
+                      : 'Delete backup'}
+                </MenuItem>
+              </>
+            ) : null}
           </MenuContent>
         </Menu>
       </div>
@@ -578,109 +694,137 @@ function BackupRow({
 function RestoreDialog({
   backup,
   serverName,
+  finalFocusEl,
   isPending,
   onClose,
   onConfirm,
 }: {
   backup: Backup | null;
   serverName: string;
+  finalFocusEl: () => HTMLElement | null;
   isPending: boolean;
   onClose: () => void;
   onConfirm: (truncate: boolean) => void;
 }) {
+  const cancel = useRef<HTMLButtonElement>(null);
   const [truncate, setTruncate] = useState(false);
   const { server } = useServerScope();
   const pin =
     server.permissions.includes('backups.read') && server.id === backup?.serverId
       ? backupPin(backup)
       : null;
-  useEffect(() => setTruncate(false), [backup]);
+  const differentPin =
+    pin &&
+    server.variables.MODRINTH_MODPACK === pin.project &&
+    server.variables.MODRINTH_VERSION &&
+    server.variables.MODRINTH_VERSION !== pin.version;
+  useEffect(() => setTruncate(false), [backup?.id]);
 
   return (
-    <AlertDialog onOpenChange={({ open }) => (open ? undefined : onClose())} open={backup !== null}>
+    <AlertDialog
+      initialFocusEl={() => cancel.current}
+      finalFocusEl={finalFocusEl}
+      onOpenChange={({ open }) => (open ? undefined : onClose())}
+      open={backup !== null}
+    >
       <AlertDialogContent size="md">
-        <AlertDialogHeader>
-          <AlertDialogTitle className="font-sans text-title-3 font-semibold wrap-anywhere">
-            Restore “{backup?.name}” to {serverName}?
-          </AlertDialogTitle>
-          <AlertDialogDescription>
-            {backup ? (
-              <>
-                This archive was taken {formatRelativeTime(backup.createdAt)}
-                {backup.sizeBytes !== null ? ` and holds ${formatBytes(backup.sizeBytes)}` : ''}.
-              </>
-            ) : null}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-
         <AlertDialogBody
           tabIndex={0}
           role="region"
           aria-label="Restore details"
           className="flex flex-col gap-4 text-subhead text-label-secondary wrap-anywhere focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
         >
+          <div className="flex flex-col gap-2">
+            <AlertDialogTitle className="font-sans text-title-3 font-semibold text-label wrap-anywhere">
+              Restore “{backup?.name}” to {serverName}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {backup ? (
+                <>
+                  This archive was taken {formatRelativeTime(backup.createdAt)}
+                  {backup.sizeBytes !== null ? ` and holds ${formatBytes(backup.sizeBytes)}` : ''}.
+                </>
+              ) : null}
+            </AlertDialogDescription>
+          </div>
           <ol className="flex list-decimal flex-col gap-2 ps-5">
+            <li>If running, the server stops and disconnects players without warning.</li>
             <li>
-              <strong className="font-medium text-label">{serverName} is stopped</strong> if it is
-              running. Players are disconnected without warning.
+              Platter checks the archive and needs space for a separate copy. Restoring replaces
+              files with matching paths.
             </li>
             <li>
-              Platter verifies the archive and prepares the restored files in a separate directory.
-              It needs enough free space for this copy. Files with matching paths are replaced when
-              the restore finishes.
-            </li>
-            <li>
-              The server stays stopped. Restoring files leaves the configured pack version
-              unchanged. Check it before starting the server.
+              The server stays stopped. Restoring leaves the configured pack version unchanged.
+              Check it before starting.
             </li>
           </ol>
 
           {pin ? (
             <p>
-              At backup time, Modrinth <span className="font-mono">{pin.project}</span> was
-              configured for version{' '}
-              <strong className="font-mono font-medium text-label">{pin.version}</strong>. The
-              installed version may differ.
+              Configured at backup · Modrinth <span className="font-mono">{pin.project}</span> ·
+              Version <strong className="font-mono font-medium text-label">{pin.version}</strong>.
+              The installed version may differ.{' '}
+              {differentPin ? (
+                <strong className="font-medium text-label">
+                  The configured version has since changed.
+                </strong>
+              ) : null}
             </p>
           ) : null}
 
-          <div className="flex flex-col gap-3 rounded-md border border-separator-strong p-3">
-            <div className="flex items-start gap-3">
-              <Checkbox
-                aria-describedby="restore-truncate-help"
-                checked={truncate}
-                className="hit-target mt-0.5"
-                id="restore-truncate"
-                onCheckedChange={({ checked }) => setTruncate(checked === true)}
-              />
-              <div className="flex flex-col gap-1">
-                <label className="text-subhead font-medium text-label" htmlFor="restore-truncate">
-                  Replace all server files
-                </label>
-                <p className="text-caption text-label-secondary" id="restore-truncate-help">
-                  {truncate
-                    ? 'Use only the files in this backup.'
-                    : 'By default, the restore keeps files added since this backup.'}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          {truncate ? (
-            <p
-              className="rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-danger"
-              role="alert"
+          <label className="relative flex min-h-11 cursor-pointer items-start gap-3 rounded-md border border-separator-strong p-3">
+            <input
+              type="checkbox"
+              className="peer sr-only"
+              aria-describedby="restore-truncate-help"
+              aria-labelledby="restore-truncate-label"
+              checked={truncate}
+              disabled={isPending}
+              onChange={(event) => setTruncate(event.target.checked)}
+            />
+            <span
+              aria-hidden
+              data-checked={truncate ? '' : undefined}
+              className={cn(
+                checkboxVariants(),
+                'mt-0.5 text-primary-foreground peer-checked:border-primary peer-checked:bg-primary peer-focus-visible:ring-[3px] peer-focus-visible:ring-ring/72 peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-background peer-disabled:opacity-60',
+              )}
             >
-              Replacing all files removes worlds, mods and settings added since {backup?.name}. Take
-              a new backup first if you may need them.
-            </p>
+              {truncate ? <Check className="size-3.5" /> : null}
+            </span>
+            <span className="flex min-w-0 flex-col gap-1">
+              <span className="text-subhead font-medium text-label" id="restore-truncate-label">
+                Replace all server files
+              </span>
+              <span
+                className={cn(
+                  'text-caption',
+                  truncate ? 'font-medium text-danger' : 'text-label-secondary',
+                )}
+                id="restore-truncate-help"
+                role={truncate ? 'alert' : undefined}
+              >
+                {truncate
+                  ? 'Deletes files added since this backup.'
+                  : pin
+                    ? 'Merging keeps newer files, including mods, which may leave duplicates. For an exact restore, take a new backup first, then select this option.'
+                    : 'By default, the restore keeps files added since this backup.'}
+              </span>
+            </span>
+          </label>
+
+          {isPending ? (
+            <p role="status">Restoring files. Closing this window will not cancel the restore.</p>
           ) : null}
         </AlertDialogBody>
 
         <AlertDialogFooter>
-          <AlertDialogCancel className={ACTION}>Cancel</AlertDialogCancel>
+          <AlertDialogCancel ref={cancel} className={ACTION}>
+            {isPending ? 'Close' : 'Cancel'}
+          </AlertDialogCancel>
           <AlertDialogAction
-            className={cn(ACTION, 'h-auto min-h-11 py-2 whitespace-normal')}
+            className={ACTION}
+            disabled={isPending}
             isLoading={isPending}
             onClick={() => onConfirm(truncate)}
             variant="destructive"
@@ -704,30 +848,47 @@ function DeleteDialog({
   onClose: () => void;
   onConfirm: () => void;
 }) {
+  const cancel = useRef<HTMLButtonElement>(null);
   return (
-    <AlertDialog onOpenChange={({ open }) => (open ? undefined : onClose())} open={backup !== null}>
+    <AlertDialog
+      initialFocusEl={() => cancel.current}
+      onOpenChange={({ open }) => (open ? undefined : onClose())}
+      open={backup !== null}
+    >
       <AlertDialogContent size="sm">
-        <AlertDialogHeader>
-          <AlertDialogTitle className="font-sans text-title-3 font-semibold">
-            Delete {backup?.name}?
-          </AlertDialogTitle>
-          <AlertDialogDescription>
-            {backup ? (
-              <>
-                Taken {formatRelativeTime(backup.createdAt)}
-                {backup.sizeBytes !== null ? `, ${formatBytes(backup.sizeBytes)}` : ''}. The archive
-                is removed from disk and cannot be restored afterwards.
-              </>
-            ) : null}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogBody className="text-subhead text-label-secondary">
-          The server’s current files are untouched. This removes only the archive.
+        <AlertDialogBody
+          tabIndex={0}
+          role="region"
+          aria-label="Delete details"
+          className="flex flex-col gap-4 text-subhead text-label-secondary wrap-anywhere"
+        >
+          <div className="flex flex-col gap-2">
+            <AlertDialogTitle className="font-sans text-title-3 font-semibold text-label wrap-anywhere">
+              Delete “{backup?.name}”?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {backup ? (
+                <>
+                  Taken {formatRelativeTime(backup.createdAt)}
+                  {backup.sizeBytes !== null ? `, ${formatBytes(backup.sizeBytes)}` : ''}. The
+                  archive is removed from disk and cannot be restored afterwards.
+                </>
+              ) : null}
+            </AlertDialogDescription>
+          </div>
+          {isPending ? (
+            <p role="status">Deleting the archive. Closing this window will not cancel deletion.</p>
+          ) : (
+            <p>The server’s current files are untouched. This removes only the archive.</p>
+          )}
         </AlertDialogBody>
         <AlertDialogFooter>
-          <AlertDialogCancel className={ACTION}>Keep it</AlertDialogCancel>
+          <AlertDialogCancel ref={cancel} className={ACTION}>
+            {isPending ? 'Close' : 'Keep it'}
+          </AlertDialogCancel>
           <AlertDialogAction
             className={ACTION}
+            disabled={isPending}
             isLoading={isPending}
             onClick={onConfirm}
             variant="destructive"

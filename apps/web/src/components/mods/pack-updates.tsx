@@ -8,11 +8,11 @@ import {
 } from '@platter/shared';
 import { Field, FieldLabel, FieldHelper, FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { backupReview } from '@/components/servers/backup-pack';
+import { backupPin, backupReview } from '@/components/servers/backup-pack';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction, pageActionClass } from '@/components/layout/page-header';
 import { ModIcon } from '@/components/mods/mod-card';
-import { packRuntime } from '@/components/mods/pack-runtime';
+import { packMemoryHint, packRuntime } from '@/components/mods/pack-runtime';
 import { PackVersion, packTarget, packLoaderName } from '@/components/mods/pack-version';
 import {
   AlertDialog,
@@ -142,10 +142,13 @@ function ExactPackVersion({
 }
 
 /** Only a backup requested in this review can count as its completed backup. */
-function useReviewBackup(server: Server, reviewing: boolean) {
+function useReviewBackup(server: Server, reviewing: boolean, recovering: boolean) {
   const permitted =
     server.permissions.includes('backups.create') && server.permissions.includes('backups.read');
-  const list = useBackups(server.id, { enabled: reviewing && permitted, pollActive: true });
+  const list = useBackups(server.id, {
+    enabled: recovering || (reviewing && permitted),
+    pollActive: true,
+  });
   const create = useCreateBackup(server.id);
   const rows = list.data?.data ?? [];
   const requested = create.data && rows.find((row) => row.id === create.data.id);
@@ -217,7 +220,21 @@ function ServerPackUpdates({ server }: { server: Server }) {
   const [targetId, setTargetId] = useState<string | null>(null);
   const [lookupProject, setLookupProject] = useState<ModpackDetail['project']>();
   const [review, setReview] = useState(false);
-  const backup = useReviewBackup(server, review);
+  const backup = useReviewBackup(server, review, !!recovery);
+  // History carries IDs only. Get the archive name from a permitted server
+  // response, and revoke the hint if the archive no longer matches.
+  const archive = recovery
+    ? backup.list.data?.data.find(
+        (row) => row.serverId === server.id && row.id === recovery.backupId,
+      )
+    : undefined;
+  const archivePin = backupPin(archive ?? null);
+  const archiveVerified =
+    !!recovery &&
+    backup.list.isSuccess &&
+    archivePin?.project === recovery.project &&
+    archivePin.version === recovery.version;
+  const waitingForBackup = !!recovery && !archiveVerified;
   const checkButton = useRef<HTMLButtonElement>(null);
   const lookupStatus = useRef<HTMLDivElement>(null);
   const backupStatus = useRef<HTMLParagraphElement>(null);
@@ -240,7 +257,12 @@ function ServerPackUpdates({ server }: { server: Server }) {
       found.gameVersion !== VERSION ||
       found.loader !== MODRINTH_LOADER);
   const expired = !!request && !recovery && !pin.isSuccess;
-  const detail = mismatch || expired ? null : result;
+  const detail = mismatch || expired || waitingForBackup ? null : result;
+  // A reappearing archive or restored permission is not a new confirmation.
+  // Discard the open state while the dialog is unmounted.
+  useEffect(() => {
+    if (review && !detail) setReview(false);
+  }, [detail, review]);
   const project = detail?.project ?? artwork.data?.modpack;
   const ref = parseModrinthReference(MODRINTH_MODPACK ?? '');
   const pinLabel = MODRINTH_VERSION?.trim() || ref?.version;
@@ -300,6 +322,10 @@ function ServerPackUpdates({ server }: { server: Server }) {
 
   function lookupMessage() {
     if (expired) return 'The server settings or your access changed. Check for pack updates again.';
+    if (waitingForBackup)
+      return backup.list.isFetching
+        ? 'Checking the backup record…'
+        : 'The backup could not be verified. Return to Backups to check the archive.';
     if (check.isFetching) return 'Checking Modrinth for compatible versions…';
     if (check.isError)
       return wanted
@@ -312,12 +338,19 @@ function ServerPackUpdates({ server }: { server: Server }) {
     if (!detail) return null;
     if (!wanted || targetId !== null) return comparison(detail, !!pinLabel);
     if (exactCurrent) return 'This version is already configured.';
+    if (recovery && match) return 'This release matches the backup record.';
     if (!match) return 'That release was not found. Check the version ID or try recent versions.';
     return `Found ${match.versionNumber} · ID ${match.id}. Review it before changing the server.`;
   }
 
   function refresh() {
-    if (check.isFetching || pin.isPending) return;
+    if (
+      check.isFetching ||
+      pin.isPending ||
+      waitingForBackup ||
+      (recovery && backup.list.isFetching)
+    )
+      return;
     setReview(false);
     backup.resetFinished();
     pin.reset();
@@ -382,7 +415,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
         <PageAction
           ref={checkButton}
           isLoading={check.isFetching}
-          disabled={pin.isPending}
+          disabled={pin.isPending || waitingForBackup || (!!recovery && backup.list.isFetching)}
           className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
           variant="outline"
           onClick={refresh}
@@ -392,10 +425,32 @@ function ServerPackUpdates({ server }: { server: Server }) {
       </div>
       {recovery ? (
         <div className="flex flex-wrap items-center gap-x-4 text-subhead text-label-secondary">
-          <p className="max-w-prose">
-            Version <strong className="font-mono font-medium text-label">{recovery.version}</strong>{' '}
-            was configured at backup time. The installed version may differ.
-          </p>
+          {archiveVerified && archive ? (
+            <div className="min-w-0 max-w-prose">
+              <p className="font-medium text-label">{archive.name}</p>
+              <time dateTime={archive.createdAt}>
+                {new Date(archive.createdAt).toLocaleString()}
+              </time>
+              <p>
+                {detail ? (
+                  'This version'
+                ) : (
+                  <>
+                    Version{' '}
+                    <strong className="font-mono font-medium text-label">{recovery.version}</strong>
+                  </>
+                )}{' '}
+                was configured at backup time. The installed version may differ.
+              </p>
+            </div>
+          ) : !backup.list.isFetching ? (
+            <Link
+              to={`/servers/${server.id}/backups`}
+              className="inline-flex min-h-11 items-center text-label underline underline-offset-4"
+            >
+              Open backups
+            </Link>
+          ) : null}
           <PageAction
             variant="ghost"
             className="h-auto min-h-11 max-w-full px-0 py-2 whitespace-normal underline underline-offset-4"
@@ -454,8 +509,10 @@ function ServerPackUpdates({ server }: { server: Server }) {
           ) : (
             <>
               <PackVersion
-                label="Target version"
+                label={recovery ? 'Backup version' : 'Target version'}
+                fixed={!!recovery}
                 javaVersion={currentJava}
+                memoryHint={packMemoryHint(server.limits.memoryMb, server.variables)}
                 projectTitle={title}
                 versions={alternatives}
                 target={chosen}

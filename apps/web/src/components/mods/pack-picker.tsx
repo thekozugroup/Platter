@@ -48,11 +48,13 @@ function initialChoice(detail: ModpackDetail, requested?: string): PackChoice {
 export function PackPicker({
   choice,
   javaVersion,
+  memoryHint,
   onChange,
   error,
 }: {
   choice: PackChoice | null;
   javaVersion?: string;
+  memoryHint?: string;
   onChange: (choice: PackChoice | null) => void;
   error?: string;
 }) {
@@ -150,6 +152,7 @@ export function PackPicker({
             <PackVersion
               label="Pack version"
               javaVersion={javaVersion}
+              memoryHint={memoryHint}
               projectTitle={project.title}
               versions={versions}
               target={target}

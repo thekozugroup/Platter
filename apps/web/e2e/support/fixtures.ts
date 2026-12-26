@@ -181,6 +181,25 @@ export class PlatterApi {
     return ((await response.json()) as { content: string }).content;
   }
 
+  /** Stand in for a mod that arrived with the newer pack. Never launch a real game. */
+  async addUpgradeFile(serverId: string) {
+    const folder = await this.http.post(`/api/v1/servers/${serverId}/files/directories`, {
+      headers: this.headers,
+      data: { path: 'mods' },
+    });
+    expect(folder.status()).toBe(201);
+    await this.writeNote(serverId, 'New version only', 'mods/new-version.jar');
+  }
+
+  async expectUpgradeFile(serverId: string, present: boolean) {
+    const response = await this.http.get(`/api/v1/servers/${serverId}/files/content`, {
+      headers: this.headers,
+      params: { path: 'mods/new-version.jar' },
+    });
+    expect(response.status()).toBe(present ? 200 : 404);
+    if (present) expect(await response.json()).toMatchObject({ content: 'New version only' });
+  }
+
   async verifySingleBackup(serverId: string) {
     const path = `/api/v1/servers/${serverId}/backups`;
     const list = await this.http.get(path, { headers: this.headers });

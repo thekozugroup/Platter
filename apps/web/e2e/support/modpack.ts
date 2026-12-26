@@ -133,6 +133,8 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     // Restoring files must not change any setting or restart the server.
     const beforeRestore = (await platter.server(id)).variables;
     await platter.writeNote(id, 'After the upgrade');
+    await platter.addUpgradeFile(id);
+    await platter.expectUpgradeFile(id, true);
     const backups = page.getByRole('tab', { name: 'Backups' });
     await activate(backups);
     const recovery = page.getByRole('link', { name: 'Review pack version' });
@@ -144,15 +146,23 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await expect(dialog).toContainText('pack version unchanged');
     await expect(dialog).toContainText(/PltrPack.*Trail100.*installed version may differ/);
     await fits(dialog);
+    const replace = dialog.getByRole('checkbox', { name: 'Replace all server files' });
+    await expect(replace).not.toBeChecked();
+    await expect(dialog).toContainText('Merging keeps newer files');
+    // Replacement is destructive and always opt-in. Select the actual visible label.
+    await activate(dialog.getByText('Replace all server files', { exact: true }));
+    await expect(replace).toBeChecked();
     const result = page.waitForResponse(
       (response) =>
         response.request().method() === 'POST' &&
         response.url().endsWith('/backups/' + backupId + '/restore'),
     );
-    await activate(dialog.getByRole('button', { name: 'Stop the server and restore' }));
+    await expect(dialog.getByRole('alert')).toContainText('Deletes files added since this backup');
+    await activate(dialog.getByRole('button', { name: 'Replace files and restore' }));
     expect(await (await result).json()).toMatchObject({ ok: true, stoppedServer: true });
     await expect(dialog).toBeHidden();
     expect(await platter.readNote(id)).toBe('Before the upgrade');
+    await platter.expectUpgradeFile(id, false);
     const restored = await platter.server(id);
     expect(restored.status).toBe('offline');
     expect(restored.variables).toEqual(beforeRestore);
@@ -165,7 +175,10 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     const lookup = page.waitForRequest((request) => request.url().includes('/modpack/versions'));
     await activate(button('Check backup version'));
     expect(new URL((await lookup).url()).searchParams.get('requestedVersion')).toBe('Trail100');
-    await expect(target).toHaveValue('Trail100');
+    const summary = picker.getByRole('group', { name: 'Backup version' });
+    await expect(summary).toContainText('1.0.0 · Stable');
+    await expect(summary).toContainText('ID Trail100');
+    await expect(target).toHaveCount(0);
     await fits(picker);
     await activate(button('Review change'));
     await expect(dialog).toContainText('Alpine Trails · 1.1.0 → 1.0.0');

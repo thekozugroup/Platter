@@ -39,6 +39,8 @@ export function PackVersion({
   versions,
   target,
   javaVersion,
+  memoryHint,
+  fixed = false,
   onChange,
 }: {
   label: string;
@@ -46,6 +48,8 @@ export function PackVersion({
   versions: readonly ModpackVersion[];
   target: PackTarget;
   javaVersion?: string;
+  memoryHint?: string;
+  fixed?: boolean;
   onChange: (target: PackTarget) => void;
 }) {
   const { version, gameVersion } = target;
@@ -66,34 +70,52 @@ export function PackVersion({
     releaseName !== projectTitle &&
     releaseName !== `${projectTitle} ${version.versionNumber}`;
   return (
-    <div className="flex min-w-0 max-w-xl flex-col gap-4">
+    <div
+      className="flex min-w-0 max-w-xl flex-col gap-4"
+      role={fixed ? 'group' : undefined}
+      aria-label={fixed ? label : undefined}
+    >
       <Field className="min-w-0">
-        <FieldLabel>{label}</FieldLabel>
-        <NativeSelect
-          className="min-w-0 w-full [&>select]:h-11 [&>select:has(option[value='']:checked)]:text-label-secondary! [&>select:focus-visible]:ring-ring/72"
-          onChange={(event) =>
-            onChange(packTarget(versions.find((v) => v.id === event.target.value) ?? null))
-          }
-          value={version?.id ?? ''}
-        >
-          <NativeSelectOption disabled value="">
-            Choose a version
-          </NativeSelectOption>
-          {versions.map((item) => (
-            <NativeSelectOption key={item.id} value={item.id}>
-              {item.versionNumber} · {item.versionType === 'release' ? 'Stable' : item.versionType}
-              {(counts.get(item.versionNumber) ?? 0) > 1 ? ` · ID ${item.id}` : ''}
-              {targetsVary
-                ? ` · ${item.loaders.map(packLoaderName).join(', ')} · ${item.gameVersions.join(', ')}`
-                : ''}
-            </NativeSelectOption>
-          ))}
-        </NativeSelect>
+        {fixed && version ? (
+          <div className="flex min-w-0 flex-col gap-1">
+            <span className="text-subhead font-medium text-label">{label}</span>
+            <p className="text-body text-label wrap-anywhere">
+              {version.versionNumber} ·{' '}
+              {version.versionType === 'release' ? 'Stable' : version.versionType}
+            </p>
+          </div>
+        ) : (
+          <>
+            <FieldLabel>{label}</FieldLabel>
+            <NativeSelect
+              className="min-w-0 w-full [&>select]:h-11 [&>select:has(option[value='']:checked)]:text-label-secondary! [&>select:focus-visible]:ring-ring/72"
+              onChange={(event) =>
+                onChange(packTarget(versions.find((v) => v.id === event.target.value) ?? null))
+              }
+              value={version?.id ?? ''}
+            >
+              <NativeSelectOption disabled value="">
+                Choose a version
+              </NativeSelectOption>
+              {versions.map((item) => (
+                <NativeSelectOption key={item.id} value={item.id}>
+                  {item.versionNumber} ·{' '}
+                  {item.versionType === 'release' ? 'Stable' : item.versionType}
+                  {(counts.get(item.versionNumber) ?? 0) > 1 ? ` · ID ${item.id}` : ''}
+                  {targetsVary
+                    ? ` · ${item.loaders.map(packLoaderName).join(', ')} · ${item.gameVersions.join(', ')}`
+                    : ''}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </>
+        )}
         {version ? (
           <FieldHelper className="text-label-secondary wrap-anywhere" aria-live="polite">
             {distinctName ? <span className="block">{releaseName}</span> : null}
             {/* Long identifiers may be clipped inside the native select on a phone. */}
-            {version.versionNumber.length > 12 &&
+            {!fixed &&
+            version.versionNumber.length > 12 &&
             !(distinctName && releaseName?.includes(version.versionNumber)) ? (
               <span className="block">{version.versionNumber}</span>
             ) : null}
@@ -113,6 +135,9 @@ export function PackVersion({
           </FieldHelper>
         ) : null}
       </Field>
+      {version && memoryHint ? (
+        <p className="max-w-prose text-subhead text-label-secondary">{memoryHint}</p>
+      ) : null}
       {version && runtime.warning ? (
         <p className="text-subhead text-label" role="status">
           {runtime.warning}
