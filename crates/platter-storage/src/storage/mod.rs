@@ -5,6 +5,7 @@ mod archive;
 mod backup;
 mod browser;
 pub(crate) mod edit;
+pub(crate) mod factorio;
 mod ignore;
 mod installer;
 pub(crate) mod inventory;
@@ -199,6 +200,7 @@ pub fn run(request: Request) -> Result<Output> {
     match request {
         Request::Inventory(options) => return inventory::read(options).map(Output::Inventory),
         Request::List(options) => return list::read(options).map(Output::List),
+        Request::FactorioSave(options) => return factorio::plan(options).map(Output::FactorioSave),
         Request::Roster {
             root,
             scope,

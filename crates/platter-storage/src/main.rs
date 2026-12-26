@@ -19,6 +19,8 @@
 //!   {"op":"verifyjar","root":"/data/servers/srv_abc","entries":[
 //!    {"path":"mods/a.jar","expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}]}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
+//!   {"op":"factorioSave","root":"/data/servers/srv_abc","saveName":"_autosave1",
+//!    "loadLatest":true,"generateNew":true}
 //!   {"op":"roster","root":"/data/servers/srv_abc","scope":"players"}
 //!   {"op":"roster","root":"/data/servers/srv_abc","scope":"players","projection":"settings"}
 //!   {"op":"roster","root":"/data/servers/srv_abc","scope":"properties","projection":"rcon"}
@@ -147,6 +149,9 @@ enum Request {
     Inventory(storage::inventory::Options),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Options),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serde(rename = "factorioSave")]
+    FactorioSave(storage::factorio::Options),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Roster {
         root: PathBuf,
@@ -285,6 +290,8 @@ enum Output {
     Inventory(storage::inventory::Report),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Page),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    FactorioSave(storage::factorio::Plan),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Roster(storage::roster::Roster),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
