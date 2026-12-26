@@ -20,8 +20,8 @@ import {
  */
 
 /** Deliberately independent of the module under test. */
-function frame(id: number, type: number, body: string): Buffer {
-  const payload = Buffer.from(body, 'utf8');
+function frame(id: number, type: number, body: string | Buffer): Buffer {
+  const payload = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
   const buffer = Buffer.alloc(14 + payload.length);
   buffer.writeInt32LE(10 + payload.length, 0);
   buffer.writeInt32LE(id, 4);
@@ -32,6 +32,8 @@ function frame(id: number, type: number, body: string): Buffer {
 
 interface FakeRconOptions {
   password: string;
+  holdAuth?: () => void;
+  intercept?: (socket: Socket, id: number) => boolean;
   respond?: (command: string) => string;
   /** Bytes per response packet. Source caps at 4096; smaller keeps the tests fast. */
   chunkBytes?: number;
@@ -78,23 +80,29 @@ async function startFakeRcon(options: FakeRconOptions): Promise<FakeRcon> {
         buffer = buffer.subarray(4 + length);
 
         if (type === RCON_TYPE.auth) {
+          if (options.holdAuth) {
+            options.holdAuth();
+            continue;
+          }
           // Source's own sequence: an empty response value, then the verdict.
           socket.write(frame(id, RCON_TYPE.response, ''));
           authed = body === options.password;
           socket.write(frame(authed ? id : -1, RCON_TYPE.command, ''));
           continue;
         }
-        if (!authed) continue;
+        if (!authed || options.intercept?.(socket, id)) continue;
 
         if (type === RCON_TYPE.command) {
           state.commands.push(body);
-          const output = options.respond?.(body) ?? '';
+          const output = Buffer.from(options.respond?.(body) ?? '', 'utf8');
           if (output.length === 0) {
             socket.write(frame(id, RCON_TYPE.response, ''));
             continue;
           }
           for (let offset = 0; offset < output.length; offset += chunkBytes) {
-            socket.write(frame(id, RCON_TYPE.response, output.slice(offset, offset + chunkBytes)));
+            socket.write(
+              frame(id, RCON_TYPE.response, output.subarray(offset, offset + chunkBytes)),
+            );
           }
           continue;
         }
@@ -186,6 +194,44 @@ describe('packet framing', () => {
     expect(reader.push(third.subarray(5)).map((packet) => packet.body)).toEqual(['three']);
   });
 
+  it('owns split prefixes and bodies even when the socket reuses its read buffer', () => {
+    const reader = new RconPacketReader();
+    const response = frame(5, RCON_TYPE.response, 'Test ✦ player');
+    for (let split = 1; split < response.length; split++) {
+      const prefix = Buffer.from(response.subarray(0, split));
+      expect(reader.push(prefix)).toEqual([]);
+      expect(reader.buffered).toBe(split);
+      prefix.fill(0);
+      expect(reader.push(response.subarray(split))).toEqual([
+        { id: 5, type: RCON_TYPE.response, body: 'Test ✦ player' },
+      ]);
+      expect(reader.buffered).toBe(0);
+    }
+  });
+
+  it('reassembles a maximum-size frame and discards partial state on reset or overflow', () => {
+    const reader = new RconPacketReader();
+    const body = 'x'.repeat(64 * 1024 - 10);
+    const response = frame(42, RCON_TYPE.response, body);
+    const packets = [];
+    for (let i = 0; i < response.length; i += 128) {
+      packets.push(...reader.push(response.subarray(i, i + 128)));
+    }
+    expect(packets).toEqual([{ id: 42, type: RCON_TYPE.response, body }]);
+    reader.push(response.subarray(0, 9));
+    reader.reset();
+    expect(reader.buffered).toBe(0);
+    reader.push(response.subarray(0, 1));
+    expect(() => reader.push(Buffer.alloc(256 * 1024))).toThrow(PlatterError);
+    expect(reader.buffered).toBe(0);
+    const invalid = Buffer.alloc(4);
+    invalid.writeInt32LE(64 * 1024 + 1);
+    reader.push(invalid.subarray(0, 3));
+    expect(() => reader.push(invalid.subarray(3))).toThrow(PlatterError);
+    expect(reader.buffered).toBe(0);
+    expect(reader.push(frame(1, RCON_TYPE.response, 'ready'))[0]?.body).toBe('ready');
+  });
+
   it('refuses a frame whose declared length is impossible', () => {
     const reader = new RconPacketReader();
     const bogus = Buffer.alloc(16);
@@ -245,6 +291,68 @@ describe('commands', () => {
     expect(output).toBe('partial output');
   });
 
+  it('decodes a Unicode reply split between packets only after reassembly', async () => {
+    const output = '§aJörg ✦ 🚀';
+    const server = await fakeRcon({ password: 'secret', chunkBytes: 1, respond: () => output });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    expect(await rconCommand(endpoint, 'list', { key: 'srv_unicode' })).toBe(output);
+  });
+
+  it('enforces the response limit in wire bytes and can reconnect after overflow', async () => {
+    const maximum = 'é'.repeat(512 * 1024);
+    const server = await fakeRcon({
+      password: 'secret',
+      chunkBytes: 4096,
+      respond: (line) => (line === 'max' ? maximum : line === 'over' ? maximum + 'a' : 'ready'),
+    });
+    const connection = new RconConnection({
+      host: '127.0.0.1',
+      port: server.port,
+      password: 'secret',
+    });
+    try {
+      expect((await connection.command('max')) === maximum).toBe(true);
+      const error = await connection.command('over').catch((e: unknown) => e);
+      expect(rconFailureOf(error)).toBe('protocol_error');
+      expect(await connection.command('retry')).toBe('ready');
+    } finally {
+      connection.close();
+    }
+  });
+
+  it('accepts an empty response when the sentinel never arrives', async () => {
+    const server = await fakeRcon({ password: 'secret', ignoreSentinel: true });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    expect(await rconCommand(endpoint, 'list', { key: 'srv_empty', commandTimeoutMs: 200 })).toBe(
+      '',
+    );
+  });
+
+  it('discards late output and sentinel packets after timeout on a reused connection', async () => {
+    const late: Buffer[] = [];
+    let received = 0;
+    const server = await fakeRcon({
+      password: 'secret',
+      intercept(socket, id) {
+        // Hold both replies until the second command actually arrives.
+        received += 1;
+        if (received <= 2) {
+          late.push(frame(id, RCON_TYPE.response, 'stale'));
+          return true;
+        }
+        if (received === 3) socket.write(Buffer.concat(late));
+        return false;
+      },
+      respond: () => 'fresh',
+    });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const options = { key: 'srv_late', commandTimeoutMs: 400 };
+    const first = await rconCommand(endpoint, 'one', options).catch((e: unknown) => e);
+    expect(rconFailureOf(first)).toBe('timeout');
+    expect(await rconCommand(endpoint, 'two', options)).toBe('fresh');
+    expect(server.connections).toBe(1);
+  });
+
   it('reuses one connection across commands and closes it on demand', async () => {
     const server = await fakeRcon({ password: 'secret', respond: () => 'ok' });
     const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
@@ -300,6 +408,53 @@ describe('failures', () => {
     expect(error).toBeInstanceOf(PlatterError);
     expect(JSON.stringify((error as PlatterError).toBody())).not.toContain(password);
     expect((error as PlatterError).message).toContain('Survival');
+  });
+
+  it('does not open or reuse a socket after close during TCP setup', async () => {
+    const server = await fakeRcon({ password: 'secret', respond: () => 'unexpected' });
+    const connection = new RconConnection({
+      host: '127.0.0.1',
+      port: server.port,
+      password: 'secret',
+    });
+    const answer = connection.command('list').catch((e: unknown) => e);
+    // execute() starts in the first promise turn. The TCP callback has not run.
+    await Promise.resolve();
+    connection.close();
+    connection.close();
+    expect(rconFailureOf(await answer)).toBe('offline');
+    expect(server.commands).toEqual([]);
+    expect(connection.connected).toBe(false);
+  });
+
+  it('cancels authentication, an active command and queued callers on close', async () => {
+    for (const phase of ['auth', 'command']) {
+      let release!: () => void;
+      const reached = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const server = await fakeRcon({
+        password: 'secret',
+        holdAuth: phase === 'auth' ? release : undefined,
+        respond: () => {
+          release();
+          return 'reply';
+        },
+        ignoreSentinel: true,
+      });
+      const connection = new RconConnection(
+        { host: '127.0.0.1', port: server.port, password: 'secret' },
+        { connectTimeoutMs: 1000, commandTimeoutMs: 1000 },
+      );
+      const replies = ['one', 'two'].map((line) =>
+        connection.command(line).catch((e: unknown) => e),
+      );
+      await reached;
+      connection.close();
+      expect((await Promise.all(replies)).map(rconFailureOf)).toEqual(['offline', 'offline']);
+      expect(connection.connected).toBe(false);
+      expect(server.commands).toEqual(phase === 'auth' ? [] : ['one']);
+    }
   });
 
   it('times out rather than hanging when nothing answers', async () => {

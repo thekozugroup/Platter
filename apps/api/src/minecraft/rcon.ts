@@ -129,47 +129,72 @@ export function encodeRconPacket(packet: RconPacket): Buffer {
  * closure so the multi-packet case can be tested by feeding it deliberately split input.
  */
 export class RconPacketReader {
-  // Annotated rather than inferred: `Buffer.alloc` widens to `Buffer<ArrayBuffer>`, which
-  // `Buffer.concat`'s `Buffer<ArrayBufferLike>` result is not assignable to.
-  private buffer: Buffer = Buffer.alloc(0);
+  private readonly prefix = Buffer.alloc(4);
+  private partial: Buffer = this.prefix;
+  private used = 0;
 
   push(chunk: Buffer): RconPacket[] {
-    if (this.buffer.length + chunk.length > MAX_BUFFERED_BYTES) {
-      this.buffer = Buffer.alloc(0);
-      throw rconError('protocol_error', 'The RCON server sent more data than Platter will buffer.');
-    }
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
-
     const packets: RconPacket[] = [];
-    for (;;) {
-      if (this.buffer.length < 4) break;
-      const payloadLength = this.buffer.readInt32LE(0);
-      if (payloadLength < MIN_PAYLOAD_BYTES || payloadLength > MAX_PAYLOAD_BYTES) {
-        this.buffer = Buffer.alloc(0);
-        throw rconError('protocol_error', 'The RCON server sent a frame Platter cannot read.');
-      }
-
-      const total = 4 + payloadLength;
-      if (this.buffer.length < total) break;
-
+    this.read(chunk, (frame, start, end) => {
       packets.push({
-        id: this.buffer.readInt32LE(4),
-        type: this.buffer.readInt32LE(8),
-        // `payloadLength - MIN_PAYLOAD_BYTES` is the body; the last two bytes are the
-        // terminators, which are not part of it.
-        body: this.buffer.toString('utf8', HEADER_BYTES, total - TERMINATOR_BYTES),
+        id: frame.readInt32LE(start + 4),
+        type: frame.readInt32LE(start + 8),
+        body: frame.toString('utf8', start + HEADER_BYTES, end - TERMINATOR_BYTES),
       });
-      this.buffer = this.buffer.subarray(total);
-    }
+    });
     return packets;
   }
 
+  private frameSize(buffer: Buffer, offset: number): number {
+    const length = buffer.readInt32LE(offset);
+    if (length < MIN_PAYLOAD_BYTES || length > MAX_PAYLOAD_BYTES) {
+      this.reset();
+      throw rconError('protocol_error', 'The RCON server sent a frame Platter cannot read.');
+    }
+    return 4 + length;
+  }
+
+  /** Read complete frames directly from the TCP chunk. Only a split frame
+   * needs a private allocation. Never retain an incoming socket buffer. */
+  read(chunk: Buffer, receive: (frame: Buffer, start: number, end: number) => void): void {
+    if (this.used + chunk.length > MAX_BUFFERED_BYTES) {
+      this.reset();
+      throw rconError('protocol_error', 'The RCON server sent more data than Platter will buffer.');
+    }
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.used === 0 && chunk.length - offset >= 4) {
+        const size = this.frameSize(chunk, offset);
+        if (chunk.length - offset >= size) {
+          receive(chunk, offset, offset + size);
+          offset += size;
+          continue;
+        }
+        this.partial = Buffer.allocUnsafe(size);
+      }
+      const take = Math.min(this.partial.length - this.used, chunk.length - offset);
+      chunk.copy(this.partial, this.used, offset, offset + take);
+      offset += take;
+      this.used += take;
+      if (this.used < this.partial.length) return;
+      if (this.partial === this.prefix) {
+        this.partial = Buffer.allocUnsafe(this.frameSize(this.prefix, 0));
+        this.prefix.copy(this.partial);
+        continue;
+      }
+      const frame = this.partial;
+      this.reset();
+      receive(frame, 0, frame.length);
+    }
+  }
+
   reset(): void {
-    this.buffer = Buffer.alloc(0);
+    this.partial = this.prefix;
+    this.used = 0;
   }
 
   get buffered(): number {
-    return this.buffer.length;
+    return this.used;
   }
 }
 
@@ -194,7 +219,7 @@ export interface RconConnectionOptions {
 interface PendingCommand {
   commandId: number;
   sentinelId: number;
-  chunks: string[];
+  body: Buffer | null;
   bytes: number;
   resolve: (body: string) => void;
   reject: (error: unknown) => void;
@@ -219,8 +244,9 @@ export class RconConnection {
   private readonly reader = new RconPacketReader();
   private pending: PendingCommand | null = null;
   /** Set only between writing the auth packet and resolving it; see `authenticate`. */
-  private authHandler: ((packet: RconPacket) => void) | null = null;
-  private authReject: ((error: unknown) => void) | null = null;
+  private authHandler: ((id: number, type: number) => void) | null = null;
+  /** Rejects whichever handshake leg is active when the connection is closed. */
+  private handshakeReject: ((error: unknown) => void) | null = null;
   /** Serialises callers; each command chains onto the previous one's settlement. */
   private tail: Promise<unknown> = Promise.resolve();
   private connecting: Promise<void> | null = null;
@@ -291,19 +317,19 @@ export class RconConnection {
         // Partial output is kept rather than discarded: a server that ignores the sentinel
         // packet entirely (some heavily modded builds do) would otherwise fail every
         // command, and the id keying above means what we have is genuinely this command's.
-        if (pending.chunks.length > 0) {
+        if (pending.body !== null) {
           this.logger?.warn(
             { rcon: this.label, bytes: pending.bytes },
             'RCON response ended without its sentinel; returning what arrived',
           );
-          resolve(pending.chunks.join(''));
+          resolve(pending.body.toString('utf8', 0, pending.bytes));
           return;
         }
         reject(rconError('timeout', `${this.label} did not answer an RCON command in time.`));
       }, this.commandTimeoutMs);
       timer.unref();
 
-      this.pending = { commandId, sentinelId, chunks: [], bytes: 0, resolve, reject, timer };
+      this.pending = { commandId, sentinelId, body: null, bytes: 0, resolve, reject, timer };
       this.lastUsedAt = Date.now();
 
       try {
@@ -346,53 +372,52 @@ export class RconConnection {
     // up to 40ms to every command for no benefit on a control channel.
     socket.setNoDelay(true);
 
-    await new Promise<void>((resolve, reject) => {
-      const settle = (error?: unknown): void => {
-        clearTimeout(timer);
-        socket.removeListener('connect', onConnect);
-        socket.removeListener('error', onError);
-        if (error === undefined) resolve();
-        else reject(error);
-      };
-      const onConnect = (): void => {
-        settle();
-      };
-      const onError = (error: Error): void => {
-        socket.destroy();
-        settle(rconError('unreachable', `Could not reach RCON on ${this.label}.`, error));
-      };
-      const timer = setTimeout(() => {
-        socket.destroy();
-        settle(rconError('timeout', `RCON on ${this.label} did not accept a connection in time.`));
-      }, this.connectTimeoutMs);
-      timer.unref();
-
-      socket.once('connect', onConnect);
-      socket.once('error', onError);
-      socket.connect({ host: this.endpoint.host, port: this.endpoint.port });
-    });
-
+    // close() owns the socket from the first connect attempt, including
+    // DNS lookup, TCP setup and authentication.
     this.socket = socket;
-    this.reader.reset();
-    socket.on('data', (chunk: Buffer) => {
-      this.onData(chunk);
-    });
     socket.on('error', (error: Error) => {
-      this.fail(rconError('unreachable', `The RCON connection to ${this.label} failed.`, error));
+      if (this.socket !== socket) return;
+      this.fail(
+        rconError('unreachable', 'The RCON connection to ' + this.label + ' failed.', error),
+      );
     });
     socket.on('close', () => {
-      this.fail(rconError('unreachable', `The RCON connection to ${this.label} closed.`));
+      if (this.socket !== socket) return;
+      this.fail(rconError('unreachable', 'The RCON connection to ' + this.label + ' closed.'));
     });
-
     try {
+      await new Promise<void>((resolve, reject) => {
+        const settle = (error?: unknown): void => {
+          clearTimeout(timer);
+          socket.removeListener('connect', onConnect);
+          this.handshakeReject = null;
+          if (error === undefined) resolve();
+          else reject(error);
+        };
+        const onConnect = () => settle();
+        const timer = setTimeout(() => {
+          settle(
+            rconError('timeout', 'RCON on ' + this.label + ' did not accept a connection in time.'),
+          );
+        }, this.connectTimeoutMs);
+        timer.unref();
+        this.handshakeReject = settle;
+        socket.once('connect', onConnect);
+        try {
+          socket.connect({ host: this.endpoint.host, port: this.endpoint.port });
+        } catch (error) {
+          settle(rconError('unreachable', 'Could not reach RCON on ' + this.label + '.', error));
+        }
+      });
+      if (this.socket !== socket) throw rconError('offline', 'The RCON connection was closed.');
+      socket.on('data', (chunk: Buffer) => this.onData(chunk));
       await this.authenticate(socket);
+      if (this.socket !== socket) throw rconError('offline', 'The RCON connection was closed.');
+      this.authed = true;
     } catch (error) {
-      // A socket that failed to authenticate is not reusable, and leaving it attached
-      // would keep the game server counting it as an open RCON session.
       this.teardown();
       throw error;
     }
-    this.authed = true;
   }
 
   /**
@@ -407,7 +432,7 @@ export class RconConnection {
       const settle = (error?: unknown): void => {
         clearTimeout(timer);
         this.authHandler = null;
-        this.authReject = null;
+        this.handshakeReject = null;
         if (error === undefined) resolve();
         else reject(error);
       };
@@ -419,13 +444,13 @@ export class RconConnection {
 
       // So a socket that dies mid-handshake fails immediately instead of waiting out the
       // full connect timeout.
-      this.authReject = settle;
+      this.handshakeReject = settle;
 
-      this.authHandler = (packet: RconPacket): void => {
+      this.authHandler = (responseId, type): void => {
         // Source sends an empty SERVERDATA_RESPONSE_VALUE before the real answer. Only the
         // auth-response type decides the outcome.
-        if (packet.type !== RCON_TYPE.command) return;
-        if (packet.id === -1) {
+        if (type !== RCON_TYPE.command) return;
+        if (responseId === -1) {
           settle(
             rconError(
               'auth_failed',
@@ -434,7 +459,7 @@ export class RconConnection {
           );
           return;
         }
-        if (packet.id === id) settle();
+        if (responseId === id) settle();
       };
 
       try {
@@ -446,61 +471,67 @@ export class RconConnection {
   }
 
   private onData(chunk: Buffer): void {
-    let packets: RconPacket[];
     try {
-      packets = this.reader.push(chunk);
+      this.reader.read(chunk, (frame, start, end) => {
+        const id = frame.readInt32LE(start + 4);
+        if (this.authHandler) {
+          this.authHandler(id, frame.readInt32LE(start + 8));
+          return;
+        }
+
+        // Ignore late replies to a command that already timed out.
+        const pending = this.pending;
+        if (!pending) return;
+        if (id === pending.sentinelId) {
+          clearTimeout(pending.timer);
+          this.pending = null;
+          pending.resolve(pending.body?.toString('utf8', 0, pending.bytes) ?? '');
+          return;
+        }
+        if (id !== pending.commandId) return;
+
+        const from = start + HEADER_BYTES;
+        const to = end - TERMINATOR_BYTES;
+        const total = pending.bytes + (to - from);
+        if (total > MAX_RESPONSE_BYTES) {
+          throw rconError(
+            'protocol_error',
+            this.label + ' returned more output than Platter will read.',
+          );
+        }
+        // Count wire bytes, even for UTF-8 text spanning packets. Keep
+        // one bounded buffer so empty or tiny packets cost no per-item storage.
+        if (!pending.body || pending.body.length < total) {
+          const capacity = Math.min(
+            MAX_RESPONSE_BYTES,
+            Math.max(total, 2 * (pending.body?.length ?? 0)),
+          );
+          const next = Buffer.allocUnsafe(capacity);
+          pending.body?.copy(next, 0, 0, pending.bytes);
+          pending.body = next;
+        }
+        frame.copy(pending.body, pending.bytes, from, to);
+        pending.bytes = total;
+      });
     } catch (error) {
       this.fail(error);
-      return;
-    }
-
-    for (const packet of packets) {
-      if (this.authHandler) {
-        this.authHandler(packet);
-        continue;
-      }
-
-      const pending = this.pending;
-      // A packet for a command that already timed out, or for one that was cancelled by a
-      // reconnect. Dropping it is the whole point of correlating on the id.
-      if (!pending) continue;
-
-      if (packet.id === pending.sentinelId) {
-        clearTimeout(pending.timer);
-        this.pending = null;
-        pending.resolve(pending.chunks.join(''));
-        continue;
-      }
-      if (packet.id !== pending.commandId) continue;
-
-      if (pending.bytes + packet.body.length > MAX_RESPONSE_BYTES) {
-        clearTimeout(pending.timer);
-        this.pending = null;
-        pending.reject(
-          rconError('protocol_error', `${this.label} returned more output than Platter will read.`),
-        );
-        continue;
-      }
-      pending.chunks.push(packet.body);
-      pending.bytes += packet.body.length;
     }
   }
 
   /** Fails whatever is in flight and drops the socket, so the next command reconnects. */
   private fail(error: unknown): void {
     const pending = this.pending;
-    const authReject = this.authReject;
+    const handshakeReject = this.handshakeReject;
     this.pending = null;
     this.authHandler = null;
-    this.authReject = null;
-    this.authed = false;
+    this.handshakeReject = null;
     this.teardown();
 
     if (pending) {
       clearTimeout(pending.timer);
       pending.reject(error);
     }
-    if (authReject) authReject(error);
+    if (handshakeReject) handshakeReject(error);
   }
 
   private teardown(): void {
@@ -510,6 +541,8 @@ export class RconConnection {
     this.reader.reset();
     if (!socket) return;
     socket.removeAllListeners();
+    // A queued write or DNS failure can still emit an error after disposal.
+    socket.on('error', () => undefined);
     socket.destroy();
   }
 
@@ -517,15 +550,7 @@ export class RconConnection {
   close(): void {
     if (this.disposed) return;
     this.disposed = true;
-    const pending = this.pending;
-    this.pending = null;
-    this.authHandler = null;
-    this.authReject = null;
-    this.teardown();
-    if (pending) {
-      clearTimeout(pending.timer);
-      pending.reject(rconError('offline', 'The RCON connection was closed.'));
-    }
+    this.fail(rconError('offline', 'The RCON connection was closed.'));
   }
 }
 
