@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { LIMITS } from '@platter/shared';
+import { Deferred } from '../../lib/async.js';
 import type { DriverLogLine, LogStreamOptions, OrchestrationDriver } from '../driver.js';
 import { LogHub } from '../log-buffer.js';
 
@@ -119,6 +121,62 @@ describe('a hub attached without history', () => {
     expect(hub.backlog()).toHaveLength(3);
   });
 
+  it('makes simultaneous readers wait and preserves lines received during a slow replay', async () => {
+    const hub = new LogHub('srv_slow');
+    const gate = new Deferred<void>();
+    const driver = new FakeDriver();
+    let reads = 0;
+    driver.streamLogs = async function* () {
+      reads += 1;
+      yield HISTORY[0]!;
+      await gate.promise;
+      yield HISTORY[1]!;
+      yield HISTORY[2]!;
+    };
+    const first = hub.hydrate(driver.asDriver());
+    const second = hub.hydrate(driver.asDriver()).then(() => hub.backlog());
+    await Promise.resolve();
+    expect(hub.hasHistory).toBe(false);
+    hub.append(HISTORY[2]!);
+    hub.append(line(4, 'A player joined'));
+    gate.resolve();
+    const visible = await second;
+    await first;
+    expect(reads).toBe(1);
+    expect(hub.hasHistory).toBe(true);
+    expect(visible.map((entry) => entry.content)).toEqual([
+      ...HISTORY.map((entry) => entry.content),
+      'A player joined',
+    ]);
+    expect(hub.backlog()).toEqual(visible);
+  });
+
+  it('wraps the history ring when the driver returns more than the requested tail', async () => {
+    const hub = new LogHub('srv_many');
+    const last = 'a'.repeat(LIMITS.maxConsoleLineLength - 2);
+    const history = Array.from({ length: 1004 }, (_, index) => line(index, String(index)));
+    history.push(line(1004, last + '🗺!'));
+    const driver = new FakeDriver({ history });
+    await hub.hydrate(driver.asDriver(), 3);
+    expect(hub.backlog().map((entry) => entry.content)).toEqual(['1002', '1003', last + '…']);
+    expect(hub.system(last + '🗺!').content).toBe(last + '…');
+    expect(driver.calls[0]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('allows a second history request after a failed first read and clamps the requested length', async () => {
+    const hub = new LogHub('srv_retry');
+    const driver = new FakeDriver({ history: HISTORY });
+    const broken = new FakeDriver();
+    broken.streamLogs = () => {
+      throw new Error('offline');
+    };
+    await hub.hydrate(broken.asDriver());
+    expect(hub.hasHistory).toBe(false);
+    await hub.hydrate(driver.asDriver(), Number.MAX_SAFE_INTEGER);
+    expect(driver.calls[0]?.tail).toBe(LIMITS.consoleScrollback);
+    expect(hub.backlog()).toHaveLength(3);
+  });
+
   it('asks for history as a one-shot read, never a second follow stream', async () => {
     const driver = new FakeDriver({ history: HISTORY });
     const hub = new LogHub('srv_oneshot');
@@ -189,6 +247,66 @@ describe('reattaching a hub that already has scrollback', () => {
       'Preparing level',
       'Done',
     ]);
+  });
+
+  it('asks for no history when mounting a fresh player tracker after an earlier session', () => {
+    const driver = new FakeDriver();
+    const hub = new LogHub('srv_no_replay');
+    hub.append(line(8, 'A previous crash'));
+    hub.attach({ driver: driver.asDriver(), tail: 0 });
+    expect(driver.calls[0]?.since).toBeUndefined();
+    expect(driver.calls[0]?.tail).toBe(0);
+    hub.detach();
+  });
+
+  it('discounts only previously seen copies when the daemon rounds the cursor down', async () => {
+    const processed = new Deferred<void>();
+    const cursor = new Date('2026-12-26T12:00:00.321Z');
+    const row = { ...line(1, 'Tick'), timestamp: cursor };
+    const driver = new FakeDriver();
+    driver.streamLogs = async function* () {
+      yield { ...row, timestamp: new Date(cursor.getTime() - 1), content: 'Old crash' };
+      yield row;
+      yield { ...row, content: 'Different' };
+      yield row;
+      yield row;
+      yield { ...row, content: 'Newer', timestamp: new Date(cursor.getTime() + 1) };
+      processed.resolve();
+    };
+    const hub = new LogHub('srv_round');
+    hub.append(row);
+    hub.append(row);
+    hub.attach({ driver: driver.asDriver() });
+    await processed.promise;
+    expect(hub.backlog().map((entry) => entry.content)).toEqual([
+      'Tick',
+      'Tick',
+      'Different',
+      'Tick',
+      'Newer',
+    ]);
+    hub.detach();
+  });
+
+  it('delivers long output without treating a wrapped fragment as a game signal', async () => {
+    const processed = new Deferred<void>();
+    const driver = new FakeDriver();
+    driver.streamLogs = async function* () {
+      yield { ...line(1, 'Crash'), wrapped: true };
+      yield { ...line(2, 'Ready'), wrapped: true };
+      yield line(3, 'Ready');
+      processed.resolve();
+    };
+    const hub = new LogHub('srv_signals');
+    const events: string[] = [];
+    const off = hub.subscribe((event) => events.push(event.type));
+    hub.attach({
+      driver: driver.asDriver(),
+      signals: { ready: ['^Ready$'], crash: ['^Crash$'], playerJoin: [], playerLeave: [] },
+    });
+    await processed.promise;
+    off();
+    expect(events).toEqual(['line', 'line', 'line', 'ready']);
   });
 
   it('asks for a tail on a cold hub, where there is nothing to resume from', () => {

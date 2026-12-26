@@ -17,6 +17,16 @@ import type { OrchestrationDriver } from './driver.js';
 
 const CAPACITY = LIMITS.consoleScrollback;
 const MAX_LINE = LIMITS.maxConsoleLineLength;
+const HISTORY_TIMEOUT_MS = 10_000;
+
+function boundedContent(content: string): string {
+  const text = content.endsWith('\r') ? content.slice(0, -1) : content;
+  if (text.length <= MAX_LINE) return text;
+  let end = MAX_LINE - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return text.slice(0, end) + '…';
+}
 
 /**
  * How long to wait before reopening a stream that ended by itself, and how many times.
@@ -40,7 +50,7 @@ export type LogStream = LogLine['stream'];
  * cannot silently miss one the way a forgotten `.on()` can.
  */
 export type LogHubEvent =
-  | { type: 'line'; line: LogLine }
+  | { type: 'line'; line: LogLine; wrapped?: true }
   | { type: 'status'; status: ServerStatus; exitCode: number | null }
   /** The blueprint's ready pattern matched — the game finished booting. */
   | { type: 'ready'; line: LogLine }
@@ -50,6 +60,7 @@ export type LogHubEvent =
 export type LogHubListener = (event: LogHubEvent) => void;
 
 export interface AppendInput {
+  wrapped?: true;
   stream: LogStream;
   content: string;
   timestamp?: Date;
@@ -100,6 +111,7 @@ export class LogHub {
   private lastAt: Date | null = null;
   /** Whether a historical read has already filled this ring. See `hydrate`. */
   private hydrated = false;
+  private hydrating: Promise<void> | null = null;
   /** The last stream failure, reported once by `run` rather than once per attempt. */
   private lastError: string | null = null;
   private readyPatterns: RegExp[] = [];
@@ -139,18 +151,18 @@ export class LogHub {
     this.nextSeq += 1;
     if (this.stored < CAPACITY) this.stored += 1;
 
-    const raw = input.content.replace(/\r$/, '');
     const line: LogLine = {
       seq,
       stream: input.stream,
-      content: raw.length > MAX_LINE ? `${raw.slice(0, MAX_LINE)}…` : raw,
+      content: boundedContent(input.content),
       timestamp: (input.timestamp ?? new Date()).toISOString(),
     };
 
     this.ring[(seq - 1) % CAPACITY] = line;
     if (input.timestamp) this.lastAt = input.timestamp;
-    this.emit({ type: 'line', line });
-    this.matchSignals(line);
+    const wrapped = input.wrapped || input.content.length > MAX_LINE;
+    this.emit({ type: 'line', line, ...(wrapped && { wrapped: true }) });
+    if (!wrapped) this.matchSignals(line);
     return line;
   }
 
@@ -202,31 +214,57 @@ export class LogHub {
    */
   async hydrate(driver: OrchestrationDriver, limit: number = CAPACITY): Promise<void> {
     if (this.hydrated) return;
-    // Marked before the await: two consoles opening at once must not both read the history.
-    this.hydrated = true;
-
-    const existing = this.backlog(CAPACITY);
-    const earliest = existing[0] ? Date.parse(existing[0].timestamp) : Number.POSITIVE_INFINITY;
-    const seen = new Set(existing.map((line) => `${line.timestamp}\u0000${line.content}`));
-
-    const history: LogLine[] = [];
+    // Every simultaneous opener awaits the same result. Otherwise the second
+    // client could receive an empty backlog and miss the subsequent rewrite.
+    if (this.hydrating) return this.hydrating;
+    const tail = Math.min(CAPACITY, Math.trunc(limit));
+    if (!(tail > 0)) return;
+    this.hydrating = this.readHistory(driver, tail);
     try {
-      for await (const line of driver.streamLogs(this.serverId, { tail: limit, follow: false })) {
-        const timestamp = (line.timestamp ?? new Date()).toISOString();
-        // Anything at or after the ring's own start is already accounted for.
-        if (Date.parse(timestamp) >= earliest) continue;
-        if (seen.has(`${timestamp}\u0000${line.content}`)) continue;
-        history.push({ seq: 0, stream: line.stream, content: line.content, timestamp });
-      }
-    } catch {
-      // A container that cannot be read still has whatever the ring holds. The console
-      // route says so in the one place a person will look; this is not that place.
-      this.hydrated = existing.length > 0;
+      await this.hydrating;
+    } finally {
+      this.hydrating = null;
+    }
+  }
+
+  private async readHistory(driver: OrchestrationDriver, tail: number): Promise<void> {
+    if (this.stored === CAPACITY) {
+      this.hydrated = true;
       return;
     }
-    if (history.length === 0) return;
+    // One logical Docker line may wrap into thousands of console rows.
+    // Limit rows during ingestion, including when a driver ignores tail.
+    const history: LogLine[] = [];
+    const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS);
+    let total = 0;
+    try {
+      for await (const line of driver.streamLogs(this.serverId, { tail, follow: false, signal })) {
+        if (signal.aborted) break;
+        history[total++ % tail] = {
+          seq: 0,
+          stream: line.stream,
+          content: boundedContent(line.content),
+          timestamp: line.timestamp.toISOString(),
+        };
+      }
+    } catch {
+      // A running live stream may still have a useful backlog. Allow a retry
+      // when we have no history at all.
+      this.hydrated = this.stored > 0;
+      return;
+    }
+    this.hydrated = !signal.aborted || this.stored > 0 || total > 0;
+    if (!total) return;
 
-    this.rewrite([...history, ...existing]);
+    // Re-read after the await. The player tracker can append new live output
+    // while Docker is still delivering the historical response.
+    const existing = this.backlog();
+    if (existing.length === CAPACITY) return;
+    const first = existing[0]?.timestamp;
+    const cut = total % tail;
+    const ordered = history.slice(cut).concat(history.slice(0, cut));
+    const earlier = first ? ordered.filter((line) => line.timestamp < first) : ordered;
+    if (earlier.length) this.rewrite([...earlier, ...existing]);
   }
 
   /**
@@ -269,7 +307,8 @@ export class LogHub {
     // A ring with content already covers everything up to `lastAt`, so the stream asks for
     // what came after it instead of replaying a tail. Without this every reopen printed the
     // scrollback a second time underneath itself.
-    const resume = this.lastAt;
+    // A new player or crash monitor explicitly requests only future events.
+    const resume = options.tail === 0 ? null : this.lastAt;
     void this.run(options.driver, controller, generation, options.tail ?? CAPACITY, resume);
   }
 
@@ -296,7 +335,7 @@ export class LogHub {
 
     for (let attempt = 0; ; attempt += 1) {
       this.lastError = null;
-      await this.pump(driver, controller.signal, tail, since);
+      since = await this.pump(driver, controller.signal, tail, since);
 
       // Aborted, superseded by a later attach, or nobody left to tell: all three mean stop.
       if (controller.signal.aborted) break;
@@ -314,8 +353,6 @@ export class LogHub {
         break;
       }
 
-      // Resume from the newest line rather than the tail, so nothing is printed twice.
-      since = this.lastAt;
       try {
         await sleep(wait, controller.signal);
       } catch {
@@ -339,12 +376,35 @@ export class LogHub {
     signal: AbortSignal,
     tail: number,
     since: Date | null,
-  ): Promise<void> {
+  ): Promise<Date | null> {
+    // Docker accepts a whole-second cursor. Skip earlier rows, then
+    // discount exactly the copies already seen in the last millisecond.
+    // A different message in that millisecond must still reach the game.
+    const overlap = new Map<string, number>();
+    if (since) {
+      const cursor = since.toISOString();
+      for (const row of this.backlog()) {
+        if (row.timestamp !== cursor) continue;
+        const key = row.stream + '\0' + row.content;
+        overlap.set(key, (overlap.get(key) ?? 0) + 1);
+      }
+    }
+    let latest = since;
     try {
       const options = since ? { since, signal } : { tail, signal };
       for await (const line of driver.streamLogs(this.serverId, options)) {
         if (signal.aborted) break;
-        this.append({ stream: line.stream, content: line.content, timestamp: line.timestamp });
+        if (since && line.timestamp <= since) {
+          if (line.timestamp < since) continue;
+          const key = line.stream + '\0' + boundedContent(line.content);
+          const seen = overlap.get(key) ?? 0;
+          if (seen > 0) {
+            overlap.set(key, seen - 1);
+            continue;
+          }
+        }
+        latest = line.timestamp;
+        this.append(line);
       }
     } catch (error) {
       // An aborted stream is how every detach ends, and a stream that ends on its own is
@@ -354,6 +414,7 @@ export class LogHub {
         this.lastError = error instanceof Error ? error.message : 'unknown error';
       }
     }
+    return latest;
   }
 
   private matchSignals(line: LogLine): void {

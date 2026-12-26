@@ -1047,7 +1047,7 @@ async function startTracker(
       }
       return;
     }
-    if (event.type !== 'line') return;
+    if (event.type !== 'line' || event.wrapped) return;
 
     const match = matchPlayerEvent(event.line.content, signals);
     if (!match) return;
