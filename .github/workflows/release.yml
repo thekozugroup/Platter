@@ -158,36 +158,31 @@ jobs:
           provenance: true
           sbom: true
 
-      # A pushed image that cannot start is worse than no release: `latest` now points at it.
-      # Only the amd64 image is exercised — the runner cannot run the arm64 one at native speed
-      # and an emulated boot proves little beyond "qemu works".
+      # Exercise the published amd64 digest on a disposable, loopback-only mock node.
       - name: Smoke test the published image
         run: |
           set -euo pipefail
           IMAGE='${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}'
 
+          trap 'docker rm -f platter-release >/dev/null 2>&1 || true' EXIT
           docker run -d --name platter-release \
             --platform linux/amd64 \
             -e JWT_SECRET=release-smoke-secret-not-used-anywhere-else-000000 \
             -e DEFAULT_NODE_DRIVER=mock \
-            -p 8080:8080 "$IMAGE"
+            -p 127.0.0.1:8080:8080 "$IMAGE"
 
           for attempt in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8080/api/v1/system/ready > /dev/null; then
               echo "ready after ${attempt}s"; break
             fi
             if [ "$attempt" = 60 ]; then
-              echo "published image never became ready:"; docker logs platter-release; exit 1
+              echo "The published image never became ready"; exit 1
             fi
             sleep 1
           done
 
-          # The single-origin promise, asserted rather than assumed.
-          curl -fsS -H 'accept: text/html' http://127.0.0.1:8080/ | grep -q '<div id="root">' \
-            || { echo "GET / did not return the app shell"; exit 1; }
-          curl -fsS http://127.0.0.1:8080/api/v1/system/info
-
-          docker rm -f platter-release > /dev/null
+          curl -fsS -H 'accept: text/html' http://127.0.0.1:8080/ | grep -F '<div id="root">' >/dev/null
+          curl -fsS http://127.0.0.1:8080/api/v1/system/info >/dev/null
 
   release:
     name: Create release
