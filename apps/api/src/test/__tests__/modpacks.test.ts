@@ -7,6 +7,7 @@ import { prisma } from '../../db.js';
 import { Deferred } from '../../lib/async.js';
 import { newId } from '../../lib/ids.js';
 import { generateApiKey } from '../../plugins/auth.js';
+import { invalidatePackSummaries } from '../../services/pack-summaries.js';
 import { resetModpackCache } from '../../services/modpacks.js';
 import { updateServer } from '../../services/servers.js';
 import {
@@ -102,6 +103,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.unstubAllGlobals();
   resetModpackCache();
+  invalidatePackSummaries(project.slug, project.id);
   await resetDatabase();
 });
 
@@ -287,6 +289,95 @@ describe('Modrinth update summaries', () => {
     });
     expect((await pin(id)).statusCode).toBe(200);
     expect((await summary(id)).json()).toMatchObject({ current: { id: next.id }, update: null });
+  });
+
+  it('checks a page of identical packs twice with two readers and one metadata pair per pass', async () => {
+    const { id } = await configured();
+    const base = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const clones = Array.from({ length: 23 }, () => ({ ...base, id: newId('srv') }));
+    await prisma.server.createMany({ data: clones });
+    const page = [base, ...clones];
+    const read = (serverId: string) =>
+      app.inject({
+        url: `${servers}/${serverId}/modpack/update`,
+        headers,
+        remoteAddress: '192.0.2.24',
+      });
+    for (const update of [next, null]) {
+      rows = update ? [old, update] : [old];
+      requests.length = 0;
+      let index = 0;
+      async function worker() {
+        while (index < page.length) {
+          const response = await read(page[index++]!.id);
+          expect(response.statusCode, response.body).toBe(200);
+          expect(response.json()).toMatchObject({
+            current: { id: old.id },
+            update: update && { id: update.id },
+          });
+        }
+      }
+      await Promise.all([worker(), worker()]);
+      expect(requests).toHaveLength(2);
+    }
+    expect((await read(id)).statusCode).toBe(429);
+    expect(requests).toHaveLength(2);
+  });
+
+  it('retries after registry throttling and authorizes before reusing a warm result', async () => {
+    const { id } = await configured();
+    const base = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const clone = await prisma.server.create({ data: { ...base, id: newId('srv') } });
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/version')) return new Response(null, { status: 429 });
+      return fetchRegistry(url);
+    });
+    const throttled = await summary(id);
+    expect(throttled.statusCode).toBe(429);
+    expect(throttled.json().error.message).toMatch(/Modrinth.*request limit/);
+    vi.stubGlobal('fetch', fetchRegistry);
+    requests.length = 0;
+    expect((await summary(clone.id)).json().current.id).toBe(old.id);
+    expect(requests).toHaveLength(2);
+    const outside = authHeaders(await createTestUser('member'));
+    expect((await summary(id, outside)).statusCode).toBe(404);
+    expect((await summary(id, await key(['console.read']))).statusCode).toBe(403);
+    expect((await summary(id)).json().current.id).toBe(old.id);
+    expect(requests).toHaveLength(2);
+  });
+
+  it('rejects a check that crossed a pin and refreshes again after rollback', async () => {
+    const { id } = await configured();
+    const base = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const clone = await prisma.server.create({ data: { ...base, id: newId('srv') } });
+    const started = new Deferred<void>();
+    const resume = new Deferred<void>();
+    vi.stubGlobal('fetch', async (url: string) => {
+      const response = await fetchRegistry(url);
+      if (url.endsWith('/version') && !started.settled) {
+        started.resolve();
+        await resume.promise;
+      }
+      return response;
+    });
+    const slow = summary(id).then((response) => response);
+    await started.promise;
+    try {
+      expect((await pin(id)).statusCode).toBe(200);
+    } finally {
+      resume.resolve();
+    }
+    expect((await slow).statusCode).toBe(409);
+    requests.length = 0;
+    expect((await summary(clone.id)).json().update.id).toBe(next.id);
+    expect(requests).toHaveLength(2);
+    expect(
+      (await pin(id, { ...target, versionId: old.id, expectedVersion: next.id })).statusCode,
+    ).toBe(200);
+    rows = [old];
+    requests.length = 0;
+    expect((await summary(id)).json()).toMatchObject({ current: { id: old.id }, update: null });
+    expect(requests).toHaveLength(2);
   });
 
   it('does not report a stale runtime as current in the server list', async () => {

@@ -6,11 +6,13 @@ import {
   type PinModpackRequest,
 } from '@platter/shared';
 import type { FastifyBaseLogger } from 'fastify';
+import { prisma } from '../db.js';
 import { badRequest, conflict, invalidState } from '../lib/errors.js';
 import { inspectModpack, resolveModpackPin, type PackSelection } from '../mods/modpack-catalog.js';
 import { compareIndexedFiles } from '../mods/pack-comparison.js';
 import type { ServerRecord } from '../plugins/auth.js';
 import { parseServerVariables } from '../lib/server-variables.js';
+import { invalidatePackSummaries, packSummary } from './pack-summaries.js';
 import { stageModrinthPack, type ModrinthPackPin } from './servers.js';
 
 function selection(variables: Record<string, string>): PackSelection {
@@ -58,6 +60,24 @@ function configuredPack(server: ServerRecord, log: FastifyBaseLogger) {
     throw badRequest('This server does not use a Modrinth modpack.');
   }
   return { pack: selection(variables), expected: variables['MODRINTH_VERSION'] || null };
+}
+
+export async function checkPackUpdate(
+  server: ServerRecord,
+  log: FastifyBaseLogger,
+  signal: AbortSignal,
+) {
+  const { pack } = configuredPack(server, log);
+  const summary = await packSummary(server.id, pack, signal);
+  signal.throwIfAborted();
+  // A pin can change during an upstream read. Check the authorized row
+  // again before reporting the previously saved release as current.
+  const matches = await prisma.server.findFirst({
+    where: { id: server.id, blueprintKey: server.blueprintKey, variables: server.variables },
+    select: { id: true },
+  });
+  if (!matches) throw conflict('The server settings changed. Check for pack updates again.');
+  return summary;
 }
 
 export async function checkPackVersions(
@@ -123,5 +143,6 @@ export async function changePackVersion(
   if (pin.projectId !== input.projectId)
     throw conflict('The configured project changed. Check for updates again.');
   await stageModrinthPack(server, pin, log);
+  invalidatePackSummaries(pack.projectRef, pin.projectId);
   return pin;
 }

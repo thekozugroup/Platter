@@ -72,6 +72,13 @@ Platter does not install anything or download a pack archive. You can cancel
 a check and keep the completed results. Changing pages or editing a listed
 pack clears the previous results.
 
+Servers on the same pack, release, loader and Minecraft version can share
+a public lookup for up to ten seconds. Rechecking the same server refreshes
+its result. Each request still checks access to that server. The update
+summary endpoint allows 48 checks per minute per source IP, enough for
+two full pages. Opening a release for review, comparing files and saving
+a pin each fetch fresh metadata.
+
 Select **Review update** beside a server to open **Mods**. Platter checks
 the current pin and suggested release again. If either has changed, run a
 fresh check. An unknown current version needs a separate review on the server.

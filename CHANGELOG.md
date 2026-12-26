@@ -56,6 +56,8 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Reuse one public lookup for servers on the same pack and release. Discard
+  outdated results if settings change during a check.
 - Reject mismatched Modrinth downloads. Flag a pinned pack with an incompatible
   Minecraft version or loader when checking for updates across servers.
 - Check disk and memory limits again when creating or resizing a server.

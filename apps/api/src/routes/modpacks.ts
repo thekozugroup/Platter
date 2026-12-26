@@ -9,11 +9,10 @@ import {
   modpackSearchQuerySchema,
   modpackSearchSchema,
   modpackUpdateSummarySchema,
-  type ModpackVersion,
   pinModpackRequestSchema,
   serverSchema,
 } from '@platter/shared';
-import { conflict, forbidden } from '../lib/errors.js';
+import { forbidden } from '../lib/errors.js';
 import { inspectModpack, searchModpacks } from '../mods/modpack-catalog.js';
 import {
   assertServerPermission,
@@ -24,6 +23,7 @@ import { recordAuditFromRequest } from '../services/audit.js';
 import {
   changePackVersion,
   checkPackVersions,
+  checkPackUpdate,
   comparePackVersions,
 } from '../services/modpack-versions.js';
 import { loadServerDto } from '../services/servers.js';
@@ -89,7 +89,8 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
   app.get(
     '/servers/:serverId/modpack/update',
     {
-      config,
+      // Two complete 24-server pages per minute per IP.
+      config: { rateLimit: { max: 48, timeWindow: '1 minute' } },
       preHandler: app.requireServerAccess('server.view'),
       schema: {
         tags: ['mods'],
@@ -98,27 +99,8 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: modpackUpdateSummarySchema },
       },
     },
-    async (request, reply) => {
-      const { project, versions, current, update } = await checkPackVersions(
-        requireServer(request),
-        request.log,
-        clientAbortSignal(reply),
-      );
-      // A known release belongs to its own compatible set. Empty choices
-      // mean that the saved runtime and the published release disagree.
-      if (current && versions.length === 0) {
-        throw conflict(
-          'The pinned release does not match this Minecraft version or loader. Review the pack in Mods.',
-        );
-      }
-      const label = (release: ModpackVersion | null) =>
-        release && { id: release.id, versionNumber: release.versionNumber };
-      return {
-        project: { id: project.id, title: project.title },
-        current: label(current),
-        update: label(update),
-      };
-    },
+    async (request, reply) =>
+      checkPackUpdate(requireServer(request), request.log, clientAbortSignal(reply)),
   );
 
   app.get(
