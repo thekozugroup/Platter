@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/platter-image", "crates/platter-modpacks", "crates/platter-net", "crates/platter-storage", "crates/platter-zip"]
+members = ["crates/platter-image", "crates/platter-modpacks", "crates/platter-net", "crates/platter-query", "crates/platter-storage", "crates/platter-zip"]
 resolver = "3"
 
 [workspace.package]

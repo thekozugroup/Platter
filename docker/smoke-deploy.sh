@@ -88,6 +88,11 @@ function worker(name, request) {
   if (!result.ok) process.exit(1);
   return result.data;
 }
+// No outbound traffic. A loopback target must be refused before a socket opens.
+const refused = worker('query', {
+  host: '127.0.0.1', port: 25565, full: false, session: 0, timeoutMs: 1000, denyLoopback: true,
+});
+if (refused.kind !== 'unavailable' || refused.reason !== 'unreachable') process.exit(1);
 const usage = worker('storage', { op: 'usage', root });
 const page = worker('modpacks', { op: 'search', response: { hits: [], total_hits: 0, offset: 0, limit: 1 } });
 if (usage.bytes !== 5 || usage.entries !== 1 || page.hits.length !== 0) process.exit(1);

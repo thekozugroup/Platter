@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { modpackCheckProblemSchema, PlatterError } from '@platter/shared';
 import { z } from 'zod';
 
-type Worker = 'platter-modpacks' | 'platter-storage';
+type Worker = 'platter-modpacks' | 'platter-query' | 'platter-storage';
 const workerFailure = z.object({
   ok: z.literal(false),
   code: z.enum([

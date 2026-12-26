@@ -218,6 +218,14 @@ name = "platter-net"
 version = "0.1.0"
 
 [[package]]
+name = "platter-query"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "platter-storage"
 version = "0.1.0"
 dependencies = [

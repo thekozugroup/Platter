@@ -90,6 +90,13 @@ async function fixture(t) {
   `,
   );
   script(
+    'platter-query',
+    `
+    cat >"$ROOT/query-request"
+    if [ "$FAIL" = query ]; then echo '{"ok":true,"data":{}}'; else echo '{"ok":true,"data":{"kind":"unavailable","reason":"unreachable"}}'; fi
+  `,
+  );
+  script(
     'docker',
     `
     echo "docker $*" >>"$TRACE"
@@ -207,6 +214,14 @@ test('checkout build uses a local tag, private settings, UID probe and loopback 
   assert.equal(storage.op, 'usage');
   assert.equal(dirname(storage.root), f.data);
   assert.equal(existsSync(storage.root), false);
+  assert.deepEqual(JSON.parse(read(join(f.root, 'query-request'))), {
+    host: '127.0.0.1',
+    port: 25565,
+    session: 0,
+    full: false,
+    timeoutMs: 1000,
+    denyLoopback: true,
+  });
   assert.deepEqual(JSON.parse(read(join(f.root, 'modpack-request'))), {
     op: 'search',
     response: { hits: [], total_hits: 0, offset: 0, limit: 1 },
@@ -618,9 +633,9 @@ test('refuses mismatched sockets and linked data parents while allowing the same
   assert.equal(accepted.status, 0, accepted.output);
 });
 
-test('broken storage and modpack workers fail before starting Compose or configuring an install', async (t) => {
+test('broken storage, modpack and query workers fail before starting Compose or configuring an install', async (t) => {
   const f = await fixture(t);
-  for (const FAIL of ['storage', 'modpacks']) {
+  for (const FAIL of ['storage', 'modpacks', 'query']) {
     const result = f.run(['--build'], { FAIL });
     assert.equal(result.status, 1, result.output);
     assert.match(result.output, /native workers/);

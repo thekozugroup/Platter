@@ -718,14 +718,18 @@ _probe_script=$(cat <<'PROBE'
   trap 'rmdir "$probe"' EXIT
   storage=$(printf '{"op":"usage","root":"%s/%s"}\n' "$1" "$probe" | /app/target/release/platter-storage)
   packs=$(printf '%s\n' '{"op":"search","response":{"hits":[],"total_hits":0,"offset":0,"limit":1}}' | /app/target/release/platter-modpacks)
+  # Exercise address validation with networking disabled. No packet is sent.
+  status=$(printf '%s\n' '{"host":"127.0.0.1","port":25565,"session":0,"full":false,"timeoutMs":1000,"denyLoopback":true}' | /app/target/release/platter-query)
   node -e '
+    const status = JSON.parse(process.argv[3])
     const storage = JSON.parse(process.argv[1]), packs = JSON.parse(process.argv[2])
     if (!storage.ok || storage.data.bytes !== 0 || storage.data.entries !== 0 ||
+        !status.ok || status.data.kind !== "unavailable" || status.data.reason !== "unreachable" ||
         !packs.ok || !Array.isArray(packs.data.hits) || packs.data.hits.length !== 0) {
       console.error("Unexpected response from a Platter native worker.")
       process.exit(1)
     }
-  ' "$storage" "$packs"
+  ' "$storage" "$packs" "$status"
   rmdir "$probe"
   trap - EXIT
   # Refuse an older entrypoint before it can run migrations instead of the probe.
@@ -739,7 +743,7 @@ PROBE
 STORAGE_ID=$(data_probe "$PLATTER_DATA_DIR" --user 1001:1001 --group-add "$DOCKER_GID" "$PLATTER_IMAGE" \
   -ec "$_probe_script" sh "$PLATTER_DATA_DIR" "$STORAGE_ID" "$STORAGE_MODE" "$DB_URL") ||
   die "Container UID 1001 could not verify storage and native workers." \
-  "Check the existing mount at $PLATTER_DATA_DIR and use an image with both Platter workers." \
+  "Check the existing mount at $PLATTER_DATA_DIR and use a current image with the storage, modpack and query workers." \
   "Grant container UID 1001 read/write access to this path, including any SQLite database, servers and backups." \
   "For rootless Docker, use its mapped UID. Existing data ownership was left untouched."
 
