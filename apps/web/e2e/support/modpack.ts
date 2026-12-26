@@ -54,7 +54,10 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
   const id = page.url().split('/').at(-1)!;
 
   try {
-    const running = page.getByText('Running', { exact: true }).first();
+    // The sidebar may also announce the same status in a visually hidden label.
+    const running = page
+      .getByRole('main')
+      .getByRole('status', { name: 'Up and accepting players.' });
     await expect(running).toBeVisible({ timeout: 90_000 });
     const pin = {
       TYPE: 'MODRINTH',
