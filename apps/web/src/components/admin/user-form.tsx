@@ -1,5 +1,6 @@
 import type React from 'react';
 import { useId } from 'react';
+import { Link } from 'react-router';
 import { type z } from 'zod';
 import {
   emailSchema,
@@ -71,13 +72,14 @@ export function validateUserForm(value: UserFormValue, mode: UserFormMode): Reco
 
   const username = usernameSchema.safeParse(value.username);
   if (!username.success) {
-    errors.username = 'At least 3 characters: lowercase letters, numbers, dashes and underscores.';
+    errors.username =
+      'Use 3–32 lowercase letters, numbers, dashes or underscores. Start with a letter or number.';
   }
 
   if (value.displayName.trim().length === 0) {
     errors.displayName = 'Give this account a name.';
   } else if (value.displayName.trim().length > 64) {
-    errors.displayName = 'Keep it under 64 characters.';
+    errors.displayName = 'Use at most 64 characters.';
   }
 
   const passwordRequired = mode === 'create';
@@ -126,6 +128,8 @@ const ROLE_DESCRIPTION: Record<UserRole, string> = {
 
 export interface UserFormProps {
   mode: UserFormMode;
+  self?: boolean;
+  pending?: boolean;
   value: UserFormValue;
   onChange: (next: UserFormValue) => void;
   /** Server-side field errors from a failed submit, keyed the same as the request body. */
@@ -141,6 +145,8 @@ export interface UserFormProps {
 
 export function UserForm({
   mode,
+  self = false,
+  pending = false,
   value,
   onChange,
   fieldErrors,
@@ -150,11 +156,22 @@ export function UserForm({
   onSubmit,
 }: UserFormProps) {
   const localErrors = validateUserForm(value, mode);
+  // Keep an empty creation form neutral. Explain the required fields at the submit button.
+  if (mode === 'create') {
+    for (const field of ['displayName', 'email', 'username', 'password'] as const) {
+      if (!value[field]) delete localErrors[field];
+    }
+  }
   const errors = { ...localErrors, ...fieldErrors };
   const roleHintId = useId();
 
   return (
-    <form className="flex flex-col gap-5" id={formId} noValidate onSubmit={onSubmit}>
+    <form
+      className="flex min-w-0 flex-col gap-5 wrap-anywhere"
+      id={formId}
+      noValidate
+      onSubmit={onSubmit}
+    >
       <FieldGroup>
         <Field invalid={Boolean(errors.displayName)} required>
           <FieldLabel>Display name</FieldLabel>
@@ -163,13 +180,14 @@ export function UserForm({
             className={FIELD_HEIGHT}
             maxLength={64}
             name="displayName"
+            readOnly={pending}
             onChange={(event) => onChange({ ...value, displayName: event.target.value })}
             value={value.displayName}
           />
           <FieldError>{errors.displayName}</FieldError>
         </Field>
 
-        <div className="grid gap-5 sm:grid-cols-2">
+        <div className="grid min-w-0 grid-cols-1 gap-5 sm:grid-cols-2">
           <Field invalid={Boolean(errors.email)} required>
             <FieldLabel>Email</FieldLabel>
             <Input
@@ -177,6 +195,7 @@ export function UserForm({
               className={FIELD_HEIGHT}
               inputMode="email"
               name="email"
+              readOnly={pending}
               onChange={(event) => onChange({ ...value, email: event.target.value })}
               type="email"
               value={value.email}
@@ -191,43 +210,56 @@ export function UserForm({
               autoComplete="off"
               className={FIELD_HEIGHT}
               name="username"
+              maxLength={32}
+              readOnly={pending}
               onChange={(event) =>
                 onChange({ ...value, username: event.target.value.toLowerCase() })
               }
               value={value.username}
             />
-            <FieldHelper>Lowercase, no spaces.</FieldHelper>
+            <FieldHelper>Use 3–32 lowercase letters, numbers, dashes or underscores.</FieldHelper>
             <FieldError>{errors.username}</FieldError>
           </Field>
         </div>
 
-        <Field invalid={Boolean(errors.password)} required={mode === 'create'}>
-          <FieldLabel>{mode === 'create' ? 'Password' : 'New password'}</FieldLabel>
-          <PasswordInput size="lg">
-            <PasswordInputGroup className={FIELD_HEIGHT}>
-              <PasswordInputInput
-                autoComplete="new-password"
-                name="password"
-                onChange={(event) => onChange({ ...value, password: event.target.value })}
-                value={value.password}
-              />
-              <PasswordInputTrigger aria-label="Toggle password visibility" />
-            </PasswordInputGroup>
-          </PasswordInput>
-          <FieldHelper>
-            {mode === 'create'
-              ? 'At least 12 characters. Length matters more than symbols.'
-              : 'Leave this blank to keep the current password. Setting one signs the account out everywhere.'}
-          </FieldHelper>
-          <FieldError>{errors.password}</FieldError>
-        </Field>
+        {self ? (
+          <p className="text-subhead text-label-secondary">
+            Change your own password in{' '}
+            <Link to="/account" className="font-medium text-label underline underline-offset-2">
+              Account
+            </Link>
+            .
+          </p>
+        ) : (
+          <Field invalid={Boolean(errors.password)} required={mode === 'create'}>
+            <FieldLabel>{mode === 'create' ? 'Password' : 'New password'}</FieldLabel>
+            <PasswordInput size="lg">
+              <PasswordInputGroup className="min-h-11">
+                <PasswordInputInput
+                  autoComplete="new-password"
+                  name="password"
+                  readOnly={pending}
+                  onChange={(event) => onChange({ ...value, password: event.target.value })}
+                  value={value.password}
+                />
+                <PasswordInputTrigger aria-label="Toggle password visibility" />
+              </PasswordInputGroup>
+            </PasswordInput>
+            <FieldHelper>
+              {mode === 'create'
+                ? 'At least 12 characters. Length matters more than symbols.'
+                : 'Leave blank to keep the current password. A reset signs this user out everywhere and removes all their API keys.'}
+            </FieldHelper>
+            <FieldError>{errors.password}</FieldError>
+          </Field>
+        )}
 
-        <Field disabled={Boolean(roleLockedReason)} invalid={Boolean(errors.role)}>
+        <Field disabled={pending || Boolean(roleLockedReason)} invalid={Boolean(errors.role)}>
           <FieldLabel>Role</FieldLabel>
           <NativeSelect
             aria-describedby={roleLockedReason ? roleHintId : undefined}
             className="w-full [&>select]:h-11"
-            disabled={Boolean(roleLockedReason)}
+            disabled={pending || Boolean(roleLockedReason)}
             onChange={(event) => onChange({ ...value, role: event.target.value as UserRole })}
             size="lg"
             value={value.role}

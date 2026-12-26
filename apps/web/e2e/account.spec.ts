@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { TOTP, URI } from 'otpauth';
 import { expect, signIn, test } from './support/fixtures';
 
@@ -134,5 +135,52 @@ test('an operator can recover a two-factor login once and return to a bookmarked
     expect(recoveries).toBe(2);
   } finally {
     await account.remove();
+  }
+});
+
+test('an administrator can reset another person’s password and end their session on a phone', async ({
+  page,
+  request,
+  platter,
+}) => {
+  const member = await platter.createMember();
+  try {
+    const login = (password: string) =>
+      request.post('/api/v1/auth/login', {
+        data: { email: member.email, password },
+      });
+    const first = await login(member.password);
+    expect(first.status()).toBe(200);
+    const { accessToken } = (await first.json()) as { accessToken: string };
+    const sessionStatus = async () =>
+      (
+        await request.get('/api/v1/auth/me', {
+          headers: { authorization: 'Bearer ' + accessToken },
+        })
+      ).status();
+    expect(await sessionStatus()).toBe(200);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await signIn(page);
+    await page.goto('/admin/users');
+    await page.getByRole('button', { name: 'Actions for Server viewer' }).click();
+    await page.getByRole('menuitem', { name: 'Edit account' }).click();
+    const edit = page.getByRole('dialog', { name: 'Edit Server viewer' });
+    await expect(edit).toContainText(member.email);
+    await expect(edit).toContainText('removes all their API keys');
+    const next = randomUUID() + 'hK7!';
+    await edit.getByLabel('New password', { exact: true }).fill(next);
+    const [saved] = await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().includes('/api/v1/users/') && r.request().method() === 'PATCH',
+      ),
+      edit.getByRole('button', { name: 'Save changes' }).click(),
+    ]);
+    expect(saved.status()).toBe(200);
+    await expect(edit).toBeHidden();
+    expect(await sessionStatus()).toBe(401);
+    expect((await login(next)).status()).toBe(200);
+  } finally {
+    await member.remove();
   }
 });

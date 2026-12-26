@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router';
+import { useEffect, useRef, useState } from 'react';
+import { useBeforeUnload, useBlocker, useSearchParams } from 'react-router';
 import {
   ROLE_RANK,
   USER_ROLES,
@@ -50,6 +50,7 @@ import {
   Dialog,
   DialogBody,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -95,7 +96,8 @@ import { cn } from '@/lib/utils';
 
 const PER_PAGE = 20;
 const SEARCH_DEBOUNCE_MS = 300;
-const ACTION = 'h-11 rounded-button px-4 text-subhead font-medium';
+const ACTION =
+  'h-auto min-h-11 max-w-full whitespace-normal rounded-button px-[min(1rem,4vw)] py-2 text-subhead font-medium';
 
 const ROLE_ICON: Record<UserRole, (props: React.SVGProps<SVGSVGElement>) => React.JSX.Element> = {
   owner: Crown,
@@ -166,7 +168,7 @@ function disabledReasonFor(
   { isSelf, isSoleOwner, canAct }: { isSelf: boolean; isSoleOwner: boolean; canAct: boolean },
 ): string | undefined {
   if (!canAct) return 'You do not have access to this account.';
-  if (isSoleOwner) return 'At least one owner is required. Promote another user first.';
+  if (isSoleOwner) return 'Keep at least one active owner.';
   if (isSelf) return `You can't ${action} your own account while signed in as them.`;
   return undefined;
 }
@@ -186,7 +188,7 @@ function RowActions({
   return (
     <Menu
       onSelect={({ value }) => {
-        if (value === 'edit') onEdit();
+        if (value === 'edit' && canAct) onEdit();
         else if (value === 'toggle-suspend' && !suspendReason) onToggleSuspend();
         else if (value === 'delete' && !deleteReason) onDelete();
       }}
@@ -201,8 +203,8 @@ function RowActions({
           <MoreVertical aria-hidden />
         </Button>
       </MenuTrigger>
-      <MenuContent className="w-56">
-        <MenuItem value="edit">
+      <MenuContent className="w-56 max-w-[90vw] wrap-anywhere">
+        <MenuItem value="edit" disabled={!canAct}>
           <Pencil aria-hidden />
           Edit account
         </MenuItem>
@@ -279,10 +281,10 @@ export function UsersPage() {
   }
 
   useEffect(() => {
-    if (debouncedSearch === urlSearch) return;
+    if (showForm || debouncedSearch === urlSearch) return;
     updateParams({ q: debouncedSearch });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedSearch]);
+  }, [debouncedSearch, showForm]);
 
   const params = {
     page,
@@ -294,15 +296,14 @@ export function UsersPage() {
 
   const users = useUsers(params);
 
-  // How many owners exist in total — not just on this page — so the sole owner's own row can
-  // disable the actions that would leave Platter without one, instead of offering them and
-  // refusing afterwards.
-  const owners = useQuery({
-    queryKey: [...queryKeys.users.all, 'owner-count'] as const,
-    queryFn: () => api.get<Paginated<User>>('/users', { query: { role: 'owner', perPage: 100 } }),
-    staleTime: 30_000,
-  });
-  const ownerCount = owners.data?.meta.total;
+  // Count active owners across the entire installation, independent of list filters.
+  const owners = useUsers({ role: 'owner', suspended: false, perPage: 1 });
+  const ownerCount = owners.isError ? undefined : owners.data?.meta.total;
+  function protectOwner(user: User) {
+    return (
+      !user.suspended && user.role === 'owner' && (ownerCount === undefined || ownerCount <= 1)
+    );
+  }
 
   const create = useCreateUser();
   const update = useUpdateUser();
@@ -317,80 +318,82 @@ export function UsersPage() {
 
   const [formValue, setFormValue] = useState<UserFormValue>(defaultUserFormValue());
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
+  const [issue, setIssue] = useState<string | null>(null);
+  const problem = useRef<HTMLParagraphElement>(null);
+  const [discard, setDiscard] = useState(false);
   const mode = editingUser ? 'edit' : 'create';
-  const localErrors = validateUserForm(formValue, mode);
-  const valid = Object.keys(localErrors).length === 0;
-  const dirty =
-    mode === 'create' ||
-    (editingUser !== null &&
-      Object.keys(buildUpdateUserRequest(formValue, editingUser)).length > 0);
+  const self = Boolean(editingUser && editingUser.id === me?.id);
+  const locked = editingUser && protectOwner(editingUser);
+  const patch = editingUser ? buildUpdateUserRequest(formValue, editingUser) : null;
+  if (self && patch) delete patch.password;
+  const dirty = patch
+    ? Object.keys(patch).length > 0
+    : Boolean(
+        formValue.displayName ||
+        formValue.email ||
+        formValue.username ||
+        formValue.password ||
+        formValue.role !== 'member',
+      );
+  const valid =
+    Object.keys(validateUserForm(formValue, mode)).length === 0 && !(locked && patch?.role);
+  const formPending = create.isPending || update.isPending;
+  const guarded = showForm && (dirty || formPending);
+  const blocker = useBlocker(guarded);
+  useBeforeUnload((event) => {
+    if (guarded) event.preventDefault();
+  });
+  useEffect(() => {
+    if (blocker.state === 'blocked' && (formPending || !showForm)) blocker.reset();
+  }, [blocker, formPending, showForm]);
+  useEffect(() => {
+    if (issue) problem.current?.focus();
+  }, [issue]);
 
   function openCreate() {
-    setEditingUser(null);
     setFormValue(defaultUserFormValue());
-    setFormErrors({});
     setShowForm(true);
   }
 
   function openEdit(user: User) {
     setEditingUser(user);
     setFormValue(userFormValueFromUser(user));
-    setFormErrors({});
     setShowForm(true);
   }
 
   function closeForm() {
     setShowForm(false);
     setEditingUser(null);
+    setFormValue(defaultUserFormValue());
     setFormErrors({});
+    setIssue(null);
+    setDiscard(false);
   }
 
   function submitForm() {
-    if (!valid) return;
-
-    if (editingUser) {
-      const patch = buildUpdateUserRequest(formValue, editingUser);
-      if (Object.keys(patch).length === 0) return;
-      update.mutate(
-        { userId: editingUser.id, patch },
-        {
-          onSuccess: (updated) => {
-            closeForm();
-            toast.create({ title: `${updated.displayName} saved`, type: 'success' });
-          },
-          onError: (cause: unknown) => {
-            setFormErrors(cause instanceof ApiError ? cause.fieldErrors : {});
-            toast.create({
-              title: 'Could not save the account',
-              description: errorMessage(cause),
-              type: 'error',
-            });
-          },
-        },
-      );
-    } else {
-      create.mutate(buildCreateUserRequest(formValue), {
-        onSuccess: (created) => {
-          closeForm();
-          toast.create({ title: `${created.displayName} created`, type: 'success' });
-        },
-        onError: (cause: unknown) => {
-          setFormErrors(cause instanceof ApiError ? cause.fieldErrors : {});
-          toast.create({
-            title: 'Could not create the account',
-            description: errorMessage(cause),
-            type: 'error',
-          });
-        },
-      });
-    }
+    if (!showForm || !valid || !dirty || formPending || discard || blocker.state === 'blocked')
+      return;
+    setIssue(null);
+    const callbacks = {
+      onSuccess: (user: User) => {
+        closeForm();
+        toast.create({
+          title: `${user.displayName} ${editingUser ? 'saved' : 'created'}`,
+          type: 'success',
+        });
+      },
+      onError: (cause: unknown) => {
+        setFormErrors(cause instanceof ApiError ? cause.fieldErrors : {});
+        setIssue(errorMessage(cause));
+      },
+    };
+    if (editingUser && patch) void update.mutate({ userId: editingUser.id, patch }, callbacks);
+    else void create.mutate(buildCreateUserRequest(formValue), callbacks);
   }
-
-  const formPending = create.isPending || update.isPending;
 
   const rowMeta = (user: User) => ({
     isSelf: me?.id === user.id,
-    isSoleOwner: user.role === 'owner' && (ownerCount === undefined || ownerCount <= 1),
+    isSoleOwner: protectOwner(user),
     canAct: me ? !outranks(me.role, user) : false,
   });
 
@@ -407,7 +410,7 @@ export function UsersPage() {
         title="Users"
       >
         <div className="flex flex-wrap items-end gap-3">
-          <Field className="min-w-56 max-w-xs flex-1">
+          <Field className="min-w-[min(100%,14rem)] max-w-xs flex-1">
             <FieldLabel>Search</FieldLabel>
             <div className="relative">
               <Search
@@ -426,10 +429,10 @@ export function UsersPage() {
             </div>
           </Field>
 
-          <Field className="w-auto">
+          <Field className="w-auto min-w-0 max-w-full">
             <FieldLabel>Role</FieldLabel>
             <NativeSelect
-              className="w-40 [&>select]:h-11"
+              className="w-40 max-w-full [&>select]:h-11"
               onChange={(event) => updateParams({ role: event.target.value })}
               size="lg"
               value={roleFilter}
@@ -443,10 +446,10 @@ export function UsersPage() {
             </NativeSelect>
           </Field>
 
-          <Field className="w-auto">
+          <Field className="w-auto min-w-0 max-w-full">
             <FieldLabel>Status</FieldLabel>
             <NativeSelect
-              className="w-40 [&>select]:h-11"
+              className="w-40 max-w-full [&>select]:h-11"
               onChange={(event) => updateParams({ suspended: event.target.value })}
               size="lg"
               value={suspendedFilter}
@@ -626,41 +629,88 @@ export function UsersPage() {
       </PageBody>
 
       {/* -------------------------------------------------------------- Create / edit */}
-      <Dialog onOpenChange={({ open }) => (open ? undefined : closeForm())} open={showForm}>
-        <DialogContent size="lg">
+      <Dialog
+        open={showForm}
+        closeOnEscape={!formPending}
+        closeOnInteractOutside={!formPending}
+        onOpenChange={({ open }) => {
+          if (open || formPending) return;
+          if (dirty) setDiscard(true);
+          else closeForm();
+        }}
+      >
+        <DialogContent
+          size="lg"
+          showCloseButton={!formPending}
+          className="wrap-anywhere [--space:min(1.5rem,5vw)]"
+        >
           <DialogHeader>
-            <DialogTitle className="font-sans text-title-3 font-semibold">
+            <DialogTitle className="line-clamp-2 pe-8 font-sans text-title-3 font-semibold">
               {editingUser ? `Edit ${editingUser.displayName}` : 'New user'}
             </DialogTitle>
           </DialogHeader>
           <DialogBody>
+            {editingUser ? (
+              <DialogDescription className="mb-4 text-subhead text-label-secondary">
+                {editingUser.email}
+              </DialogDescription>
+            ) : null}
+            {issue ? (
+              <p
+                ref={problem}
+                role="alert"
+                tabIndex={-1}
+                className="mb-4 rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-label"
+              >
+                {issue}
+              </p>
+            ) : null}
             <UserForm
               availableRoles={availableRoles}
               fieldErrors={formErrors}
               formId="user-form"
               mode={mode}
-              onChange={setFormValue}
+              pending={formPending}
+              self={self}
+              onChange={(value) => {
+                setFormErrors({});
+                setIssue(null);
+                setFormValue(value);
+              }}
               onSubmit={(event) => {
                 event.preventDefault();
                 submitForm();
               }}
               roleLockedReason={
-                editingUser &&
-                editingUser.role === 'owner' &&
-                (ownerCount === undefined || ownerCount <= 1)
-                  ? 'At least one owner is required. Promote another user to owner first.'
+                locked
+                  ? ownerCount === undefined
+                    ? 'Cannot confirm another active owner.'
+                    : 'Keep at least one active owner. Promote or reactivate another owner first.'
                   : undefined
               }
               value={formValue}
             />
           </DialogBody>
-          <DialogFooter>
-            <Button className={ACTION} onClick={closeForm} variant="outline">
+          <DialogFooter className="flex-wrap">
+            {!valid || !dirty ? (
+              <p
+                className="min-w-0 text-caption text-label-secondary sm:flex-1 sm:basis-40"
+                id="user-form-hint"
+              >
+                {valid
+                  ? 'No changes yet.'
+                  : locked && patch?.role
+                    ? 'The owner count changed. Cancel and reopen this form.'
+                    : 'Complete the required fields.'}
+              </p>
+            ) : null}
+            <Button className={ACTION} onClick={closeForm} disabled={formPending} variant="outline">
               Cancel
             </Button>
             <Button
               className={ACTION}
               disabled={!valid || !dirty}
+              aria-describedby={!valid || !dirty ? 'user-form-hint' : undefined}
               form="user-form"
               isLoading={formPending}
               type="submit"
@@ -670,6 +720,39 @@ export function UsersPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <AlertDialog
+        open={showForm && !formPending && (discard || blocker.state === 'blocked')}
+        onOpenChange={({ open }) => {
+          if (!open) {
+            setDiscard(false);
+            if (blocker.state === 'blocked') blocker.reset();
+          }
+        }}
+      >
+        <AlertDialogContent size="sm" className="wrap-anywhere [--space:min(1.5rem,5vw)]">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="font-sans text-title-3 font-semibold">
+              Discard changes?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              You’ll lose the details you entered for this account.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel className={ACTION}>Keep editing</AlertDialogCancel>
+            <AlertDialogAction
+              className={ACTION}
+              variant="destructive"
+              onClick={() => {
+                closeForm();
+                if (blocker.state === 'blocked') blocker.proceed();
+              }}
+            >
+              Discard changes
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <SuspendDialog onClose={() => setSuspendingUser(null)} user={suspendingUser} />
       <DeleteDialog onClose={() => setDeletingUser(null)} user={deletingUser} />
@@ -684,34 +767,50 @@ function SuspendDialog({ user, onClose }: { user: User | null; onClose: () => vo
   const nextSuspended = user ? !user.suspended : false;
 
   return (
-    <AlertDialog onOpenChange={({ open }) => (open ? undefined : onClose())} open={user !== null}>
-      <AlertDialogContent size="sm">
+    <AlertDialog
+      onOpenChange={({ open }) => {
+        if (!open && !update.isPending) onClose();
+      }}
+      open={user !== null}
+    >
+      <AlertDialogContent className="wrap-anywhere [--space:min(1.5rem,5vw)]" size="sm">
         <AlertDialogHeader>
           <AlertDialogTitle className="font-sans text-title-3 font-semibold">
-            {nextSuspended ? `Suspend ${user?.displayName}?` : `Reactivate ${user?.displayName}?`}
+            {nextSuspended ? 'Suspend account?' : 'Reactivate account?'}
           </AlertDialogTitle>
-          <AlertDialogDescription>
-            {nextSuspended
-              ? 'The user is signed out immediately and cannot sign in until reactivated.'
-              : 'The user can sign in again immediately.'}
-          </AlertDialogDescription>
         </AlertDialogHeader>
-        {nextSuspended && user && user.serverCount > 0 ? (
-          <AlertDialogBody className="text-subhead text-label-secondary">
-            {user.serverCount} {user.serverCount === 1 ? 'server' : 'servers'} they own{' '}
-            {user.serverCount === 1 ? 'stops' : 'stop'} too — Platter shuts each one down as part of
-            the suspension. Nothing is deleted, and un-suspending the account does not start them
-            back up on its own.
-          </AlertDialogBody>
-        ) : null}
+        <AlertDialogBody
+          tabIndex={0}
+          role="region"
+          aria-label="Account access details"
+          className="flex flex-col gap-3 text-subhead text-label-secondary focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
+        >
+          <AlertDialogDescription className="text-label">
+            <strong className="font-medium">{user?.displayName}</strong> ({user?.email})
+          </AlertDialogDescription>
+          <p>
+            {nextSuspended
+              ? 'Suspension signs this user out everywhere and blocks their API keys until reactivation.'
+              : 'This user can sign in and use their existing API keys again. Their servers stay suspended.'}
+          </p>
+          {nextSuspended && user && user.serverCount > 0 ? (
+            <p>
+              Platter suspends {user.serverCount} {user.serverCount === 1 ? 'server' : 'servers'}{' '}
+              they own and tries to stop them. Check any running servers afterward. Reactivate
+              servers separately.
+            </p>
+          ) : null}
+        </AlertDialogBody>
         <AlertDialogFooter>
-          <AlertDialogCancel className={ACTION}>Cancel</AlertDialogCancel>
+          <AlertDialogCancel className={ACTION} disabled={update.isPending}>
+            Cancel
+          </AlertDialogCancel>
           <AlertDialogAction
             className={ACTION}
             isLoading={update.isPending}
             onClick={() => {
-              if (!user) return;
-              update.mutate(
+              if (!user || update.isPending) return;
+              void update.mutate(
                 { userId: user.id, patch: { suspended: nextSuspended } },
                 {
                   onSuccess: () => {
@@ -747,6 +846,7 @@ function SuspendDialog({ user, onClose }: { user: User | null; onClose: () => vo
 function DeleteDialog({ user, onClose }: { user: User | null; onClose: () => void }) {
   const queryClient = useQueryClient();
   const remove = useDeleteUser();
+  const deleting = useRef(false);
   const [transferTo, setTransferTo] = useState('');
   const owesServers = (user?.serverCount ?? 0) > 0;
 
@@ -760,61 +860,88 @@ function DeleteDialog({ user, onClose }: { user: User | null; onClose: () => voi
       api.get<Paginated<User>>('/users', { query: { perPage: 100, suspended: false } }),
     enabled: owesServers,
   });
-  const options = (candidates.data?.data ?? []).filter((candidate) => candidate.id !== user?.id);
+  const options = (candidates.data?.data ?? []).filter(
+    (candidate) => !candidate.suspended && candidate.id !== user?.id,
+  );
 
-  const canSubmit = !owesServers || transferTo !== '';
+  const canSubmit = !owesServers || options.some((candidate) => candidate.id === transferTo);
 
   return (
-    <AlertDialog onOpenChange={({ open }) => (open ? undefined : onClose())} open={user !== null}>
-      <AlertDialogContent size="sm">
+    <AlertDialog
+      onOpenChange={({ open }) => {
+        if (!open && !deleting.current) onClose();
+      }}
+      open={user !== null}
+    >
+      <AlertDialogContent className="wrap-anywhere [--space:min(1.5rem,5vw)]" size="sm">
         <AlertDialogHeader>
           <AlertDialogTitle className="font-sans text-title-3 font-semibold">
-            Delete {user?.displayName}?
+            Delete account?
           </AlertDialogTitle>
-          <AlertDialogDescription>
-            This permanently removes the account, its sessions and its API keys. It cannot be
-            undone.
-          </AlertDialogDescription>
         </AlertDialogHeader>
-        {owesServers && user ? (
-          <AlertDialogBody className="flex flex-col gap-3">
-            <p className="text-subhead text-label-secondary">
-              {user.displayName} owns {user.serverCount}{' '}
-              {user.serverCount === 1 ? 'server' : 'servers'}. Platter will not delete an account
-              that still owns servers — choose who receives them.
-            </p>
-            <Field required>
-              <FieldLabel>Reassign their servers to</FieldLabel>
-              <NativeSelect
-                className="w-full [&>select]:h-11"
-                onChange={(event) => setTransferTo(event.target.value)}
-                size="lg"
-                value={transferTo}
-              >
-                <NativeSelectOption value="">Choose an account</NativeSelectOption>
-                {options.map((candidate) => (
-                  <NativeSelectOption key={candidate.id} value={candidate.id}>
-                    {candidate.displayName} ({candidate.email})
-                  </NativeSelectOption>
-                ))}
-              </NativeSelect>
-            </Field>
-          </AlertDialogBody>
-        ) : null}
+        <AlertDialogBody
+          tabIndex={0}
+          role="region"
+          aria-label="Account deletion details"
+          className="flex flex-col gap-3 text-subhead text-label-secondary focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
+        >
+          <AlertDialogDescription className="text-label">
+            <strong className="font-medium">{user?.displayName}</strong> ({user?.email})
+          </AlertDialogDescription>
+          <p>This permanently removes the account, its sessions and its API keys.</p>
+          {owesServers && user ? (
+            <>
+              <p>
+                Choose who receives the {user.serverCount}{' '}
+                {user.serverCount === 1 ? 'server' : 'servers'} this user owns.
+              </p>
+              {candidates.isError ? (
+                <ErrorState
+                  error={candidates.error}
+                  variant="inline"
+                  onRetry={() => void candidates.refetch()}
+                />
+              ) : null}
+              <Field required>
+                <FieldLabel>Reassign their servers to</FieldLabel>
+                <NativeSelect
+                  className="w-full [&>select]:h-11"
+                  disabled={remove.isPending}
+                  onChange={(event) => setTransferTo(event.target.value)}
+                  size="lg"
+                  value={transferTo}
+                >
+                  <NativeSelectOption value="">Choose an account</NativeSelectOption>
+                  {options.map((candidate) => (
+                    <NativeSelectOption key={candidate.id} value={candidate.id}>
+                      {candidate.displayName} ({candidate.email})
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </Field>
+            </>
+          ) : null}
+        </AlertDialogBody>
         <AlertDialogFooter>
-          <AlertDialogCancel className={ACTION}>Keep the account</AlertDialogCancel>
+          <AlertDialogCancel className={ACTION} disabled={remove.isPending}>
+            Keep the account
+          </AlertDialogCancel>
           <AlertDialogAction
             className={ACTION}
             disabled={!canSubmit}
             isLoading={remove.isPending}
             onClick={() => {
-              if (!user) return;
+              if (!user || deleting.current || !canSubmit) return;
+              deleting.current = true;
               remove.mutate(
                 { userId: user.id, ...(transferTo ? { transferTo } : {}) },
                 {
                   onSuccess: () => {
                     onClose();
                     toast.create({ title: `Deleted ${user.displayName}`, type: 'success' });
+                  },
+                  onSettled: () => {
+                    deleting.current = false;
                   },
                   onError: (cause: unknown) => {
                     // The API's own message already names what happened and, for both cases
