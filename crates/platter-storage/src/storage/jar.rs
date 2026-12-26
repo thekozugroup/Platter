@@ -51,7 +51,7 @@ pub(super) struct Install {
     pub previous: Option<Fingerprint>,
 }
 
-fn validate(path: &Path) -> Result<()> {
+pub(super) fn validate(path: &Path) -> Result<()> {
     browser::validate(path)?;
     let (parent, leaf) = browser::split(path)?;
     let name = leaf.to_str().ok_or(INVALID)?;

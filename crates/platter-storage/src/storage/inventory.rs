@@ -1,14 +1,13 @@
 //! Inspect one private, flat backup directory. No file payloads, arbitrary
 //! paths, recursive walks or authority to modify storage.
-use super::{CHANGED, DIRECTORY, UNSAFE, caller_connected, open_if_present, storage_id, teardown};
+use super::observation::{folder, regular, same};
+use super::{CHANGED, DIRECTORY, caller_connected, open_if_present, storage_id};
 use crate::{Error, Result};
-use rustix::fs::{self, AtFlags, Dir, FileType, Stat};
+use rustix::fs::{self, AtFlags, Dir, Stat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::ffi::CString;
 use std::fs::File;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 // Normal installations have at most 50 rows. Bound work for older databases
@@ -54,61 +53,11 @@ struct Issue {
     expected_size_bytes: Option<u64>,
 }
 
-fn same(a: &Stat, b: &Stat) -> bool {
-    a.st_dev == b.st_dev
-        && a.st_ino == b.st_ino
-        && a.st_size == b.st_size
-        && a.st_ctime == b.st_ctime
-        && a.st_ctime_nsec == b.st_ctime_nsec
-        && a.st_mtime == b.st_mtime
-        && a.st_mtime_nsec == b.st_mtime_nsec
-}
-
 fn open(root: &Path, id: &str) -> Result<Option<File>> {
     let Some(parent) = open_if_present(root, DIRECTORY)? else {
         return Ok(None);
     };
-    let info = match fs::statat(&parent, id, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => return Ok(None),
-        other => other?,
-    };
-    if FileType::from_raw_mode(info.st_mode) != FileType::Directory
-        || info.st_dev != fs::fstat(&parent)?.st_dev
-    {
-        return Err(UNSAFE);
-    }
-    let id = CString::new(id).map_err(|_| Error::REQUEST)?;
-    let fd = teardown::checked_open(parent.as_fd(), &id, DIRECTORY).map_err(|_| UNSAFE)?;
-    if !same(&info, &fs::fstat(&fd)?) {
-        return Err(CHANGED);
-    }
-    Ok(Some(fd.into()))
-}
-
-fn regular(dir: &File, name: &str, stat: &Stat) -> Result<bool> {
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_nlink != 1
-        || stat.st_dev != fs::fstat(dir)?.st_dev
-    {
-        return Ok(false);
-    }
-    // statat alone cannot distinguish a bind mount of a file on the same
-    // device. O_PATH never opens its contents, even if the type changes.
-    #[cfg(target_os = "linux")]
-    {
-        use fs::OFlags;
-        let name = CString::new(name).map_err(|_| Error::REQUEST)?;
-        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let Ok(fd) = teardown::checked_open(dir.as_fd(), &name, flags) else {
-            return Ok(false);
-        };
-        if !same(stat, &fs::fstat(&fd)?) {
-            return Err(CHANGED);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    let _ = name;
-    Ok(true)
+    folder(&parent, id)
 }
 
 #[derive(Default)]

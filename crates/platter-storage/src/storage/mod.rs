@@ -9,6 +9,8 @@ mod ignore;
 pub(crate) mod inventory;
 pub(crate) mod jar;
 pub(crate) mod list;
+mod observation;
+pub(crate) mod packjars;
 pub(crate) mod roster;
 mod stage;
 pub(crate) mod stream;
@@ -196,6 +198,9 @@ pub fn run(request: Request) -> Result<Output> {
         Request::Inventory(options) => return inventory::read(options).map(Output::Inventory),
         Request::List(options) => return list::read(options).map(Output::List),
         Request::Roster { root, scope } => return roster::read(&root, scope).map(Output::Roster),
+        Request::Checkpackjars { root, entries } => {
+            return packjars::read(&root, &entries).map(Output::PackJars);
+        }
         Request::Verifyjar { root, entries } => {
             return jar::verify(&root, &entries).map(Output::Verification);
         }

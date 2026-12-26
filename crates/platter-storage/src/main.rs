@@ -11,6 +11,8 @@
 //!   {"op":"delete","root":"/data/servers/srv_abc","paths":["a","b"]}
 //!   {"op":"removejar","root":"/data/servers/srv_abc","path":"mods/a.jar",
 //!    "expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}
+//!   {"op":"checkpackjars","root":"/data/servers/srv_abc","entries":[
+//!    {"path":"mods/a.jar","expected":{"sizeBytes":123,"sha512":"<hex>"}}]}
 //!   {"op":"verifyjar","root":"/data/servers/srv_abc","entries":[
 //!    {"path":"mods/a.jar","expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}]}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
@@ -53,6 +55,9 @@
 //! mandatory for replacement and forbidden for createOnly. Verified writes
 //! additionally return both computed digests. Removejar returns {removed,
 //! warning?} and never removes a directory or follows a link.
+//! Checkpackjars checks 1..2048 required direct mods/*.jar entries,
+//! at most 256 MiB each, 4 GiB total. The ordered results contain no paths
+//! or hashes. Incomplete checks leave unverifiable items unchecked.
 //! Verifyjar reads 1..64 existing artifacts, at most 2 GiB combined. Sizes
 //! must be known. Check data.verified, not just ok: a missing or changed
 //! entry returns {verified:false,index} with its zero-based request index.
@@ -133,6 +138,11 @@ enum Request {
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Write(storage::stream::WriteOptions),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Checkpackjars {
+        root: PathBuf,
+        entries: Vec<storage::packjars::Entry>,
+    },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Verifyjar {
         root: PathBuf,
@@ -256,6 +266,8 @@ enum Output {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Removed(storage::jar::Removed),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    PackJars(storage::packjars::Report),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Verification(storage::jar::Verification),
 }
 
@@ -316,9 +328,13 @@ fn run() -> Result<Output> {
         return Err(Error::REQUEST);
     }
     let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::REQUEST)?;
-    if bytes.len() > 96 * 1024
-        && !matches!(request, Request::Compress { .. } | Request::Delete { .. })
-    {
+    let limit = match &request {
+        Request::Compress { .. } | Request::Delete { .. } => MAX_INPUT,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Request::Checkpackjars { .. } => 2 * 1024 * 1024,
+        _ => 96 * 1024,
+    };
+    if bytes.len() > limit {
         return Err(Error::REQUEST);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]

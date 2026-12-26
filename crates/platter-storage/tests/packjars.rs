@@ -1,0 +1,191 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+use rustix::fs::{CWD, Mode, mkfifoat};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha512};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+fn invoke(input: &[u8]) -> Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_platter-storage"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert!(result.stdout.len() < 64 * 1024);
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+fn check(root: &Path, entries: Value) -> Value {
+    let request = json!({"op":"checkpackjars","root":root,"entries":entries});
+    let result = invoke(&serde_json::to_vec(&request).unwrap());
+    let text = result.to_string();
+    assert!(!text.contains(root.to_str().unwrap()));
+    assert!(!text.contains("mods/"));
+    assert!(!text.contains("private"));
+    result
+}
+
+fn entry(path: &str, data: &[u8]) -> Value {
+    json!({"path":path, "expected":{"sizeBytes":data.len(),"sha512":format!("{:X}", Sha512::digest(data))}})
+}
+
+#[test]
+fn reports_required_items_in_order_and_hashes_only_size_matches() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("mods");
+    fs::create_dir(&dir).unwrap();
+    let data = vec![5; 1024 * 1024 + 7];
+    fs::write(dir.join("☀ + (2).JAR"), &data).unwrap();
+    fs::write(dir.join("wrong.jar"), b"xyz").unwrap();
+    fs::File::create(dir.join("large.jar"))
+        .unwrap()
+        .set_len(300 * 1024 * 1024)
+        .unwrap();
+    fs::write(dir.join("optional.jar"), b"private").unwrap();
+    mkfifoat(CWD, root.path().join("world"), Mode::RWXU).unwrap();
+    let result = check(
+        root.path(),
+        json!([
+            entry("mods/large.jar", b"abc"),
+            entry("mods/☀ + (2).JAR", &data),
+            entry("mods/gone.jar", b"abc"),
+            entry("mods/wrong.jar", b"abc")
+        ]),
+    );
+    assert_eq!(
+        result,
+        json!({"ok":true,"data":{
+            "complete":true,"hashedBytes":data.len()+3,
+            "results":["size_mismatch","matched","missing","checksum_mismatch"]
+        }})
+    );
+    assert_eq!(fs::read(dir.join("wrong.jar")).unwrap(), b"xyz");
+    assert_eq!(fs::read(dir.join("optional.jar")).unwrap(), b"private");
+}
+
+#[test]
+fn reports_unsafe_entries_without_opening_targets() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("mods");
+    fs::create_dir(&dir).unwrap();
+    let target = root.path().join("private");
+    fs::write(&target, b"abc").unwrap();
+    symlink(&target, dir.join("link.jar")).unwrap();
+    symlink(dir.join("absent"), dir.join("dangling.jar")).unwrap();
+    fs::hard_link(&target, dir.join("hard.jar")).unwrap();
+    fs::create_dir(dir.join("folder.jar")).unwrap();
+    mkfifoat(CWD, dir.join("fifo.jar"), Mode::RWXU).unwrap();
+    let entries = ["link", "dangling", "hard", "folder", "fifo"]
+        .map(|name| entry(&format!("mods/{name}.jar"), b"abc"));
+    assert_eq!(
+        check(root.path(), json!(entries)),
+        json!({"ok":true,"data":{
+            "complete":true,"hashedBytes":0,"results":vec!["unsafe";5]
+        }})
+    );
+}
+
+#[test]
+fn missing_mods_directory_is_never_created_and_redirects_are_refused() {
+    let root = TempDir::new().unwrap();
+    let server = root.path().join("srv_fixture");
+    let mods = server.join("mods");
+    let input = json!([entry("mods/private.jar", b"abc")]);
+    fs::create_dir(&server).unwrap();
+    assert_eq!(
+        check(&server, input.clone()),
+        json!({"ok":true,"data":{
+            "complete":true,"hashedBytes":0,"results":["missing"]
+        }})
+    );
+    assert!(!mods.exists());
+    fs::write(root.path().join("private.jar"), b"abc").unwrap();
+    symlink(root.path(), &mods).unwrap();
+    assert_eq!(check(&server, input.clone())["ok"], false);
+    fs::remove_file(&mods).unwrap();
+    fs::write(&mods, b"private").unwrap();
+    assert_eq!(check(&server, input.clone())["ok"], false);
+    fs::remove_file(&mods).unwrap();
+    let alias = root.path().join("alias");
+    symlink(&server, &alias).unwrap();
+    for blocked in [
+        alias,
+        server.join("."),
+        server.join(".."),
+        root.path().join("absent"),
+    ] {
+        assert_eq!(check(&blocked, input.clone())["ok"], false);
+    }
+}
+
+#[test]
+fn rejects_ambiguous_paths_untrusted_fields_and_weak_metadata() {
+    let root = TempDir::new().unwrap();
+    let invalid = |entries| assert_eq!(check(root.path(), entries)["code"], "bad_request");
+    for path in [
+        "mods/a.zip",
+        "plugins/a.jar",
+        "mods/sub/file.jar",
+        "mods//file.jar",
+        "mods/a\\b.jar",
+        "mods/../file.jar",
+        "mods/.hidden.jar",
+        "mods/ name.jar",
+        "mods/a:b.jar",
+        "mods/t\u{202e}.jar",
+        "mods/a\u{0085}.jar",
+        "mods/a\u{200b}.jar",
+        &format!("mods/{}.jar", "a".repeat(197)),
+        &format!("mods/{}.jar", "界".repeat(84)),
+    ] {
+        invalid(json!([entry(path, b"abc")]));
+    }
+    invalid(json!([]));
+    invalid(json!([
+        entry("mods/Ü.jar", b"a"),
+        entry("mods/ü.jar", b"a")
+    ]));
+    invalid(json!([entry("mods/empty.jar", b"")]));
+    invalid(json!([{"path":"mods/a.jar","expected":{"sizeBytes":1,"sha1":"a".repeat(40)}}]));
+    let mut row = entry("mods/a.jar", b"a");
+    row["optional"] = json!(true);
+    invalid(json!([row]));
+    for digest in ["Z".repeat(128), "a".repeat(127)] {
+        invalid(json!([{"path":"mods/a.jar","expected":{"sizeBytes":1,"sha512":digest}}]));
+    }
+}
+
+#[test]
+fn bounds_count_and_bytes_before_touching_any_content() {
+    let root = TempDir::new().unwrap();
+    let run = |count: usize, size: u64| {
+        let rows: Vec<_> = (0..count).map(|i|json!({
+            "path":format!("mods/name-{i}.jar"),"expected":{"sizeBytes":size,"sha512":"a".repeat(128)}
+        })).collect();
+        check(root.path(), json!(rows))
+    };
+    let maximum = 256 * 1024 * 1024;
+    assert_eq!(run(16, maximum)["data"]["complete"], true);
+    assert_eq!(
+        run(2048, 1)["data"]["results"],
+        json!(vec!["missing"; 2048])
+    );
+    for result in [run(17, maximum), run(1, maximum + 1), run(2049, 1)] {
+        assert_eq!(result["code"], "payload_too_large");
+    }
+    let mut input = serde_json::to_vec(
+        &json!({"op":"checkpackjars","root":root.path(),"entries":[entry("mods/a.jar",b"x")]}),
+    )
+    .unwrap();
+    input.resize(2 * 1024 * 1024, b' ');
+    assert_eq!(invoke(&input)["ok"], true);
+    input.push(b' ');
+    assert_eq!(invoke(&input)["code"], "bad_request");
+}
