@@ -68,6 +68,8 @@
 //! Checkpackjars checks 1..2048 required direct mods/*.jar entries,
 //! at most 256 MiB each, 4 GiB total. The ordered results contain no paths
 //! or hashes. Incomplete checks leave unverifiable items unchecked.
+//! Optional versionId (8 alphanumeric bytes) also compares the fixed installer
+//! record and permits an empty JAR plan, which always has complete=false.
 //! checkPackConfig inspects only config/ and defaultconfigs/ from a private
 //! comparison plan. At least one of current/target is required per entry.
 //! Max 512 files and 256 MiB per side. Returns aggregate counts and bounded
@@ -164,6 +166,8 @@ enum Request {
     Checkpackjars {
         root: PathBuf,
         entries: Vec<storage::packjars::Entry>,
+        #[serde(rename = "versionId")]
+        version_id: Option<String>,
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Verifyjar {

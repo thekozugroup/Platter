@@ -1,7 +1,7 @@
 //! Compare only the required direct mod JARs selected by platter-modpacks.
 //! No directory enumeration, optional artifacts, writes, or executable loading.
 use super::observation::{Hash, server_dir};
-use super::{CHANGED, caller_connected, jar, observation};
+use super::{CHANGED, caller_connected, installer, jar, observation};
 use crate::{Error, Result};
 use rustix::fs::Stat;
 use serde::{Deserialize, Serialize};
@@ -48,14 +48,13 @@ pub(crate) struct Report {
     complete: bool,
     hashed_bytes: u64,
     results: Vec<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installer_record: Option<installer::Record>,
 }
 
 // The provider worker filters for required server items. Keep this boundary
 // independent: never allow a modpack name to select a world or plugin file.
 fn validate(entries: &[Entry]) -> Result<(Vec<&str>, u64)> {
-    if entries.is_empty() {
-        return Err(Error::REQUEST);
-    }
     if entries.len() > 2048 {
         return Err(LIMIT);
     }
@@ -125,22 +124,47 @@ fn hash(
     )
 }
 
-pub(crate) fn read(root: &Path, entries: &[Entry]) -> Result<Report> {
+pub(crate) fn read(root: &Path, entries: &[Entry], version_id: Option<&str>) -> Result<Report> {
+    if (entries.is_empty() && version_id.is_none())
+        || version_id.is_some_and(|id| !installer::valid_id(id))
+    {
+        return Err(Error::REQUEST);
+    }
     let start = Instant::now();
     let (names, total) = validate(entries)?;
     let until = start + hash_budget(total);
-    check(root, entries, &names, until, until + Duration::from_secs(2))
+    check(
+        root,
+        entries,
+        &names,
+        version_id,
+        until,
+        until + Duration::from_secs(2),
+    )
 }
 
 fn check(
     root: &Path,
     entries: &[Entry],
     names: &[&str],
+    version_id: Option<&str>,
     until: Instant,
     deadline: Instant,
 ) -> Result<Report> {
     caller_connected()?;
     let server = server_dir(root)?;
+    let record = version_id.map(|id| installer::Snapshot::read(&server, id));
+    let confirm = || {
+        record.map(|read| read.map_or(installer::Record::Unavailable, |s| s.confirm(root, &server)))
+    };
+    if entries.is_empty() {
+        return Ok(Report {
+            complete: false,
+            hashed_bytes: 0,
+            results: vec![],
+            installer_record: confirm(),
+        });
+    }
     let directory = observation::folder(&server.file, "mods")?;
     let stamp = directory.as_ref().map(|d| d.stamp);
     let mut results = vec![Status::Unchecked; entries.len()];
@@ -203,6 +227,7 @@ fn check(
         complete: !results.contains(&Status::Unchecked),
         hashed_bytes,
         results,
+        installer_record: confirm(),
     })
 }
 
@@ -288,7 +313,7 @@ mod tests {
         let (names, _) = validate(&entries).unwrap_or_else(|e| panic!("{}", e.message));
         let now = Instant::now();
         for (work, verify, bytes) in [(now, now, 0), (now + Duration::from_secs(10), now, 3)] {
-            let r = check(temp.path(), &entries, &names, work, verify)
+            let r = check(temp.path(), &entries, &names, None, work, verify)
                 .unwrap_or_else(|err| panic!("{}", err.message));
             assert_eq!(r.hashed_bytes, bytes);
             assert!(!r.complete);

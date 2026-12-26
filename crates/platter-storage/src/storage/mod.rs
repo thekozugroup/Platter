@@ -6,6 +6,7 @@ mod backup;
 mod browser;
 pub(crate) mod edit;
 mod ignore;
+mod installer;
 pub(crate) mod inventory;
 pub(crate) mod jar;
 pub(crate) mod list;
@@ -206,8 +207,12 @@ pub fn run(request: Request) -> Result<Output> {
         Request::CheckPackConfig { root, plan } => {
             return packconfig::read(&root, plan).map(Output::PackConfig);
         }
-        Request::Checkpackjars { root, entries } => {
-            return packjars::read(&root, &entries).map(Output::PackJars);
+        Request::Checkpackjars {
+            root,
+            entries,
+            version_id,
+        } => {
+            return packjars::read(&root, &entries, version_id.as_deref()).map(Output::PackJars);
         }
         Request::Verifyjar { root, entries } => {
             return jar::verify(&root, &entries).map(Output::Verification);

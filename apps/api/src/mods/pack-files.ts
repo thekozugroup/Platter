@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   excludedModpackFilesSchema,
+  modpackFileCheckSchema,
   type CheckModpackFilesRequest,
   type ModpackFileCheck,
 } from '@platter/shared';
@@ -57,6 +58,7 @@ const planSchema = z
 type Plan = z.infer<typeof planSchema>;
 
 const scanSchema = z.object({
+  installerRecord: modpackFileCheckSchema.shape.installerRecord,
   complete: z.boolean(),
   hashedBytes: z.number().int().min(0).max(MAX_BYTES),
   results: z
@@ -66,10 +68,11 @@ const scanSchema = z.object({
     .max(MAX_JARS),
 });
 
-async function scan(serverId: string, plan: Plan, signal: AbortSignal) {
-  if (!plan.entries.length) return { complete: false, hashedBytes: 0, results: [] };
+async function scan(serverId: string, versionId: string, plan: Plan, signal: AbortSignal) {
+  // Even a release with no comparable JARs can have an installer record.
   const request = JSON.stringify({
     op: 'checkpackjars',
+    versionId,
     root: serverDataDir(serverId),
     entries: plan.entries,
   });
@@ -106,7 +109,7 @@ export function checkRequiredMods(
     async (plan, combined) => {
       // A slow download can outlive a pin change or a permission grant.
       await assertCurrent(combined);
-      const disk = await scan(serverId, plan, combined);
+      const disk = await scan(serverId, input.expectedVersion, plan, combined);
       await assertCurrent(combined);
       const issues = { missing: group(), changed: group(), unsafe: group(), unchecked: group() };
       let matched = 0;
@@ -131,7 +134,9 @@ export function checkRequiredMods(
         checkedAt: new Date().toISOString(),
         projectId: input.projectId,
         versionId: input.expectedVersion,
+        installerRecord: disk.installerRecord,
         complete:
+          plan.entries.length > 0 &&
           disk.complete &&
           issues.unchecked.count === 0 &&
           issues.unsafe.count === 0 &&

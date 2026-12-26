@@ -276,6 +276,8 @@ export const modpackFileCheckSchema = z.object({
   projectId: modpackProjectIdSchema,
   versionId: modpackVersionIdSchema,
   checkedAt: isoDateSchema,
+  /** Local installer metadata is advisory. It cannot establish that the game started. */
+  installerRecord: z.enum(['same', 'different', 'missing', 'unavailable']).optional(),
   /** All eligible required JARs were inspected and none had to be excluded. */
   complete: z.boolean(),
   /** Required direct JARs eligible for an exact hash check, excluding the categories below. */

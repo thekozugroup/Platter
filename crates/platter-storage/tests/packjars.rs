@@ -238,3 +238,105 @@ fn bounds_count_and_bytes_before_touching_any_content() {
     input.push(b' ');
     assert_eq!(invoke(&input)["code"], "bad_request");
 }
+
+const INSTALLER: &str = ".modrinth-modpack-manifest.json";
+
+fn check_record(root: &Path, entries: Value, id: &str) -> Value {
+    let request = json!({"op":"checkpackjars","root":root,"entries":entries,"versionId":id});
+    let result = invoke(&serde_json::to_vec(&request).unwrap());
+    let text = result.to_string();
+    for private in [
+        "manifest",
+        "private",
+        "mods/",
+        "Pack1234",
+        "Other123",
+        root.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(private));
+    }
+    result
+}
+
+#[test]
+fn reports_only_the_advisory_install_record_even_for_an_empty_plan() {
+    let root = TempDir::new().unwrap();
+    let marker = root.path().join(INSTALLER);
+    let check = || check_record(root.path(), json!([]), "Pack1234");
+    assert_eq!(
+        check()["data"],
+        json!({"complete":false, "hashedBytes":0, "results":[], "installerRecord":"missing"})
+    );
+    for (id, status) in [
+        ("Pack1234", "same"),
+        ("pack1234", "different"),
+        ("Other123", "different"),
+        ("invalid", "unavailable"),
+    ] {
+        let source = json!({
+            "versionId": id, "files":["private", "mods/private.jar"],
+            "dependencies":{"fabric-loader":"0.17.5","minecraft":"1.21.1"},
+            "projectSlug":"private"
+        })
+        .to_string();
+        fs::write(&marker, &source).unwrap();
+        assert_eq!(check()["data"]["installerRecord"], status);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), source);
+    }
+    for bad in ["Pack123!", "Pack12345", "", "release1.0"] {
+        assert_eq!(
+            check_record(root.path(), json!([]), bad)["code"],
+            "bad_request"
+        );
+    }
+}
+
+#[test]
+fn bad_installer_metadata_never_discards_valid_jar_results() {
+    let root = TempDir::new().unwrap();
+    let marker = root.path().join(INSTALLER);
+    fs::create_dir(root.path().join("mods")).unwrap();
+    fs::write(root.path().join("mods/a.jar"), b"ok").unwrap();
+    let entries = json!([entry("mods/a.jar", b"ok")]);
+    let inspect = || {
+        let result = check_record(root.path(), entries.clone(), "Pack1234");
+        assert_eq!(
+            result["data"],
+            json!({"complete":true, "hashedBytes":2,"results":["matched"], "installerRecord":"unavailable"})
+        );
+    };
+    let valid = br#"{"versionId":"Pack1234"}"#;
+    for data in [
+        b"".as_slice(),
+        b"{}",
+        br#"["Pack1234"]"#,
+        br#"{"versionId":"Pack1234","versionId":"Other123"}"#,
+        br#"{"versionId":"Pack1234"}trailing"#,
+        b"{\"versionId\":\"Pack1234\",\"extra\":\"\xff\"}",
+    ] {
+        fs::write(&marker, data).unwrap();
+        inspect();
+    }
+    let mut oversized = valid.to_vec();
+    oversized.resize(1024 * 1024 + 1, b' ');
+    fs::write(&marker, oversized).unwrap();
+    inspect();
+    fs::remove_file(&marker).unwrap();
+    let other = root.path().join("private");
+    fs::write(&other, valid).unwrap();
+    symlink(&other, &marker).unwrap();
+    inspect();
+    fs::remove_file(&marker).unwrap();
+    fs::hard_link(&other, &marker).unwrap();
+    inspect();
+    fs::remove_file(&marker).unwrap();
+    mkfifoat(CWD, &marker, Mode::RUSR).unwrap();
+    inspect();
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    inspect();
+    assert_eq!(
+        check(root.path(), entries)["data"],
+        json!({"complete":true, "hashedBytes":2, "results":["matched"]})
+    );
+}

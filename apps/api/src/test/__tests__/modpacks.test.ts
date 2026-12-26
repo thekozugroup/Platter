@@ -1103,6 +1103,42 @@ describe('Modrinth file comparison', () => {
       expect(await readFile(join(dir, 'edited.jar'), 'utf8')).toBe('other');
       expect(await prisma.server.findUnique({ where: { id } })).toEqual(before);
     });
+    it('separates local installer evidence from identical JARs and keeps the record private', async () => {
+      const single = indexArchive([row('match')]);
+      const { id, dir } = await server(single);
+      const marker = join(serverDataDir(id), '.modrinth-modpack-manifest.json');
+      await writeFile(join(dir, 'match.jar'), content);
+      for (const [versionId, installerRecord] of [
+        [undefined, 'missing'],
+        ['Other123', 'different'],
+        [old.id, 'same'],
+        ['invalid', 'unavailable'],
+      ] as const) {
+        if (versionId) await writeFile(marker, JSON.stringify({ versionId, files: ['private'] }));
+        const result = await verify(id, { currentSize: single.length });
+        expect(result.statusCode, result.body).toBe(200);
+        expect(result.json()).toMatchObject({ complete: true, matched: 1, installerRecord });
+        expect(result.body).not.toMatch(/Other123|private|manifest|invalid/);
+      }
+    });
+
+    it('compares the installer record even when there are no eligible JARs', async () => {
+      const bytes = indexArchive([row('client', 'unsupported')]);
+      const { id } = await server(bytes);
+      await writeFile(
+        join(serverDataDir(id), '.modrinth-modpack-manifest.json'),
+        JSON.stringify({ versionId: old.id }),
+      );
+      const result = await verify(id, { currentSize: bytes.length });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json()).toMatchObject({
+        complete: false,
+        expected: 0,
+        matched: 0,
+        installerRecord: 'same',
+      });
+    });
+
     it('distinguishes a clean hash check from an empty or partial index and caps previews', async () => {
       const single = indexArchive([row('match')]);
       const { id, dir } = await server(single);
