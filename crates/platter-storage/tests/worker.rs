@@ -846,3 +846,213 @@ fn list_retains_the_page_across_batches_and_reports_the_full_legacy_count() {
     assert_eq!(page["entries"].as_array().unwrap().len(), 4096);
     assert_eq!(page["entries"][4095]["name"], "world4095.dat");
 }
+
+impl Fixture {
+    fn pack(&self, paths: &[&str], destination: &str, max_bytes: u64) -> Value {
+        run(json!({"op":"compress", "root":self.root, "paths":paths,
+            "destination":destination, "maxBytes":max_bytes}))
+    }
+
+    fn unpack(&self, archive: &str, destination: &str, max_bytes: u64) -> Value {
+        run(json!({"op":"extract", "root":self.root, "archive":archive,
+            "destination":destination, "maxBytes":max_bytes}))
+    }
+}
+
+#[test]
+fn browser_round_trips_nested_selections_and_whole_root_without_including_the_output() {
+    use std::os::unix::fs::PermissionsExt;
+    for paths in [
+        &[""][..],
+        &["world", "extra"],
+        &["world/level.dat", "extra"],
+    ] {
+        let f = Fixture::new();
+        let root_ino = f.root.metadata().unwrap().ino();
+        let source = f.root.join("world/level.dat");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o751)).unwrap();
+        let name = "world/manual.tar.gz";
+        let saved = f.pack(paths, name, 7);
+        assert_eq!(saved["ok"], true, "{saved}");
+        let bytes = fs::read(f.root.join(name)).unwrap();
+        assert_eq!(saved["data"]["bytes"], bytes.len());
+        assert_eq!(
+            saved["data"]["checksum"],
+            format!("{:x}", Sha256::digest(&bytes))
+        );
+        let extracted = f.unpack(name, "restored", 7);
+        assert_eq!(extracted["ok"], true, "{extracted}");
+        let file = f.root.join("restored/world/level.dat");
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o751);
+        assert_eq!(
+            file.metadata().unwrap().mtime(),
+            source.metadata().unwrap().mtime()
+        );
+        assert_eq!(fs::read(f.root.join("restored/extra")).unwrap(), b"keep");
+        assert!(!f.root.join("restored").join(name).exists());
+        assert_eq!(f.root.metadata().unwrap().ino(), root_ino);
+        f.no_staging();
+    }
+}
+
+#[test]
+fn browser_plain_tar_and_gzip_merge_only_missing_subtrees_and_preserve_shared_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut tar = tree();
+    append(&mut tar, "world/new", EntryType::Regular, b"new");
+    append(&mut tar, "logs/info", EntryType::Regular, b"data");
+    let raw = tar.into_inner().unwrap();
+    for bytes in [&raw, &compress(&raw)] {
+        let f = Fixture::new();
+        let shared = f.root.join("world");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::remove_file(shared.join("level.dat")).unwrap();
+        let old = shared.metadata().unwrap();
+        fs::write(f.root.join("manual"), bytes).unwrap();
+        let result = f.unpack("manual", "", 32);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(fs::read(shared.join("level.dat")).unwrap(), b"restored");
+        assert_eq!(fs::read(shared.join("new")).unwrap(), b"new");
+        assert_eq!(fs::read(f.root.join("logs/info")).unwrap(), b"data");
+        assert_eq!(fs::read(f.root.join("extra")).unwrap(), b"keep");
+        assert_eq!(shared.metadata().unwrap().ino(), old.ino());
+        assert_eq!(shared.metadata().unwrap().mode(), old.mode());
+        f.no_staging();
+    }
+}
+
+#[test]
+fn browser_preflights_late_collisions_and_never_clobbers_an_archive_or_its_parent() {
+    for collision in [
+        "world/level.dat",
+        "extra/file",
+        "world",
+        "manual",
+        "link/surprise",
+    ] {
+        let f = Fixture::new();
+        symlink(f.tmp.path(), f.root.join("link")).unwrap();
+        let mut tar = Builder::new(Vec::new());
+        append(&mut tar, "new/good", EntryType::Regular, b"ok");
+        append(&mut tar, collision, EntryType::Regular, b"bad");
+        let raw = tar.into_inner().unwrap();
+        fs::write(f.root.join("manual"), &raw).unwrap();
+        let error = f.unpack("manual", "", 100);
+        assert_eq!(error["code"], "conflict", "{error}");
+        assert!(error["message"].as_str().unwrap().contains("empty folder"));
+        assert!(!f.root.join("new").exists());
+        assert!(!f.tmp.path().join("surprise").exists());
+        assert_eq!(fs::read(f.root.join("manual")).unwrap(), raw);
+        assert_eq!(fs::read(f.root.join("world/level.dat")).unwrap(), b"old");
+        assert_eq!(fs::read(f.root.join("extra")).unwrap(), b"keep");
+        f.no_staging();
+    }
+}
+
+#[test]
+fn browser_refuses_unsafe_sources_destination_parents_and_duplicate_selections() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let f = Fixture::new();
+    symlink("world", f.root.join("shortcut")).unwrap();
+    symlink("../", f.root.join("outside")).unwrap();
+    fs::hard_link(f.root.join("extra"), f.root.join("alias")).unwrap();
+    mkfifoat(CWD, f.root.join("pipe"), Mode::RWXU).unwrap();
+    for source in [
+        "shortcut",
+        "shortcut/level.dat",
+        "pipe",
+        "extra",
+        "../file",
+        "outside/file",
+        "",
+    ] {
+        assert_eq!(
+            f.pack(&[source], "result", 200)["code"],
+            "bad_request",
+            "{source}"
+        );
+        if !source.is_empty() {
+            assert_eq!(
+                f.unpack(source, "out", 200)["code"],
+                "bad_request",
+                "{source}"
+            );
+        }
+    }
+    for paths in [
+        &["world", "world/level.dat"][..],
+        &["world", "world"],
+        &["", "world"],
+        &[],
+    ] {
+        assert_eq!(f.pack(paths, "result", 200)["code"], "bad_request");
+    }
+    for path in ["shortcut/archive", "outside/archive", "../archive", ""] {
+        assert_eq!(f.pack(&["world"], path, 200)["code"], "bad_request");
+    }
+    assert_eq!(f.pack(&["world"], "extra", 200)["code"], "conflict");
+    assert_eq!(f.pack(&["world"], "missing/out", 200)["code"], "not_found");
+    assert_eq!(
+        f.pack(&["world"], "result", 2)["code"],
+        "insufficient_resources"
+    );
+    assert!(!f.root.join("result").exists());
+    assert!(!f.tmp.path().join("archive").exists());
+    assert!(!f.root.join("out").exists());
+    f.no_staging();
+}
+
+#[test]
+fn browser_does_not_create_the_destination_when_any_preflight_check_fails() {
+    let f = Fixture::new();
+    let valid = archive();
+    let mut bad_crc = valid.clone();
+    *bad_crc.last_mut().unwrap() ^= 1;
+    let mut trailing = valid.clone();
+    trailing.push(1);
+    let raw = tree().into_inner().unwrap();
+    for data in [bad_crc, trailing, raw[..raw.len() - 512].to_vec()] {
+        fs::write(f.root.join("pack"), data).unwrap();
+        assert_eq!(f.unpack("pack", "out", 10)["code"], "bad_request");
+        assert!(!f.root.join("out").exists());
+    }
+    for kind in [
+        EntryType::Symlink,
+        EntryType::Link,
+        EntryType::Fifo,
+        EntryType::Char,
+    ] {
+        let mut archive = tree();
+        append(&mut archive, "world/unsafe", kind, b"");
+        fs::write(f.root.join("pack"), archive.into_inner().unwrap()).unwrap();
+        assert_eq!(f.unpack("pack", "out", 10)["code"], "bad_request");
+        assert!(!f.root.join("out").exists());
+    }
+    fs::write(f.root.join("pack"), valid).unwrap();
+    assert_eq!(f.unpack("pack", "out", 7)["code"], "insufficient_resources");
+    assert_eq!(f.unpack("pack", "missing/out", 10)["code"], "not_found");
+    assert!(!f.root.join("out").exists());
+    f.no_staging();
+}
+
+#[test]
+fn browser_restores_read_only_subtree_permissions_as_an_unprivileged_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let dir = f.root.join("world");
+    let out = f.root.join("existing");
+    fs::create_dir(&out).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let saved = f.pack(&["world"], "pack", 8);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(saved["ok"], true, "{saved}");
+    let result = f.unpack("pack", "existing", 8);
+    assert_eq!(result["ok"], true, "{result}");
+    let restored = out.join("world");
+    let mode = restored.metadata().unwrap().mode();
+    fs::set_permissions(&restored, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(mode & 0o777, 0o555);
+    assert_eq!(fs::read(restored.join("level.dat")).unwrap(), b"old");
+    f.no_staging();
+}

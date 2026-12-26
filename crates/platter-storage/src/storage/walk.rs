@@ -23,12 +23,16 @@ pub enum Task<'a> {
 // Bounded depth-first traversal. Do not queue a path for every child in a
 // large directory. Usage counts apparent regular-file bytes like the old
 // local driver. Never follow links, including links to other directories.
-pub fn visit(root: &File, mut task: Task<'_>) -> Result<Stats> {
+pub fn visit(root: &File, task: Task<'_>) -> Result<Stats> {
+    visit_from(root, Path::new(""), task)
+}
+
+pub(super) fn visit_from(root: &File, base: &Path, mut task: Task<'_>) -> Result<Stats> {
     let mut stats = Stats::default();
     walk(
         Dir::read_from(root)?,
-        Path::new(""),
-        0,
+        base,
+        base.components().count(),
         &mut stats,
         &mut task,
     )?;
@@ -150,6 +154,7 @@ fn walk(
                     || actual.ino() != info.st_ino
                     || actual.len() != size
                     || actual.nlink() != 1
+                    || super::browser::mount_root(&file)?
                 {
                     return Err(CHANGED);
                 }

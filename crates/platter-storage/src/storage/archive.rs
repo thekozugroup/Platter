@@ -1,4 +1,4 @@
-//! Read portable node-tar and native backups in one gzip member. Only
+//! Read portable node-tar and native archives, plain or one gzip member. Only
 //! accept the regular file, directory and path metadata subset needed here.
 //! No archive field is ever passed to a generic unpack operation.
 use super::{CORRUPT, LIMIT, MAX_DEPTH, MAX_ENTRIES, MAX_PATH, Stage, UNSAFE};
@@ -14,13 +14,15 @@ use tar::{Archive, EntryType, PaxExtensions};
 
 struct Hashed<R> {
     source: R,
-    digest: Sha256,
+    digest: Option<Sha256>,
 }
 
 impl<R: Read> Read for Hashed<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.source.read(buf)?;
-        self.digest.update(&buf[..n]);
+        if let Some(digest) = &mut self.digest {
+            digest.update(&buf[..n]);
+        }
         Ok(n)
     }
 }
@@ -88,7 +90,12 @@ fn extension(kind: EntryType, data: &[u8]) -> Result<Extension> {
     Ok(ext)
 }
 
-pub fn extract(file: File, checksum: &str, stage: &mut Stage) -> Result<()> {
+pub enum Source<'a> {
+    Backup(&'a str),
+    Browser(&'a Path),
+}
+
+pub fn extract(file: File, source: Source<'_>, stage: &mut Stage) -> Result<()> {
     let info = file.metadata()?;
     if !info.is_file() {
         return Err(UNSAFE);
@@ -98,17 +105,47 @@ pub fn extract(file: File, checksum: &str, stage: &mut Stage) -> Result<()> {
     }
     let compressed = Hashed {
         source: file.take(info.len() + 1),
-        digest: Sha256::new(),
+        digest: matches!(source, Source::Backup(_)).then(Sha256::new),
     };
-    let decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, compressed));
-    let mut tar = Archive::new(decoder);
+    let mut reader = BufReader::with_capacity(64 * 1024, compressed);
+    let destination = match source {
+        Source::Backup(_) => None,
+        Source::Browser(dest) => Some(dest),
+    };
+    if destination.is_none() || reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        members(GzDecoder::new(&mut reader), info.len(), stage, destination)?;
+        if !reader.fill_buf()?.is_empty() {
+            return Err(CORRUPT);
+        }
+    } else {
+        members(&mut reader, info.len(), stage, destination)?;
+    }
+    let hashed = reader.into_inner();
+    if hashed.source.limit() != 1 {
+        return Err(super::CHANGED);
+    }
+    if let Source::Backup(checksum) = source
+        && !format!("{:x}", hashed.digest.ok_or(CORRUPT)?.finalize()).eq_ignore_ascii_case(checksum)
+    {
+        return Err(Error::new(
+            "conflict",
+            "That backup archive failed its checksum check and will not be restored.",
+        ));
+    }
+    Ok(())
+}
+
+fn members(
+    reader: impl Read,
+    length: u64,
+    stage: &mut Stage,
+    destination: Option<&Path>,
+) -> Result<()> {
+    let mut tar = Archive::new(reader);
     let mut pending = None;
     let mut found_member = false;
     // Valid DEFLATE streams can expand by about 1032x on repeated data.
-    let mut expansion = info
-        .len()
-        .saturating_mul(1100)
-        .saturating_add(16 * 1024 * 1024);
+    let mut expansion = length.saturating_mul(1100).saturating_add(16 * 1024 * 1024);
 
     // Raw iteration leaves the PAX and GNU long-name headers visible so a
     // declared metadata size can be checked before allocating its buffer.
@@ -149,6 +186,11 @@ pub fn extract(file: File, checksum: &str, stage: &mut Stage) -> Result<()> {
             Some(path) => path,
             None => relative(&item.path_bytes())?,
         };
+        if let Some(dest) = destination
+            && !path.as_os_str().is_empty()
+        {
+            super::browser::validate(&dest.join(&path))?;
+        }
         let mode = item.header().mode().map_err(|_| CORRUPT)?;
         let modified = item
             .header()
@@ -183,18 +225,8 @@ pub fn extract(file: File, checksum: &str, stage: &mut Stage) -> Result<()> {
             return Err(CORRUPT);
         }
     }
-    let mut reader = decoder.into_inner();
-    if padding < 512 || padding % 512 != 0 || !reader.fill_buf()?.is_empty() {
+    if padding < 512 || padding % 512 != 0 {
         return Err(CORRUPT);
-    }
-    let hashed = reader.into_inner();
-    if hashed.source.limit() != 1
-        || !format!("{:x}", hashed.digest.finalize()).eq_ignore_ascii_case(checksum)
-    {
-        return Err(Error::new(
-            "conflict",
-            "That backup archive failed its checksum check and will not be restored.",
-        ));
     }
     Ok(())
 }

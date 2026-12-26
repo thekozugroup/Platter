@@ -1,9 +1,6 @@
 //! Single-directory listing. Filter, partition, then sniff only the page
 //! the caller requested. No recursive scans or concurrent file opens.
-use super::{
-    DIRECTORY, LIMIT, MAX_DEPTH, MAX_ENTRIES, MAX_METADATA, REGULAR, caller_connected,
-    open_if_present,
-};
+use super::{LIMIT, MAX_ENTRIES, MAX_METADATA, REGULAR, browser, caller_connected};
 use crate::{Error, Result};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -13,8 +10,6 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
-const MISSING: Error = Error::new("not_found", "That folder could not be found.");
-const INVALID: Error = Error::new("bad_request", "That path is not a safe server folder.");
 const MAX_RELATIVE: usize = 1024; // UTF-16 units, matching serverPathSchema.
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
@@ -85,16 +80,7 @@ struct Candidate {
 
 impl Options {
     fn folder(&self) -> Result<File> {
-        let absolute = self
-            .root
-            .to_str()
-            .and_then(|s| s.strip_prefix('/'))
-            .ok_or(Error::REQUEST)?;
-        let invalid = |part: &str| matches!(part, "" | "." | "..");
-        if absolute.split('/').any(invalid)
-            || (!self.directory.is_empty() && self.directory.split('/').any(invalid))
-            || self.directory.split('/').count() > MAX_DEPTH
-            || self.offset > MAX_ENTRIES as usize
+        if self.offset > MAX_ENTRIES as usize
             || !((1..=200).contains(&self.limit) || self.limit == 4096 && self.offset == 0)
             || self.search.encode_utf16().count() > 128
             || self.search.contains('\0')
@@ -106,35 +92,10 @@ impl Options {
                     || s.contains(['/', '\\', '\0'])
                     || *s != s.to_lowercase()
             })
-            || self.directory.encode_utf16().count() > MAX_RELATIVE
-            || self.directory.contains(['\\', '\0'])
-            || absolute.contains('\0')
         {
             return Err(Error::REQUEST);
         }
-        let mut folder = open_if_present(&self.root, DIRECTORY)
-            .map_err(|err| match err.code {
-                "bad_request" | "conflict" => INVALID,
-                _ => err,
-            })?
-            .ok_or(MISSING)?;
-        if self.directory.is_empty() {
-            return Ok(folder);
-        }
-        let device = fs::fstat(&folder)?.st_dev;
-        for part in self.directory.split('/') {
-            folder = fs::openat(&folder, part, DIRECTORY, Mode::empty())
-                .map_err(|err| match err {
-                    Errno::NOENT => MISSING,
-                    Errno::NOTDIR | Errno::LOOP | Errno::NAMETOOLONG => INVALID,
-                    other => other.into(),
-                })?
-                .into();
-            if fs::fstat(&folder)?.st_dev != device || mount_root(&folder)? {
-                return Err(INVALID);
-            }
-        }
-        Ok(folder)
+        browser::folder(&browser::server(&self.root)?, self.directory.as_ref())
     }
 
     fn compare(&self, a: &Candidate, b: &Candidate) -> Ordering {
@@ -156,17 +117,6 @@ impl Options {
             })
             .then_with(name)
     }
-}
-
-fn mount_root(_file: &File) -> Result<bool> {
-    #[cfg(target_os = "linux")]
-    return Ok(
-        fs::statx(_file, "", AtFlags::EMPTY_PATH, fs::StatxFlags::MNT_ID)?
-            .stx_attributes
-            .contains(fs::StatxAttributes::MOUNT_ROOT),
-    );
-    #[cfg(target_os = "macos")]
-    Ok(false)
 }
 
 // Compare runs by significant digit count and then value, without parsing
@@ -266,7 +216,7 @@ impl Candidate {
             || actual.st_ino != self.inode
             || actual.st_nlink != 1
             || actual.st_size as u64 != self.size
-            || mount_root(&file)?
+            || browser::mount_root(&file)?
         {
             return Ok(None);
         }

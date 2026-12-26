@@ -1,8 +1,9 @@
 //! The API's private servers directory is trusted. Game-controlled files
 //! below a server root and every piece of archive metadata are untrusted.
-//! Never write into the live tree, even during a non-truncating restore.
+//! Never unpack directly into the live tree.
 mod archive;
 mod backup;
+mod browser;
 mod ignore;
 pub(crate) mod list;
 mod stage;
@@ -154,6 +155,18 @@ fn caller_connected() -> Result<()> {
 pub fn run(request: Request) -> Result<Output> {
     match request {
         Request::List(options) => return list::read(options).map(Output::List),
+        Request::Compress {
+            root,
+            paths,
+            destination,
+            max_bytes,
+        } => browser::compress(&root, paths, &destination, max_bytes),
+        Request::Extract {
+            root,
+            archive,
+            destination,
+            max_bytes,
+        } => browser::extract(&root, &archive, &destination, max_bytes),
         Request::Usage { root } => {
             walk::visit(&open_absolute(&root, DIRECTORY)?, walk::Task::Usage)
         }
@@ -183,7 +196,7 @@ pub fn run(request: Request) -> Result<Output> {
             let parent = root.parent().ok_or(Error::REQUEST)?;
             let file = open_absolute(&archive, REGULAR)?;
             let mut stage = Stage::new(parent, max_bytes)?;
-            archive::extract(file, &checksum, &mut stage)?;
+            archive::extract(file, archive::Source::Backup(&checksum), &mut stage)?;
             // Validate even a tree being discarded before recursive cleanup.
             walk::visit(
                 &live,

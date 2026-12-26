@@ -6,6 +6,10 @@
 //!   {"op":"list","root":"/data/servers/srv_abc","directory":"world","search":"",
 //!    "sort":"name","direction":"asc","offset":0,"limit":100,
 //!    "maxEditBytes":5242880,"binaryExtensions":[".jar",".dat"]}
+//!   {"op":"compress","root":"/data/servers/srv_abc","paths":["world","config/settings.ini"],
+//!    "destination":"manual.tar.gz","maxBytes":2147483648}
+//!   {"op":"extract","root":"/data/servers/srv_abc","archive":"manual.tar.gz",
+//!    "destination":"restored","maxBytes":2147483648}
 //!   {"op":"recovery","root":"/data/servers"}
 //!   {"op":"backup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz.part",
 //!    "ignore":["*.log","cache/**"],"maxBytes":2147483648}
@@ -18,6 +22,13 @@
 //! matching entries before paging. Unavailable counts unrepresentable names,
 //! unsafe file types and entries lost to concurrent changes. Only list permits
 //! up to 8 MiB of stdout. See storage/list.rs for the ordering and filters.
+//!
+//! Compress and extract are file manager operations. The API excludes other
+//! edits and passes normalized server-relative paths ("" means the root).
+//! Compress writes a new tar.gz and returns backup stats. Extract reads plain
+//! tar or gzip, returns uncompressed stats, and never replaces existing leaves.
+//! A new destination appears as a single rename. Existing directories merge
+//! in batches after full validation. See browser.rs for the rollback policy.
 //!
 //! Backup requires a private existing destination directory outside the
 //! server tree. Only a complete archive is published, without overwriting.
@@ -45,6 +56,20 @@ use std::path::PathBuf;
 enum Request {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Options),
+    Compress {
+        root: PathBuf,
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u64,
+    },
+    Extract {
+        root: PathBuf,
+        archive: PathBuf,
+        destination: PathBuf,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u64,
+    },
     Usage {
         root: PathBuf,
     },
@@ -112,8 +137,8 @@ impl Error {
 }
 
 fn run() -> Result<Output> {
-    // Include room for 50 patterns of 200 JSON-escaped UTF-16 code units.
-    const MAX_INPUT: usize = 96 * 1024;
+    // Compress accepts 500 paths of 1024 possibly JSON-escaped UTF-16 units.
+    const MAX_INPUT: usize = 3 * 1024 * 1024;
     let mut bytes = Vec::new();
     io::stdin()
         .lock()
@@ -124,6 +149,9 @@ fn run() -> Result<Output> {
         return Err(Error::REQUEST);
     }
     let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::REQUEST)?;
+    if bytes.len() > 96 * 1024 && !matches!(request, Request::Compress { .. }) {
+        return Err(Error::REQUEST);
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     return storage::run(request);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

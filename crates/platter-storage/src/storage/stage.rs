@@ -192,6 +192,58 @@ impl Stage {
         Ok(())
     }
 
+    fn reset_modes(&self) {
+        // Only trusted files and directories created by this worker
+        // exist in staging. Undo restrictive modes top down, including
+        // 000 directories that cannot be reopened by descriptor.
+        let owner = Permissions::from_mode(0o700);
+        let _ = fs::set_permissions(self.path(), owner.clone());
+        for (dir, metadata) in &self.directories {
+            if metadata.mode.is_some_and(|bits| bits & 0o700 != 0o700) {
+                let _ = fs::set_permissions(self.path().join(dir), owner.clone());
+            }
+        }
+    }
+
+    // The game keeps its existing directory and settings. The corresponding
+    // private staging folder must stay writable while we move out its children.
+    pub(super) fn merge_folder(&mut self, relative: &Path) -> Result<()> {
+        *self.directories.get_mut(relative).ok_or(CORRUPT)? = Directory::default();
+        Ok(())
+    }
+
+    // Unix requires write permission on a directory when rename changes
+    // its ".." entry. Only the root of a moved subtree needs this exception.
+    // The caller restores the intended mode through a pinned descriptor.
+    pub(super) fn mode_after_move(&mut self, relative: &Path) -> Option<u32> {
+        let mode = self.directories.get_mut(relative)?.mode.as_mut()?;
+        if *mode & 0o200 != 0 {
+            return None;
+        }
+        let original = *mode & 0o777;
+        *mode |= 0o700;
+        Some(original)
+    }
+
+    pub(super) fn publish(
+        mut self,
+        install: impl FnOnce(&mut bool) -> Result<()>,
+    ) -> Result<Stats> {
+        self.sync.finish()?;
+        let mut retain = false;
+        let result = self
+            .finish(0o700, &mut File::sync_all)
+            .and_then(|()| install(&mut retain));
+        if retain {
+            // Rollback can bring live game writes back into staging. Never
+            // chmod or recursively remove anything from this point onward.
+            let _ = self.temp.keep();
+        } else if result.is_err() {
+            self.reset_modes();
+        }
+        result.map(|_| self.stats)
+    }
+
     pub fn commit(
         self,
         mode: u32,
@@ -214,16 +266,7 @@ impl Stage {
             .finish(mode, &mut sync_dir)
             .and_then(|()| exchange(self.path()))
         {
-            // Only trusted files and directories created by this worker
-            // exist in staging. Undo restrictive modes top down, including
-            // 000 directories that cannot be reopened by descriptor.
-            let owner = Permissions::from_mode(0o700);
-            let _ = fs::set_permissions(self.path(), owner.clone());
-            for (dir, metadata) in &self.directories {
-                if metadata.mode.is_some_and(|bits| bits & 0o700 != 0o700) {
-                    let _ = fs::set_permissions(self.path().join(dir), owner.clone());
-                }
-            }
+            self.reset_modes();
             return Err(error);
         }
 

@@ -29,14 +29,14 @@ const EXISTS: Error = Error::new("conflict", "The destination backup already exi
 // On Linux, use an anonymous inode where supported. Even SIGKILL during a
 // large backup leaves no partial data behind. Other filesystems use a
 // private random file that is automatically removed on ordinary errors.
-enum Temporary {
+pub(super) enum Temporary {
     #[cfg(target_os = "linux")]
     Anonymous(File),
     Named(tempfile::TempPath),
 }
 
 impl Temporary {
-    fn create(parent: &Path, _directory: File) -> Result<(File, Self)> {
+    pub(super) fn create(parent: &Path, _directory: File) -> Result<(File, Self)> {
         #[cfg(target_os = "linux")]
         {
             use rustix::fs::{Mode, OFlags, openat};
@@ -59,7 +59,7 @@ impl Temporary {
         Ok((file, Self::Named(path)))
     }
 
-    fn publish(self, file: File, archive: &Path) -> Result<()> {
+    pub(super) fn publish(self, file: File, archive: &Path) -> Result<()> {
         file.sync_all()?;
         caller_connected()?;
         let result: io::Result<()> = match self {
@@ -129,6 +129,7 @@ pub struct Writer {
     tar: Builder<GzEncoder<Hashed>>,
     stats: Stats,
     max_bytes: u64,
+    browser: bool,
     max_path: usize,
     headers: u64,
     metadata: u64,
@@ -148,11 +149,39 @@ fn archive_path(path: &Path) -> Cow<'_, Path> {
 }
 
 impl Writer {
+    pub(super) fn new(
+        file: File,
+        ignore: Ignore,
+        max_bytes: u64,
+        parent: &Path,
+        browser: bool,
+    ) -> Self {
+        let stream = Hashed {
+            target: BufWriter::with_capacity(64 * 1024, file),
+            digest: Sha256::new(),
+            bytes: 0,
+            limit: compressed_limit(max_bytes),
+        };
+        Self {
+            ignore,
+            tar: Builder::new(GzEncoder::new(stream, Compression::fast())),
+            stats: Stats::default(),
+            max_bytes,
+            browser,
+            max_path: super::stage::max_relative_path(parent),
+            headers: 0,
+            metadata: 0,
+        }
+    }
+
     fn header(&mut self, path: &Path, info: &Metadata) -> Result<Header> {
         let bytes = path.as_os_str().as_bytes();
         let size = if info.is_file() { info.len() } else { 0 };
         if bytes != b"." {
-            archive::relative(bytes)?;
+            let relative = archive::relative(bytes)?;
+            if self.browser {
+                super::browser::validate(&relative)?;
+            }
             self.stats.account(size, self.max_bytes)?;
         }
 
@@ -208,17 +237,19 @@ impl Writer {
         Ok(())
     }
 
-    fn publish(self, temp: Temporary, archive: &Path) -> Result<Stats> {
+    pub(super) fn finish(self) -> Result<(File, Stats)> {
         let mut stream = self.tar.into_inner()?.finish()?;
         stream.flush()?;
         let file = stream.target.into_inner().map_err(|e| e.into_error())?;
-        temp.publish(file, archive)?;
-        Ok(Stats {
-            bytes: stream.bytes,
-            entries: self.stats.entries,
-            warning: None,
-            checksum: Some(format!("{:x}", stream.digest.finalize())),
-        })
+        Ok((
+            file,
+            Stats {
+                bytes: stream.bytes,
+                entries: self.stats.entries,
+                warning: None,
+                checksum: Some(format!("{:x}", stream.digest.finalize())),
+            },
+        ))
     }
 }
 
@@ -246,21 +277,13 @@ pub fn create(root: &Path, archive: &Path, patterns: Vec<String>, max_bytes: u64
     }
     caller_connected()?;
     let (file, temp) = Temporary::create(parent, destination)?;
-    let stream = Hashed {
-        target: BufWriter::with_capacity(64 * 1024, file),
-        digest: Sha256::new(),
-        bytes: 0,
-        limit: compressed_limit(max_bytes),
-    };
-    let mut writer = Writer {
+    let mut writer = Writer::new(
+        file,
         ignore,
-        tar: Builder::new(GzEncoder::new(stream, Compression::fast())),
-        stats: Stats::default(),
         max_bytes,
-        max_path: super::stage::max_relative_path(root.parent().ok_or(Error::REQUEST)?),
-        headers: 0,
-        metadata: 0,
-    };
+        root.parent().ok_or(Error::REQUEST)?,
+        false,
+    );
     // Emit a valid root member even if the world is empty or all ignored.
     writer.directory(Path::new("."), &original)?;
     walk::visit(&live, walk::Task::Backup(&mut writer))?;
@@ -268,5 +291,7 @@ pub fn create(root: &Path, archive: &Path, patterns: Vec<String>, max_bytes: u64
     if current.ino() != original.ino() || current.dev() != original.dev() {
         return Err(CHANGED);
     }
-    writer.publish(temp, archive)
+    let (file, stats) = writer.finish()?;
+    temp.publish(file, archive)?;
+    Ok(stats)
 }
