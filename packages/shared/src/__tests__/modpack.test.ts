@@ -1,0 +1,47 @@
+import { describe, expect, it } from 'vitest';
+import {
+  modpackProjectRefSchema,
+  modpackSearchQuerySchema,
+  pinModpackRequestSchema,
+} from '../schemas/modpack.js';
+
+describe('Modrinth modpack contracts', () => {
+  it('bounds search and permits browsing without a query', () => {
+    expect(modpackSearchQuerySchema.parse({})).toEqual({ q: '', offset: 0, limit: 12 });
+    expect(modpackSearchQuerySchema.parse({ q: '  Create  ', offset: '12' }).q).toBe('Create');
+    for (const query of [{ limit: 31 }, { offset: -1 }, { offset: 1.5 }, { q: 'a'.repeat(121) }]) {
+      expect(modpackSearchQuerySchema.safeParse(query).success).toBe(false);
+    }
+  });
+
+  it('accepts a single project reference, never a URL or path segment', () => {
+    expect(modpackProjectRefSchema.parse('my-pack_1.2')).toBe('my-pack_1.2');
+    for (const ref of [
+      '',
+      '.',
+      '..',
+      '../project',
+      '%2F',
+      'a?b',
+      'https://modrinth.com/modpack/a',
+    ]) {
+      expect(modpackProjectRefSchema.safeParse(ref).success).toBe(false);
+    }
+  });
+
+  it('pins only an exact ID and requires an explicit prior version, including null', () => {
+    const pin = { projectId: 'pack0001', versionId: 'ver00001', expectedVersion: null };
+    expect(pinModpackRequestSchema.parse(pin)).toEqual(pin);
+    const invalid = [
+      { expectedVersion: undefined },
+      { expectedVersion: '' },
+      { versionId: '1.2.3' },
+      { versionId: 'latest' },
+      { loader: 'paper' },
+      { variables: { TYPE: 'CUSTOM' } },
+    ];
+    for (const patch of invalid) {
+      expect(pinModpackRequestSchema.safeParse({ ...pin, ...patch }).success).toBe(false);
+    }
+  });
+});

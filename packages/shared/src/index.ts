@@ -9,6 +9,7 @@ export * from './schemas/backup.js';
 export * from './schemas/blueprint.js';
 export * from './schemas/common.js';
 export * from './schemas/files.js';
+export * from './schemas/modpack.js';
 export * from './schemas/node.js';
 export * from './schemas/server.js';
 export * from './schemas/user.js';
