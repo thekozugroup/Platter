@@ -666,6 +666,29 @@ describe('restoring a backup', () => {
     await expect(backups.getBackup(id)).rejects.toMatchObject({ code: 'not_found' });
   });
 
+  it('leaves a replacement stage in place when the game status check returns', async () => {
+    await seedServer();
+    const archive = storage.createServerArchive;
+    vi.spyOn(storage, 'createServerArchive').mockImplementationOnce(async (input) => {
+      const result = await archive(input);
+      await rename(input.archive, input.archive + '-held');
+      await writeFile(input.archive, 'unrelated file');
+      return result;
+    });
+    try {
+      const { id } = await backups.createBackup(SERVER_ID);
+      expect(await settle(id)).toBe('failed');
+      const directory = serverBackupDir(SERVER_ID);
+      const staged = path.join(directory, id + '.tar.gz.part');
+      expect(await readFile(staged, 'utf8')).toBe('unrelated file');
+      expect(await readdir(directory)).not.toContain(id + '.tar.gz');
+      await backups.deleteBackup(id);
+      expect(await readFile(staged, 'utf8')).toBe('unrelated file');
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('never unlinks a locked or busy backup and still allows a later delete', async () => {
     await seedServer();
     const row = await backups.createBackup(SERVER_ID, { locked: true });

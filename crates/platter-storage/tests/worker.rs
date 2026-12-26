@@ -27,6 +27,64 @@ fn run(request: Value) -> Value {
 }
 
 #[test]
+fn only_publish_or_discard_the_staged_backup_under_its_original_name() {
+    let fixture = Fixture::new();
+    let dir = fixture.tmp.path().join("private").join("backups");
+    let archive = dir.join("bak_trial.tar.gz");
+    let staged = archive.with_extension("gz.part");
+    let mut request = fixture.backup(&[]);
+    request["archive"] = json!(staged);
+    let write = || {
+        let out = run(request.clone());
+        assert_eq!(out["ok"], true, "{out}");
+        out["data"]["receipt"].as_str().unwrap().to_string()
+    };
+    let finish = |receipt: &str, publish| {
+        run(json!({
+            "op": "finishbackup", "root": dir, "id": "bak_trial", "receipt": receipt, "publish": publish
+        }))
+    };
+
+    let receipt = write();
+    assert_eq!(finish("unknown", false)["ok"], false);
+    assert!(staged.exists());
+    let moved = dir.with_file_name("moved");
+    fs::rename(&dir, &moved).unwrap();
+    symlink(&moved, &dir).unwrap();
+    assert_eq!(finish(&receipt, true)["ok"], false);
+    assert_eq!(finish(&receipt, false)["ok"], false);
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&moved, &dir).unwrap();
+    let copy = fs::read(&staged).unwrap();
+    assert_eq!(finish(&receipt, true)["ok"], true);
+    assert_eq!(fs::read(&archive).unwrap(), copy);
+    assert!(!staged.exists());
+    // Collision cleanup may remove only the acknowledged stage.
+    assert_eq!(finish(&write(), true)["ok"], false);
+    assert!(!staged.exists());
+    assert_eq!(fs::read(&archive).unwrap(), copy);
+    fs::remove_file(&archive).unwrap();
+    assert_eq!(finish(&write(), false)["ok"], true);
+    assert!(!staged.exists());
+    assert!(!archive.exists());
+
+    let receipt = write();
+    let original = dir.join("original");
+    fs::rename(&staged, &original).unwrap();
+    fs::write(&staged, &copy).unwrap();
+    assert_eq!(finish(&receipt, true)["ok"], false);
+    assert_eq!(finish(&receipt, false)["ok"], false);
+    assert_eq!(fs::read(&staged).unwrap(), copy);
+    fs::remove_file(&staged).unwrap();
+    symlink(&original, &staged).unwrap();
+    assert_eq!(finish(&receipt, true)["ok"], false);
+    assert_eq!(finish(&receipt, false)["ok"], false);
+    assert_eq!(fs::read(&original).unwrap(), copy);
+    assert!(staged.is_symlink());
+    assert!(!archive.exists());
+}
+
+#[test]
 fn rotation_only_removes_regular_archives_inside_the_opened_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("backups");

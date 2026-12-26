@@ -104,6 +104,14 @@ fn open_absolute(path: &Path, flags: OFlags) -> Result<File> {
 }
 
 fn open_if_present(path: &Path, flags: OFlags) -> Result<Option<File>> {
+    walk_absolute(path, flags, false)
+}
+
+fn private_directory(path: &Path) -> Result<File> {
+    walk_absolute(path, DIRECTORY, true)?.ok_or(Error::REQUEST)
+}
+
+fn walk_absolute(path: &Path, flags: OFlags, create_dirs: bool) -> Result<Option<File>> {
     if !path.is_absolute() || path.file_name().is_none() || path.as_os_str().len() > MAX_PATH {
         return Err(Error::REQUEST);
     }
@@ -118,6 +126,10 @@ fn open_if_present(path: &Path, flags: OFlags) -> Result<Option<File>> {
     #[cfg(target_os = "macos")]
     let path = resolved.as_path();
 
+    // Reject a parent component before creating even the first directory.
+    if create_dirs && path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(Error::REQUEST);
+    }
     let mut fd = fs::open("/", DIRECTORY, Mode::empty())?;
     let mut components = path.components().skip(1).peekable();
     while let Some(component) = components.next() {
@@ -130,6 +142,14 @@ fn open_if_present(path: &Path, flags: OFlags) -> Result<Option<File>> {
             DIRECTORY
         };
         fd = match fs::openat(&fd, name, mode, Mode::empty()) {
+            Err(Errno::NOENT) if create_dirs => {
+                match fs::mkdirat(&fd, name, Mode::RWXU) {
+                    Ok(()) => fs::fsync(&fd)?,
+                    Err(Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                fs::openat(&fd, name, DIRECTORY, Mode::empty())?
+            }
             Err(Errno::NOENT) => return Ok(None),
             result => result?,
         };
@@ -209,6 +229,12 @@ pub fn run(request: Request) -> Result<Output> {
             ignore,
             max_bytes,
         } => backup::create(&root, &archive, ignore, max_bytes),
+        Request::Finishbackup {
+            root,
+            id,
+            receipt,
+            publish,
+        } => backup::finish(&root, &id, &receipt, publish),
         Request::Removebackup { root, id } => backup::remove(&root, &id),
         Request::Verifybackup {
             root,

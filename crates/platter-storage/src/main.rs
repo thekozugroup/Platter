@@ -25,6 +25,8 @@
 //!   {"op":"recovery","root":"/data/servers"}
 //!   {"op":"backup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz.part",
 //!    "ignore":["*.log","cache/**"],"maxBytes":2147483648}
+//!   {"op":"finishbackup","root":"/data/backups/srv_abc","id":"bak_abc",
+//!    "receipt":"<receipt from backup>","publish":true}
 //!   {"op":"removebackup","root":"/data/backups/srv_abc","id":"bak_abc"}
 //!   {"op":"verifybackup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
 //!    "checksum":"<lowercase SHA-256>","sizeBytes":12345,"maxBytes":2147483648}
@@ -80,11 +82,13 @@
 //! A new destination appears as a single rename. Existing directories merge
 //! in batches after full validation. See browser.rs for the rollback policy.
 //!
-//! Backup requires a private existing destination directory outside the
-//! server tree. Only a complete archive is published, without overwriting.
-//! On success the API promotes the .part file. maxBytes limits uncompressed
-//! file bytes. Backup returns compressed bytes and an additional checksum
-//! field (lowercase SHA-256). All operations count entries excluding root.
+//! Backup writes a complete .part file outside the server tree, creating
+//! missing private directories as needed. maxBytes limits uncompressed file
+//! bytes. Backup returns compressed bytes, checksum (lowercase SHA-256) and
+//! an opaque receipt identifying the staged file. Finishbackup promotes it
+//! without overwriting, or discards it if publish is false. Both check the
+//! receipt before touching the file. Check warning for a failed directory
+//! sync after rename. All operations count entries excluding root.
 //! Removebackup deletes one regular archive below a private per-server backup
 //! directory. An absent directory or archive counts as an idempotent success.
 //! Verifybackup checks the recorded compressed size (nullable for legacy
@@ -185,6 +189,12 @@ enum Request {
         #[serde(rename = "maxBytes")]
         max_bytes: u64,
     },
+    Finishbackup {
+        root: PathBuf,
+        id: String,
+        receipt: String,
+        publish: bool,
+    },
     Removebackup {
         root: PathBuf,
         id: String,
@@ -236,6 +246,8 @@ struct Stats {
     entries: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     checksum: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<&'static str>,
 }

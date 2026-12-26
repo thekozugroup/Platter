@@ -9,6 +9,7 @@ use super::{
 use crate::{Error, Result, Stats};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use rustix::fs::{AtFlags, FileType, RenameFlags, Stat, fstat, renameat_with, statat, unlinkat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -247,17 +248,14 @@ impl Writer {
                 bytes: stream.bytes,
                 entries: self.stats.entries,
                 warning: None,
+                receipt: None,
                 checksum: Some(format!("{:x}", stream.digest.finalize())),
             },
         ))
     }
 }
 
-/// Rotation and manual deletion share this operation. Anchor both the
-/// inspection and unlink in the same private backup directory, even if a
-/// parent is concurrently renamed. A missing archive can be retried safely.
-pub(super) fn remove(root: &Path, id: &str) -> Result<Stats> {
-    use rustix::fs::{AtFlags, FileType, fstat, statat, unlinkat};
+fn archive_name(id: &str) -> Result<String> {
     let suffix = id.strip_prefix("bak_").ok_or(Error::REQUEST)?;
     if suffix.is_empty()
         || id.len() > 64
@@ -267,20 +265,96 @@ pub(super) fn remove(root: &Path, id: &str) -> Result<Stats> {
     {
         return Err(Error::REQUEST);
     }
-    let Some(directory) = super::open_if_present(root, DIRECTORY)? else {
-        return Ok(Stats::default());
-    };
-    let name = format!("{id}.tar.gz");
-    let info = match statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+    Ok(format!("{id}.tar.gz"))
+}
+
+fn inspect(directory: &File, name: &str) -> Result<Option<Stat>> {
+    let info = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(info) => info,
-        Err(Errno::NOENT) => return Ok(Stats::default()),
+        Err(Errno::NOENT) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile
         || info.st_nlink != 1
-        || info.st_dev != fstat(&directory)?.st_dev
+        || info.st_dev != fstat(directory)?.st_dev
     {
         return Err(super::UNSAFE);
+    }
+    Ok(Some(info))
+}
+
+// Generated from the still-open writer after staging. This is an identity
+// check across the game status check, not a substitute for the content hash.
+fn receipt(info: &Stat) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_ctime,
+        info.st_ctime_nsec,
+        info.st_mtime,
+        info.st_mtime_nsec
+    )
+}
+
+pub(super) fn finish(root: &Path, id: &str, expected: &str, publish: bool) -> Result<Stats> {
+    let name = archive_name(id)?;
+    let staged = format!("{name}.part");
+    let directory = open_absolute(root, DIRECTORY)?;
+    let check = || -> Result<()> {
+        let info = inspect(&directory, &staged)?.ok_or(CHANGED)?;
+        if receipt(&info) != expected {
+            return Err(CHANGED);
+        }
+        Ok(())
+    };
+    check()?;
+    caller_connected()?;
+    if !publish {
+        unlinkat(&directory, staged.as_str(), AtFlags::empty())?;
+        directory.sync_all()?;
+        return Ok(Stats::default());
+    }
+
+    match renameat_with(
+        &directory,
+        staged.as_str(),
+        &directory,
+        name.as_str(),
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(Stats {
+            warning: directory
+                .sync_all()
+                .err()
+                .map(|_| "Could not confirm that the archive directory was saved."),
+            ..Stats::default()
+        }),
+        Err(error) => {
+            // Never clean up a different writer's file after a failed rename.
+            check()?;
+            unlinkat(&directory, staged.as_str(), AtFlags::empty())?;
+            directory.sync_all()?;
+            Err(if error == Errno::EXIST {
+                EXISTS
+            } else {
+                error.into()
+            })
+        }
+    }
+}
+
+/// Rotation and manual deletion share this operation. Anchor both the
+/// inspection and unlink in the same private backup directory, even if a
+/// parent is concurrently renamed. A missing archive can be retried safely.
+pub(super) fn remove(root: &Path, id: &str) -> Result<Stats> {
+    let name = archive_name(id)?;
+    let Some(directory) = super::open_if_present(root, DIRECTORY)? else {
+        return Ok(Stats::default());
+    };
+    if inspect(&directory, &name)?.is_none() {
+        return Ok(Stats::default());
     }
     caller_connected()?;
     match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
@@ -304,7 +378,7 @@ pub fn create(root: &Path, archive: &Path, patterns: Vec<String>, max_bytes: u64
     let live = open_absolute(root, DIRECTORY)?;
     let original = live.metadata()?;
     let parent = archive.parent().ok_or(Error::REQUEST)?;
-    let destination = open_absolute(parent, DIRECTORY)?;
+    let destination = super::private_directory(parent)?;
     if fs::canonicalize(parent)?.starts_with(fs::canonicalize(root)?) {
         return Err(Error::REQUEST);
     }
@@ -329,7 +403,9 @@ pub fn create(root: &Path, archive: &Path, patterns: Vec<String>, max_bytes: u64
     if current.ino() != original.ino() || current.dev() != original.dev() {
         return Err(CHANGED);
     }
-    let (file, stats) = writer.finish()?;
+    let (file, mut stats) = writer.finish()?;
+    let staged = file.try_clone()?;
     temp.publish(file, archive)?;
+    stats.receipt = Some(receipt(&fstat(staged)?));
     Ok(stats)
 }

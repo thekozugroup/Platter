@@ -1,5 +1,4 @@
-import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, unlink } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Backup as BackupRow, Server } from '@prisma/client';
@@ -20,6 +19,7 @@ import { newId } from '../lib/ids.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import {
   createServerArchive,
+  finishServerArchive,
   removeBackupArchive,
   withArchiveSlot,
   restoreServerFiles,
@@ -323,41 +323,24 @@ async function publishArchive(
   ignore: readonly string[],
   check: CheckGame,
 ) {
-  const archive = backupArchivePath(row.serverId, row.id);
-  const directory = path.dirname(archive);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const temp = archive + '.part';
-  // The worker publishes exclusively and only after it finishes streaming
-  // and syncing the archive. Do not unlink someone else's failed collision.
+  const directory = serverBackupDir(row.serverId);
   const result = await createServerArchive({
     root: serverDataDir(row.serverId),
-    archive: temp,
+    archive: backupArchivePath(row.serverId, row.id) + '.part',
     ignore,
     maxBytes,
   });
+
+  // The game process must still match the one whose saving we paused.
+  // Never unlink a stage by path after releasing the creating worker.
   try {
     await check();
-    // link is atomic and cannot replace an existing destination.
-    await link(temp, archive);
   } catch (error) {
-    // Only this worker's successfully published temporary name belongs to us.
-    await unlink(temp);
+    await finishServerArchive(directory, row.id, result.receipt, false);
     throw error;
   }
-  try {
-    await unlink(temp);
-    const parent = await open(
-      directory,
-      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-    );
-    try {
-      await parent.sync();
-    } finally {
-      await parent.close();
-    }
-  } catch (error) {
-    throw unconfirmedArchive(row, result.checksum, error);
-  }
+  const { warning } = await finishServerArchive(directory, row.id, result.receipt, true);
+  if (warning) throw unconfirmedArchive(row, result.checksum, new Error(warning));
   return result;
 }
 

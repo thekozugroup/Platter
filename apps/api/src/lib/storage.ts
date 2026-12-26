@@ -27,7 +27,18 @@ export async function createServerArchive(input: ArchivePaths & { ignore: readon
   return runNative(
     'platter-storage',
     [JSON.stringify({ op: 'backup', ...input })],
-    archiveStatsSchema,
+    archiveStatsSchema.extend({ receipt: z.string().min(1).max(192) }),
+    { timeoutMs: 0 },
+  );
+}
+
+// Only the staged file identified by the creating worker may be promoted
+// or discarded. The caller holds the archive slot through this second step.
+export function finishServerArchive(root: string, id: string, receipt: string, publish: boolean) {
+  return runNative(
+    'platter-storage',
+    [JSON.stringify({ op: 'finishbackup', root, id, receipt, publish })],
+    statsSchema,
     { timeoutMs: 0 },
   );
 }
