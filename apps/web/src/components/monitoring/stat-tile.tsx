@@ -1,7 +1,5 @@
 import type React from 'react';
-import { useId } from 'react';
-import { Area, AreaChart } from 'recharts';
-import { ChartContainer, type ChartConfig } from '@/components/ui/chart';
+import { lazy, Suspense } from 'react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 
@@ -66,14 +64,10 @@ const TONE_VALUE: Record<StatTone, string> = {
   danger: 'text-danger',
 };
 
-/**
- * Always charcoal. A tile plots exactly one series, so hue here encodes nothing — and a row
- * of tiles in three unrelated colours reads as a legend the reader keeps trying to decode.
- * Worse, the sage `--chart-3` sat inches from the green `running` dot and diluted the one
- * colour this system actually spends on meaning. `--chart-2..5` stay for the History charts,
- * where several series genuinely share an axis and hue is the only thing separating them.
- */
-const SPARK_CONFIG: ChartConfig = { value: { label: 'Recent', color: 'var(--chart-1)' } };
+// Dashboard tiles have no history. Only monitoring needs the chart library.
+const StatSparkline = lazy(async () => ({
+  default: (await import('./stat-sparkline')).StatSparkline,
+}));
 
 export function StatTile({
   label,
@@ -87,12 +81,14 @@ export function StatTile({
   isLoading = false,
   className,
 }: StatTileProps) {
-  const gradientId = useId().replace(/:/g, '');
-  const rows = (history ?? []).map((point, index) => ({ index, value: point }));
   // An all-zero series draws a flat rule pinned to the baseline, which reads as a chart axis
   // rather than as data. The value already says "0 B"; a line saying it again is decoration.
   const showSpark =
-    !isLoading && !unavailable && rows.length >= 2 && rows.some((row) => row.value > 0);
+    !isLoading &&
+    !unavailable &&
+    history &&
+    history.length >= 2 &&
+    history.some((point) => point > 0);
 
   return (
     <div
@@ -143,43 +139,9 @@ export function StatTile({
       )}
 
       {showSpark ? (
-        <ChartContainer
-          aria-hidden
-          className="mt-1 aspect-auto h-10 w-full"
-          config={SPARK_CONFIG}
-          id={`spark-${gradientId}`}
-        >
-          {/*
-            `accessibilityLayer` defaults on in Recharts 3 and puts `role="application"` and
-            `tabIndex={0}` on the chart's own <svg>. Inside an `aria-hidden` container that is
-            axe's `aria-hidden-focus`: a keyboard user hits a dead stop on every tile, and a
-            screen-reader user lands in an unnamed application region that is not in the
-            accessibility tree at all. The value and the detail line already say everything
-            this path says.
-          */}
-          <AreaChart
-            accessibilityLayer={false}
-            data={rows}
-            margin={{ top: 2, right: 0, bottom: 0, left: 0 }}
-          >
-            <defs>
-              <linearGradient id={`spark-fill-${gradientId}`} x1="0" x2="0" y1="0" y2="1">
-                <stop offset="0%" stopColor="var(--color-value)" stopOpacity={0.28} />
-                <stop offset="100%" stopColor="var(--color-value)" stopOpacity={0.02} />
-              </linearGradient>
-            </defs>
-            <Area
-              connectNulls={false}
-              dataKey="value"
-              dot={false}
-              fill={`url(#spark-fill-${gradientId})`}
-              isAnimationActive={false}
-              stroke="var(--color-value)"
-              strokeWidth={1.5}
-              type="monotone"
-            />
-          </AreaChart>
-        </ChartContainer>
+        <Suspense fallback={<div aria-hidden className="mt-1 h-10 w-full" />}>
+          <StatSparkline history={history} />
+        </Suspense>
       ) : null}
     </div>
   );
