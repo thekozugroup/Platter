@@ -48,6 +48,10 @@ change behaviour — the entry will say so.
   separate copy is still essential for any world you want to keep.
 - The live console processes fragmented Docker logs incrementally. It limits
   pending writes per connection and batches screen updates during bursts.
+- Minecraft player lists read roles and routine server settings together.
+  Busy RCON connections now reject excess commands before sending them.
+  A change of password closes the old connection, even when both passwords
+  have the same length.
 - MCP log searches run regular expressions in isolated workers with a time
   limit. Large results report when a scan or response was cut short.
 - Rust workers handle pack metadata, file transfers, disk usage, backups and

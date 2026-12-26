@@ -619,6 +619,13 @@ inline — which is a genuine weakening of the XSS defence, bounded by the same-
 everything else. If you would rather not carry it, block `/docs` at your reverse proxy; the API
 does not need it.
 
+**Minecraft player data.** The API uses a generated RCON password only
+when a live operation requires it and the server has no configured value.
+Player responses exclude the properties text and password. The properties
+file itself can contain secrets. Treat file access, backup downloads and
+restore permissions accordingly. RCON sends credentials in plaintext.
+Keep its port on a trusted local interface.
+
 **Body limits.** 2 MiB for JSON. File uploads bypass it and stream through multipart with a 2 GiB
 per-file ceiling.
 

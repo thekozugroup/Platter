@@ -1745,3 +1745,79 @@ mod zip {
         f.no_staging();
     }
 }
+
+#[test]
+fn roster_projects_only_requested_last_literal_properties() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let file = root.join("server.properties");
+    let get = |scope: &str, projection: &str| {
+        run(json!({"op":"roster","root":root,"scope":scope,"projection":projection}))
+    };
+    assert_eq!(
+        get("properties", "rcon")["data"]["properties"]["status"],
+        "missing"
+    );
+    let fields = " max-players : 38\r\n\twhite-list TRUE";
+    let auth = "rcon.password=generated\\u003dvalue\n";
+    let raw = format!(
+        "# first\\\nwhite-list=false\nmax-players=9\nunrelated=private\nrcon.password=stale\n{auth}{fields}"
+    );
+    fs::write(&file, &raw).unwrap();
+    assert_eq!(
+        get("players", "settings")["data"]["properties"],
+        json!({"status":"ready","text":fields})
+    );
+    assert_eq!(
+        get("properties", "rcon")["data"],
+        json!({"properties":{"status":"ready","text":auth}})
+    );
+    assert_eq!(
+        get("players", "all")["data"]["properties"],
+        json!({"status":"ready","text":format!("{auth}{fields}")})
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+    assert_eq!(get("bans", "all")["code"], "bad_request");
+    assert_eq!(get("properties", "private")["code"], "bad_request");
+    assert_eq!(
+        run(json!({"op":"roster","root":root,"scope":"properties"}))["code"],
+        "bad_request"
+    );
+}
+
+#[test]
+fn roster_projected_properties_defer_ambiguous_syntax_and_reject_bad_files() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let file = root.join("server.properties");
+    let properties = || {
+        run(json!({"op":"roster","root":root,"scope":"players","projection":"all"}))["data"]["properties"].clone()
+    };
+    for raw in [
+        "rcon.password=private\nwhite\\u002dlist=true\n",
+        "motd=line1\\\nmax-players=20",
+        "rcon.password=value\\",
+    ] {
+        fs::write(&file, raw).unwrap();
+        assert_eq!(properties(), json!({"status":"legacy"}));
+    }
+    fs::write(
+        &file,
+        format!("{}{}", "\n".repeat(8191), "x".repeat(256 * 1024 - 8191)),
+    )
+    .unwrap();
+    assert_eq!(properties(), json!({"status":"ready","text":""}));
+    let unavailable = json!({"status":"unavailable"});
+    for malformed in [
+        vec![b'x'; 256 * 1024 + 1],
+        vec![b'\n'; 8193],
+        vec![0],
+        vec![0xff],
+    ] {
+        fs::write(&file, malformed).unwrap();
+        assert_eq!(properties(), unavailable);
+    }
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(root.join("other"), &file).unwrap();
+    assert_eq!(properties(), unavailable);
+}

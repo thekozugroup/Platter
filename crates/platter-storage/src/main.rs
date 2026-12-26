@@ -17,6 +17,10 @@
 //!    {"path":"mods/a.jar","expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}]}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
 //!   {"op":"roster","root":"/data/servers/srv_abc","scope":"players"}
+//!   {"op":"roster","root":"/data/servers/srv_abc","scope":"players","projection":"settings"}
+//!   {"op":"roster","root":"/data/servers/srv_abc","scope":"properties","projection":"rcon"}
+//!   Roster projection is private. settings selects max-players and white-list.
+//!   rcon and all may return a password. Never log these worker responses.
 //!   {"op":"list","root":"/data/servers/srv_abc","directory":"world","search":"",
 //!    "sort":"name","direction":"asc","offset":0,"limit":100,
 //!    "maxEditBytes":5242880,"binaryExtensions":[".jar",".dat"]}
@@ -135,6 +139,7 @@ enum Request {
     Roster {
         root: PathBuf,
         scope: storage::roster::Scope,
+        projection: Option<storage::roster::Projection>,
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Write(storage::stream::WriteOptions),

@@ -114,3 +114,25 @@ it('does not follow a properties link for RCON or cache an unavailable password 
   await put('server.properties', 'rcon.password=fixture-only');
   expect(await rconStatus(id)).toEqual({ available: true, reason: null, message: null });
 });
+
+it('matches the properties editor on literal, duplicate, escaped and continued settings', async () => {
+  const lines = [
+    'white-list=false\nwhite-list : TR\\u0055E\nmax-players 42\nmax-players=38',
+    'white\\u002dlist : tRuE\r\nmax-players : 3\\\r\n  8\r\n',
+    'motd=ignore\\\n  white-list=false\nwhite-list=true\nmax-\\\nplayers:38',
+  ];
+  for (const raw of lines) {
+    await put('server.properties', raw);
+    await expect(getPlayerRoster(id)).resolves.toMatchObject({
+      whitelistEnabled: true,
+      maxPlayers: 38,
+    });
+    await expect(getWhitelist(id)).resolves.toMatchObject({ enabled: true, live: false });
+  }
+  await put('server.properties', 'max-players=14\nwhite-list=true\n' + '\n'.repeat(8191));
+  await expect(getPlayerRoster(id)).resolves.toMatchObject({
+    whitelistEnabled: null,
+    maxPlayers: null,
+  });
+  await expect(getWhitelist(id)).resolves.toMatchObject({ enabled: null });
+});

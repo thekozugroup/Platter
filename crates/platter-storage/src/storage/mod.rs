@@ -197,7 +197,11 @@ pub fn run(request: Request) -> Result<Output> {
     match request {
         Request::Inventory(options) => return inventory::read(options).map(Output::Inventory),
         Request::List(options) => return list::read(options).map(Output::List),
-        Request::Roster { root, scope } => return roster::read(&root, scope).map(Output::Roster),
+        Request::Roster {
+            root,
+            scope,
+            projection,
+        } => return roster::read(&root, scope, projection).map(Output::Roster),
         Request::Checkpackjars { root, entries } => {
             return packjars::read(&root, &entries).map(Output::PackJars);
         }

@@ -19,6 +19,7 @@ const MAX_ROWS: usize = 10_000;
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Scope {
     Players,
+    Properties,
     Whitelist,
     Bans,
 }
@@ -33,6 +34,8 @@ pub(crate) struct Roster {
     bans: Option<Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ips: Option<Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<Properties>,
 }
 
 #[derive(Serialize)]
@@ -180,24 +183,23 @@ fn parse(bytes: &[u8], role: Role) -> Option<Report> {
     (serde_json::to_vec(&result).ok()?.len() as u64 <= LIMIT).then_some(result)
 }
 
-fn report(live: Option<&File>, role: Role) -> Report {
+fn snapshot(live: Option<&File>, name: &str, limit: u64) -> Result<Option<Vec<u8>>, ()> {
     let Some(live) = live else {
-        return Report::Missing;
+        return Ok(None);
     };
-    let name = role.filename();
     let first = match fs::statat(live, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => return Report::Missing,
-        Err(_) => return Report::Unavailable,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(()),
         Ok(info) => info,
     };
     let Ok((file, meta)) = browser::source(live, Path::new(name)) else {
-        return Report::Unavailable;
+        return Err(());
     };
     if !meta.is_file()
-        || meta.len() > LIMIT
+        || meta.len() > limit
         || !fs::fstat(&file).is_ok_and(|now| stream::unchanged(&first, &now))
     {
-        return Report::Unavailable;
+        return Err(());
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     if file.take(meta.len() + 1).read_to_end(&mut bytes).is_err()
@@ -205,24 +207,116 @@ fn report(live: Option<&File>, role: Role) -> Report {
         || !fs::statat(live, name, AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|now| stream::unchanged(&first, &now))
     {
-        return Report::Unavailable;
+        return Err(());
     }
-    parse(&bytes, role).unwrap_or(Report::Unavailable)
+    Ok(Some(bytes))
 }
 
-pub(super) fn read(root: &Path, scope: Scope) -> crate::Result<Roster> {
+fn report(live: Option<&File>, role: Role) -> Report {
+    match snapshot(live, role.filename(), LIMIT) {
+        Ok(None) => Report::Missing,
+        Err(()) => Report::Unavailable,
+        Ok(Some(bytes)) => parse(&bytes, role).unwrap_or(Report::Unavailable),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Projection {
+    Settings,
+    Rcon,
+    All,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum Properties {
+    Missing,
+    Unavailable,
+    Legacy,
+    Ready { text: String },
+}
+
+// Select complete literal rows only. Java escapes, whitespace, typing and
+// duplicate handling stay in PropertiesFile. On escaped keys or continuation
+// syntax, ask the API for its bounded legacy reader instead of guessing.
+fn select(text: &str, projection: Projection) -> Properties {
+    if text.contains('\0') || text.split_inclusive('\n').take(8193).count() > 8192 {
+        return Properties::Unavailable;
+    }
+    let mut selected = [None; 3];
+    for (number, line) in text.split_inclusive('\n').enumerate() {
+        let content = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
+        let head = content.trim_start_matches([' ', '\t', '\x0c']);
+        if head.is_empty() || head.starts_with(['#', '!']) {
+            continue;
+        }
+        let key = head
+            .split([' ', '\t', '\x0c', '=', ':'])
+            .next()
+            .unwrap_or_default();
+        if key.contains('\\') || content.ends_with('\\') {
+            return Properties::Legacy;
+        }
+        let index = match key {
+            "max-players" if !matches!(projection, Projection::Rcon) => 0,
+            "white-list" if !matches!(projection, Projection::Rcon) => 1,
+            "rcon.password" if !matches!(projection, Projection::Settings) => 2,
+            _ => continue,
+        };
+        selected[index] = Some((number, line));
+    }
+    // Preserve physical order: an unterminated row must stay last.
+    selected.sort_unstable();
+    let text = selected
+        .into_iter()
+        .flatten()
+        .map(|(_, line)| line)
+        .collect();
+    Properties::Ready { text }
+}
+
+fn properties(live: Option<&File>, projection: Projection) -> Properties {
+    match snapshot(live, "server.properties", stream::MAX_PROPERTIES) {
+        Ok(None) => Properties::Missing,
+        Ok(Some(bytes)) => std::str::from_utf8(&bytes)
+            .map_or(Properties::Unavailable, |text| select(text, projection)),
+        _ => Properties::Unavailable,
+    }
+}
+
+pub(super) fn read(
+    root: &Path,
+    scope: Scope,
+    projection: Option<Projection>,
+) -> crate::Result<Roster> {
+    if matches!(
+        (&scope, &projection),
+        (Scope::Properties, None) | (Scope::Whitelist | Scope::Bans, Some(_))
+    ) {
+        return Err(crate::Error::REQUEST);
+    }
     let server = match browser::server(root) {
         Ok(root) => Some(root),
         Err(error) if error.code == "not_found" => None,
         Err(error) => return Err(error),
     };
     let get = |role| Some(report(server.as_ref(), role));
+    let properties = projection.map(|fields| properties(server.as_ref(), fields));
     Ok(match scope {
+        Scope::Properties => Roster {
+            properties,
+            ..Roster::default()
+        },
         Scope::Players => Roster {
             ops: get(Role::Operator),
             whitelist: get(Role::Whitelist),
             bans: get(Role::PlayerFlag),
             ips: None,
+            properties,
         },
         Scope::Whitelist => Roster {
             whitelist: get(Role::Whitelist),

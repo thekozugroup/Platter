@@ -27,7 +27,7 @@ import {
   type BanEntry,
   type CompiledPlayerSignals,
 } from '../minecraft/players.js';
-import { readServerProperties } from '../minecraft/properties.js';
+import { PropertiesFile, readServerProperties } from '../minecraft/properties.js';
 import { tryQueryFull } from '../minecraft/query.js';
 import {
   closeAllRcon,
@@ -284,7 +284,7 @@ interface ServerContext {
 // Contexts live for one request only. Share a single read between the
 // RCON password lookup, two parallel ban queries and the roster settings.
 function propertiesFor(context: ServerContext) {
-  return (context.properties ??= readServerProperties(context.server.id));
+  return (context.properties ??= readProjected(context.server.id, 'rcon'));
 }
 
 function parseVariables(raw: string): Record<string, string> {
@@ -372,7 +372,7 @@ type RconResolution =
  * are checked, because the second is the default configuration — without it, RCON would be
  * unavailable on every server nobody explicitly configured.
  */
-async function resolveRcon(context: ServerContext): Promise<RconResolution> {
+function configuredRcon(context: ServerContext): RconResolution {
   const { server, node, blueprint, variables } = context;
   const name = server.name;
 
@@ -403,20 +403,36 @@ async function resolveRcon(context: ServerContext): Promise<RconResolution> {
     };
   }
 
-  const configured = variables['RCON_PASSWORD']?.trim() ?? '';
-  let password = configured;
-  if (password.length === 0) {
-    // The image generates one when the variable is blank and writes it here.
-    try {
-      password = (await propertiesFor(context))?.get('rcon.password')?.trim() ?? '';
-    } catch {
-      return {
-        ok: false,
-        reason: 'no_password',
-        message:
-          'Platter could not read server.properties. Retry after the server finishes saving, or check the file in Files.',
-      };
-    }
+  return {
+    ok: true,
+    endpoint: {
+      host: hostFor(node, allocation.hostIp),
+      port: allocation.hostPort,
+      password: variables['RCON_PASSWORD']?.trim() ?? '',
+    },
+  };
+}
+
+// Include the generated credential only when this request will use it.
+function settingsProjection(context: ServerContext) {
+  const configured = configuredRcon(context);
+  return configured.ok && !configured.endpoint.password ? 'all' : 'settings';
+}
+
+async function resolveRcon(context: ServerContext): Promise<RconResolution> {
+  const configured = configuredRcon(context);
+  if (!configured.ok || configured.endpoint.password) return configured;
+  const name = context.server.name;
+  let password: string;
+  try {
+    password = (await propertiesFor(context))?.get('rcon.password')?.trim() ?? '';
+  } catch {
+    return {
+      ok: false,
+      reason: 'no_password',
+      message:
+        'Platter could not read server.properties. Retry after the server finishes saving, or check the file in Files.',
+    };
   }
   if (password.length === 0) {
     return {
@@ -428,7 +444,7 @@ async function resolveRcon(context: ServerContext): Promise<RconResolution> {
 
   return {
     ok: true,
-    endpoint: { host: hostFor(node, allocation.hostIp), port: allocation.hostPort, password },
+    endpoint: { ...configured.endpoint, password },
   };
 }
 
@@ -514,19 +530,68 @@ function rows(file: z.infer<typeof rosterFile>, name: string): RosterRow[] {
   return file.status === 'ready' ? file.entries : [];
 }
 
-function readRoster<T>(
+type Projection = 'settings' | 'rcon' | 'all';
+const playerProperties = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('ready'), text: z.string().max(256 * 1024) }),
+  z.object({ status: z.literal('missing') }),
+  z.object({ status: z.literal('unavailable') }),
+  z.object({ status: z.literal('legacy') }),
+]);
+
+async function readRoster<T>(
   serverId: string,
-  scope: 'players' | 'whitelist' | 'bans',
+  scope: 'players' | 'whitelist' | 'bans' | 'properties',
   schema: z.ZodType<T>,
+  projection?: Projection,
 ) {
-  return rosterSlot(() =>
-    runNative(
-      'platter-storage',
-      [JSON.stringify({ op: 'roster', root: serverDataDir(serverId), scope })],
-      schema,
-      { maxBuffer: 7 * 1024 * 1024, timeoutMs: 10_000 },
-    ),
+  // Count queue time too, so RCON can fall back when the pool is busy.
+  const timeoutMs = scope === 'properties' ? 5_000 : 10_000;
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    return await rosterSlot(
+      () =>
+        runNative(
+          'platter-storage',
+          [JSON.stringify({ op: 'roster', root: serverDataDir(serverId), scope, projection })],
+          schema,
+          // Three 2 MiB lists + the JSON-escaped 256 KiB properties subset.
+          { maxBuffer: 8 * 1024 * 1024, timeoutMs, signal },
+        ),
+      signal,
+    );
+  } catch (error) {
+    if (signal.aborted)
+      throw new PlatterError(
+        'service_unavailable',
+        'Timed out reading player files. Try again shortly.',
+        { retryable: true },
+      );
+    throw error;
+  }
+}
+
+function projected(serverId: string, part: z.infer<typeof playerProperties>) {
+  switch (part.status) {
+    case 'missing':
+      return null;
+    case 'unavailable':
+      throw new PlatterError('service_unavailable', 'Could not read server.properties.');
+    // Escaped keys or continuations need the complete legacy parser.
+    case 'legacy':
+      return readServerProperties(serverId);
+    case 'ready':
+      return PropertiesFile.parse(part.text);
+  }
+}
+
+async function readProjected(serverId: string, projection: Projection) {
+  const files = await readRoster(
+    serverId,
+    'properties',
+    z.object({ properties: playerProperties }),
+    projection,
   );
+  return projected(serverId, files.properties);
 }
 
 interface RosterFlags {
@@ -535,19 +600,28 @@ interface RosterFlags {
   bans: Map<string, RosterRow>;
 }
 
-async function readRosterFlags(serverId: string): Promise<RosterFlags> {
+async function readRosterFlags(serverId: string, projection: Projection) {
   const files = await readRoster(
     serverId,
     'players',
-    z.object({ ops: rosterFile, whitelist: rosterFile, bans: rosterFile }),
+    z.object({
+      ops: rosterFile,
+      whitelist: rosterFile,
+      bans: rosterFile,
+      properties: playerProperties,
+    }),
+    projection,
   );
   const ops = rows(files.ops, 'ops.json');
   const whitelist = rows(files.whitelist, 'whitelist.json');
   const bans = rows(files.bans, 'banned-players.json');
   return {
-    ops: new Map(ops.map((entry) => [entry.name.toLowerCase(), entry])),
-    whitelist: new Set(whitelist.map((entry) => entry.name.toLowerCase())),
-    bans: new Map(bans.map((entry) => [entry.name.toLowerCase(), entry])),
+    properties: files.properties,
+    flags: {
+      ops: new Map(ops.map((entry) => [entry.name.toLowerCase(), entry])),
+      whitelist: new Set(whitelist.map((entry) => entry.name.toLowerCase())),
+      bans: new Map(bans.map((entry) => [entry.name.toLowerCase(), entry])),
+    },
   };
 }
 
@@ -704,7 +778,13 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
   const roster = tracker?.roster ?? (await loadRoster(serverId));
   const now = Date.now();
 
-  const [live, flags] = await Promise.all([readOnline(context), readRosterFlags(serverId)]);
+  const reading = readRosterFlags(serverId, settingsProjection(context));
+  context.properties = reading.then(({ properties }) => projected(serverId, properties));
+  const [live, { flags }, properties] = await Promise.all([
+    readOnline(context),
+    reading,
+    context.properties.catch(() => null),
+  ]);
 
   let changed = false;
   if (live.names !== null) changed = reconcileOnline(roster, live.names, now, live.complete);
@@ -724,7 +804,6 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
     );
 
   const onlineFromRoster = players.filter((player) => player.online).length;
-  const properties = await propertiesFor(context).catch(() => null);
 
   return {
     source: live.source,
@@ -882,7 +961,8 @@ export interface WhitelistView {
  */
 export async function getWhitelist(serverId: string): Promise<WhitelistView> {
   const context = await loadContext(serverId);
-  const properties = await propertiesFor(context).catch(() => null);
+  context.properties = readProjected(serverId, settingsProjection(context));
+  const properties = await context.properties.catch(() => null);
   const enabled = properties?.getBoolean('white-list') ?? null;
 
   try {

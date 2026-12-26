@@ -16,7 +16,7 @@ use std::time::UNIX_EPOCH;
 const PREVIEW: u64 = 8 * 1024 * 1024;
 const UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FRAME: usize = 1024 * 1024;
-const MAX_PROPERTIES: u64 = 256 * 1024;
+pub(super) const MAX_PROPERTIES: u64 = 256 * 1024;
 const MAX_MANIFEST: u64 = 2 * 1024 * 1024;
 const STALE: Error = Error::new(
     "conflict",

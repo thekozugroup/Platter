@@ -142,6 +142,11 @@ For Minecraft, a roster request reads only the files needed by the current
 view. Rust projects role and ban information from bounded JSON arrays. A
 missing file before first boot means no entries. An unreadable or malformed
 file fails the view so stale privileges are never inferred from an empty list.
+The same worker selects the last `max-players` and `white-list` entries from
+`server.properties`. It includes `rcon.password` only when the API needs to
+look up the generated password. Escaped keys or continuation lines route
+the request through the full properties parser. Both paths enforce the
+256 KiB and 8,192-line limits.
 
 ### Publication and recovery
 
@@ -192,6 +197,13 @@ writes by count and bytes. A stalled connection closes independently of
 other viewers. The web client batches live updates, keeps up to 2,000 lines
 and flags possible gaps after a sequence jump or a new hub. Save persistent
 logs through the container runtime when you need a complete history.
+
+[RCON](../apps/api/src/minecraft/rcon.ts) uses a separate pool for player
+administration and supported agent commands. Each of the 64 connections
+serializes at most 32 active and waiting commands, up to 256 KiB in total.
+The decoder joins split UTF-8 sequences and caps each reply at 1 MiB.
+Changing the endpoint or password retires the old connection. Commands
+left on that connection never transfer to a new one.
 
 ## Monitoring history
 
