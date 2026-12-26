@@ -204,7 +204,15 @@ export const projectZomboidBlueprint: BlueprintDefinition = {
 
     // Fixed by the blueprint: these have to agree with `ports` above.
     { key: 'DEFAULT_PORT', label: 'Game port', type: 'number', default: 16261, hidden: true },
-    { key: 'UDP_PORT', label: 'Steam port', type: 'number', default: 8766, hidden: true },
+    // v2.5.0 writes UDP_PORT into UDPPort for direct game connections,
+    // distinct from the legacy Steam port on 8766.
+    {
+      key: 'UDP_PORT',
+      label: 'Direct connection port',
+      type: 'number',
+      default: 16262,
+      hidden: true,
+    },
     { key: 'RCON_PORT', label: 'RCON port', type: 'number', default: 27015, hidden: true },
     { key: 'BIND_IP', label: 'Bind address', type: 'string', default: '0.0.0.0', hidden: true },
   ],

@@ -516,6 +516,17 @@ describe('renderFileTemplates', () => {
 });
 
 describe('buildEnvironment', () => {
+  it('routes the Zomboid UDP setting to the direct game port on existing servers', () => {
+    const game = getBlueprint('project-zomboid');
+    const env = buildEnvironment(game, { UDP_PORT: '8766' }, serverContext());
+    expect(env['DEFAULT_PORT']).toBe('16261');
+    expect(env['UDP_PORT']).toBe('16262');
+    expect(game.ports.find((port) => port.name === 'direct')).toMatchObject({
+      containerPort: Number(env['UDP_PORT']),
+      protocol: 'udp',
+    });
+  });
+
   it('uses runtime image ownership knobs only where supported', () => {
     for (const key of ['valheim', 'palworld', 'satisfactory', 'factorio', 'enshrouded']) {
       const game = getBlueprint(key);
