@@ -183,6 +183,7 @@ export function ConsoleView({
   const charProbeRef = useRef<HTMLSpanElement | null>(null);
 
   const searchId = useId();
+  const search = useRef<HTMLInputElement>(null);
   const wrapLabelId = useId();
   const statusId = useId();
 
@@ -398,31 +399,36 @@ export function ConsoleView({
     >
       {/* ---- toolbar ---- */}
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-console-dim/25 px-3 py-2">
-        <div className="relative min-w-0 flex-1 basis-48">
+        <div className="@container/filter relative min-w-0 flex-1 basis-48">
           <label className="sr-only" htmlFor={searchId}>
             Filter console lines
           </label>
           <Search
             aria-hidden
-            className="pointer-events-none absolute inset-s-2.5 top-1/2 size-4 -translate-y-1/2 text-console-dim"
+            className="pointer-events-none absolute inset-s-2.5 top-1/2 hidden size-4 -translate-y-1/2 text-console-dim @min-[12rem]/filter:block"
           />
           <Input
             className={cn(
-              'h-11 w-full ps-9 pe-9 font-mono text-footnote',
+              'h-11 w-full ps-2 pe-[var(--pl-hit-target)] font-mono text-footnote @min-[12rem]/filter:ps-9',
+              '[&::-webkit-search-cancel-button]:hidden',
               'border-console-dim/30 bg-transparent text-console-fg',
               'placeholder:text-console-dim',
             )}
+            ref={search}
             id={searchId}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Filter lines"
+            placeholder="Filter"
             type="search"
             value={query}
           />
-          {filtering ? (
+          {query ? (
             <Button
               aria-label="Clear the filter"
-              className="hit-target absolute inset-e-1 top-1/2 size-8 -translate-y-1/2 text-console-dim hover:bg-console-fg/10 hover:text-console-fg"
-              onClick={() => setQuery('')}
+              className="absolute inset-e-0 top-1/2 size-[var(--pl-hit-target)] -translate-y-1/2 text-console-dim hover:bg-console-fg/10 hover:text-console-fg"
+              onClick={() => {
+                setQuery('');
+                search.current?.focus();
+              }}
               size="icon-md"
               variant="ghost"
             >

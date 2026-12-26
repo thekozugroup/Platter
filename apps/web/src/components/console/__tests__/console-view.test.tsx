@@ -286,6 +286,23 @@ describe('ConsoleView', () => {
     expect(renderedRows()).toHaveLength(2);
   });
 
+  it('returns focus to the console filter after clearing by keyboard or pointer', async () => {
+    const user = userEvent.setup();
+    render(<ConsoleView connectionState="open" lines={manyLines(5)} serverName="Survival SMP" />);
+    const input = screen.getByRole('searchbox', { name: 'Filter console lines' });
+    const clear = () => screen.getByRole('button', { name: 'Clear the filter' });
+    await user.type(input, 'world');
+    await user.tab();
+    expect(clear()).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(input).toHaveValue('');
+    expect(input).toHaveFocus();
+    await user.type(input, '  ');
+    await user.click(clear());
+    expect(input).toHaveValue('');
+    expect(input).toHaveFocus();
+  });
+
   it('says so plainly when nothing matches, rather than showing an empty pane', async () => {
     const user = userEvent.setup();
     render(<ConsoleView connectionState="open" lines={manyLines(5)} serverName="Survival SMP" />);
