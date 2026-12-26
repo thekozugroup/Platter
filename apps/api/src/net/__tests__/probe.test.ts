@@ -1,13 +1,7 @@
+import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { probeAddress } from '../probe.js';
-
-/**
- * Not in the file-ownership list alongside `hostname.test.ts`/`zone.test.ts`, but the
- * task's own "Tests" section explicitly asks for "probe reports a closed port as closed"
- * and this only exercises a file this handover owns (`probe.ts`), so it lives here rather
- * than going unwritten.
- */
 
 /** An unused port, found the only way that is not a guess: by asking the kernel for one. */
 async function freePort(): Promise<number> {
@@ -27,6 +21,35 @@ async function freePort(): Promise<number> {
 }
 
 describe('probeAddress', () => {
+  it.each([true, false])(
+    'only counts UDP replies from the tested port (expected peer %s)',
+    async (expectedPeer) => {
+      const target = createSocket('udp4');
+      const other = createSocket('udp4');
+      await new Promise<void>((resolve) => target.bind(0, '127.0.0.1', resolve));
+      await new Promise<void>((resolve) => other.bind(0, '127.0.0.1', resolve));
+      try {
+        target.once('message', (_, peer) => {
+          const reply = expectedPeer ? target : other;
+          reply.send(Buffer.from('ok'), peer.port, peer.address);
+        });
+        const result = await probeAddress({
+          host: '127.0.0.1',
+          port: target.address().port,
+          protocol: 'udp',
+          isLocalNode: false,
+          timeoutMs: 500,
+        });
+        expect(result.listening).toBeNull();
+        expect(result.reachability).toBe(expectedPeer ? 'lan' : 'unknown');
+        expect(result.connected).toBe(expectedPeer);
+      } finally {
+        target.close();
+        other.close();
+      }
+    },
+  );
+
   it('reports a closed TCP port as unreachable', async () => {
     const port = await freePort();
 

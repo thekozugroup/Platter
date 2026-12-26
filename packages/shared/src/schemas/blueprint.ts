@@ -54,13 +54,9 @@ export const blueprintPortSchema = z.object({
   /** The primary port is the one shown as "the address" and used for connectivity checks. */
   primary: z.boolean().default(false),
   /**
-   * Publish on loopback only, never on every interface.
-   *
-   * For admin channels — RCON above all — that a player never dials. RCON is plaintext and
-   * a successful auth is arbitrary console execution, so a port bound `0.0.0.0` by default
-   * is an unauthenticated-until-password remote shell facing the whole network. Only
-   * honoured on a node whose runtime shares this process's network stack; a remote node
-   * would otherwise put its admin port out of Platter's own reach.
+   * Publish admin services only on the game host's loopback interface.
+   * The exception is RCON on a remote Docker daemon, where operators must
+   * restrict access to the panel over a trusted private connection.
    */
   bindLocal: z.boolean().default(false),
 });

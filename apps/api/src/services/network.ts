@@ -5,7 +5,7 @@ import { LIMITS, PlatterError, type Blueprint, type ServerAllocation } from '@pl
 import { prisma } from '../db.js';
 import { allocationBinding, toServerAllocation } from './allocations.js';
 import { badRequest, invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
-import { parseDockerEndpoint } from '../orchestration/docker.js';
+import { canProbeHostBindings, panelOnlyAddress } from '../net/host.js';
 import { assignHostnames, hostnameFor, isValidHostnameChain } from '../net/hostname.js';
 import { isAdvertised, isMdnsAvailable, registerServer, unregisterServer } from '../net/mdns.js';
 import { probeAddress, isPortFree, type ProbeResult } from '../net/probe.js';
@@ -81,16 +81,6 @@ function primaryAllocation<T extends { primary: boolean }>(
  * "the address anything outside this host actually dials". Mirrors `services/players.ts`. */
 function hostFor(node: NodeRow, hostIp: string): string {
   return hostIp === '0.0.0.0' || hostIp === '::' || hostIp.length === 0 ? node.publicHost : hostIp;
-}
-
-/** Only a node reachable over a local socket shares a network stack with this process —
- * see `services/allocations.ts` for the same rule applied to picking new ports. */
-function isLocalNode(node: NodeRow): boolean {
-  try {
-    return parseDockerEndpoint(node.endpoint).socketPath !== undefined;
-  } catch {
-    return false;
-  }
 }
 
 function toWireAllocations(
@@ -479,7 +469,7 @@ export async function changeServerPort(
   if (moving.every((row) => row.hostPort === hostPort)) return result(false);
 
   const move = async () => {
-    if (isLocalNode(node)) {
+    if (canProbeHostBindings(node)) {
       for (const row of moving) {
         if (!(await isPortFree(hostPort, row.protocol === 'udp' ? 'udp' : 'tcp')))
           throw portConflict(hostPort, node);
@@ -559,10 +549,26 @@ export async function checkServerReachability(
     : primaryAllocation(allocations);
   if (!target) throw notFound('port');
 
+  const host = hostFor(node, target.hostIp);
+  const protocol = target.protocol === 'udp' ? 'udp' : 'tcp';
+  if (panelOnlyAddress(node, host)) {
+    return {
+      host,
+      port: target.hostPort,
+      protocol,
+      listening: null,
+      connected: false,
+      reachability: 'unknown',
+      detail:
+        'This address points back to Platter. Check the port from the machine running the game.',
+      latencyMs: 0,
+      checkedAt: new Date().toISOString(),
+    };
+  }
   return probeAddress({
-    host: hostFor(node, target.hostIp),
+    host,
     port: target.hostPort,
-    protocol: target.protocol === 'udp' ? 'udp' : 'tcp',
-    isLocalNode: isLocalNode(node),
+    protocol,
+    isLocalNode: canProbeHostBindings(node),
   });
 }

@@ -1,5 +1,5 @@
 import { createServer, type Server as NetServer } from 'node:net';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PlatterError, type BlueprintPort } from '@platter/shared';
 
 /**
@@ -9,7 +9,11 @@ import { PlatterError, type BlueprintPort } from '@platter/shared';
  */
 
 const { prisma } = await import('../../db.js');
-const { allocatePorts, listAllocations, releasePorts } = await import('../allocations.js');
+const { allocatePorts, bindAddressFor, listAllocations, reconcileBindAddresses, releasePorts } =
+  await import('../allocations.js');
+const { checkServerReachability } = await import('../network.js');
+const { getBlueprint } = await import('../blueprints.js');
+const { panelOnlyAddress } = await import('../../net/host.js');
 
 const NODE_ID = 'nod_test';
 const OWNER_ID = 'usr_test';
@@ -118,11 +122,127 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await prisma.allocation.deleteMany();
 });
 
 afterAll(async () => {
   await prisma.$disconnect();
+});
+
+describe('private administration ports', () => {
+  it.each(['/var/run/docker.sock', 'tcp://remote.invalid:2376', 'https://remote.invalid:2376'])(
+    'keeps Palworld REST private and fixes existing allocations on %s',
+    async (endpoint) => {
+      const node = await prisma.node.update({
+        where: { id: NODE_ID },
+        data: { endpoint, portRangeEnd: 25100 },
+      });
+      const pal = getBlueprint('palworld');
+      expect(pal.features).toMatchObject({ playerList: false, console: false });
+      const ports = await allocatePorts(NODE_ID, {}, pal.ports);
+      const rest = ports.find((row) => row.portName === 'restapi')!;
+      expect(rest.hostIp).toBe('127.0.0.1');
+      expect(ports.find((row) => row.portName === 'game')?.hostIp).toBe('0.0.0.0');
+      const minecraft = getBlueprint('minecraft-java').ports.find((port) => port.name === 'rcon')!;
+      expect(bindAddressFor(minecraft, node)).toBe(
+        endpoint.startsWith('/') ? '127.0.0.1' : '0.0.0.0',
+      );
+      const legacy = await prisma.allocation.update({
+        where: { id: rest.id },
+        data: { hostIp: '0.0.0.0' },
+      });
+      await expect(reconcileBindAddresses(node, pal.ports, [legacy])).resolves.toMatchObject([
+        { hostIp: '127.0.0.1' },
+      ]);
+      expect((await prisma.allocation.findUniqueOrThrow({ where: { id: rest.id } })).hostIp).toBe(
+        '127.0.0.1',
+      );
+    },
+  );
+
+  it('blocks startup on an occupied private binding or stale allocation instead of publishing a wildcard', async () => {
+    const node = await prisma.node.findUniqueOrThrow({ where: { id: NODE_ID } });
+    const ports = getBlueprint('palworld').ports;
+    await createServerRow('srv_1');
+    await createServerRow('srv_2');
+    const legacy = await prisma.allocation.create({
+      data: {
+        id: 'alc_legacy',
+        nodeId: NODE_ID,
+        serverId: 'srv_1',
+        protocol: 'tcp',
+        hostPort: 25000,
+        hostIp: '0.0.0.0',
+        portName: 'restapi',
+      },
+    });
+    await prisma.allocation.create({
+      data: { ...legacy, id: 'alc_private', serverId: 'srv_2', hostIp: '127.0.0.1' },
+    });
+    await expect(reconcileBindAddresses(node, ports, [legacy])).rejects.toMatchObject({
+      code: 'invalid_state',
+      message: expect.stringContaining('another port'),
+    });
+    await prisma.allocation.delete({ where: { id: 'alc_private' } });
+    await prisma.allocation.update({ where: { id: legacy.id }, data: { serverId: 'srv_2' } });
+    await expect(reconcileBindAddresses(node, ports, [legacy])).rejects.toMatchObject({
+      code: 'invalid_state',
+      message: expect.stringContaining('allocation changed'),
+    });
+    expect(await prisma.allocation.findUnique({ where: { id: legacy.id } })).toMatchObject({
+      serverId: 'srv_2',
+      hostIp: '0.0.0.0',
+    });
+  });
+
+  it.each(['bridge', 'remote'])('never probes the panel loopback in %s mode', async (mode) => {
+    if (mode === 'bridge') vi.stubEnv('PLATTER_CONTAINER_NETWORK', 'bridge');
+    const node = await prisma.node.update({
+      where: { id: NODE_ID },
+      data: {
+        endpoint: mode === 'remote' ? 'tcp://other.invalid:2376' : 'unix:///var/run/docker.sock',
+      },
+    });
+    for (const host of [
+      '127.0.0.1',
+      '127.0.0.2',
+      '127.1',
+      'localhost',
+      '::1',
+      '::ffff:127.0.0.1',
+      '0.0.0.0',
+    ])
+      expect(panelOnlyAddress(node, host), host).toBe(true);
+    for (const host of ['10.0.0.1', 'node.example', '2001:db8::1'])
+      expect(panelOnlyAddress(node, host), host).toBe(false);
+    const listen = createServer((socket) => socket.end());
+    const connection = vi.fn();
+    listen.on('connection', connection);
+    const port = await new Promise<number>((resolve) =>
+      listen.listen(0, '127.0.0.1', () => {
+        const address = listen.address();
+        if (address && typeof address !== 'string') resolve(address.port);
+      }),
+    );
+    try {
+      await setRange(port, port);
+      await createServerRow('srv_1');
+      const [row] = await allocatePorts(NODE_ID, { game: port }, [GAME]);
+      expect(row?.hostPort).toBe(port);
+      await prisma.allocation.update({ where: { id: row!.id }, data: { serverId: 'srv_1' } });
+      await expect(checkServerReachability('srv_1', 'game')).resolves.toMatchObject({
+        host: '127.0.0.1',
+        port,
+        connected: false,
+        listening: null,
+        reachability: 'unknown',
+      });
+      expect(connection).not.toHaveBeenCalled();
+    } finally {
+      await close(listen);
+    }
+  });
 });
 
 describe('allocatePorts', () => {

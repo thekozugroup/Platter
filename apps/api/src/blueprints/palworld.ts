@@ -28,13 +28,10 @@ export const palworldBlueprint: BlueprintDefinition = {
   game: 'Palworld',
   summary: 'Open-world creature collection and survival. Memory-hungry — plan for 16 GB.',
   description: [
-    'A Palworld dedicated server. Be honest with yourself about memory before you start: 8 GB',
-    'is the floor for a handful of players, and a full 32-player server wants 32 GB. Palworld',
-    'reacts to memory pressure by failing to save, not by running slowly, so under-provisioning',
-    'costs you the world rather than the framerate.',
-    '',
-    'Turn RCON on. The image uses it to save the world before a restart or an update, and',
-    'Platter uses it for the player list and console commands.',
+    'Allow at least 8 GB for a small group. A full 32-player server can need 32 GB.',
+    'Running out of memory can interrupt world saves.',
+    'Set an admin password and keep RCON enabled so the image can save before a restart.',
+    'Platter shows the server logs. It does not have a live Palworld player list.',
   ].join(' '),
   category: 'survival',
   image: 'thijsvanloef/palworld-server-docker:v2.7.1',
@@ -46,7 +43,7 @@ export const palworldBlueprint: BlueprintDefinition = {
     { name: 'game', label: 'Game', containerPort: 8211, protocol: 'udp', primary: true },
     { name: 'query', label: 'Steam query', containerPort: 27015, protocol: 'udp' },
     { name: 'rcon', label: 'RCON', containerPort: 25575, protocol: 'tcp', bindLocal: true },
-    { name: 'restapi', label: 'REST API', containerPort: 8212, protocol: 'tcp' },
+    { name: 'restapi', label: 'REST API', containerPort: 8212, protocol: 'tcp', bindLocal: true },
   ],
   variables: [
     {
@@ -84,7 +81,7 @@ export const palworldBlueprint: BlueprintDefinition = {
     {
       key: 'ADMIN_PASSWORD',
       label: 'Admin password',
-      description: 'Also the RCON password. Required for the console and the player list.',
+      description: 'Used by the image to save and stop the game over RCON. Keep it private.',
       type: 'password',
       default: '',
       max: 64,
@@ -92,8 +89,7 @@ export const palworldBlueprint: BlueprintDefinition = {
     {
       key: 'RCON_ENABLED',
       label: 'Enable RCON',
-      description:
-        'Leave on. Without it the image cannot save the world before a scheduled restart, and Platter cannot list players.',
+      description: 'Keep this on so the image can save the world before a scheduled restart.',
       type: 'boolean',
       default: true,
     },
@@ -191,8 +187,7 @@ export const palworldBlueprint: BlueprintDefinition = {
       'Signal 11 caught',
       'Out of memory',
     ],
-    // Palworld's server prints nothing on join or leave — the image's own player logging polls
-    // RCON for it. Platter does the same rather than inventing a pattern that never matches.
+    // The image polls RCON for player activity. Platter has no Palworld roster parser.
     playerJoin: [],
     playerLeave: [],
   },
@@ -206,6 +201,6 @@ export const palworldBlueprint: BlueprintDefinition = {
   },
   runAsEnv: { uid: 'PUID', gid: 'PGID' },
   dataPath: '/palworld',
-  features: { console: false, rcon: true, mods: false, worldUpload: true, playerList: true },
+  features: { console: false, rcon: true, mods: false, worldUpload: true, playerList: false },
   docsUrl: 'https://palworld-server-docker.loef.dev/',
 };

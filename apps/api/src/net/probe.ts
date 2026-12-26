@@ -1,17 +1,7 @@
 import { createSocket } from 'node:dgram';
 import { connect, createServer, isIPv6 } from 'node:net';
 
-/**
- * Reachability probing for a server's published port.
- *
- * This process can only ever prove what it can see from where it runs: whether something
- * local has actually bound the port, and whether a socket answers over whatever network
- * path this process has to the target. Neither proves the *internet* can reach it — that
- * needs a vantage point outside the LAN, which Platter does not have — so the strongest
- * result this module ever returns is "reachable on the LAN". Port forwarding is exactly
- * where most self-hosters get stuck, and pretending otherwise would send them looking for
- * a bug in the wrong place.
- */
+/** Only a reply to the API proves reachability from the panel. */
 
 const DEFAULT_TIMEOUT_MS = 2000;
 /** Never bind to the well-known "probe" ports on the API host itself. */
@@ -37,9 +27,7 @@ export interface ProbeResult {
   host: string;
   port: number;
   protocol: ProbeProtocol;
-  /** From the local bind test: `true` = something is bound (a good sign), `false` = the
-   * port is free (nothing is listening), `null` = not checked because the node isn't
-   * local to this process. */
+  /** Local bind evidence. A free port may still be forwarded by Docker's NAT. */
   listening: boolean | null;
   /** A TCP connect, or a UDP send that drew an actual reply, succeeded. */
   connected: boolean;
@@ -201,8 +189,12 @@ function probeUdp(host: string, port: number, timeoutMs: number): Promise<Outcom
       );
     });
 
-    socket.send(Buffer.alloc(1), port, host, (error) => {
-      if (error) settle({ ok: null, detail: error.message });
+    // Only accept replies from the address and port under test.
+    socket.connect(port, host, () => {
+      if (settled) return;
+      socket.send(Buffer.alloc(1), (error) => {
+        if (error) settle({ ok: null, detail: error.message });
+      });
     });
   });
 }
@@ -212,36 +204,17 @@ function probeUdp(host: string, port: number, timeoutMs: number): Promise<Outcom
 // ---------------------------------------------------------------------------
 
 /**
- * Runs the local bind test (when applicable) and then the real connectivity check.
- *
- * The bind test can only ever *shorten* the answer to "unreachable" — finding the port
- * free is conclusive — never lengthen it to "reachable". A bind failure only means
- * something is holding the port, not that it answers correctly, so the connect test still
- * has to run before this reports anything better than "unreachable".
+ * Treat the optional host bind as a hint. Docker can publish with packet
+ * forwarding alone, so a free socket must never short-circuit a real probe.
  */
 export async function probeAddress(target: ProbeTarget): Promise<ProbeResult> {
   const timeoutMs = target.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const startedAt = Date.now();
   const checkedAt = new Date().toISOString();
 
-  let listening: boolean | null = null;
-  if (target.isLocalNode) {
-    const free = await isPortFree(target.port, target.protocol, timeoutMs);
-    listening = !free;
-    if (free) {
-      return {
-        host: target.host,
-        port: target.port,
-        protocol: target.protocol,
-        listening,
-        connected: false,
-        reachability: 'unreachable',
-        detail: 'Nothing is listening on this port yet — the server may still be starting.',
-        latencyMs: Date.now() - startedAt,
-        checkedAt,
-      };
-    }
-  }
+  const listening = target.isLocalNode
+    ? !(await isPortFree(target.port, target.protocol, timeoutMs))
+    : null;
 
   const outcome =
     target.protocol === 'tcp'

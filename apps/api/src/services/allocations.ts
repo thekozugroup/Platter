@@ -9,9 +9,9 @@ import {
   type BlueprintPort,
 } from '@platter/shared';
 import { prisma } from '../db.js';
-import { isPrismaKnownError, notFound } from '../lib/errors.js';
+import { invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
-import { parseDockerEndpoint } from '../orchestration/docker.js';
+import { canProbeHostBindings, remoteDaemon } from '../net/host.js';
 
 /**
  * Host port allocation.
@@ -43,27 +43,12 @@ const LOOPBACK_IP = '127.0.0.1';
 /**
  * Which interface one blueprint port binds on this node.
  *
- * A `bindLocal` port is left wide open only where it has to be: a node reached over
- * `tcp://` runs its containers on another host, where loopback is not our loopback, and
- * Platter's own RCON client — the thing that reads the player list — could no longer reach
- * it. The honest answer for that topology is that the operator's firewall is the boundary,
- * not ours. Everything else (a unix socket, the mock runtime) is this host, so the admin
- * port is kept off the network.
+ * A remote RCON client needs a private route to the game. Other private
+ * services, including Palworld's REST API, never need a panel connection.
  */
 export function bindAddressFor(port: BlueprintPort | undefined, node: NodeRow): string {
-  return port?.bindLocal === true && !isRemoteNode(node) ? LOOPBACK_IP : HOST_IP;
-}
-
-/**
- * Containers on another host — Docker's three spellings for "the daemon is over the
- * network". Matched on the scheme rather than through `parseDockerEndpoint`, which
- * normalises every scheme to http and so cannot tell `tcp://` from the mock runtime's
- * `mock://`. Deliberately the narrow case: anything else is this host, and defaulting an
- * admin port to "reachable from the whole network" on a guess is backwards.
- */
-function isRemoteNode(node: NodeRow): boolean {
-  const endpoint = node.endpoint.trim().toLowerCase();
-  return ['tcp://', 'http://', 'https://'].some((scheme) => endpoint.startsWith(scheme));
+  if (!port?.bindLocal) return HOST_IP;
+  return port.name === 'rcon' && remoteDaemon(node) ? HOST_IP : LOOPBACK_IP;
 }
 
 /** A bind probe that has not answered in this long is treated as "not available". */
@@ -162,21 +147,6 @@ export function toServerAllocation(row: Allocation, blueprint: Blueprint | null)
 // ---------------------------------------------------------------------------
 // Bind probing
 // ---------------------------------------------------------------------------
-
-/**
- * Only a node whose runtime is reachable over a local socket shares a network stack with
- * this process. Probing a port for a node across a `tcp://` endpoint would test the API
- * host's ports and reject perfectly good ports on the real host, so it is skipped there
- * and the runtime reports the collision at container start instead.
- */
-function isLocalNode(node: NodeRow): boolean {
-  try {
-    return parseDockerEndpoint(node.endpoint).socketPath !== undefined;
-  } catch {
-    // An endpoint we cannot parse is not one we can claim is local.
-    return false;
-  }
-}
 
 /**
  * Resolves once, and always releases the handle.
@@ -451,7 +421,7 @@ export async function allocatePorts(
     throw portRejected('api', 'Satisfactory needs the same port for game (UDP) and API (TCP).');
   }
 
-  const local = isLocalNode(node);
+  const local = canProbeHostBindings(node);
   try {
     for (const port of blueprintPorts) {
       if (port === api) continue;
@@ -599,8 +569,8 @@ export async function releasePorts(serverId: string): Promise<number> {
  * — and so the row stays the single truth about where the port actually is, which is what
  * every reader (the container spec, the RCON dialer, the port table) goes on.
  *
- * A collision — something already holds that number on the other interface — leaves the row
- * alone. The old binding still works; failing the boot over a hardening step would not.
+ * A collision or a changed owner must block launch. Reusing a stale or
+ * wildcard binding here could publish an administration port to the LAN.
  */
 export async function reconcileBindAddresses(
   node: NodeRow,
@@ -621,11 +591,23 @@ export async function reconcileBindAddresses(
     }
     try {
       reconciled.push(
-        await prisma.allocation.update({ where: { id: row.id }, data: { hostIp: wanted } }),
+        await prisma.allocation.update({
+          where: { ...allocationBinding(row), serverId: row.serverId },
+          data: { hostIp: wanted },
+        }),
       );
     } catch (error) {
-      if (isPrismaKnownError(error) && error.code === 'P2002') reconciled.push(row);
-      else throw error;
+      if (isPrismaKnownError(error)) {
+        if (error.code === 'P2002')
+          throw invalidState(
+            `Cannot bind ${row.portName ?? 'the service'} to ${wanted} on port ${row.hostPort}. Choose another port in Network before starting the server.`,
+          );
+        if (error.code === 'P2025')
+          throw invalidState(
+            'The port allocation changed. Refresh Network and check the ports before starting.',
+          );
+      }
+      throw error;
     }
   }
   return reconciled;
