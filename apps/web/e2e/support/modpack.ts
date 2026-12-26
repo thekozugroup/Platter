@@ -54,7 +54,8 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
   await activate(preview);
   const response = await reading;
   expect(response.status()).toBe(200);
-  expect(await response.json()).toMatchObject({
+  const previewed = await response.json();
+  expect(previewed).toMatchObject({
     projectId: 'PltrPack',
     versionId: 'Trail100',
     gameVersion: '26.1.1',
@@ -200,28 +201,73 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await activate(button('Hide comparison'));
 
     await platter.stageModSamples(id);
+    // Only the old local mod is absent from the index. The other names are
+    // declared as optional and client-only, even though neither is hashed.
+    const legacy = 'mods/café-legacy.jar';
+    const marker = 'fixture bytes stay local';
+    for (const path of [legacy, 'mods/waypoints.jar', 'mods/summit-shaders.jar']) {
+      await platter.writeNote(id, marker, path);
+    }
+    const extras = picker.getByRole('checkbox', { name: 'Look for extra JARs' });
+    const toggleExtras = picker.getByText('Look for extra JARs', { exact: true });
     const checkMods = button('Check server mods');
+    const checkFiles = async (inventory: boolean) => {
+      const reportRequest = page.waitForResponse((response) =>
+        response.url().endsWith('/servers/' + id + '/modpack/check-files'),
+      );
+      await activate(checkMods);
+      const report = await reportRequest;
+      expect(report.status()).toBe(200);
+      expect(report.headers()['cache-control']).toBe('no-store');
+      expect(report.request().postDataJSON()).toEqual({
+        projectId: 'PltrPack',
+        expectedVersion: 'Trail100',
+        gameVersion: '26.1.1',
+        loader: 'fabric',
+        currentSize: previewed.size,
+        ...(inventory ? { includeExtraJars: true } : {}),
+      });
+      expect(await report.text()).not.toContain(marker);
+      const data = await report.json();
+      expect(data).toMatchObject({
+        versionId: 'Trail100',
+        expected: 3,
+        matched: 1,
+        hashedBytes: 15,
+        missing: { count: 1, paths: ['mods/old-villages.jar'] },
+        changed: { count: 1, paths: ['mods/climbing-tools.jar'] },
+        excluded: { optional: 1, clientOnly: 1 },
+      });
+      return data;
+    };
+    await expect(extras).not.toBeChecked();
     await fits(checkMods);
-    const reportRequest = page.waitForResponse((response) =>
-      response.url().endsWith('/modpack/check-files'),
-    );
-    await activate(checkMods);
-    const fileReport = await reportRequest;
-    expect(fileReport.status()).toBe(200);
-    expect(await fileReport.json()).toMatchObject({
-      versionId: 'Trail100',
-      expected: 3,
-      matched: 1,
-      hashedBytes: 15,
-      missing: { count: 1, paths: ['mods/old-villages.jar'] },
-      changed: { count: 1, paths: ['mods/climbing-tools.jar'] },
-      excluded: { optional: 1, clientOnly: 1 },
-    });
+    const hashes = await checkFiles(false);
+    expect(hashes).not.toHaveProperty('extraJars');
+    expect(JSON.stringify(hashes)).not.toContain(legacy);
+    await expect(picker).not.toContainText(legacy);
     await expect(picker).toContainText('1 of 3 eligible JARs matched');
     await activate(picker.getByText('Missing from disk (1)', { exact: true }));
     await expect(
       picker.getByText('mods/old-villages.jar', { exact: true }).filter({ visible: true }),
     ).toHaveCount(1);
+
+    if (mobile) await toggleExtras.tap();
+    else await extras.press('Space');
+    await expect(extras).toBeChecked();
+    await expect(picker).not.toContainText('1 of 3 eligible JARs matched');
+    const inventory = await checkFiles(true);
+    expect(inventory.extraJars).toEqual({ complete: true, count: 1, paths: [legacy] });
+    await expect(picker).toContainText('1 extra JAR found.');
+    await expect(picker).toContainText('local mods you added intentionally');
+    await activate(picker.getByText('Extra JARs (1)', { exact: true }));
+    const listed = picker.getByRole('list', { name: 'Extra JARs (1)' });
+    await expect(listed.getByRole('listitem')).toHaveText([legacy]);
+    await fits(listed);
+    expect(await platter.readNote(id, legacy)).toBe(marker);
+    await activate(toggleExtras);
+    await expect(extras).not.toBeChecked();
+    await expect(picker).not.toContainText(legacy);
     await fits(picker);
     expect((await platter.server(id)).status).toBe('running');
 

@@ -557,6 +557,12 @@ under `mods/`, rejects links and limits total expected bytes. On Linux it
 also checks mount boundaries. The report covers indexed files that Platter
 could check. A missing file may reflect the image's exclusion rules.
 
+An explicit [extra JAR scan](MODRINTH.md#look-for-extra-jars) lists
+filenames in `mods/` without reading the contents of additional files.
+The API accepts no caller-supplied paths. It checks file access again
+after the scan. Reports use `Cache-Control: no-store`. Anyone who can
+read server files may already see these names in **Files**.
+
 The worker also reads the installer's `.modrinth-modpack-manifest.json`
 under the server root. The worker treats it as untrusted, reads up to 1 MiB,
 ignores any paths inside it and reports only whether the release ID matches,

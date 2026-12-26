@@ -136,9 +136,16 @@ rounded up, with a 23-second minimum and an 86-second maximum. It reserves
 two more seconds to recheck metadata. The API allows ten additional seconds
 for worker startup and shutdown. The entire review, including the archive
 transfer, has a three-minute deadline. A cancelled check retains its slot
-until the worker exits.
-The public response omits hashes and unrelated file names. Comparisons and
-file checks share two slots, with one review per server.
+until the worker exits. Comparisons and file checks share two slots, with
+one review per server.
+
+The optional [extra JAR scan](MODRINTH.md#look-for-extra-jars) adds up to
+4,096 other declared paths in 512 KiB of private metadata. The storage
+worker compares names using Unicode NFC and lowercase. It reads at most
+8,192 directory entries with an extra two seconds before the final
+required-file recheck. A missing or ambiguous declaration list leaves the
+inventory unavailable. Only counts and up to 30 safe examples per issue
+reach the caller. Hashes and the private declaration list stay local.
 
 The [storage queue](../apps/api/src/lib/storage.ts) gives archive jobs,
 directory pages and disk walks separate concurrency limits. Two workers can

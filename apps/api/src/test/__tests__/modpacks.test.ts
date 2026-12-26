@@ -1226,6 +1226,144 @@ describe('Modrinth file comparison', () => {
       expect(downloads).toHaveLength(4);
     });
 
+    it('lists undeclared direct JAR names only on request and never reads their contents', async () => {
+      const { id, dir } = await server();
+      const sentry = 'private extra mod body';
+      for (const name of [
+        'match',
+        'optional',
+        'client',
+        'bundled',
+        'unhashed',
+        'local',
+        'old-v1',
+      ]) {
+        await writeFile(join(dir, name + '.jar'), name === 'match' ? content : sentry);
+      }
+      await writeFile(join(dir, 'other.JAR'), sentry);
+      await writeFile(join(dir, 'other.jar.disabled'), sentry);
+      await mkdir(join(dir, 'nested'));
+      await writeFile(join(dir, 'nested', 'never-list.jar'), sentry);
+      const base = await verify(id);
+      expect(base.statusCode, base.body).toBe(200);
+      expect(base.json()).not.toHaveProperty('extraJars');
+      expect(base.body).not.toMatch(/mods\/(local|old-v1|other)/);
+      const report = await verify(id, { includeExtraJars: true });
+      expect(report.statusCode, report.body).toBe(200);
+      expect(report.headers['cache-control']).toBe('no-store');
+      expect(report.json()).toMatchObject({
+        matched: 1,
+        hashedBytes: content.length,
+        complete: false,
+        extraJars: {
+          count: 3,
+          paths: ['mods/local.jar', 'mods/old-v1.jar', 'mods/other.JAR'],
+          complete: true,
+        },
+      });
+      expect(report.body).not.toMatch(
+        /private|never-list|knownOtherJars|sha512|client\.jar|optional\.jar|bundled\.jar|unhashed\.jar/,
+      );
+      const cleared = await verify(id, { includeExtraJars: false });
+      expect(cleared.json()).not.toHaveProperty('extraJars');
+      expect(cleared.body).not.toMatch(/mods\/(local|old-v1|other)/);
+      expect(await readFile(join(dir, 'old-v1.jar'), 'utf8')).toBe(sentry);
+      expect(downloads).toHaveLength(3);
+    });
+
+    it('withholds the optional names after file access is lost at the end of the scan', async () => {
+      const { id, dir } = await server();
+      await writeFile(join(dir, 'private-addon.jar'), content);
+      const reader = await createTestUser('member');
+      const grant = await prisma.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: id,
+          userId: reader.id,
+          permissions: JSON.stringify(['server.view', 'files.read']),
+        },
+      });
+      const startup = await import('../../services/modpack-boot.js');
+      const observation = vi.spyOn(startup, 'describePackBoot').mockImplementationOnce(async () => {
+        await prisma.serverSubuser.delete({ where: { id: grant.id } });
+        return {
+          state: 'unknown',
+          attemptedAt: null,
+          readyAt: null,
+          settingsChanged: null,
+          loader: 'unavailable',
+        };
+      });
+      try {
+        const result = await verify(id, { includeExtraJars: true }, authHeaders(reader));
+        expect(observation).toHaveBeenCalledTimes(1);
+        expect(result.statusCode).toBe(403);
+        expect(result.body).not.toMatch(/private-addon|extraJars|mods\//);
+      } finally {
+        observation.mockRestore();
+      }
+    });
+
+    it('keeps the base report when optional and required entries have ambiguous Unicode aliases', async () => {
+      const bytes = indexArchive([row('Café'), row('Cafe\u0301', 'optional')]);
+      const { id, dir } = await server(bytes);
+      await writeFile(join(dir, 'Café.jar'), content);
+      await writeFile(join(dir, 'unknown.jar'), content);
+      const result = await verify(id, { currentSize: bytes.length, includeExtraJars: true });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json()).toMatchObject({ complete: true, matched: 1, extraJars: null });
+      expect(result.body).not.toContain('unknown.jar');
+    });
+
+    it('retains a complete hash result when only the optional inventory is partial', async () => {
+      const bytes = indexArchive([row('match')], [['overrides/mods/extra-from-pack.jar', content]]);
+      const { id, dir } = await server(bytes);
+      await writeFile(join(dir, 'match.jar'), content);
+      await writeFile(join(dir, 'extra-from-pack.jar'), content);
+      await symlink('match.jar', join(dir, 'unsafe-alias.jar'));
+      for (let i = 0; i < 33; i++) {
+        await writeFile(join(dir, 'extra-' + String(i).padStart(2, '0') + '.jar'), content);
+      }
+      const result = await verify(id, { currentSize: bytes.length, includeExtraJars: true });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json()).toMatchObject({
+        complete: true,
+        matched: 1,
+        hashedBytes: content.length,
+        extraJars: { complete: false, count: 33 },
+      });
+      expect(result.json().extraJars.paths).toHaveLength(30);
+      expect(result.body).not.toMatch(/unsafe-alias|extra-30|extra-from-pack/);
+    });
+
+    it('recognizes declared names even if the configured pack has no hashable mods', async () => {
+      const bytes = indexArchive([row('Café', 'optional'), indexed('config/settings.json')]);
+      const { id, dir } = await server(bytes);
+      await writeFile(join(dir, 'CAFE\u0301.JAR'), content);
+      await writeFile(join(dir, 'utility.jar'), content);
+      const result = await verify(id, { currentSize: bytes.length, includeExtraJars: true });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json()).toMatchObject({
+        complete: false,
+        expected: 0,
+        hashedBytes: 0,
+        extraJars: { complete: true, count: 1, paths: ['mods/utility.jar'] },
+      });
+    });
+
+    it.each([
+      { includeExtraJars: 'true' },
+      { includeExtraJars: 1 },
+      { includeExtraJars: null },
+      { includeExtraJars: true, knownOtherJars: [] },
+      { includeExtraJars: true, path: 'mods' },
+    ])('rejects invalid inventory request %# before contacting the catalog', async (invalid) => {
+      const { id } = await server();
+      expect((await verify(id, invalid)).statusCode).toBe(422);
+      expect(downloads).toHaveLength(0);
+      expect(requests).toHaveLength(0);
+    });
+
     it('reports only required indexed JARs, does not follow links or change the running server', async () => {
       const { id, dir } = await server();
       const before = await prisma.server.update({ where: { id }, data: { status: 'running' } });
@@ -1410,7 +1548,7 @@ describe('Modrinth file comparison', () => {
           permissions: JSON.stringify(['server.view']),
         },
       });
-      expect((await verify(id, {}, auth)).statusCode).toBe(403);
+      expect((await verify(id, { includeExtraJars: true }, auth)).statusCode).toBe(403);
       expect((await verify(id, {}, await key(['server.view', 'files.read']))).statusCode).toBe(403);
       expect((await verify(id, { path: 'mods/test.jar', sha512 })).statusCode).toBe(422);
       expect(downloads).toHaveLength(0);

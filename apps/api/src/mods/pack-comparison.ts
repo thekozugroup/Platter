@@ -83,7 +83,13 @@ async function* download({ url, size }: Archive, signal: AbortSignal) {
   if (bytes !== size) throw unavailable('A pack archive was shorter than its published size.');
 }
 
-async function* request(source: Pair | Archive, signal: AbortSignal, includeConfigPlan: boolean) {
+type Review =
+  | { operation: 'compare'; source: Pair; includeConfigPlan?: boolean }
+  | { operation: 'required-jars'; source: Archive; includeExtraJars?: boolean }
+  | { operation: 'preview'; source: Archive };
+
+async function* request(task: Review, signal: AbortSignal) {
+  const { source } = task;
   // The worker has no network access requirement. Send the exact byte counts
   // and digests before the archive data. Never forward a URL or credential.
   const header = ({ size, sha512, loader, gameVersion }: Archive) => ({
@@ -98,25 +104,25 @@ async function* request(source: Pair | Archive, signal: AbortSignal, includeConf
         current: header(source.current),
         target: header(source.target),
         includeOverrides: true,
-        ...(includeConfigPlan && { includeConfigPlan: true }),
+        ...(task.operation === 'compare' && task.includeConfigPlan && { includeConfigPlan: true }),
       }) + '\n',
     );
     yield* download(source.current, signal);
     yield* download(source.target, signal);
   } else {
-    yield Buffer.from(JSON.stringify(header(source)) + '\n');
+    const inventory = task.operation === 'required-jars' && task.includeExtraJars;
+    yield Buffer.from(
+      JSON.stringify({
+        ...header(source),
+        ...(inventory && { includeExtraJars: true }),
+      }) + '\n',
+    );
     yield* download(source, signal);
   }
 }
 
-async function review<T>(
-  task:
-    | { operation: 'compare'; source: Pair; includeConfigPlan?: boolean }
-    | { operation: 'required-jars' | 'preview'; source: Archive },
-  schema: z.ZodType<T>,
-  signal: AbortSignal,
-): Promise<T> {
-  const { source, operation } = task;
+async function review<T>(task: Review, schema: z.ZodType<T>, signal: AbortSignal): Promise<T> {
+  const { operation } = task;
   const includeConfigPlan = task.operation === 'compare' && task.includeConfigPlan === true;
   const limit =
     operation === 'compare'
@@ -166,7 +172,7 @@ async function review<T>(
     // A rejected first archive may close the worker's pipe early. Settle both
     // the upload and process before releasing this server's admission slot.
     const sent = pipeline(
-      Readable.from(request(source, transfer, includeConfigPlan), { objectMode: false }),
+      Readable.from(request(task, transfer), { objectMode: false }),
       worker.stdin,
       { signal: transfer },
     ).catch((error: unknown) => error);
@@ -258,7 +264,15 @@ export function withRequiredJars<T, U>(
   return withPackReview(serverId, signal, async (combined) => {
     const archive = await resolveCurrentArchive(selection, input, combined);
     checkLocation(archive, input.projectId, input.expectedVersion);
-    const plan = await review({ operation: 'required-jars', source: archive }, schema, combined);
+    const plan = await review(
+      {
+        operation: 'required-jars',
+        source: archive,
+        includeExtraJars: input.includeExtraJars === true,
+      },
+      schema,
+      combined,
+    );
     combined.throwIfAborted();
     return inspect(plan, combined);
   });

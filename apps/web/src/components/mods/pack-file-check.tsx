@@ -11,12 +11,16 @@ import {
   type ModpackVersion,
   type Server,
 } from '@platter/shared';
+import { Checkbox } from '@/components/ui/checkbox';
 import { PageAction } from '@/components/layout/page-header';
 import { api, ApiError } from '@/lib/api-client';
 import { queryKeys } from '@/lib/query';
 import { missingFileMetadata, packCheckProblem } from './pack-check-problem';
 import { FileGroup } from './pack-comparison';
 import { packTarget } from './pack-version';
+
+// An unsolicited inventory must not enter the report or the query cache.
+const requiredOnly = modpackFileCheckSchema.omit({ extraJars: true });
 
 type Trigger = RefObject<HTMLButtonElement | null>;
 
@@ -138,10 +142,20 @@ function summary(data: ModpackFileCheck) {
     .filter(([count]) => count)
     .map(([count, label]) => `${count} ${label}`)
     .join(', ');
-  return `${data.matched} of ${data.expected} eligible JARs matched.${issues ? ' ' + issues + '.' : ''}${!data.complete ? ' Partial check.' : ''}`;
+  return `${data.matched} of ${data.expected} eligible JARs matched.${issues ? ' ' + issues + '.' : ''}${!data.complete ? ' Partial hash check.' : ''}`;
 }
 
-function Report({ data }: { data: ModpackFileCheck }) {
+function extraSummary(extra: ModpackFileCheck['extraJars']) {
+  if (!extra) return 'Extra JAR scan unavailable.';
+  if (!extra.count)
+    return extra.complete
+      ? 'No extra JARs found.'
+      : 'Partial filename scan. No extra JARs found so far.';
+  const found = `${extra.count.toLocaleString()} extra ${extra.count === 1 ? 'JAR' : 'JARs'} found.`;
+  return extra.complete ? found : `Partial filename scan. At least ${found}`;
+}
+
+function Report({ data, includeExtraJars }: { data: ModpackFileCheck; includeExtraJars: boolean }) {
   const excluded = [
     [data.excluded.optional, 'optional'],
     [data.excluded.clientOnly, 'client-only'],
@@ -161,10 +175,12 @@ function Report({ data }: { data: ModpackFileCheck }) {
       <FileGroup group={data.unchecked} label="Unchecked" />
       <div className="max-w-prose space-y-2 py-3">
         <p>
-          Hashed {formatBytes(data.hashedBytes)} with SHA-512. Extra files and mod safety are
-          outside this check.
+          Hashed {formatBytes(data.hashedBytes)} with SHA-512.{' '}
+          {includeExtraJars
+            ? 'The filename scan is separate. It does not check mod safety.'
+            : 'Extra files and mod safety are outside this check.'}
         </p>
-        {omitted.length ? <p>Excluded {omitted.join(', ')}.</p> : null}
+        {omitted.length ? <p>The hash check skipped {omitted.join(', ')}.</p> : null}
         {data.changed.count ? <p>Changed files differ in size or SHA-512 hash.</p> : null}
         {data.unsafe.count ? (
           <p>Unsafe paths were skipped. Look for links or unexpected file types.</p>
@@ -204,7 +220,9 @@ function Check({
   returnFocus: Trigger;
 }) {
   const client = useQueryClient();
-  const key = [...queryKeys.servers.modpack(serverId), 'check-files', input, context] as const;
+  const [includeExtraJars, setIncludeExtraJars] = useState(false);
+  const request = includeExtraJars ? { ...input, includeExtraJars: true } : input;
+  const key = [...queryKeys.servers.modpack(serverId), 'check-files', request, context] as const;
   // Explicit POST only. Never poll, auto-retry or retain disk paths after leaving.
   const check = useQuery({
     queryKey: key,
@@ -213,8 +231,9 @@ function Check({
     retry: false,
     networkMode: 'always',
     queryFn: async ({ signal }) => {
-      const result = modpackFileCheckSchema.parse(
-        await api.post<unknown>(`/servers/${serverId}/modpack/check-files`, input, { signal }),
+      const schema = includeExtraJars ? modpackFileCheckSchema : requiredOnly;
+      const result: ModpackFileCheck = schema.parse(
+        await api.post<unknown>(`/servers/${serverId}/modpack/check-files`, request, { signal }),
       );
       if (result.projectId !== input.projectId || result.versionId !== input.expectedVersion)
         throw new Error('Unexpected pack release.');
@@ -234,6 +253,8 @@ function Check({
   });
   const [cancelled, setCancelled] = useState(false);
   const description = useId();
+  const extrasId = useId();
+  const extrasHint = useId();
   const root = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const section = root.current,
@@ -263,18 +284,52 @@ function Check({
       ref={root}
       className="flex min-w-0 flex-col gap-1 text-subhead text-label-secondary wrap-anywhere"
     >
+      <div className="max-w-prose">
+        <div className="flex min-h-11 items-center gap-3">
+          <Checkbox
+            id={extrasId}
+            className="hit-target"
+            checked={includeExtraJars}
+            aria-label="Look for extra JARs"
+            aria-describedby={extrasHint}
+            onCheckedChange={({ checked }) => {
+              void client.resetQueries({ queryKey: key, exact: true });
+              setCancelled(pending);
+              setIncludeExtraJars(checked === true);
+            }}
+          />
+          <label
+            htmlFor={extrasId}
+            className="inline-flex min-h-11 cursor-pointer items-center font-medium text-label"
+          >
+            Look for extra JARs
+          </label>
+        </div>
+        <p id={extrasHint} className={includeExtraJars ? undefined : 'sr-only'}>
+          Compares filenames directly in <code>mods/</code> with the pack index and bundled files,
+          including optional and client-only entries. Platter does not read the contents of extra
+          JARs.
+        </p>
+      </div>
       <div ref={action} className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <PageAction
           type="button"
           variant="outline"
           className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
-          aria-describedby={description}
+          aria-describedby={
+            includeExtraJars && !dismiss ? `${description} ${extrasHint}` : description
+          }
           aria-label={dismiss ? 'Dismiss file check error' : undefined}
           onClick={() => {
             setCancelled(pending);
             if (dismiss) void client.resetQueries({ queryKey: key, exact: true });
             else if (pending) void client.cancelQueries({ queryKey: key, exact: true });
-            else void check.refetch({ cancelRefetch: false });
+            else {
+              // Refetch alone retains old paths on failure or cancellation.
+              if (client.getQueryData(key))
+                void client.resetQueries({ queryKey: key, exact: true });
+              void check.refetch({ cancelRefetch: false });
+            }
           }}
         >
           {pending
@@ -311,6 +366,9 @@ function Check({
                   <span className="block font-medium">{installerNotes[data.installerRecord]} </span>
                 ) : null}
                 {summary(data)}{' '}
+                {includeExtraJars ? (
+                  <span className="block font-medium">{extraSummary(data.extraJars)} </span>
+                ) : null}
                 {data.installerRecord === 'different' && (!boot || boot.state === 'staged')
                   ? 'For a new pin, check again after the next start. '
                   : null}
@@ -365,7 +423,19 @@ function Check({
               ? 'A readiness signal cannot tell you which mods loaded.'
               : 'This check cannot confirm that the pack installed or started.'}
           </p>
-          <Report data={data} />
+          {data.extraJars?.count ? (
+            <>
+              <p className="max-w-prose">
+                These JARs may be local mods you added intentionally. Review them against your
+                server setup.
+              </p>
+              <FileGroup
+                group={data.extraJars}
+                label={data.extraJars.complete ? 'Extra JARs' : 'Extra JARs found so far'}
+              />
+            </>
+          ) : null}
+          <Report data={data} includeExtraJars={includeExtraJars} />
         </>
       ) : null}
     </div>

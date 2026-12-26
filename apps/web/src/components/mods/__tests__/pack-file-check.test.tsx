@@ -105,7 +105,7 @@ function setup(initial = server, catalog = detail) {
     );
     await waitFor(() => expect(metadata()).not.toHaveAttribute('aria-disabled', 'true'));
   }
-  return { user, get, post, update, lookup };
+  return { user, get, post, update, lookup, client };
 }
 afterEach(() => {
   vi.restoreAllMocks();
@@ -416,6 +416,7 @@ it('explains missing verification metadata before any disk check or download', a
   });
   await lookup();
   expect(await screen.findByText(/published SHA-512 checksum/)).toBeVisible();
+  expect(screen.queryByText('Look for extra JARs')).toBeNull();
   expect(screen.queryByText('Check server mods')).toBeNull();
   expect(post).not.toHaveBeenCalled();
 });
@@ -465,13 +466,16 @@ it('never checks oversized archives, legacy pins, unsupported states or missing 
   const { lookup, post, update } = setup({ ...server, permissions: ['files.read'] });
   await lookup();
   expect(screen.queryByText('Check server mods')).toBeNull();
+  expect(screen.queryByText('Look for extra JARs')).toBeNull();
   for (const status of ['suspended', 'starting', 'stopping', 'provisioning'] as const) {
     update({ status });
     expect(screen.queryByText('Check server mods')).toBeNull();
+    expect(screen.queryByText('Look for extra JARs')).toBeNull();
   }
   update({ variables: { ...server.variables, MODRINTH_VERSION: '1.2' } });
   await lookup();
   expect(await screen.findByText(/requires an exact pack version/)).toBeVisible();
+  expect(screen.queryByText('Look for extra JARs')).toBeNull();
   expect(post).not.toHaveBeenCalled();
 });
 it('shows the transfer limit and makes no request for a release larger than 256 MiB', async () => {
@@ -481,6 +485,7 @@ it('shows the transfer limit and makes no request for a release larger than 256 
   });
   await lookup();
   expect(await screen.findByText(/archives up to 256 MiB/)).toBeVisible();
+  expect(screen.queryByText('Look for extra JARs')).toBeNull();
   expect(post).not.toHaveBeenCalled();
 });
 
@@ -523,6 +528,163 @@ it('does not use catalog inference in place of the exact server configuration', 
   });
   await lookup();
   expect(await screen.findByText(/requires an exact pack version/)).toBeVisible();
+  expect(screen.queryByText('Look for extra JARs')).toBeNull();
   expect(screen.queryByText('Check server mods')).toBeNull();
   expect(post).not.toHaveBeenCalled();
+});
+
+const extraOption = () => screen.getByRole('checkbox', { name: 'Look for extra JARs' });
+const personal = { count: 1, paths: ['mods/Personal.JAR'], complete: true };
+it('requires explicit consent for a separate filename inventory and drops unsolicited paths', async () => {
+  const { user, post, lookup, client } = setup();
+  post.mockResolvedValue({ ...clean, extraJars: personal });
+  await lookup();
+  expect(extraOption()).not.toBeChecked();
+  expect(extraOption()).toHaveAccessibleDescription(
+    /filenames directly.*optional and client-only.*does not read the contents/,
+  );
+  await user.click(start());
+  await screen.findByText(/2 of 2 eligible/);
+  expect(post.mock.calls[0]?.[1]).not.toHaveProperty('includeExtraJars');
+  expect(screen.queryByText('mods/Personal.JAR')).toBeNull();
+  expect(
+    JSON.stringify(
+      client
+        .getQueryCache()
+        .getAll()
+        .map((q) => q.state.data),
+    ),
+  ).not.toContain('Personal.JAR');
+  extraOption().focus();
+  await user.keyboard(' ');
+  expect(extraOption()).toBeChecked();
+  expect(extraOption()).toHaveFocus();
+  expect(screen.queryByText(/2 of 2 eligible/)).toBeNull();
+  expect(post).toHaveBeenCalledOnce();
+  await user.tab();
+  expect(start()).toHaveFocus();
+  await user.keyboard('{Enter}');
+  expect(await screen.findByText(/1 extra JAR found/)).toBeVisible();
+  expect(post.mock.calls[1]?.[1]).toEqual({
+    ...(post.mock.calls[0]?.[1] as Record<string, unknown>),
+    includeExtraJars: true,
+  });
+  expect(screen.getByText(/local mods you added/)).toBeVisible();
+  await user.click(screen.getByText('Extra JARs (1)'));
+  expect(screen.getByText('mods/Personal.JAR')).toBeVisible();
+  await user.click(extraOption());
+  await user.click(extraOption());
+  expect(screen.queryByText(/Personal.JAR|extra JAR found/)).toBeNull();
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  [null, 'Extra JAR scan unavailable.'],
+  [undefined, 'Extra JAR scan unavailable.'],
+  [{ ...empty, complete: false }, 'Partial filename scan. No extra JARs found so far.'],
+  [{ ...empty, complete: true }, 'No extra JARs found.'],
+] as const)(
+  'reports absent, incomplete or complete extra scans independently (%o)',
+  async (extraJars, status) => {
+    const { user, post, lookup } = setup();
+    post.mockResolvedValue({ ...clean, extraJars });
+    await lookup();
+    await user.click(extraOption());
+    await user.click(start());
+    const outcome = await screen.findByText(status);
+    expect(outcome.closest('[role=status]')).toHaveTextContent('2 of 2 eligible JARs matched.');
+    expect(screen.queryByText(/local mods you added/)).toBeNull();
+  },
+);
+
+it('does not discount extra JARs when no required hashes qualify, and marks partial counts as lower bounds', async () => {
+  const { user, post, lookup } = setup();
+  const paths = Array.from(
+    { length: 30 },
+    (_, i) => `mods/extra-${String(i).padStart(2, '0')}.jar`,
+  );
+  post.mockResolvedValue({
+    ...clean,
+    complete: false,
+    expected: 0,
+    matched: 0,
+    hashedBytes: 0,
+    extraJars: { count: 35, paths, complete: false },
+  });
+  await lookup();
+  await user.click(extraOption());
+  await user.click(start());
+  const result = await screen.findByText(/At least 35 extra JARs found/);
+  expect(result.closest('[role=status]')).toHaveTextContent('No eligible JARs to check.');
+  await user.click(screen.getByText('Extra JARs found so far (35)'));
+  expect(screen.getByRole('list', { name: 'Extra JARs found so far (35)' }).children).toHaveLength(
+    30,
+  );
+  expect(screen.getByText(/first 30 of 35/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: /remove|delete/i })).toBeNull();
+});
+
+it('aborts a consent change mid-request and keeps paths hidden after permission loss', async () => {
+  const { lookup, post, user, update } = setup();
+  let done!: (r: ModpackFileCheck) => void;
+  post
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        done = resolve;
+      }),
+    )
+    .mockResolvedValue({ ...clean, extraJars: personal });
+  await lookup();
+  await user.click(extraOption());
+  await user.click(start());
+  await screen.findByRole('button', { name: 'Cancel file check' });
+  await user.click(extraOption());
+  expect(post.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
+  done({ ...clean, extraJars: personal });
+  expect(await screen.findByText('File check cancelled.')).toBeVisible();
+  expect(screen.queryByText('mods/Personal.JAR')).toBeNull();
+  await user.click(extraOption());
+  await user.click(start());
+  await screen.findByText(/1 extra JAR found/);
+  update({ permissions: ['server.view'] });
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.queryByText('mods/Personal.JAR')).toBeNull();
+  update({});
+  expect(extraOption()).not.toBeChecked();
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+it('clears old paths during a recheck, rejects malformed results and accepts a fresh inventory', async () => {
+  const { lookup, post, user, client } = setup();
+  const cachedCheck = () =>
+    client
+      .getQueryCache()
+      .getAll()
+      .find((q) => q.queryKey.includes('check-files'))?.state.data;
+  let finish!: (r: ModpackFileCheck) => void;
+  post
+    .mockResolvedValueOnce({ ...clean, extraJars: personal })
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    )
+    .mockResolvedValueOnce({ ...clean, extraJars: { ...personal, paths: ['mods/Weather.jar'] } });
+  await lookup();
+  await user.click(extraOption());
+  await user.click(start());
+  await screen.findByText(/1 extra JAR found/);
+  expect(cachedCheck()).toMatchObject({ extraJars: personal });
+  await user.click(button('Check again'));
+  expect(await screen.findByRole('button', { name: 'Cancel file check' })).toHaveFocus();
+  expect(cachedCheck()).toBeUndefined();
+  finish({ ...clean, extraJars: { ...personal, paths: ['mods/../PRIVATE.jar'] } });
+  expect(await screen.findByText(/Could not verify server mods/)).toBeVisible();
+  expect(screen.queryByText(/PRIVATE|Personal.JAR|eligible JARs matched/)).toBeNull();
+  expect(cachedCheck()).toBeUndefined();
+  await user.click(button('Retry file check'));
+  await user.click(await screen.findByText('Extra JARs (1)'));
+  expect(screen.getByText('mods/Weather.jar')).toBeVisible();
+  expect(screen.queryByText('mods/Personal.JAR')).toBeNull();
+  expect(post).toHaveBeenCalledTimes(3);
 });

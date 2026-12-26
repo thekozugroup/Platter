@@ -174,7 +174,8 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireServerAccess('server.view'),
       schema: {
         tags: ['mods'],
-        summary: 'Check required server JARs against the configured Modrinth release',
+        summary:
+          'Check required JARs and optionally list filenames absent from the configured pack',
         params: serverParams,
         body: checkModpackFilesRequestSchema,
         response: { 200: modpackFileCheckSchema },

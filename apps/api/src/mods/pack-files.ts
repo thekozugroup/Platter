@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  directModPathSchema,
   excludedModpackFilesSchema,
   modpackFileCheckSchema,
   type CheckModpackFilesRequest,
@@ -32,6 +33,9 @@ const entry = z.object({
 const planSchema = z
   .object({
     entries: z.array(entry).max(MAX_JARS),
+    // An older or incompatible optional plan must not erase the required
+    // check, or silently turn all the files into extras.
+    knownOtherJars: z.array(directModPathSchema).max(4096).nullish().catch(null),
     loaderVersion: z
       .string()
       .max(128)
@@ -66,6 +70,7 @@ type Plan = z.infer<typeof planSchema>;
 
 const scanSchema = z.object({
   installerRecord: modpackFileCheckSchema.shape.installerRecord,
+  extraJars: modpackFileCheckSchema.shape.extraJars.catch(null),
   complete: z.boolean(),
   hashedBytes: z.number().int().min(0).max(MAX_BYTES),
   results: z
@@ -75,12 +80,49 @@ const scanSchema = z.object({
     .max(MAX_JARS),
 });
 
-async function scan(serverId: string, versionId: string, plan: Plan, signal: AbortSignal) {
+function pathKey(path: string) {
+  const name = path.slice(5);
+  if (name.trim() !== name || Buffer.byteLength(name) > 255) return null;
+  return name.normalize('NFC').toLowerCase();
+}
+
+// The archive lists optional, client-only, bundled and unverifiable JARs too.
+// A partial declaration list would mislabel those files as local additions.
+function inventory(plan: Plan) {
+  const others = plan.knownOtherJars;
+  if (!others || Buffer.byteLength(JSON.stringify(others)) > 512 * 1024) return null;
+  const known = new Set<string>();
+  for (const path of [...plan.entries.map((entry) => entry.path), ...others]) {
+    const key = pathKey(path);
+    if (!key || known.has(key)) return null;
+    known.add(key);
+  }
+  return { known, others };
+}
+
+function checkedExtras(report: ModpackFileCheck['extraJars'], known: Set<string>) {
+  if (!report) return null;
+  for (const path of report.paths) {
+    const key = pathKey(path);
+    if (!key || known.has(key)) return null;
+    known.add(key);
+  }
+  return report;
+}
+
+async function scan(
+  serverId: string,
+  input: CheckModpackFilesRequest,
+  plan: Plan,
+  signal: AbortSignal,
+) {
+  const listing = input.includeExtraJars ? inventory(plan) : null;
   // Even a release with no comparable JARs can have an installer record.
   const request = JSON.stringify({
     op: 'checkpackjars',
-    versionId,
+    versionId: input.expectedVersion,
     root: serverDataDir(serverId),
+    ...(listing && { knownOtherJars: listing.others }),
     entries: plan.entries,
   });
   if (Buffer.byteLength(request) > 2 * 1024 ** 2) throw nativeUnavailable();
@@ -88,12 +130,15 @@ async function scan(serverId: string, versionId: string, plan: Plan, signal: Abo
     signal,
     // Match packjars.rs. Reserve two seconds for rechecks plus ten for
     // process startup and shutdown. The outer 180s review deadline still wins.
-    timeoutMs: 12_000 + 1_000 * Math.max(23, Math.ceil(plan.bytes / (48 * 1024 ** 2))),
+    timeoutMs:
+      12_000 +
+      (listing ? 2_000 : 0) +
+      1_000 * Math.max(23, Math.ceil(plan.bytes / (48 * 1024 ** 2))),
     maxBuffer: 128 * 1024,
   });
   if (result.results.length !== plan.entries.length || result.hashedBytes > plan.bytes)
     throw nativeUnavailable();
-  return result;
+  return { ...result, extraJars: listing ? checkedExtras(result.extraJars, listing.known) : null };
 }
 
 function group(): ModpackFileCheck['missing'] {
@@ -117,7 +162,7 @@ export function checkRequiredMods(
     async (plan, combined) => {
       // A slow download can outlive a pin change or a permission grant.
       const before = await assertCurrent(combined);
-      const disk = await scan(serverId, input.expectedVersion, plan, combined);
+      const disk = await scan(serverId, input, plan, combined);
       const boot = await readBoot(plan.loaderVersion ?? null, before.has('console.read'));
       const after = await assertCurrent(combined);
       if (!after.has('console.read')) boot.loader = 'unavailable';
@@ -145,6 +190,7 @@ export function checkRequiredMods(
         projectId: input.projectId,
         versionId: input.expectedVersion,
         installerRecord: disk.installerRecord,
+        ...(input.includeExtraJars && { extraJars: disk.extraJars }),
         boot,
         complete:
           plan.entries.length > 0 &&

@@ -274,7 +274,7 @@ how many matched, when Platter checked them and up to 30 paths per issue.
 | Unchecked         | The check reached its time limit. Try again when the disk is quieter.                                                                                                                                     |
 
 Open **Check details** to see exclusions. Optional and client-only files,
-other paths and extra local mods fall outside the check. Platter reports a
+other paths and extra local mods fall outside the hash check. Platter reports a
 partial result if a required JAR lacks a usable checksum, exceeds the file
 limits or has a bundled replacement. A match confirms the file's bytes at
 the time of the check. It cannot tell you whether the loader used the mod,
@@ -290,6 +290,31 @@ limit, use **Dismiss** to close the message without another download.
 Contact the pack author about index errors. For an incomplete transfer or
 checksum mismatch, try again later. If temporary storage is unavailable,
 check free space and write access on the panel's data volume.
+
+### Look for extra JARs
+
+A server can have every required file and still load two versions of a
+mod. For example, an update or a restore that merges files can leave
+`mods/example-v1.jar` beside `mods/example-v2.jar`.
+
+Select **Look for extra JARs** before **Check server mods** or **Check
+again**. Platter compares filenames directly inside `mods/` with the
+configured release. It counts names from the index and bundled files,
+including optional and client-only entries. It ignores nested folders
+and files such as `.jar.disabled`. The scan reads directory entries and
+file metadata. It does not read the contents of extra JARs or modify them.
+
+An extra file could be a server-side mod you installed yourself, a renamed
+file or a leftover. Check the mod's identity and version before deciding
+what belongs there. Keep a backup before making changes.
+
+The scan shows up to 30 examples. It treats names differing only in case
+or equivalent Unicode spelling conservatively. Unsafe entries such as
+links and ambiguous local names can make the count partial. If the
+directory changes, exceeds 8,192 entries or takes over two seconds to
+scan, the filename result can be unavailable. A partial or unavailable
+filename result can accompany a complete hash check. Try again with the
+game stopped if the directory keeps changing.
 
 ## Recover from a broken update
 
@@ -383,6 +408,12 @@ Checking installed files requires a signed-in session with `server.view` and
 `currentSize` in bytes from the configured release. The endpoint accepts no
 paths, digests or URLs. `complete` describes coverage. Check `matched` against
 `expected` and review all issue counts. An empty report gives no assurance.
+
+Add `"includeExtraJars": true` to the JSON body to request the separate
+filename comparison. The `extraJars` field is absent by default and null
+if the requested scan is unavailable. Otherwise it contains `count`,
+`paths` and `complete`. When `extraJars.complete` is false, `count` is a
+lower bound. It has no effect on the top-level `complete` value.
 
 Comparing and staging require a signed-in user session with `server.view`,
 `server.update` and `files.write`. For a comparison, send `projectId`, the

@@ -220,12 +220,13 @@ export const modpackComparisonSchema = z.object({
 });
 export type ModpackComparison = z.infer<typeof modpackComparisonSchema>;
 
-/** Compare only the configured release. Request paths always come from its verified index. */
-export const checkModpackFilesRequestSchema = compareModpackRequestSchema.omit({
-  versionId: true,
-  targetSize: true,
-  checkLocalConfig: true,
-});
+/** Compare the configured release. The caller never supplies a filesystem path. */
+export const checkModpackFilesRequestSchema = compareModpackRequestSchema
+  .omit({ versionId: true, targetSize: true, checkLocalConfig: true })
+  .extend({
+    /** Also list direct local JAR names absent from the pack. Never read their contents. */
+    includeExtraJars: z.boolean().optional(),
+  });
 export type CheckModpackFilesRequest = z.infer<typeof checkModpackFilesRequestSchema>;
 
 const excludedCount = z.number().int().min(0).max(8192);
@@ -242,7 +243,7 @@ const previewTotals = z.object({
   count: fileCount,
   bytes: z.number().int().nonnegative().safe(),
 });
-const previewModPath = z
+export const directModPathSchema = z
   .string()
   .min(10)
   .max(205)
@@ -255,7 +256,7 @@ export const modpackPreviewContentsSchema = z
     required: previewTotals,
     optional: previewTotals,
     clientOnly: excludedCount,
-    requiredMods: z.object({ count: fileCount, paths: z.array(previewModPath).max(30) }),
+    requiredMods: z.object({ count: fileCount, paths: z.array(directModPathSchema).max(30) }),
     overrides: bundledFiles.nullable(),
   })
   .refine(({ required, optional, clientOnly, requiredMods }) => {
@@ -326,6 +327,19 @@ export const modpackFileCheckSchema = z.object({
   changed: fileChanges,
   unsafe: fileChanges,
   unchecked: fileChanges,
+  /** Optional filename comparison, independent of the required-file hashes.
+   * Null means unavailable. A partial count is a lower bound. */
+  extraJars: z
+    .object({
+      count: excludedCount,
+      paths: z.array(directModPathSchema).max(30),
+      complete: z.boolean(),
+    })
+    .refine(
+      ({ count, paths }) =>
+        paths.length === Math.min(count, 30) && new Set(paths).size === paths.length,
+    )
+    .nullish(),
   excluded: excludedModpackFilesSchema,
 });
 export type ModpackFileCheck = z.infer<typeof modpackFileCheckSchema>;
