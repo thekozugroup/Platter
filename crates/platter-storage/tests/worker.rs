@@ -540,6 +540,47 @@ fn merge_preserves_existing_file_times_and_refuses_hard_links() {
 }
 
 #[test]
+fn recovery_without_a_game_directory_publishes_once_after_complete_verification() {
+    for truncate in [true, false] {
+        let f = Fixture::new();
+        let saved = f.tmp.path().join("saved");
+        fs::rename(&f.root, &saved).unwrap();
+        let mut invalid = f.request(&archive(), truncate);
+        invalid["checksum"] = json!("0".repeat(64));
+        assert_eq!(run(invalid)["ok"], false);
+        assert!(!f.root.exists());
+        f.no_staging();
+        let result = run(f.request(&archive(), truncate));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            fs::read(f.root.join("world/level.dat")).unwrap(),
+            b"restored"
+        );
+        assert_eq!(fs::read(saved.join("world/level.dat")).unwrap(), b"old");
+        assert_eq!(fs::metadata(&f.root).unwrap().mode() & 0o7777, 0o700);
+        f.no_staging();
+    }
+}
+
+#[test]
+fn recovery_never_creates_a_missing_or_linked_storage_parent() {
+    let f = Fixture::new();
+    let parent = f.tmp.path().join("empty");
+    let alias = f.tmp.path().join("alias");
+    fs::create_dir(&parent).unwrap();
+    for linked in [false, true] {
+        if linked {
+            symlink(&parent, &alias).unwrap();
+        }
+        let mut request = f.request(&archive(), false);
+        request["root"] = json!(alias.join("game"));
+        f.expect_failure(request);
+        assert!(fs::read_dir(&parent).unwrap().next().is_none());
+        assert_eq!(alias.is_symlink(), linked);
+    }
+}
+
+#[test]
 fn linked_archive_or_root_is_never_opened_for_restore() {
     let f = Fixture::new();
     let mut request = f.request(&archive(), true);

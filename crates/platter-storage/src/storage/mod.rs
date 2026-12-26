@@ -14,6 +14,7 @@ pub(crate) mod list;
 mod observation;
 pub(crate) mod packconfig;
 pub(crate) mod packjars;
+mod restore;
 pub(crate) mod roster;
 mod stage;
 pub(crate) mod stream;
@@ -25,12 +26,11 @@ mod zip;
 
 use crate::{Error, Output, Request, Result, Stats};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{self, Mode, OFlags, RenameFlags};
+use rustix::fs::{self, Mode, OFlags};
 use rustix::io::Errno;
 use stage::Stage;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 const MAX_DEPTH: usize = 128;
@@ -342,44 +342,7 @@ pub fn run(request: Request) -> Result<Output> {
             checksum,
             truncate,
             max_bytes,
-        } => {
-            verify::validate(&root, &archive, &checksum, max_bytes)?;
-            let live = open_absolute(&root, DIRECTORY)?;
-            let original = live.metadata()?;
-            let parent = root.parent().ok_or(Error::REQUEST)?;
-            let file = verify::open(&archive)?;
-            let mut stage = Stage::new(parent, max_bytes)?;
-            archive::extract(file, archive::Source::Backup(&checksum), &mut stage)?;
-            // Validate even a tree being discarded before recursive cleanup.
-            walk::visit(
-                &live,
-                if truncate {
-                    walk::Task::Validate
-                } else {
-                    walk::Task::Merge(&mut stage)
-                },
-            )?;
-            stage.commit(original.mode(), &live, |staged| {
-                // If the API died during a long restore, discard staging before
-                // publishing. The caller still must wait for exit on cancellation.
-                caller_connected()?;
-
-                // The only live mutation. Both paths are siblings. Failing closed on
-                // unsupported filesystems avoids a crash window between two renames.
-                let current = std::fs::symlink_metadata(&root)?;
-                if current.ino() != original.ino() || current.dev() != original.dev() {
-                    return Err(CHANGED);
-                }
-                fs::renameat_with(fs::CWD, staged, fs::CWD, &root, RenameFlags::EXCHANGE).map_err(
-                    |err| match err {
-                        Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::XDEV => {
-                            Error::UNSUPPORTED
-                        }
-                        _ => err.into(),
-                    },
-                )
-            })
-        }
+        } => restore::restore(&root, &archive, &checksum, truncate, max_bytes),
     }
     .map(Output::Stats)
 }

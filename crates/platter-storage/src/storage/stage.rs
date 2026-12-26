@@ -6,7 +6,7 @@ use crate::{Error, Result, Stats};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tempfile::TempDir;
@@ -249,25 +249,29 @@ impl Stage {
 
     pub fn commit(
         self,
-        mode: u32,
-        live: &File,
-        exchange: impl FnOnce(&Path) -> Result<()>,
+        live: Option<&File>,
+        publish: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Stats> {
-        self.commit_with_sync(mode, live, exchange, File::sync_all)
+        self.commit_with_sync(live, publish, File::sync_all)
     }
 
     fn commit_with_sync(
         mut self,
-        mode: u32,
-        live: &File,
-        exchange: impl FnOnce(&Path) -> Result<()>,
+        live: Option<&File>,
+        publish: impl FnOnce(&Path) -> Result<()>,
         mut sync_dir: impl FnMut(&File) -> io::Result<()>,
     ) -> Result<Stats> {
+        let mode = match live {
+            Some(dir) => dir.metadata()?.mode(),
+            // No existing game permissions to inherit. Keep this world
+            // private to the panel user, regardless of the archive's mode.
+            None => 0o700,
+        };
         self.sync.finish()?;
         let parent = open_absolute(self.path().parent().ok_or(Error::REQUEST)?, DIRECTORY)?;
         if let Err(error) = self
             .finish(mode, &mut sync_dir)
-            .and_then(|()| exchange(self.path()))
+            .and_then(|()| publish(self.path()))
         {
             self.reset_modes();
             return Err(error);
@@ -276,6 +280,15 @@ impl Stage {
         // From this point on, never report a failed restore. The game has
         // its new world, and the displaced tree may contain read-only dirs.
         let displaced = self.temp.keep();
+        let Some(live) = live else {
+            // A no-replace rename leaves no displaced tree to clean up.
+            if sync_dir(&parent).is_err() {
+                self.stats.warning = Some(
+                    "Restore completed, but the server volume could not confirm the new directory was saved. Keep the server stopped. Check disk health and verify the restored files.",
+                );
+            }
+            return Ok(self.stats);
+        };
         // Never delete the previous world until the sibling exchange is durable.
         // Both names are in this one parent. An error here cannot undo the swap.
         if sync_dir(&parent).is_err() {
@@ -322,7 +335,6 @@ impl Stage {
 mod tests {
     use super::*;
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    use std::os::unix::fs::MetadataExt;
 
     fn staged(parent: &Path, mode: u32) -> Stage {
         let mut stage = Stage::new(parent, 1024).unwrap_or_else(|e| panic!("{}", e.message));
@@ -346,8 +358,7 @@ mod tests {
         let parent = fs::metadata(staged.join("world")).unwrap().ino();
         let mut synced = Vec::new();
         let result = stage.commit_with_sync(
-            0o700,
-            &live,
+            Some(&live),
             |_| panic!("exchange attempted after a directory sync failure"),
             |dir| {
                 let ino = dir.metadata()?.ino();
@@ -377,8 +388,7 @@ mod tests {
         let mut synced = Vec::new();
         let result = stage
             .commit_with_sync(
-                0o700,
-                &live,
+                Some(&live),
                 |staged| {
                     renameat_with(CWD, staged, CWD, &root, RenameFlags::EXCHANGE)?;
                     Ok(())
@@ -403,6 +413,36 @@ mod tests {
         );
         assert_eq!(fs::read(root.join("world/region/new")).unwrap(), b"new");
         assert_eq!(fs::read(displaced.join("old")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn failed_parent_sync_after_a_new_install_reports_success_without_a_phantom_old_world() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("server");
+        let parent = fs::metadata(tmp.path()).unwrap().ino();
+        let stage = staged(tmp.path(), 0o700);
+        let result = stage
+            .commit_with_sync(
+                None,
+                |staged| {
+                    renameat_with(CWD, staged, CWD, &root, RenameFlags::NOREPLACE)?;
+                    Ok(())
+                },
+                |dir| {
+                    if dir.metadata()?.ino() == parent {
+                        return Err(io::Error::other("parent sync failed"));
+                    }
+                    dir.sync_all()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(
+            result
+                .warning
+                .is_some_and(|s| s.contains("new directory") && !s.contains("retained"))
+        );
+        assert_eq!(fs::read(root.join("world/region/new")).unwrap(), b"new");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]

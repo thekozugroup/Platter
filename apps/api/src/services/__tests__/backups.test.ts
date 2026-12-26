@@ -694,6 +694,45 @@ describe('deleting a server', () => {
 // =======================================================================================
 
 describe('restoring a backup', () => {
+  it('publishes a missing game directory only after the whole restore succeeds', async () => {
+    await seedServer();
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    const root = serverDataDir(SERVER_ID);
+    const original = root + '.saved';
+    await rename(root, original);
+    const archive = path.join(serverBackupDir(SERVER_ID), row.id + '.tar.gz');
+    const bytes = await readFile(archive);
+    await writeFile(archive, bytes.subarray(0, bytes.length - 6));
+
+    await expect(backups.restoreBackup(row.id)).rejects.toThrow();
+    expect((await backups.getBackup(row.id)).lastRestoredAt).toBeNull();
+    await expect(readdir(root)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(lifecycle.startServer(SERVER_ID)).rejects.toMatchObject({ code: 'invalid_state' });
+    await writeFile(archive, bytes);
+    await backups.restoreBackup(row.id);
+    expect(await readFile(path.join(root, 'world', 'level.dat'), 'utf8')).toBe('a world');
+    expect(await readFile(path.join(original, 'world', 'level.dat'), 'utf8')).toBe('a world');
+  });
+
+  it('does not create any game directory through a linked or absent servers parent', async () => {
+    await seedServer();
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    const parent = path.dirname(serverDataDir(SERVER_ID));
+    await rename(parent, parent + '.saved');
+    const other = parent + '.unrelated';
+    await mkdir(other);
+    await symlink(other, parent);
+    await expect(backups.restoreBackup(row.id, { truncate: true })).rejects.toThrow();
+    expect(await readdir(other)).toEqual([]);
+
+    await rm(parent);
+    await expect(backups.restoreBackup(row.id, { truncate: true })).rejects.toThrow();
+    await expect(readdir(parent)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await backups.getBackup(row.id)).lastRestoredAt).toBeNull();
+  });
+
   it('checks the current daemon before making a backup or stopping the game for restore', async () => {
     await seedServer();
     const row = await backups.createBackup(SERVER_ID);

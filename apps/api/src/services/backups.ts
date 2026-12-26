@@ -1,4 +1,4 @@
-import { lstat, mkdir } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Backup as BackupRow, Server } from '@prisma/client';
@@ -993,7 +993,8 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
       }
 
       const root = serverDataDir(row.serverId);
-      await mkdir(root, { recursive: true });
+      // The worker publishes a missing directory only after full verification.
+      // Leaving an empty placeholder on failure would let a new world boot.
       // After dispatch the worker owns the exchange. Wait for its result even
       // if shutdown starts between staging the last file and publishing it.
       checkShutdown();

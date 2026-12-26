@@ -534,6 +534,14 @@ files from the current world. Select full replacement only when you want to disc
 files absent from the backup. Ensure enough free space for staging and keep a copy
 of the existing world. The server stays stopped for inspection.
 
+If a server's folder is missing, check the mount first. Once you know
+the files are lost and the correct `servers/` directory is mounted, you
+can restore into the missing location. Platter verifies and stages the
+backup before creating the live directory. If a folder appears there
+while recovery is running, Platter stops and leaves that folder in place.
+The replacement directory belongs to the panel user and starts with
+owner-only permissions. Check that the game runs under the expected UID.
+
 ### If server deletion stops partway through
 
 Deleting a server removes its files and **all its panel backups**, including
