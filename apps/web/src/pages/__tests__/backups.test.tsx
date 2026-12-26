@@ -88,6 +88,29 @@ describe('Server backups', () => {
     expect(screen.queryByText('Snapshot first')).toBeNull();
     expect(get).toHaveBeenCalledTimes(1);
   });
+  it('jumps to the latest confirmed restore in this list after reopening the page', async () => {
+    const recent = '2026-06-19T17:15:00.000Z';
+    const prior = '2026-06-01T16:00:00.000Z';
+    const { user, update } = setup(
+      [read],
+      [
+        { ...archive('one'), lastRestoredAt: prior },
+        ...['two', 'three', 'four', 'five'].map(archive),
+        { ...archive('six'), lastRestoredAt: recent },
+      ],
+    );
+    await user.click(
+      await screen.findByRole('button', { name: 'Show latest restore in this list' }),
+    );
+    const stamps = screen.getAllByText(/Last restored/);
+    expect(stamps).toHaveLength(2);
+    expect(stamps[1]).toHaveFocus();
+    expect(stamps[1]?.querySelector('time')).toHaveAttribute('datetime', recent);
+    expect(screen.queryByText(/before starting the server/)).toBeNull();
+    update([]);
+    expect(screen.queryByText(/Last restored/)).toBeNull();
+  });
+
   it('allows creation without reading archives and guards repeated form submissions', async () => {
     const { user, post, get } = setup([create]);
     let finish!: (backup: Backup) => void;

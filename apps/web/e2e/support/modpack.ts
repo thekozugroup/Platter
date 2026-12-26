@@ -167,6 +167,16 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     expect(restored.status).toBe('offline');
     expect(restored.variables).toEqual(beforeRestore);
 
+    // The archive history belongs to the server, not this tab's memory.
+    const stamp = page.getByText(/^Last restored /).locator('time');
+    await expect(stamp).toBeVisible();
+    const when = await stamp.getAttribute('datetime');
+    expect(when).toBeTruthy();
+    if (!mobile) {
+      await page.reload();
+      await expect(stamp).toHaveAttribute('datetime', when!);
+    }
+
     // The review link is a local hint. Checking and pinning are explicit actions.
     await activate(recovery);
     await expect(picker).toContainText(/Trail100.*configured at backup time/);

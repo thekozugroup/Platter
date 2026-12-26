@@ -26,6 +26,8 @@ export const backupSchema = z.object({
   createdById: idSchema.nullable(),
   createdAt: isoDateSchema,
   completedAt: isoDateSchema.nullable(),
+  /** Last confirmed file restore from this archive. Older backups may have no record. */
+  lastRestoredAt: isoDateSchema.nullable().optional(),
 });
 export type Backup = z.infer<typeof backupSchema>;
 

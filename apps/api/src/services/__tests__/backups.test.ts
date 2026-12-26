@@ -390,12 +390,21 @@ describe('restoring a backup', () => {
     await writeFile(path.join(root, 'world', 'level.dat'), 'changed');
     await writeFile(path.join(root, 'custom.txt'), 'unrelated');
     expect(await measureDiskUsage(root)).toBe(7 + 5 + 9);
+    expect((await backups.getBackup(row.id)).lastRestoredAt).toBeNull();
+    const since = Date.now();
     await backups.restoreBackup(row.id);
+    const merged = await backups.getBackup(row.id);
+    expect(merged.lastRestoredAt?.getTime()).toBeGreaterThanOrEqual(since);
+    expect(backups.toBackupWire(merged).lastRestoredAt).toBe(merged.lastRestoredAt?.toISOString());
     expect(await readFile(path.join(root, 'world', 'level.dat'), 'utf8')).toBe('a world');
     expect(await readFile(path.join(root, 'custom.txt'), 'utf8')).toBe('unrelated');
     expect(await readFile(path.join(root, 'server.log'), 'utf8')).toBe('a log');
     expect(await measureDiskUsage(root)).toBe(7 + 5 + 9);
+    await prisma.backup.update({ where: { id: row.id }, data: { lastRestoredAt: new Date(0) } });
     await backups.restoreBackup(row.id, { truncate: true });
+    const replaced = await backups.getBackup(row.id);
+    expect(replaced.lastRestoredAt?.getTime()).toBeGreaterThanOrEqual(since);
+    expect(replaced.completedAt).toEqual(merged.completedAt);
     expect(await readdir(root)).toEqual(['world']);
     expect(await measureDiskUsage(root)).toBe(7);
   });
@@ -440,6 +449,7 @@ describe('restoring a backup', () => {
         code: 'conflict',
       });
       expect(await readFile(file, 'utf8')).toBe('live');
+      expect((await backups.getBackup(row.id)).lastRestoredAt).toBeNull();
       expect((await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } })).status).toBe(
         status,
       );
@@ -676,7 +686,15 @@ describe('restore shutdown and claim recovery', () => {
     vi.spyOn(storage, 'restoreServerFiles').mockImplementationOnce(async (input) => {
       entered.open();
       await publish.promise;
-      return run(input);
+      const result = await run(input);
+      const save = prisma.backup.updateMany.bind(prisma.backup);
+      vi.spyOn(prisma.backup, 'updateMany').mockImplementationOnce(async (args) => {
+        await expect(lifecycle.withIdleServerLock(SERVER_ID, async () => {})).rejects.toMatchObject(
+          { code: 'invalid_state' },
+        );
+        return save(args);
+      });
+      return result;
     });
     const update = prisma.backup.update.bind(prisma.backup);
     vi.spyOn(prisma.backup, 'update').mockImplementationOnce(async (args) => {
@@ -689,10 +707,12 @@ describe('restore shutdown and claim recovery', () => {
       await entered.promise;
       const drained = vi.fn();
       const shutdown = backups.drainBackupJobs().then(drained);
+      expect((await backups.getBackup(id)).lastRestoredAt).toBeNull();
       publish.open();
       await Promise.race([releasing.promise, restore]);
       expect(drained).not.toHaveBeenCalled();
       expect((await backups.getBackup(id)).status).toBe('restoring');
+      expect((await backups.getBackup(id)).lastRestoredAt).toBeInstanceOf(Date);
       expect(await readFile(live, 'utf8')).toBe('a world');
       release.open();
       await shutdown;
@@ -712,6 +732,37 @@ describe('restore shutdown and claim recovery', () => {
     await expect(backups.restoreBackup(id)).rejects.toThrow('lookup failed');
     expect((await backups.getBackup(id)).status).toBe('completed');
     expect(await readFile(live, 'utf8')).toBe('changed');
+  });
+
+  it('retains the previous timestamp if a later restore fails', async () => {
+    const { id } = await prepared();
+    await backups.restoreBackup(id);
+    const previous = (await backups.getBackup(id)).lastRestoredAt;
+    expect(previous).toBeInstanceOf(Date);
+    vi.spyOn(storage, 'restoreServerFiles').mockRejectedValueOnce(new Error('exchange failed'));
+    await expect(backups.restoreBackup(id)).rejects.toThrow('exchange failed');
+    expect((await backups.getBackup(id)).lastRestoredAt).toEqual(previous);
+  });
+
+  it('warns if recording the timestamp fails after publication and still returns success', async () => {
+    const { id, live } = await prepared();
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const run = storage.restoreServerFiles;
+    vi.spyOn(storage, 'restoreServerFiles').mockImplementationOnce(async (input) => {
+      const result = await run(input);
+      vi.spyOn(prisma.backup, 'updateMany').mockRejectedValueOnce(new Error('private diagnostics'));
+      return { ...result, warning: 'Previous world retained.' };
+    });
+    const result = await backups.restoreBackup(id);
+    expect(result.warning).toContain('Previous world retained.');
+    expect(result.warning).toContain('last restore time could not be recorded');
+    expect(result.warning).not.toContain('private diagnostics');
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`Backup ${id}:`));
+    expect(await backups.getBackup(id)).toMatchObject({
+      status: 'completed',
+      lastRestoredAt: null,
+    });
+    expect(await readFile(live, 'utf8')).toBe('a world');
   });
 
   it('reports both warnings when a committed restore cannot release its claim', async () => {

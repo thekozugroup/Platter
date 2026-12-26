@@ -148,7 +148,10 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
         request.auth &&
         (await effectiveServerPermissions(request.auth, requireServer(request), request.log));
       const backup = toBackupWire(await setBackupLocked(request.params.id, request.body.locked));
-      if (!permissions?.has('backups.read')) backup.configuredModpack = null;
+      if (!permissions?.has('backups.read')) {
+        backup.configuredModpack = null;
+        backup.lastRestoredAt = null;
+      }
       return backup;
     },
   );

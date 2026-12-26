@@ -40,13 +40,22 @@ it('upgrades preexisting SQLite archives without backfilling or losing metadata'
       modrinthProjectId: null,
       modrinthVersionId: null,
     });
+    db.exec(
+      `UPDATE "Backup" SET status='restoring', modrinthProjectId='Pack1234', modrinthVersionId='Older123'`,
+    );
+    const interrupted = db.prepare('SELECT * FROM "Backup"').get();
+    migrate('20261226010000_backup_last_restored_at');
+    expect(db.prepare('SELECT * FROM "Backup"').get()).toEqual({
+      ...interrupted,
+      lastRestoredAt: null,
+    });
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   } finally {
     db.close();
   }
 });
 
-it('exposes only public snapshot IDs to authorized backup readers, including on the lock route', async () => {
+it('limits snapshot IDs and restore times to backup readers, including on the lock route', async () => {
   const app = await buildTestApp();
   try {
     const owner = await createTestUser();
@@ -65,6 +74,7 @@ it('exposes only public snapshot IDs to authorized backup readers, including on 
         variables: JSON.stringify({ RCON_PASSWORD: 'fixture-private' }),
       },
     });
+    const lastRestoredAt = '2026-10-25T01:30:00.123Z';
     const row = await prisma.backup.create({
       data: {
         id: newId('bak'),
@@ -73,6 +83,7 @@ it('exposes only public snapshot IDs to authorized backup readers, including on 
         status: 'completed',
         modrinthProjectId: 'Pack1234',
         modrinthVersionId: 'Older123',
+        lastRestoredAt: new Date(lastRestoredAt),
       },
     });
     const base = `${API_PREFIX}/servers/${serverId}/backups`;
@@ -93,19 +104,31 @@ it('exposes only public snapshot IDs to authorized backup readers, including on 
     const limited = await lock(true);
     expect(limited.statusCode).toBe(200);
     expect(limited.json<Backup>().configuredModpack).toBeNull();
+    expect(limited.json<Backup>().lastRestoredAt).toBeNull();
+    expect(limited.body).not.toContain(lastRestoredAt);
     expect(limited.body).not.toContain(row.modrinthProjectId);
     await prisma.serverSubuser.update({
       where: { id: grant.id },
       data: { permissions: JSON.stringify(['backups.delete', 'backups.read']) },
     });
     const configured = { project: 'Pack1234', version: 'Older123' };
-    expect((await lock(false)).json<Backup>().configuredModpack).toEqual(configured);
+    expect((await lock(false)).json<Backup>()).toMatchObject({
+      configuredModpack: configured,
+      lastRestoredAt,
+    });
     const list = await app.inject({ url: base, headers });
-    expect(list.json<{ data: Backup[] }>().data[0]?.configuredModpack).toEqual(configured);
+    expect(list.json<{ data: Backup[] }>().data[0]).toMatchObject({
+      configuredModpack: configured,
+      lastRestoredAt,
+    });
     expect(list.body).not.toContain('fixture-private');
     const backup = (await app.inject({ url, headers })).json<Backup>();
     expect(backup.configuredModpack).toEqual(configured);
-    expect(backupSchema.safeParse({ ...backup, configuredModpack: undefined }).success).toBe(true);
+    expect(backup.lastRestoredAt).toBe(lastRestoredAt);
+    expect(
+      backupSchema.safeParse({ ...backup, configuredModpack: undefined, lastRestoredAt: undefined })
+        .success,
+    ).toBe(true);
     // Corrupt or incomplete imported data must not turn into a public link.
     await prisma.backup.update({
       where: { id: row.id },

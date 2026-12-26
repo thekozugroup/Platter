@@ -573,6 +573,7 @@ export function toBackupWire(row: BackupRow): Backup {
     createdById: row.createdById,
     createdAt: row.createdAt.toISOString(),
     completedAt: row.completedAt?.toISOString() ?? null,
+    lastRestoredAt: row.lastRestoredAt?.toISOString() ?? null,
   };
 }
 
@@ -723,12 +724,28 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
         maxBytes: server.diskMb * 1024 * 1024,
       });
       if (server.status === 'crashed') clearCrashRecord(row.serverId);
-      if (restored.warning) getLogHub(row.serverId).system(restored.warning);
+      // The worker has confirmed publication. Record it while this server is
+      // still locked, before another restore can commit or the archive can rotate.
+      let warning = restored.warning;
+      try {
+        const saved = await prisma.backup.updateMany({
+          where: { id: row.id, serverId: row.serverId, status: 'restoring' },
+          data: { lastRestoredAt: new Date() },
+        });
+        if (saved.count !== 1) throw new Error('Restore claim missing');
+      } catch {
+        // The files are already live. Never suggest repeating the exchange to
+        // repair missing bookkeeping or expose database diagnostics to readers.
+        const note = 'Files were restored, but the last restore time could not be recorded.';
+        process.stderr.write(`Backup ${row.id}: ${note}\n`);
+        warning = [warning, note].filter(Boolean).join(' ');
+      }
+      if (warning) getLogHub(row.serverId).system(warning);
       getLogHub(row.serverId).system(
         `Restored from backup "${row.name}"${options.truncate ? ' (replaced the data directory)' : ''}.`,
       );
 
-      return { stoppedServer, ...(restored.warning ? { warning: restored.warning } : {}) };
+      return { stoppedServer, ...(warning ? { warning } : {}) };
     }),
   );
 }

@@ -152,6 +152,19 @@ function ServerBackups() {
     [canRead, backups.isSuccess, backups.data, server.id],
   );
 
+  // Rotation can remove a newer restore. Only compare the visible archives.
+  const justRestored = rows.find((row) => row.id === restoredId);
+  const jumpTarget =
+    justRestored ??
+    rows.reduce<Backup | undefined>(
+      (latest, row) =>
+        row.lastRestoredAt &&
+        (!latest?.lastRestoredAt ||
+          Date.parse(row.lastRestoredAt) > Date.parse(latest.lastRestoredAt))
+          ? row
+          : latest,
+      undefined,
+    );
   const busy = rows.some((row) => IN_FLIGHT.includes(row.status));
   const restoring = restore.isPending || rows.some((row) => row.status === 'restoring');
   const createReason =
@@ -305,13 +318,13 @@ function ServerBackups() {
 
         {rows.length > 0 ? (
           <>
-            {rows.length > 5 && rows.some((row) => row.id === restoredId) ? (
+            {rows.length > 5 && jumpTarget ? (
               <Button
                 className={cn(ACTION, 'self-start')}
                 variant="outline"
                 onClick={() => restoredNote.current?.focus()}
               >
-                Show restored backup
+                {justRestored ? 'Show restored backup' : 'Show latest restore in this list'}
               </Button>
             ) : null}
             <ul className="flex flex-col divide-y divide-separator border-y border-separator">
@@ -326,7 +339,7 @@ function ServerBackups() {
                   key={backup.id}
                   lockPending={lock.isPending && lock.variables?.backupId === backup.id}
                   restored={backup.id === restoredId}
-                  note={restoredNote}
+                  note={backup.id === jumpTarget?.id ? restoredNote : null}
                   onDelete={() => setDeleteId(backup.id)}
                   onDownload={() =>
                     download.mutate(backup.id, {
@@ -454,7 +467,7 @@ interface BackupRowProps {
   backup: Backup;
   unavailable: string | null;
   restored: boolean;
-  note: React.RefObject<HTMLParagraphElement | null>;
+  note: React.RefObject<HTMLParagraphElement | null> | null;
   restoring: boolean;
   lockPending: boolean;
   downloadPending: boolean;
@@ -545,6 +558,23 @@ function BackupRow({
           ) : null}
         </p>
 
+        {backup.lastRestoredAt ? (
+          <p
+            ref={restored ? null : note}
+            aria-describedby={descriptionId}
+            tabIndex={-1}
+            onFocus={(event) => event.currentTarget.scrollIntoView?.({ block: 'center' })}
+            className="rounded-sm text-caption text-label-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
+            Last restored{' '}
+            <time dateTime={backup.lastRestoredAt}>
+              {new Date(backup.lastRestoredAt).toLocaleString(undefined, {
+                dateStyle: 'medium',
+                timeStyle: 'long',
+              })}
+            </time>
+          </p>
+        ) : null}
         {restored ? (
           <p
             ref={note}

@@ -241,6 +241,8 @@ model Backup {
   createdById String?
   createdAt   DateTime  @default(now())
   completedAt DateTime?
+  /// Last confirmed file restore from this archive, independent of creation and server settings.
+  lastRestoredAt DateTime?
 
   server    Server @relation(fields: [serverId], references: [id], onDelete: Cascade)
   createdBy User?  @relation(fields: [createdById], references: [id], onDelete: SetNull)
