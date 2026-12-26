@@ -1,10 +1,9 @@
 //! The installer applies overrides/ first, then server-overrides/ with
 //! replacement. Compare exact, server-relative names after that precedence,
 //! independently of indexed downloads or any live server exclusion rules.
-use super::{Files, archive::Decoder, safe_path};
+use super::{Files, Totals, archive::Decoder, safe_path};
 use platter_zip::Directory;
 use rawzip::{CompressionMethod, FileReader, ZipEntry};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -20,12 +19,6 @@ pub(super) struct Fingerprint {
     sha256: [u8; 32],
 }
 pub(super) type Tree = BTreeMap<String, Fingerprint>;
-
-#[derive(Serialize)]
-pub(super) struct Totals {
-    count: usize,
-    bytes: u64,
-}
 
 pub(super) fn totals(files: &Tree) -> Totals {
     Totals {

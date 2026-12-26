@@ -201,8 +201,8 @@ struct Pack {
     loader_version: Option<String>,
 }
 
-// Validate the complete index before either operation chooses a subset.
-// A two-release comparison needs a valid hash on every row. The optional
+// Validate the complete index before choosing a subset.
+// A preview or comparison needs a valid hash on every row. The optional
 // disk check instead counts unsupported hashes and never emits them.
 fn parse_index(zip: &platter_zip::Directory, meta: &Metadata) -> Result<Pack> {
     let bytes = archive::read_index(zip)?;
@@ -254,6 +254,18 @@ fn parse_index(zip: &platter_zip::Directory, meta: &Metadata) -> Result<Pack> {
     })
 }
 
+// Previews and comparisons use the same strict index policy. Only
+// required-jars supports reporting rows with missing hashes separately.
+fn retain_server_files(pack: &mut Pack) -> Result<usize> {
+    if pack.files.values().any(|file| !file.hashes.valid()) {
+        return Err(INVALID_INDEX);
+    }
+    let indexed = pack.files.len();
+    pack.files
+        .retain(|_, file| file.env.server != Side::Unsupported);
+    Ok(indexed - pack.files.len())
+}
+
 fn files(
     input: &mut impl Read,
     meta: &Metadata,
@@ -261,11 +273,7 @@ fn files(
 ) -> Result<(Pack, Option<overrides::Tree>)> {
     let zip = archive::receive(input, meta)?;
     let mut pack = parse_index(&zip, meta)?;
-    if pack.files.values().any(|file| !file.hashes.valid()) {
-        return Err(INVALID_INDEX);
-    }
-    pack.files
-        .retain(|_, file| file.env.server != Side::Unsupported);
+    retain_server_files(&mut pack)?;
     let overrides = if include_overrides {
         overrides::read(&zip, &pack.files)
     } else {
@@ -348,7 +356,7 @@ struct Report<'a> {
     #[serde(flatten)]
     index: Comparison<'a, Summary>,
     loader_versions: LoaderVersions,
-    overrides: Option<Comparison<'a, overrides::Totals>>,
+    overrides: Option<Comparison<'a, Totals>>,
 }
 
 fn read_header<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T> {
@@ -362,6 +370,84 @@ fn read_header<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T> {
         return Err(Error::INVALID);
     }
     serde_json::from_slice(&line).map_err(|_| Error::INVALID)
+}
+
+#[derive(Serialize)]
+struct Totals {
+    count: usize,
+    bytes: u64,
+}
+
+fn mod_name(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("mods/")?;
+    let (_, ext) = name.rsplit_once('.')?;
+    (!name.contains('/') && ext.eq_ignore_ascii_case("jar")).then_some(name)
+}
+
+fn safe_mod_name(name: &str) -> bool {
+    !name.starts_with('.') && name.len() <= 255 && name.encode_utf16().count() <= 200
+}
+
+// Single-release requests share one strict header, payload and EOF check.
+fn single(mut input: impl BufRead) -> Result<(platter_zip::Directory, Pack)> {
+    let metadata: Metadata = read_header(&mut input)?;
+    if !metadata.valid() {
+        return Err(Error::INVALID);
+    }
+    let zip = archive::receive(&mut input, &metadata)?;
+    if !input.fill_buf().map_err(|_| Error::INVALID)?.is_empty() {
+        return Err(Error::INVALID);
+    }
+    let pack = parse_index(&zip, &metadata)?;
+    Ok((zip, pack))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Preview<'a> {
+    loader_version: Option<String>,
+    required: Totals,
+    optional: Totals,
+    client_only: usize,
+    required_mods: Changes<'a>,
+    overrides: Option<Totals>,
+}
+
+// Describe what the release declares. Bundled replacements are counted
+// separately. A declared JAR is not a claim about the eventual installation.
+pub fn preview(input: impl BufRead) -> Result<Vec<u8>> {
+    let (zip, mut pack) = single(input)?;
+    let client_only = retain_server_files(&mut pack)?;
+    let mut required_mods = Changes::default();
+    let mut required_bytes = 0;
+    for (path, file) in &pack.files {
+        if file.env.server == Side::Required {
+            required_bytes += file.file_size;
+            if mod_name(path).is_some_and(safe_mod_name) {
+                required_mods.push(path);
+            }
+        }
+    }
+    let overrides = overrides::read(&zip, &pack.files)
+        .as_ref()
+        .map(overrides::totals);
+    crate::success_limited(
+        Preview {
+            loader_version: pack.loader_version,
+            required: Totals {
+                count: pack.summary.required,
+                bytes: required_bytes,
+            },
+            optional: Totals {
+                count: pack.summary.optional,
+                bytes: pack.summary.bytes - required_bytes,
+            },
+            client_only,
+            required_mods,
+            overrides,
+        },
+        32 * 1024,
+    )
 }
 
 pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {

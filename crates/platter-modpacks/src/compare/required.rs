@@ -3,9 +3,7 @@
 //! size bytes, EOF. The index's author-defined versionId is not a release ID.
 //! Only the storage worker needs these fingerprints. This process does not
 //! access the server, fetch dependencies, extract files or run game code.
-use super::{
-    INVALID_INDEX, Metadata, Side, archive, overrides, parse_index, read_header, valid_digest,
-};
+use super::{INVALID_INDEX, Side, mod_name, overrides, safe_mod_name, single, valid_digest};
 use crate::{Error, Result, success_limited};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -55,22 +53,8 @@ struct Plan {
     excluded: Excluded,
 }
 
-fn mod_name(path: &str) -> Option<&str> {
-    let name = path.strip_prefix("mods/")?;
-    let (_, ext) = name.rsplit_once('.')?;
-    (!name.contains('/') && ext.eq_ignore_ascii_case("jar")).then_some(name)
-}
-
-pub fn required_jars(mut input: impl BufRead) -> Result<Vec<u8>> {
-    let metadata: Metadata = read_header(&mut input)?;
-    if !metadata.valid() {
-        return Err(Error::INVALID);
-    }
-    let zip = archive::receive(&mut input, &metadata)?;
-    if !input.fill_buf().map_err(|_| Error::INVALID)?.is_empty() {
-        return Err(Error::INVALID);
-    }
-    let pack = parse_index(&zip, &metadata)?;
+pub fn required_jars(input: impl BufRead) -> Result<Vec<u8>> {
+    let (zip, pack) = single(input)?;
     let bundled = overrides::paths(&zip, &pack.files).ok_or(BAD_OVERRIDES)?;
 
     // An exact overlay displaces the indexed bytes. Different spellings
@@ -99,11 +83,7 @@ pub fn required_jars(mut input: impl BufRead) -> Result<Vec<u8>> {
                     excluded.unverifiable += 1;
                     continue;
                 };
-                if name.starts_with('.')
-                    || name.len() > 255
-                    || name.encode_utf16().count() > 200
-                    || !(1..=MAX_JAR).contains(&file.file_size)
-                {
+                if !safe_mod_name(name) || !(1..=MAX_JAR).contains(&file.file_size) {
                     excluded.unverifiable += 1;
                     continue;
                 }
