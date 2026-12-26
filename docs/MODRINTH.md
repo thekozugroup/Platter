@@ -58,6 +58,13 @@ previous result.
   continue creating a server without a preview. Before starting a large
   pack, confirm that the node has space for the game, world and backups.
 
+<details>
+<summary>See a preview before creating a server</summary>
+
+![The sample pack Alpine Trails lists three required mod JARs, two bundled overrides and one client-only file.](assets/screenshot-pack-preview.png)
+
+</details>
+
 ### Which builds appear
 
 - The project must be a server-compatible Minecraft modpack. Use the individual
