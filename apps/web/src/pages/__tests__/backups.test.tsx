@@ -150,7 +150,7 @@ describe('Backup storage', () => {
     get.mockResolvedValueOnce({ ...base, checkedBackups: 0, recognizedFiles: 0 });
     await user.click(check);
     expect(await screen.findByText('No storage issues found')).toBeVisible();
-    expect(screen.getByText(/open its menu and choose Verify archive/)).toBeVisible();
+    expect(screen.queryByText(/open its menu and choose Verify archive/)).toBeNull();
   });
 
   it('ignores delayed responses after cancellation, a row change and permission loss', async () => {
@@ -175,12 +175,16 @@ describe('Backup storage', () => {
     expect(screen.queryByText('No storage issues found')).toBeNull();
     client.setQueryData(queryKeys.backups.all('srv_a'), { data: [archive('bak_new')] });
     await waitFor(() => expect(screen.queryByText('Incomplete check')).toBeNull());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Check storage' })).toHaveFocus(),
+    );
     get.mockImplementationOnce(() => new Promise(() => {}));
     await user.click(await button());
     const active = get.mock.calls.at(-1)?.[1]?.signal;
     expect(active?.aborted).toBe(false);
     update([]);
     await waitFor(() => expect(active?.aborted).toBe(true));
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Backups' })).toHaveFocus());
     expect(screen.queryByRole('button', { name: 'Check storage' })).toBeNull();
   });
 

@@ -138,6 +138,7 @@ function ServerBackups() {
   const [restoreId, setRestoreId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [restoredId, setRestoredId] = useState<string | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const restoredNote = useRef<HTMLParagraphElement>(null);
   const origin = useRef<HTMLElement | null>(null);
   const returnToRestored = useRef(false);
@@ -209,7 +210,9 @@ function ServerBackups() {
     <PageBody className="flex flex-col gap-8">
       <section className="flex flex-col gap-4">
         <div className="flex flex-col gap-1">
-          <h2 className={SECTION_HEADING}>Backups</h2>
+          <h2 ref={heading} tabIndex={-1} className={SECTION_HEADING}>
+            Backups
+          </h2>
           <p className="max-w-prose text-subhead text-label-secondary">
             {server.status === 'running'
               ? 'The server is running. A live backup may miss recent saves. Stop the server before backing up for an update.'
@@ -314,6 +317,7 @@ function ServerBackups() {
 
         {canRead && backups.isSuccess ? (
           <BackupStorageCheck
+            heading={heading}
             serverId={server.id}
             rows={rows}
             busy={busy || restoring || create.isPending || remove.isPending}

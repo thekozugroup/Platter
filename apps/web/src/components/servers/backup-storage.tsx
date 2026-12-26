@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useLayoutEffect, useId, useRef, useState } from 'react';
 import { backupStorageSchema, formatCount, type Backup, type BackupStorage } from '@platter/shared';
+import { canVerify } from '@/hooks/use-backup-verification';
 import { Button } from '@/components/ui/button';
 import { api, ApiError } from '@/lib/api-client.js';
 
@@ -59,7 +60,7 @@ function Details({ report, rows }: { report: BackupStorage; rows: Backup[] }) {
       {issues.length ? (
         <ul
           aria-label="Storage issues"
-          className="max-h-80 min-w-0 divide-y divide-separator overflow-y-auto overscroll-contain border-y border-separator focus-visible:outline-2 focus-visible:outline-ring"
+          className="max-h-[min(45dvh,20rem)] min-w-0 scroll-my-2 divide-y divide-separator overflow-y-auto overscroll-contain border-y border-separator focus-visible:outline-2 focus-visible:outline-ring"
           tabIndex={0}
         >
           {issues.map((issue, index) => (
@@ -93,16 +94,24 @@ function Details({ report, rows }: { report: BackupStorage; rows: Backup[] }) {
           check leaves every file in place.
         </p>
       ) : null}
-      <p className="max-w-prose text-label-secondary">
-        To check the contents of a backup, open its menu and choose Verify archive.
-      </p>
+      {rows.some(canVerify) ? (
+        <p className="max-w-prose text-label-secondary">
+          To check the contents of a backup, open its menu and choose Verify archive.
+        </p>
+      ) : null}
     </div>
   );
 }
 
-type Props = { serverId: string; rows: Backup[]; busy: boolean };
+type Props = {
+  serverId: string;
+  rows: Backup[];
+  busy: boolean;
+  heading: React.RefObject<HTMLHeadingElement | null>;
+};
 
-export function BackupStorageCheck({ serverId, rows, busy }: Props) {
+export function BackupStorageCheck({ serverId, rows, busy, heading }: Props) {
+  const button = useRef<HTMLButtonElement>(null);
   // An old result belongs only to this server and this list of archives.
   // A rename or lock toggle can retain the scan. A replaced file cannot.
   const version = JSON.stringify([
@@ -110,17 +119,64 @@ export function BackupStorageCheck({ serverId, rows, busy }: Props) {
     busy,
     rows.map((row) => [row.id, row.status, row.sizeBytes, row.checksum]),
   ]);
-  return <StorageCheck key={version} serverId={serverId} rows={rows} busy={busy} />;
+  return (
+    <StorageCheck
+      key={version}
+      serverId={serverId}
+      rows={rows}
+      busy={busy}
+      heading={heading}
+      button={button}
+    />
+  );
 }
 
-function StorageCheck({ serverId, rows, busy }: Props) {
+// Resolve the new trigger after a list refresh. Retaining the old DOM
+// nodes here would try to focus a detached button after a backup rotates.
+function focusAfterRefresh(
+  button: React.RefObject<HTMLButtonElement | null>,
+  heading: React.RefObject<HTMLHeadingElement | null>,
+) {
+  if (document.activeElement !== document.body) return;
+  const trigger = button.current;
+  if (trigger && !trigger.disabled) trigger.focus();
+  else heading.current?.focus();
+}
+
+function StorageCheck({
+  serverId,
+  rows,
+  busy,
+  heading,
+  button,
+}: Props & { button: React.RefObject<HTMLButtonElement | null> }) {
   const [check, setCheck] = useState<Check>({ state: 'idle' });
   const active = useRef<AbortController | null>(null);
-  const button = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const hint = useId();
   const checking = check.state === 'checking';
 
-  useEffect(() => () => active.current?.abort(), []);
+  useLayoutEffect(() => {
+    const node = panel.current;
+    return () => {
+      active.current?.abort();
+      // The list can change under a focused report. Restore focus only if
+      // removal actually left it on the document, never across a page change.
+      if (node?.contains(document.activeElement))
+        requestAnimationFrame(() => focusAfterRefresh(button, heading));
+    };
+  }, [button, heading]);
+
+  useLayoutEffect(() => {
+    if (check.state !== 'done' && check.state !== 'error') return;
+    const trigger = button.current;
+    if (!trigger || !panel.current?.contains(document.activeElement)) return;
+    const bounds = trigger.getBoundingClientRect();
+    // Leave the operator where they went while waiting. When still here,
+    // respect the page's scroll padding above the floating phone navigation.
+    if (bounds.bottom > 0 && bounds.top < window.innerHeight)
+      panel.current.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+  }, [button, check.state]);
 
   const run = async () => {
     if (busy || active.current) return;
@@ -157,7 +213,7 @@ function StorageCheck({ serverId, rows, busy }: Props) {
   };
 
   return (
-    <div className="flex min-w-0 flex-col gap-2 wrap-anywhere">
+    <div ref={panel} className="flex min-w-0 flex-col gap-2 wrap-anywhere">
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
         <Button
           ref={button}
