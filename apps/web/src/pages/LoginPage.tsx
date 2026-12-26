@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Navigate } from 'react-router';
+import { Navigate, useLocation } from 'react-router';
+import { AppSplash } from '@/components/layout/app-shell';
 import { PlatterMark } from '@/components/common/platter-mark';
 import { Button } from '@/components/ui/button';
 import { Field, FieldError, FieldGroup, FieldHelper, FieldLabel } from '@/components/ui/field';
@@ -24,58 +25,98 @@ import { cn } from '@/lib/utils';
  * turned off.
  */
 
-const FIELD_HEIGHT = 'h-11';
+const FIELD_HEIGHT = 'h-11 min-h-11';
 
 export function LoginPage() {
   const { login } = useAuth();
   const systemInfo = useSystemInfo();
+  const location = useLocation();
+  const alertRef = useRef<HTMLParagraphElement>(null);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [totp, setTotp] = useState('');
-  const [needsTotp, setNeedsTotp] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [factor, setFactor] = useState<'totp' | 'recoveryCode' | null>(null);
+  const recovering = factor === 'recoveryCode';
+  const [code, setCode] = useState('');
+  const [formError, setFormError] = useState<string | null>(() => {
+    if (location.state?.setup === 'closed')
+      return 'Another session completed setup. Sign in or ask the owner for an account.';
+    if (location.state?.setup === 'duplicate')
+      return 'That email or username is already taken. Setup is complete. Sign in or contact the owner.';
+    return null;
+  });
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   // The pair was rejected together, so both fields are marked but neither is blamed — which
   // one was wrong is exactly what this form must not reveal.
   const [credentialsRejected, setCredentialsRejected] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-
-  const totpRef = useRef<HTMLInputElement>(null);
+  const pending = useRef(false);
 
   useEffect(() => {
-    if (needsTotp) totpRef.current?.focus();
-  }, [needsTotp]);
+    if (formError) alertRef.current?.focus();
+  }, [formError]);
 
-  // A fresh install has no accounts at all; the sign-in form would be a dead end.
-  if (systemInfo.data?.needsSetup) return <Navigate replace to="/setup" />;
+  const codeRef = useRef<HTMLInputElement>(null);
+  const codeError = factor ? fieldErrors[factor] : undefined;
+
+  useEffect(() => {
+    if (factor) {
+      codeRef.current?.focus();
+      codeRef.current?.select();
+    }
+  }, [factor, codeError]);
+
+  function changeFactor(next: typeof factor) {
+    setCode('');
+    setFactor(next);
+    setFieldErrors({});
+    setFormError(null);
+    setCredentialsRejected(false);
+  }
+
+  // Don't invite credentials while a new install is still being detected.
+  if (systemInfo.isPending) return <AppSplash label="Checking this installation" />;
+  if (systemInfo.data?.needsSetup) return <Navigate replace to={'/setup' + location.search} />;
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (pending.current) return;
+    pending.current = true;
     setSubmitting(true);
     setFormError(null);
-    setNotice(null);
     setFieldErrors({});
     setCredentialsRejected(false);
 
     try {
+      if (factor === 'totp' && !/^\d{6}$/.test(code)) {
+        setFieldErrors({ totp: 'Enter all six digits.' });
+        return;
+      }
+      if (recovering && (code.trim().length < 4 || code.trim().length > 32)) {
+        setFieldErrors({ recoveryCode: 'Enter one saved recovery code.' });
+        return;
+      }
       await login({
         email: email.trim(),
         password,
-        ...(needsTotp && totp ? { totp } : {}),
+        ...(recovering ? { recoveryCode: code.trim() } : factor ? { totp: code } : {}),
       });
       // Navigation is the guard's job: once `status` flips, `AnonymousOnly` moves us on.
     } catch (error) {
       handleFailure(error);
     } finally {
+      pending.current = false;
       setSubmitting(false);
     }
   }
 
   function handleFailure(error: unknown) {
     if (error instanceof NetworkError) {
-      setFormError('Cannot reach Platter. Check that the API is running, then try again.');
+      setFormError(
+        recovering
+          ? 'Lost the connection. The recovery code may have been used. Reconnect before trying another code.'
+          : 'Cannot reach Platter. Check your connection and try again.',
+      );
       return;
     }
 
@@ -87,14 +128,15 @@ export function LoginPage() {
     const fields = error.fieldErrors;
 
     if (error.code === 'invalid_credentials') {
+      if (recovering) {
+        setFieldErrors({
+          recoveryCode: 'Check your sign-in details. Each code works once.',
+        });
+        return;
+      }
       if (fields.totp) {
-        if (needsTotp) {
-          // We already showed the field, so this is a wrong code, not a first prompt.
-          setFieldErrors({ totp: fields.totp });
-        } else {
-          setNeedsTotp(true);
-          setNotice('This account uses two-factor authentication. Enter the current code.');
-        }
+        if (factor) setFieldErrors({ totp: fields.totp });
+        else changeFactor('totp');
         return;
       }
       // Deliberately identical for an unknown email and a wrong password.
@@ -119,8 +161,8 @@ export function LoginPage() {
   }
 
   return (
-    <div className="grid min-h-svh lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
-      <div className="flex flex-col justify-center px-6 py-12 sm:px-12">
+    <div className="grid min-h-svh grid-cols-1 [overflow-wrap:anywhere] lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
+      <main className="flex min-w-0 flex-col justify-center px-[min(1.25rem,5vw)] py-8 sm:px-12 sm:py-12">
         <div className="mx-auto w-full max-w-sm">
           <p className="flex items-center gap-2 font-heading text-headline font-medium tracking-title text-label">
             <PlatterMark className="size-5" />
@@ -128,27 +170,42 @@ export function LoginPage() {
           </p>
           <h1 className="mt-6 text-title-1 text-label">Sign in</h1>
           <p className="mt-3 text-body text-label-secondary">
-            Accounts are created by an administrator.
+            Ask the server administrator if you need an account.
           </p>
+
+          {window.location.protocol === 'http:' && !window.isSecureContext ? (
+            <p className="mt-3 text-subhead text-label-secondary">
+              HTTP sends your password unencrypted. Use HTTPS to protect your sign-in.
+            </p>
+          ) : null}
+
+          {systemInfo.isError ? (
+            <div className="mt-3 text-subhead text-label">
+              <p role="alert">
+                Couldn’t check whether this installation needs setup. Check your connection and try
+                again.
+              </p>
+              <Button
+                className="mt-2 min-h-11"
+                onClick={() => void systemInfo.refetch()}
+                disabled={submitting}
+                variant="outline"
+              >
+                Try again
+              </Button>
+            </div>
+          ) : null}
 
           <form className="mt-8" noValidate onSubmit={(event) => void handleSubmit(event)}>
             <FieldGroup>
               {formError ? (
                 <p
-                  className="rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-danger"
+                  className="rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-label"
+                  ref={alertRef}
                   role="alert"
+                  tabIndex={-1}
                 >
                   {formError}
-                </p>
-              ) : null}
-
-              {notice ? (
-                <p
-                  aria-live="polite"
-                  className="rounded-sm border border-separator-strong bg-bg-sunken px-3 py-2 text-subhead text-label-secondary"
-                  role="status"
-                >
-                  {notice}
                 </p>
               ) : null}
 
@@ -156,11 +213,15 @@ export function LoginPage() {
                 <FieldLabel>Email</FieldLabel>
                 <Input
                   autoComplete="username"
-                  autoFocus
+                  autoFocus={window.matchMedia('(min-width: 48rem)').matches}
                   className={FIELD_HEIGHT}
                   inputMode="email"
                   name="email"
-                  onChange={(event) => setEmail(event.target.value)}
+                  readOnly={submitting}
+                  onChange={(event) => {
+                    if (factor) changeFactor(null);
+                    setEmail(event.target.value);
+                  }}
                   type="email"
                   value={email}
                 />
@@ -174,7 +235,11 @@ export function LoginPage() {
                     <PasswordInputInput
                       autoComplete="current-password"
                       name="password"
-                      onChange={(event) => setPassword(event.target.value)}
+                      readOnly={submitting}
+                      onChange={(event) => {
+                        if (factor) changeFactor(null);
+                        setPassword(event.target.value);
+                      }}
                       value={password}
                     />
                     <PasswordInputTrigger aria-label="Toggle password visibility" />
@@ -183,26 +248,37 @@ export function LoginPage() {
                 <FieldError>{fieldErrors.password}</FieldError>
               </Field>
 
-              {needsTotp ? (
-                <Field invalid={Boolean(fieldErrors.totp)} required>
-                  <FieldLabel>Authentication code</FieldLabel>
+              {factor ? (
+                <Field invalid={Boolean(codeError)} required>
+                  <FieldLabel>{recovering ? 'Recovery code' : 'Authentication code'}</FieldLabel>
                   <Input
                     autoComplete="one-time-code"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     className={cn(FIELD_HEIGHT, 'font-mono')}
-                    inputMode="numeric"
-                    maxLength={6}
-                    name="totp"
-                    onChange={(event) => setTotp(event.target.value.replace(/\D/g, ''))}
-                    ref={totpRef}
-                    value={totp}
+                    inputMode={recovering ? 'text' : 'numeric'}
+                    type={recovering ? 'password' : 'text'}
+                    name={factor}
+                    onChange={(event) =>
+                      setCode(
+                        recovering ? event.target.value : event.target.value.replace(/[\s-]/g, ''),
+                      )
+                    }
+                    readOnly={submitting}
+                    ref={codeRef}
+                    value={code}
                   />
-                  <FieldHelper>Six digits from your authenticator app.</FieldHelper>
-                  <FieldError>{fieldErrors.totp}</FieldError>
+                  <FieldHelper>
+                    {recovering
+                      ? 'Use one saved code from two-factor setup.'
+                      : 'Six digits from your authenticator app.'}
+                  </FieldHelper>
+                  <FieldError role="alert">{codeError}</FieldError>
                 </Field>
               ) : null}
 
               <Button
-                className="mt-2 h-11 w-full rounded-button text-subhead font-medium"
+                className="mt-2 h-auto min-h-11 w-full whitespace-normal rounded-button py-2 text-subhead font-medium"
                 isLoading={submitting}
                 size="lg"
                 type="submit"
@@ -212,17 +288,18 @@ export function LoginPage() {
             </FieldGroup>
           </form>
 
-          {/* Only once the second factor is actually being asked for. On a first visit — or an
-              install where nobody has ever turned 2FA on — it is advice about a problem the
-              reader does not have, in the most prominent empty space on the screen. */}
-          {needsTotp ? (
-            <p className="mt-8 text-caption text-label-tertiary">
-              Lost your authenticator? Use a recovery code from when you turned two-factor on — an
-              administrator can reset it for you if those are gone too.
-            </p>
+          {factor ? (
+            <Button
+              className="mt-2 h-auto min-h-11 w-full whitespace-normal py-2"
+              disabled={submitting}
+              onClick={() => changeFactor(recovering ? 'totp' : 'recoveryCode')}
+              variant="ghost"
+            >
+              {recovering ? 'Use an authenticator code' : 'Use a recovery code'}
+            </Button>
           ) : null}
         </div>
-      </div>
+      </main>
 
       {/*
         Decorative panel, desktop only. It carries the product's voice rather than an
@@ -232,7 +309,7 @@ export function LoginPage() {
         <div>
           <h2 className="text-title-2 text-label">Game servers, plainly</h2>
           <p className="mt-4 max-w-prose text-body text-label-secondary">
-            Self-hosted game servers, managed from one place.
+            Manage self-hosted game servers from one place.
           </p>
         </div>
 
@@ -240,26 +317,25 @@ export function LoginPage() {
           <div>
             <dt className="font-medium text-label">Your Docker, your world files</dt>
             <dd className="mt-1 text-label-secondary">
-              Every server is a container on a node you own. Nothing leaves the machine.
+              Run each server in a container on your own hardware.
             </dd>
           </div>
           <div>
-            <dt className="font-medium text-label">A real console, not a log viewer</dt>
+            <dt className="font-medium text-label">Live console</dt>
             <dd className="mt-1 text-label-secondary">
               Live console output, with commands sent directly to the process.
             </dd>
           </div>
           <div>
-            <dt className="font-medium text-label">Agent-controllable</dt>
+            <dt className="font-medium text-label">Assistant access</dt>
             <dd className="mt-1 text-label-secondary">
-              An MCP server exposes the same API, so an assistant can propose changes for your
-              approval.
+              Connect an assistant through the MCP server and choose what it can do.
             </dd>
           </div>
         </dl>
 
         {systemInfo.data ? (
-          <p className="font-mono text-caption text-label-quaternary">
+          <p className="font-mono text-caption text-label-tertiary">
             Platter v{systemInfo.data.version}
           </p>
         ) : null}

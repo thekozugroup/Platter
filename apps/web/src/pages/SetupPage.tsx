@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
-import { Navigate } from 'react-router';
-import { LIMITS, slugify } from '@platter/shared';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, Navigate, useLocation } from 'react-router';
+import { LIMITS, passwordSchema, slugify } from '@platter/shared';
 import { Button } from '@/components/ui/button';
 import { Field, FieldError, FieldGroup, FieldHelper, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -26,7 +26,7 @@ import { cn } from '@/lib/utils';
  * and pushes on length rather than composition rules, which is also what the API enforces.
  */
 
-const FIELD_HEIGHT = 'h-11';
+const FIELD_HEIGHT = 'h-11 min-h-11';
 
 interface Strength {
   /** 0–4. */
@@ -53,6 +53,13 @@ function scorePassword(value: string): Strength {
     };
   }
 
+  if (value.length > LIMITS.passwordMax) {
+    return { score: 0, label: 'Too long', advice: `Use at most ${LIMITS.passwordMax} characters.` };
+  }
+  if (!passwordSchema.safeParse(value).success) {
+    return { score: 0, label: 'Too common', advice: 'Choose a less common password.' };
+  }
+
   const distinct = new Set(value).size;
   const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((pattern) =>
     pattern.test(value),
@@ -69,7 +76,7 @@ function scorePassword(value: string): Strength {
   const labels = ['Too short', 'Weak', 'Fair', 'Strong', 'Very strong'];
   const advice =
     score >= 3
-      ? 'Store it in a password manager. Platter cannot send a password reset email.'
+      ? 'Save it in a password manager.'
       : 'Length helps more than symbols. Try four unrelated words.';
 
   return { score, label: labels[score] ?? 'Weak', advice };
@@ -84,8 +91,11 @@ const METER_TONE = [
 ];
 
 export function SetupPage() {
-  const { register, status } = useAuth();
+  const { register, status, user } = useAuth();
+  const [conflict, setConflict] = useState<'duplicate' | 'closed' | null>(null);
   const systemInfo = useSystemInfo();
+  const location = useLocation();
+  const alertRef = useRef<HTMLParagraphElement>(null);
 
   const [displayName, setDisplayName] = useState('');
   const [username, setUsername] = useState('');
@@ -95,28 +105,61 @@ export function SetupPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
+  const pending = useRef(false);
+
+  useEffect(() => {
+    if (formError) alertRef.current?.focus();
+  }, [formError]);
 
   const strength = useMemo(() => scorePassword(password), [password]);
-  const effectiveUsername = usernameEdited ? username : slugify(displayName, '');
+  const effectiveUsername = usernameEdited ? username : slugify(displayName, '').slice(0, 32);
 
-  if (status === 'authenticated') return <Navigate replace to="/" />;
-  if (systemInfo.isPending) return <AppSplash label="Checking this installation" />;
+  // Use the same destination guard as an ordinary sign-in.
+  const signIn = '/login' + location.search;
+  if (status === 'authenticated') {
+    // Open registration can create a member if another operator finished setup first.
+    if (user?.role === 'member') {
+      return (
+        <main className="mx-auto flex min-h-svh max-w-sm flex-col justify-center gap-4 px-[min(1.25rem,5vw)] [overflow-wrap:anywhere]">
+          <h1 className="text-title-1 text-label">Setup is complete</h1>
+          <p className="text-body text-label-secondary" role="status">
+            This installation already has an owner. You’re signed in as a member.
+          </p>
+          <Button className="min-h-11" asChild>
+            <Link to={signIn} replace>
+              Continue
+            </Link>
+          </Button>
+        </main>
+      );
+    }
+    return <Navigate replace to={signIn} />;
+  }
+  if (status === 'loading' || systemInfo.isPending)
+    return <AppSplash label="Checking this installation" />;
   if (systemInfo.isError) {
     return (
-      <div className="flex min-h-svh items-center justify-center">
+      <div className="flex min-h-svh items-center justify-center [overflow-wrap:anywhere]">
         <ErrorState error={systemInfo.error} onRetry={() => void systemInfo.refetch()} />
       </div>
     );
   }
-  if (!systemInfo.data.needsSetup) return <Navigate replace to="/login" />;
+  if (!systemInfo.data.needsSetup)
+    return <Navigate replace to={signIn} state={{ setup: conflict }} />;
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (pending.current) return;
+    pending.current = true;
     setSubmitting(true);
     setFormError(null);
     setFieldErrors({});
 
     try {
+      if (!strength.score) {
+        setFormError('Check your password before creating the account.');
+        return;
+      }
       await register({
         displayName: displayName.trim(),
         username: effectiveUsername,
@@ -125,21 +168,28 @@ export function SetupPage() {
       });
     } catch (error) {
       if (error instanceof NetworkError) {
-        setFormError('Cannot reach Platter. Check that the API is running, then try again.');
+        setFormError('Couldn’t confirm setup. Check your connection and try again.');
       } else if (error instanceof ApiError) {
+        if (error.status === 403 || error.status === 409) {
+          // Both closed registration and an email clash can race first setup.
+          // Recheck the cached flag before directing the operator to sign in.
+          setConflict(error.code === 'already_exists' ? 'duplicate' : 'closed');
+          await systemInfo.refetch();
+        }
         setFieldErrors(error.fieldErrors);
         setFormError(error.message);
       } else {
         setFormError(errorMessage(error));
       }
     } finally {
+      pending.current = false;
       setSubmitting(false);
     }
   }
 
   return (
-    <div className="grid min-h-svh lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
-      <div className="flex flex-col justify-center px-6 py-12 sm:px-12">
+    <div className="grid min-h-svh grid-cols-1 [overflow-wrap:anywhere] lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
+      <main className="flex min-w-0 flex-col justify-center px-[min(1.25rem,5vw)] py-8 sm:px-12 sm:py-12">
         <div className="mx-auto w-full max-w-sm">
           <p className="flex items-center gap-2 font-heading text-headline font-medium tracking-title text-label">
             <PlatterMark className="size-5" />
@@ -147,16 +197,24 @@ export function SetupPage() {
           </p>
           <h1 className="mt-6 text-title-1 text-label">Create the owner account</h1>
           <p className="mt-3 text-body text-label-secondary">
-            No account exists on this installation yet. The first account becomes the owner: it can
-            create servers, add nodes and promote other users.
+            The first account becomes the owner and can create servers, add nodes and promote other
+            users.
           </p>
+
+          {window.location.protocol === 'http:' && !window.isSecureContext ? (
+            <p className="mt-3 text-subhead text-label-secondary">
+              HTTP sends your password unencrypted. Use HTTPS to protect your sign-in.
+            </p>
+          ) : null}
 
           <form className="mt-8" noValidate onSubmit={(event) => void handleSubmit(event)}>
             <FieldGroup>
               {formError ? (
                 <p
-                  className="rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-danger"
+                  className="rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-label"
+                  ref={alertRef}
                   role="alert"
+                  tabIndex={-1}
                 >
                   {formError}
                 </p>
@@ -166,10 +224,11 @@ export function SetupPage() {
                 <FieldLabel>Your name</FieldLabel>
                 <Input
                   autoComplete="name"
-                  autoFocus
+                  autoFocus={window.matchMedia('(min-width: 48rem)').matches}
                   className={FIELD_HEIGHT}
                   maxLength={64}
                   name="displayName"
+                  readOnly={submitting}
                   onChange={(event) => setDisplayName(event.target.value)}
                   value={displayName}
                 />
@@ -184,6 +243,7 @@ export function SetupPage() {
                   className={cn(FIELD_HEIGHT, 'font-mono')}
                   maxLength={32}
                   name="username"
+                  readOnly={submitting}
                   onChange={(event) => {
                     setUsernameEdited(true);
                     setUsername(event.target.value.toLowerCase());
@@ -191,7 +251,8 @@ export function SetupPage() {
                   value={effectiveUsername}
                 />
                 <FieldHelper>
-                  Lowercase letters, numbers, dashes and underscores. Used in URLs and the API.
+                  Use 3–32 lowercase letters, digits, dashes or underscores. Start with a letter or
+                  digit.
                 </FieldHelper>
                 <FieldError>{fieldErrors.username}</FieldError>
               </Field>
@@ -203,21 +264,28 @@ export function SetupPage() {
                   className={FIELD_HEIGHT}
                   inputMode="email"
                   name="email"
+                  readOnly={submitting}
                   onChange={(event) => setEmail(event.target.value)}
                   type="email"
                   value={email}
                 />
-                <FieldHelper>Used to sign in. Platter does not send mail.</FieldHelper>
+                <FieldHelper>
+                  Use this to sign in. Platter cannot email a password reset.
+                </FieldHelper>
                 <FieldError>{fieldErrors.email}</FieldError>
               </Field>
 
-              <Field invalid={Boolean(fieldErrors.password)} required>
+              <Field
+                invalid={Boolean(fieldErrors.password || (formError && !strength.score))}
+                required
+              >
                 <FieldLabel>Password</FieldLabel>
                 <PasswordInput size="lg">
                   <PasswordInputGroup className={FIELD_HEIGHT}>
                     <PasswordInputInput
                       autoComplete="new-password"
                       name="password"
+                      readOnly={submitting}
                       onChange={(event) => setPassword(event.target.value)}
                       value={password}
                     />
@@ -252,7 +320,7 @@ export function SetupPage() {
               </Field>
 
               <Button
-                className="mt-2 h-11 w-full rounded-button text-subhead font-medium"
+                className="mt-2 h-auto min-h-11 w-full whitespace-normal rounded-button py-2 text-subhead font-medium"
                 isLoading={submitting}
                 size="lg"
                 type="submit"
@@ -262,7 +330,7 @@ export function SetupPage() {
             </FieldGroup>
           </form>
         </div>
-      </div>
+      </main>
 
       <aside className="hidden flex-col justify-between border-s border-separator bg-surface-warm px-10 py-12 lg:flex">
         <div>
@@ -277,19 +345,19 @@ export function SetupPage() {
             <li>
               <span className="font-medium text-label">2. Pick a game</span>
               <p className="mt-1 text-label-secondary">
-                Blueprints for twelve games are included, Minecraft among them.
+                Choose a game and adjust the server settings.
               </p>
             </li>
             <li>
-              <span className="font-medium text-label">3. Press play</span>
+              <span className="font-medium text-label">3. Start the server</span>
               <p className="mt-1 text-label-secondary">
-                Platter pulls the image, runs the install script and streams the console.
+                Follow the installation in the live console.
               </p>
             </li>
           </ol>
         </div>
 
-        <p className="font-mono text-caption text-label-quaternary">
+        <p className="font-mono text-caption text-label-tertiary">
           Platter v{systemInfo.data.version}
         </p>
       </aside>
