@@ -1,10 +1,30 @@
+import { isDeepStrictEqual } from 'node:util';
 import { isIP } from 'node:net';
-import type { Allocation, Node as NodeRow, Server as ServerRow } from '@prisma/client';
+import type { Prisma, Allocation, Node as NodeRow, Server as ServerRow } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
-import { LIMITS, PlatterError, type Blueprint, type ServerAllocation } from '@platter/shared';
+import {
+  bedrockTransport,
+  bedrockPublicIpSchema,
+  formatAddress,
+  type BedrockSignalRequest,
+  LIMITS,
+  PlatterError,
+  type Blueprint,
+  type ServerAllocation,
+} from '@platter/shared';
 import { prisma, writeTransaction } from '../db.js';
 import { allocationBinding, toServerAllocation } from './allocations.js';
-import { badRequest, invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
+import { newId } from '../lib/ids.js';
+import { constantTimeEqual } from '../lib/password.js';
+import { assertScope, liveActor, type AuthContext } from '../plugins/auth.js';
+import {
+  forbidden,
+  conflict,
+  badRequest,
+  invalidState,
+  isPrismaKnownError,
+  notFound,
+} from '../lib/errors.js';
 import { canProbeHostBindings, panelOnlyAddress } from '../net/host.js';
 import { assignHostnames, hostnameFor, isValidHostnameChain } from '../net/hostname.js';
 import { isAdvertised, isMdnsAvailable, registerServer, unregisterServer } from '../net/mdns.js';
@@ -88,7 +108,7 @@ function toWireAllocations(
   blueprint: Blueprint | null,
 ): ServerAllocation[] {
   return rows
-    .map((row) => toServerAllocation(row, blueprint))
+    .map((row) => toServerAllocation(row, blueprint, rows))
     .sort(
       (left, right) =>
         Number(right.primary) - Number(left.primary) || left.hostPort - right.hostPort,
@@ -232,6 +252,7 @@ export interface ServerNetworkAddress {
   protocol: 'tcp' | 'udp';
   /** Whether this process is actually advertising the hostname over mDNS right now. */
   mdnsAvailable: boolean;
+  bedrockSignal?: boolean;
   srv: ServerSrvInfo | null;
   connectString: string;
   allocations: ServerAllocation[];
@@ -259,12 +280,38 @@ function addressFacts(
   return { hostnameResolves: resolves, srvCoversPort: wantsMinecraftSrv(blueprintKey) && resolves };
 }
 
+/** A Bedrock address is display data. A port check always uses the
+ * operator's node, never an address supplied by a game administrator. */
+export function bedrockPlayerIp(
+  server: Pick<ServerRow, 'blueprintKey' | 'variables'>,
+  allocations: readonly Allocation[],
+): string | null {
+  if (server.blueprintKey !== 'minecraft-bedrock' || allocations.length !== 2) return null;
+  const game = allocations.find(
+    (row) => row.portName === 'game' && row.primary && row.protocol === 'udp',
+  );
+  const signal = allocations.find(
+    (row) => row.portName === 'signal' && !row.primary && row.protocol === 'tcp',
+  );
+  if (!game || !signal || game.hostPort !== signal.hostPort || game.hostIp !== signal.hostIp)
+    return null;
+  try {
+    const values = bedrockVariables(server.variables);
+    if (bedrockTransport(values.VERSION ?? 'LATEST') !== 'nethernet') return null;
+    const parsed = bedrockPublicIpSchema.safeParse(values.SERVER_PUBLIC_IP);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Enough of a server row to say what a player types at it. */
 export interface AddressableServer {
   id: string;
   blueprintKey: string;
   /** The node's declared public address — the numeric fallback, never an allocation's bind IP. */
   publicHost: string;
+  bedrockIp?: string | null;
   allocations: readonly { hostPort: number; primary: boolean }[];
 }
 
@@ -294,6 +341,10 @@ export async function resolveConnectStrings(
   for (const server of servers) {
     const primary = primaryAllocation(server.allocations);
     if (!primary) continue;
+    if (server.bedrockIp) {
+      resolved.set(server.id, formatAddress(server.bedrockIp, primary.hostPort));
+      continue;
+    }
     const label = hostnames.get(server.id);
     const address = label === undefined ? '' : fqdn(label, zone);
     const facts = addressFacts(server.id, server.blueprintKey, address, zone);
@@ -337,7 +388,8 @@ export async function getServerAddress(serverId: string): Promise<ServerNetworkA
   const mdnsAvailable = isMdnsEligible(zone) && isMdnsAvailable() && isAdvertised(serverId);
   const minecraftSrv = srvCoversPort;
 
-  const protocol: 'tcp' | 'udp' = primary.protocol === 'udp' ? 'udp' : 'tcp';
+  const bedrockIp = bedrockPlayerIp(server, allocations);
+  const protocol: 'tcp' | 'udp' = !bedrockIp && primary.protocol === 'udp' ? 'udp' : 'tcp';
   const srv: ServerSrvInfo | null = minecraftSrv
     ? { service: '_minecraft', protocol: 'tcp', target: address, port: primary.hostPort }
     : null;
@@ -347,18 +399,21 @@ export async function getServerAddress(serverId: string): Promise<ServerNetworkA
     hostname,
     zone,
     fqdn: address,
-    ip: node.publicHost,
+    ip: bedrockIp ?? node.publicHost,
+    ...(bedrockIp && { bedrockSignal: true }),
     port: primary.hostPort,
     protocol,
     mdnsAvailable,
     srv,
-    connectString: connectString({
-      hostname: address,
-      ip: node.publicHost,
-      port: primary.hostPort,
-      hostnameResolves,
-      srvCoversPort,
-    }),
+    connectString: bedrockIp
+      ? formatAddress(bedrockIp, primary.hostPort)
+      : connectString({
+          hostname: address,
+          ip: node.publicHost,
+          port: primary.hostPort,
+          hostnameResolves,
+          srvCoversPort,
+        }),
     allocations: toWireAllocations(allocations, blueprint),
   };
 }
@@ -432,10 +487,157 @@ function portConflict(hostPort: number, node: NodeRow): PlatterError {
   );
 }
 
+interface PortActor {
+  auth: AuthContext | null;
+  log: FastifyBaseLogger;
+}
+
+// Re-check the complete set, including a missing companion. Bindings
+// can move between the route snapshot and the stopped-server lock.
+// A stale single-port edit must never split a newly enabled pair.
+async function currentBedrock(
+  tx: Prisma.TransactionClient,
+  context: NetworkContext,
+  actor: PortActor,
+  enabling: boolean,
+) {
+  const { server, allocations } = context;
+  if (!actor.auth || (enabling && actor.auth.via !== 'jwt')) throw forbidden();
+  const auth = await liveActor(tx, actor.auth);
+  const { serverPermissionsFor } = await import('./servers.js');
+  const current = await tx.server.findUnique({
+    where: { id: server.id },
+    include: { allocations: true },
+  });
+  if (!current) throw notFound('server');
+  const permissions = await serverPermissionsFor(current, auth.user, actor.log, tx);
+  const required = enabling
+    ? (['settings.write', 'server.view', 'server.update'] as const)
+    : (['settings.write'] as const);
+  for (const permission of required) {
+    assertScope(auth, permission);
+    if (!permissions?.has(permission)) throw forbidden();
+  }
+  if (
+    current.blueprintKey !== 'minecraft-bedrock' ||
+    current.ownerId !== server.ownerId ||
+    current.nodeId !== server.nodeId ||
+    current.suspended ||
+    current.status !== server.status ||
+    current.containerId !== server.containerId ||
+    current.updatedAt.getTime() !== server.updatedAt.getTime() ||
+    current.allocations.length !== allocations.length ||
+    !allocations.every((row) =>
+      current.allocations.some((item) =>
+        isDeepStrictEqual(allocationBinding(item), allocationBinding(row)),
+      ),
+    )
+  )
+    throw conflict('The Bedrock settings or ports changed. Refresh Network and try again.');
+  return current;
+}
+
+function bedrockVariables(raw: string) {
+  let variables: unknown;
+  try {
+    variables = JSON.parse(raw);
+  } catch {
+    /* Refuse unreadable settings rather than replacing them. */
+  }
+  if (
+    !variables ||
+    typeof variables !== 'object' ||
+    Array.isArray(variables) ||
+    !Object.values(variables).every((value) => typeof value === 'string')
+  )
+    throw invalidState('Check the Bedrock settings before enabling TCP.');
+  return variables as Record<string, string>;
+}
+
+/** A normal port edit cannot publish another transport. Require the
+ * operator to confirm the current UDP number and settings together. */
+export async function enableBedrockSignal(
+  serverId: string,
+  input: BedrockSignalRequest,
+  actor: PortActor,
+): Promise<ChangePortResult> {
+  const context = await loadContext(serverId);
+  const { server, node, allocations } = context;
+  if (server.blueprintKey !== 'minecraft-bedrock')
+    throw badRequest('Only Bedrock servers can enable TCP signaling.');
+  const [game] = allocations;
+  if (
+    !game ||
+    allocations.length !== 1 ||
+    !game.primary ||
+    game.nodeId !== node.id ||
+    (game.portName !== null && game.portName !== 'game') ||
+    game.protocol !== 'udp' ||
+    game.hostPort !== input.expectedGamePort ||
+    game.hostPort < LIMITS.minPort ||
+    game.hostIp !== '0.0.0.0'
+  )
+    throw conflict('The Bedrock game port changed or TCP is already enabled. Refresh Network.');
+  const { hostPort, hostIp, nodeId } = game;
+  const blueprint = getBlueprint(server.blueprintKey);
+  const { withStoppedServer } = await import('./lifecycle.js');
+  const { settingsRevision } = await import('./servers.js');
+  return withStoppedServer(
+    serverId,
+    async () => {
+      if (
+        canProbeHostBindings(node) &&
+        (!(await isPortFree(hostPort, 'tcp')) || !(await isPortFree(hostPort, 'udp')))
+      )
+        throw portConflict(hostPort, node);
+      return writeTransaction(async (tx) => {
+        const current = await currentBedrock(tx, context, actor, true);
+        if (!constantTimeEqual(input.expectedSettingsRevision, settingsRevision(current)))
+          throw conflict('The server settings changed. Refresh before enabling TCP.');
+        const variables = bedrockVariables(current.variables);
+        if (bedrockTransport(variables.VERSION ?? 'LATEST') !== 'nethernet')
+          throw invalidState('Choose a supported Bedrock version before enabling TCP.');
+        const others = await tx.allocation.findMany({
+          where: { nodeId, hostPort, id: { not: game.id } },
+        });
+        if (others.some((row) => row.serverId !== null || row.portName !== null))
+          throw portConflict(hostPort, node);
+        const free = others.find((row) => row.protocol === 'tcp' && row.hostIp === hostIp);
+        const data = { serverId, portName: 'signal', primary: false };
+        const signal = free
+          ? await tx.allocation.update({
+              where: { ...allocationBinding(free), serverId: null },
+              data,
+            })
+          : await tx.allocation.create({
+              data: { ...data, id: newId('alc'), nodeId, hostIp, hostPort, protocol: 'tcp' },
+            });
+        if (game.portName === null)
+          await tx.allocation.update({
+            where: { ...allocationBinding(game), serverId },
+            data: { portName: 'game' },
+          });
+        await tx.server.update({
+          where: { id: serverId },
+          data: { variables: JSON.stringify({ ...variables, SERVER_PUBLIC_IP: input.publicIp }) },
+        });
+        const rows = [game, signal];
+        return {
+          allocation: toServerAllocation(game, blueprint, rows),
+          pairedAllocation: toServerAllocation(signal, blueprint, rows),
+          requiresRestart: false,
+        };
+      });
+    },
+    'ports',
+  );
+}
+
 export async function changeServerPort(
   serverId: string,
   portName: string,
   hostPort: number,
+  actor?: PortActor,
 ): Promise<ChangePortResult> {
   if (hostPort < LIMITS.minPort || hostPort > LIMITS.maxPort) {
     throw badRequest(`Choose a port between ${LIMITS.minPort} and ${LIMITS.maxPort}.`, {
@@ -443,13 +645,37 @@ export async function changeServerPort(
     });
   }
 
-  const { server, node, allocations } = await loadContext(serverId);
-  const target = allocations.find((allocation) => allocation.portName === portName);
+  const context = await loadContext(serverId);
+  const { server, node, allocations } = context;
+  const bedrock = server.blueprintKey === 'minecraft-bedrock';
+  const target = allocations.find(
+    (row) =>
+      row.portName === portName ||
+      (bedrock && row.portName === null && portName === 'game' && row.primary),
+  );
   if (!target) throw notFound('port');
 
   const blueprint = await findBlueprint(server.blueprintKey);
   const satisfactory = server.blueprintKey === 'satisfactory';
+  const stoppedOnly = satisfactory || bedrock;
   const moving = [target];
+  if (bedrock) {
+    const game = allocations.find(
+      (row) =>
+        (row.portName === 'game' || row.portName === null) && row.primary && row.protocol === 'udp',
+    );
+    const signal = allocations.find(
+      (row) => row.portName === 'signal' && !row.primary && row.protocol === 'tcp',
+    );
+    if (
+      !game ||
+      game.nodeId !== server.nodeId ||
+      allocations.length !== (signal ? 2 : 1) ||
+      (signal && (signal.nodeId !== game.nodeId || signal.hostIp !== game.hostIp))
+    )
+      throw invalidState('Check the Bedrock port bindings on this node.');
+    if (signal) moving.push(target === game ? signal : game);
+  }
   if (satisfactory && (portName === 'game' || portName === 'api')) {
     const other = allocations.find(
       (row) => row.portName === (portName === 'game' ? 'api' : 'game'),
@@ -460,11 +686,11 @@ export async function changeServerPort(
   }
 
   const result = (changed: boolean): ChangePortResult => ({
-    allocation: toServerAllocation({ ...target, hostPort }, blueprint),
+    allocation: toServerAllocation({ ...target, hostPort }, blueprint, moving),
     ...(moving[1] && {
-      pairedAllocation: toServerAllocation({ ...moving[1], hostPort }, blueprint),
+      pairedAllocation: toServerAllocation({ ...moving[1], hostPort }, blueprint, moving),
     }),
-    requiresRestart: changed && !satisfactory && server.containerId !== null,
+    requiresRestart: changed && !stoppedOnly && server.containerId !== null,
   });
   if (moving.every((row) => row.hostPort === hostPort)) return result(false);
 
@@ -477,6 +703,10 @@ export async function changeServerPort(
     }
     try {
       await writeTransaction(async (tx) => {
+        if (bedrock) {
+          if (!actor) throw forbidden();
+          await currentBedrock(tx, context, actor, false);
+        }
         const existing = await tx.allocation.findMany({
           where: { nodeId: node.id, hostPort, id: { notIn: moving.map((row) => row.id) } },
         });
@@ -486,7 +716,7 @@ export async function changeServerPort(
           existing.some((row) =>
             row.serverId === null
               ? row.portName !== null // Another provision has reserved this number.
-              : satisfactory || row.serverId !== serverId || row.protocol === target.protocol,
+              : stoppedOnly || row.serverId !== serverId || row.protocol === target.protocol,
           )
         )
           throw portConflict(hostPort, node);
@@ -528,7 +758,7 @@ export async function changeServerPort(
     return result(true);
   };
 
-  if (!satisfactory) return move();
+  if (!stoppedOnly) return move();
   // Avoid a static cycle: lifecycle also calls network on startup. Never free
   // a live game's old address or apply a stale edit after a queued restart.
   const { withStoppedServer } = await import('./lifecycle.js');
@@ -543,10 +773,16 @@ export async function checkServerReachability(
   serverId: string,
   portName?: string,
 ): Promise<ProbeResult> {
-  const { node, allocations } = await loadContext(serverId);
+  const { server, node, allocations } = await loadContext(serverId);
+  const bedrock = server.blueprintKey === 'minecraft-bedrock';
   const target = portName
-    ? allocations.find((allocation) => allocation.portName === portName)
-    : primaryAllocation(allocations);
+    ? allocations.find(
+        (allocation) =>
+          allocation.portName === portName ||
+          (bedrock && portName === 'game' && allocation.primary && allocation.portName === null),
+      )
+    : (bedrock && allocations.find((row) => row.portName === 'signal')) ||
+      primaryAllocation(allocations);
   if (!target) throw notFound('port');
 
   const host = hostFor(node, target.hostIp);

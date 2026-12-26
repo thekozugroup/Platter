@@ -1,9 +1,18 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { idSchema, isoDateSchema, portSchema, serverAllocationSchema } from '@platter/shared';
+import {
+  bedrockSignalRequestSchema,
+  idSchema,
+  isoDateSchema,
+  portSchema,
+  serverAllocationSchema,
+} from '@platter/shared';
+import { forbidden } from '../lib/errors.js';
+import { assertServerPermission } from '../plugins/auth.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
+  enableBedrockSignal,
   changeServerPort,
   checkServerReachability,
   getServerAddress,
@@ -43,6 +52,7 @@ const addressResponseSchema = z.object({
   port: portSchema,
   protocol: z.enum(['tcp', 'udp']),
   mdnsAvailable: z.boolean(),
+  bedrockSignal: z.boolean().optional(),
   srv: srvInfoSchema,
   connectString: z.string(),
   allocations: z.array(serverAllocationSchema),
@@ -117,7 +127,7 @@ const serverNetworkRoutes: FastifyPluginAsync = async (fastify) => {
         description:
           'Includes the shortest thing a player can actually type: the bare hostname when ' +
           'an SRV record covers the port, host:port otherwise, and a raw ip:port as the ' +
-          'last resort if the hostname cannot be resolved at all right now.',
+          'last resort if the hostname cannot be resolved. Paired Bedrock servers show their configured player address and initial TCP port.',
         params: serverIdParamSchema,
         response: { 200: addressResponseSchema },
       },
@@ -139,6 +149,44 @@ const serverNetworkRoutes: FastifyPluginAsync = async (fastify) => {
     async (request) => ({ data: await listServerAllocations(request.params.serverId) }),
   );
 
+  app.post(
+    '/bedrock-signal',
+    {
+      preHandler: app.requireServerAccess('settings.write'),
+      schema: {
+        tags: ['network'],
+        summary: 'Enable TCP signaling on a stopped Bedrock server',
+        description:
+          'Confirm the current game port and settings to pair TCP with UDP and set the advertised address on next start. Requires a browser session, server.view, server.update and settings.write.',
+        params: serverIdParamSchema,
+        body: bedrockSignalRequestSchema,
+        response: { 200: changePortResponseSchema },
+      },
+    },
+    async (request) => {
+      if (request.auth?.via !== 'jwt')
+        throw forbidden('Sign in to Platter to enable TCP signaling.');
+      await assertServerPermission(request, 'server.view');
+      await assertServerPermission(request, 'server.update');
+      const result = await enableBedrockSignal(request.params.serverId, request.body, {
+        auth: request.auth,
+        log: request.log,
+      });
+      await recordAuditFromRequest(request, {
+        action: 'server.updated',
+        targetType: 'server',
+        targetId: request.params.serverId,
+        metadata: {
+          portName: 'game',
+          pairedPortName: 'signal',
+          hostPort: result.allocation.hostPort,
+          fields: ['SERVER_PUBLIC_IP'],
+        },
+      });
+      return result;
+    },
+  );
+
   app.patch(
     '/allocations/:portName',
     {
@@ -149,7 +197,8 @@ const serverNetworkRoutes: FastifyPluginAsync = async (fastify) => {
         description:
           'Checked against every other allocation on the node and, for a local node, ' +
           "against the OS itself. Takes effect on the server's next start — a container " +
-          'already running keeps its current port mapping until then. Stop Satisfactory ' +
+          'already running keeps its current port mapping until then. Stop Bedrock before ' +
+          'changing its game port and paired TCP signaling port. Stop Satisfactory ' +
           'before editing ports. Its game (UDP) and API (TCP) share a number. Changing ' +
           'either returns the other as pairedAllocation. Messaging uses a separate number.',
         params: portParamSchema,
@@ -162,6 +211,7 @@ const serverNetworkRoutes: FastifyPluginAsync = async (fastify) => {
         request.params.serverId,
         request.params.portName,
         request.body.hostPort,
+        { auth: request.auth, log: request.log },
       );
       await recordAuditFromRequest(request, {
         action: 'server.updated',

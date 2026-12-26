@@ -1,4 +1,66 @@
-import type { BlueprintDefinition } from './index.js';
+import {
+  bedrockEndpointProblem,
+  bedrockPublicIpSchema,
+  bedrockTransport,
+  PlatterError,
+} from '@platter/shared';
+import type { BlueprintDefinition, EnvironmentHook } from './index.js';
+
+const modernVersionHelp =
+  'Choose LATEST, PREVIEW or a Bedrock release from 1.26.70 onward. Earlier NetherNet builds use a different address format.';
+
+export const bedrockEnvironment: EnvironmentHook = ({ server, values }): Record<string, string> => {
+  const game = server.allocations.find((row) => row.name === 'game');
+  const signal = server.allocations.find((row) => row.name === 'signal');
+  const transport = bedrockTransport(values['VERSION'] ?? 'LATEST');
+  const ip = values['SERVER_PUBLIC_IP'];
+  if (!game || game.protocol !== 'udp' || !game.primary) {
+    throw new PlatterError(
+      'invalid_state',
+      'Bedrock needs a primary UDP game port. Check Network before starting.',
+    );
+  }
+
+  if (transport === 'unsupported') throw new PlatterError('invalid_state', modernVersionHelp);
+  if (transport === 'legacy' || transport === 'custom') {
+    if (server.allocations.length !== 1 || game.containerPort !== 19132 || ip) {
+      throw new PlatterError(
+        'invalid_state',
+        'These ports are set up for a newer Bedrock release. Check the server version in Settings before starting.',
+      );
+    }
+    return { SERVER_PORT: '19132' };
+  }
+  if (!signal) {
+    throw new PlatterError(
+      'invalid_state',
+      'Bedrock now needs TCP and UDP. Open Network and enable TCP before starting.',
+    );
+  }
+  if (
+    server.allocations.length !== 2 ||
+    signal.primary ||
+    signal.protocol !== 'tcp' ||
+    signal.hostIp !== game.hostIp ||
+    signal.hostPort !== game.hostPort ||
+    game.containerPort !== game.hostPort ||
+    signal.containerPort !== game.hostPort
+  ) {
+    throw new PlatterError(
+      'invalid_state',
+      'Bedrock needs TCP and UDP on the same address and port. Check Network before starting.',
+    );
+  }
+  if (!bedrockPublicIpSchema.safeParse(ip).success) {
+    throw new PlatterError(
+      'invalid_state',
+      'Enter the IPv4 address players can reach in Bedrock settings before starting.',
+    );
+  }
+
+  const port = String(game.hostPort);
+  return { SERVER_PORT: port, SERVER_UDP_PORTS: port };
+};
 
 /**
  * Minecraft: Bedrock Edition, on `itzg/minecraft-bedrock-server`.
@@ -14,19 +76,22 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
   summary: 'The console, mobile and Windows edition. Cross-play with phones and consoles.',
   description: [
     'Host a Bedrock world for mobile, Windows and console clients. Share the server address',
-    'and UDP port. Some consoles restrict custom servers.',
+    'and port. Current releases use TCP to connect and UDP to play. Some consoles restrict custom servers.',
     'Use the console for commands. Bedrock uses its own worlds, behavior packs and resource',
     'packs. Java mods and plugins do not work here.',
   ].join(' '),
   category: 'sandbox',
-  image: 'itzg/minecraft-bedrock-server:2026.8.0',
+  image: 'itzg/minecraft-bedrock-server:2026.12.2',
   icon: { monogram: 'BE', hue: 38, glyph: 'block' },
   minMemoryMb: 512,
   recommendedMemoryMb: 1536,
   minDiskMb: 2048,
-  // Only the IPv4 port. The server's `server-portv6` listener is bound to an IPv6 socket, so
-  // mapping an IPv4 host port onto it would publish an endpoint nothing can reach.
-  ports: [{ name: 'game', label: 'Game', containerPort: 19132, protocol: 'udp', primary: true }],
+  // Current BDS needs both protocols on one number. Older games only
+  // get the UDP entry. Never add a binding on restart.
+  ports: [
+    { name: 'game', label: 'Game', containerPort: 19132, protocol: 'udp', primary: true },
+    { name: 'signal', label: 'Connection', containerPort: 19132, protocol: 'tcp' },
+  ],
   variables: [
     {
       key: 'EULA',
@@ -41,11 +106,21 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
       key: 'VERSION',
       label: 'Server version',
       description:
-        'LATEST tracks releases. PREVIEW requires preview clients. EXISTING needs a server executable from a previous install.',
+        'LATEST tracks releases. PREVIEW requires preview clients. Choose 1.26.70 or later for TCP and UDP. EXISTING keeps a previous UDP-only installation.',
       type: 'string',
       default: 'LATEST',
       max: 32,
       pattern: '^(?:LATEST|PREVIEW|EXISTING|\\d+(?:\\.\\d+){2,3})$',
+    },
+    {
+      key: 'SERVER_PUBLIC_IP',
+      label: 'Player-facing IPv4 address',
+      description:
+        'Enter the address players can reach, such as a LAN address for local play. Leave out the port. Current versions share it with players and use both TCP and UDP on the game port.',
+      type: 'string',
+      default: '',
+      // Let validation flag a pasted port instead of silently clipping it.
+      max: 64,
     },
     {
       key: 'SERVER_NAME',
@@ -207,7 +282,8 @@ export const minecraftBedrockBlueprint: BlueprintDefinition = {
     },
     { key: 'TZ', label: 'Timezone', type: 'string', default: 'UTC', max: 64, advanced: true },
 
-    // Fixed by the blueprint: has to agree with `ports` above.
+    // Baseline for existing UDP-only installs. The runtime hook derives
+    // both ports from the verified pair for current versions.
     { key: 'SERVER_PORT', label: 'Server port', type: 'number', default: 19132, hidden: true },
   ],
   signals: {
@@ -252,6 +328,19 @@ export function checkBedrockSettings(
 ): void {
   const changed = (key: string) =>
     !previous || (values[key] ?? '') !== (previous[key] ?? (key === 'ALLOW_LIST' ? 'false' : ''));
+  const ip = 'SERVER_PUBLIC_IP';
+  if (
+    !previous ||
+    changed(ip) ||
+    (values['VERSION'] ?? 'LATEST') !== (previous['VERSION'] ?? 'LATEST')
+  ) {
+    const error = bedrockEndpointProblem(
+      values['VERSION'] ?? 'LATEST',
+      values[ip] ?? '',
+      !previous ? 'create' : previous[ip] ? 'paired' : 'udp',
+    );
+    if (error) problem(error.key, error.message);
+  }
   const level = values['LEVEL_NAME'];
   if (
     level &&

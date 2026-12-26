@@ -130,15 +130,25 @@ function protocolOf(port: BlueprintPort): Protocol {
 }
 
 // One mapping for the server DTO, Network page and actual container.
-// Satisfactory advertises the ports the process listens on to clients.
-export function toServerAllocation(row: Allocation, blueprint: Blueprint | null): ServerAllocation {
+// Satisfactory and modern Bedrock advertise their listening ports. Keep
+// old Bedrock worlds on the original container port until explicitly paired.
+export function toServerAllocation(
+  row: Allocation,
+  blueprint: Blueprint | null,
+  rows: readonly Allocation[] = [],
+): ServerAllocation {
   const declared = blueprint?.ports.find((port) => port.name === row.portName);
+  const bedrock = blueprint?.key === 'minecraft-bedrock';
+  const samePort =
+    blueprint?.key === 'satisfactory' ||
+    (bedrock && rows.some((item) => item.portName === 'signal' && item.protocol === 'tcp'));
   return {
     name: row.portName ?? 'game',
     hostIp: row.hostIp,
     hostPort: row.hostPort,
-    containerPort:
-      blueprint?.key === 'satisfactory' ? row.hostPort : (declared?.containerPort ?? row.hostPort),
+    containerPort: samePort
+      ? row.hostPort
+      : (declared?.containerPort ?? (bedrock ? 19132 : row.hostPort)),
     protocol: row.protocol === 'udp' ? 'udp' : 'tcp',
     primary: row.primary,
   };
@@ -408,29 +418,36 @@ export async function allocatePorts(
   const primaryName = (blueprintPorts.find((port) => port.primary) ?? blueprintPorts[0])?.name;
   const claimed: Allocation[] = [];
 
-  // Satisfactory exposes one address through two transports. Claim both
-  // together and skip the whole candidate if either protocol is occupied.
-  // Do not infer a pair from matching container ports (e.g. CS2 RCON).
-  const api =
-    blueprintKey === 'satisfactory'
-      ? blueprintPorts.find((port) => port.name === 'api')
+  // Only these declared pairs share a number. Matching container ports
+  // alone (e.g. CS2 RCON) must never imply a second published transport.
+  const satisfactory = blueprintKey === 'satisfactory';
+  const bedrock = blueprintKey === 'minecraft-bedrock';
+  const companion = satisfactory
+    ? blueprintPorts.find((port) => port.name === 'api')
+    : bedrock && blueprintPorts.some((port) => port.name === 'game' && port.protocol === 'udp')
+      ? blueprintPorts.find((port) => port.name === 'signal' && port.protocol === 'tcp')
       : undefined;
   if (
-    api &&
+    companion &&
     requested.game !== undefined &&
-    requested.api !== undefined &&
-    requested.game !== requested.api
+    requested[companion.name] !== undefined &&
+    requested.game !== requested[companion.name]
   ) {
-    throw portRejected('api', 'Satisfactory needs the same port for game (UDP) and API (TCP).');
+    throw portRejected(
+      companion.name,
+      satisfactory
+        ? 'Satisfactory needs the same port for game (UDP) and API (TCP).'
+        : 'Bedrock needs the same port for gameplay (UDP) and signaling (TCP).',
+    );
   }
 
   const local = canProbeHostBindings(node);
   try {
     for (const port of blueprintPorts) {
-      if (port === api) continue;
-      const pair = api && port.name === 'game';
-      const group = pair ? [port, api] : [port];
-      const explicit = requested[port.name] ?? (pair ? requested.api : undefined);
+      if (port === companion) continue;
+      const pair = port.name === 'game' ? companion : undefined;
+      const group = pair ? [port, pair] : [port];
+      const explicit = requested[port.name] ?? (pair && requested[pair.name]);
       if (explicit !== undefined && (explicit < LIMITS.minPort || explicit > LIMITS.maxPort)) {
         throw portRejected(
           port.name,
@@ -442,7 +459,8 @@ export async function allocatePorts(
       const end = explicit ?? Math.min(LIMITS.maxPort, node.portRangeEnd);
       let found = false;
       for (let candidate = start; candidate <= end; candidate += 1) {
-        if (blocked.has(candidate) || (pair && candidate === requested.messaging)) continue;
+        if (blocked.has(candidate) || (satisfactory && pair && candidate === requested.messaging))
+          continue;
         if (
           local &&
           !(await Promise.all(group.map((item) => isBindable(candidate, protocolOf(item))))).every(

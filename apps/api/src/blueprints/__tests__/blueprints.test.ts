@@ -783,7 +783,92 @@ describe('image settings for survival games', () => {
 
 describe('Bedrock launcher settings', () => {
   const game = getBlueprint('minecraft-bedrock');
-  const settings = { EULA: 'false' };
+  const settings = { EULA: 'false', SERVER_PUBLIC_IP: '192.0.2.9' };
+  const gamePort = {
+    name: 'game',
+    hostIp: '0.0.0.0',
+    hostPort: 25180,
+    containerPort: 25180,
+    protocol: 'udp' as const,
+    primary: true,
+  };
+  const signalPort = { ...gamePort, name: 'signal', protocol: 'tcp' as const, primary: false };
+  const current = serverContext({ allocations: [gamePort, signalPort] });
+  const oldGame = { ...gamePort, containerPort: 19132 };
+
+  it.each(['LATEST', 'PREVIEW', '1.26.70.24', '1.26.71.1'])(
+    'matches both game protocols to the host number for %s',
+    (VERSION) => {
+      const result = validateVariables(game, {
+        ...settings,
+        VERSION,
+        SERVER_UDP_PORTS: '<public_ip>:20000:20000',
+        SERVER_PORT: '30000',
+        SERVER_IP: 'bad',
+        TRANSPORT: 'raknet',
+        ENABLE_SSH: 'true',
+      });
+      expect(result.ok).toBe(true);
+      const env = buildEnvironment(game, result.values, current);
+      expect(game.image).toBe('itzg/minecraft-bedrock-server:2026.12.2');
+      expect(env).toMatchObject({
+        ...settings,
+        VERSION,
+        SERVER_PORT: '25180',
+        SERVER_UDP_PORTS: '25180',
+      });
+      for (const key of ['SERVER_IP', 'TRANSPORT', 'ENABLE_SSH'])
+        expect(env).not.toHaveProperty(key);
+    },
+  );
+
+  it.each(['EXISTING', '1.21.0.03', '1.26.49.1'])(
+    'keeps a legacy UDP installation for %s',
+    (VERSION) => {
+      const result = validateVariables(game, { VERSION, EULA: 'false' });
+      expect(result.ok).toBe(true);
+      const env = buildEnvironment(game, result.values, serverContext({ allocations: [oldGame] }));
+      expect(env.SERVER_PORT).toBe('19132');
+      expect(env).not.toHaveProperty('SERVER_UDP_PORTS');
+      expect(env).not.toHaveProperty('SERVER_PUBLIC_IP');
+      expect(() => buildEnvironment(game, result.values, current)).toThrow(/newer Bedrock/);
+      expect(validateVariables(game, { ...settings, VERSION }).ok).toBe(false);
+    },
+  );
+
+  it('does not launch a moving version on stale, incomplete or repurposed bindings', () => {
+    for (const allocations of [
+      [],
+      [oldGame],
+      [gamePort],
+      [signalPort],
+      [gamePort, { ...signalPort, hostPort: 31200 }],
+      [gamePort, { ...signalPort, hostIp: '127.0.0.1' }],
+      [gamePort, { ...signalPort, containerPort: 19132 }],
+      [gamePort, { ...signalPort, primary: true }],
+      [gamePort, { ...signalPort, protocol: 'udp' as const }],
+      [gamePort, signalPort, { ...signalPort, name: 'admin' }],
+    ]) {
+      expect(() => buildEnvironment(game, settings, serverContext({ allocations }))).toThrow(
+        PlatterError,
+      );
+    }
+    for (const SERVER_PUBLIC_IP of [
+      '',
+      'localhost',
+      '<public_ip>',
+      '127.0.0.1',
+      '192.0.2.1:19132',
+    ]) {
+      const values = { ...settings, SERVER_PUBLIC_IP };
+      expect(validateVariables(game, values).ok).toBe(false);
+      expect(() => buildEnvironment(game, values, current)).toThrow(/IPv4/);
+    }
+    const transition = { ...settings, VERSION: '1.26.66.1' };
+    expect(validateVariables(game, transition).ok).toBe(false);
+    expect(() => buildEnvironment(game, transition, current)).toThrow(/1.26.70/);
+  });
+
   it('normalizes permitted name lists without adding privileges, startup archives or hidden ports', () => {
     const result = validateVariables(game, {
       ...settings,
@@ -797,13 +882,13 @@ describe('Bedrock launcher settings', () => {
       SERVER_PORT: '1',
     });
     expect(result.ok).toBe(true);
-    const env = buildEnvironment(game, result.values, serverContext());
+    const env = buildEnvironment(game, result.values, current);
     expect(env).toMatchObject({
       EULA: 'false',
       ALLOW_LIST: 'true',
       ALLOW_LIST_USERS: 'Rose White,Harper',
       OPS: '1000000000000000,Ada Blue',
-      SERVER_PORT: '19132',
+      SERVER_PORT: '25180',
     });
     for (const key of ['MC_PACK', 'FORCE_WORLD_COPY', 'MEMBERS', 'VISITORS'])
       expect(env).not.toHaveProperty(key);
@@ -818,7 +903,7 @@ describe('Bedrock launcher settings', () => {
     expect(pairs.values.ALLOW_LIST_USERS).toBe('Rose:1234567890,Oliver:0987654321');
     const managed = validateVariables(game, { ...enabled, ALLOW_LIST_USERS: '', OPS: '' });
     expect(managed.ok).toBe(true);
-    const env = buildEnvironment(game, managed.values, serverContext());
+    const env = buildEnvironment(game, managed.values, current);
     expect(env.ALLOW_LIST).toBe('true');
     expect(env).not.toHaveProperty('OPS');
     expect(env).not.toHaveProperty('ALLOW_LIST_USERS');

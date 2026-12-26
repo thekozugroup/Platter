@@ -36,7 +36,7 @@ export const serverAllocationSchema = z.object({
 });
 export type ServerAllocation = z.infer<typeof serverAllocationSchema>;
 
-const settingsRevisionSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+export const settingsRevisionSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
 export const serverSchema = z.object({
   id: idSchema,

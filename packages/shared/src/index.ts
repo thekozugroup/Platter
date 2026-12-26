@@ -7,6 +7,7 @@ export * from './ws.js';
 export * from './schemas/audit.js';
 export * from './schemas/auth.js';
 export * from './schemas/backup.js';
+export * from './schemas/bedrock.js';
 export * from './schemas/blueprint.js';
 export * from './schemas/common.js';
 export * from './schemas/diagnostics.js';

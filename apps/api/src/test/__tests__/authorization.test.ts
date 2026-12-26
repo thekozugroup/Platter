@@ -376,7 +376,12 @@ describe('player access lists', () => {
         name: 'Private',
         blueprintKey: 'minecraft-bedrock',
         nodeId,
-        variables: { EULA: 'false', ALLOW_LIST: 'true', ALLOW_LIST_USERS: 'PrivatePlayer' },
+        variables: {
+          EULA: 'false',
+          SERVER_PUBLIC_IP: '192.0.2.5',
+          ALLOW_LIST: 'true',
+          ALLOW_LIST_USERS: 'PrivatePlayer',
+        },
         startOnCreate: false,
       },
     });

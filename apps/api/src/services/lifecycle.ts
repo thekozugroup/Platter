@@ -694,13 +694,13 @@ async function checkBeforeRebuild(server: ServerRow): Promise<string> {
     // that the operator's image is still available before stopping the game.
     await driver.pullImage(config.cs2ImageId);
   }
-  if (['satisfactory', 'valheim', 'factorio'].includes(server.blueprintKey)) {
+  if (['satisfactory', 'valheim', 'factorio', 'minecraft-bedrock'].includes(server.blueprintKey)) {
     const blueprint = await loadBlueprint(server);
     const rows = await prisma.allocation.findMany({ where: { serverId: server.id } });
     const env = buildEnv(
       server,
       blueprint,
-      rows.map((row) => toServerAllocation(row, blueprint)),
+      rows.map((row) => toServerAllocation(row, blueprint, rows)),
     );
     if (blueprint.key === 'factorio' && server.installedAt !== null) {
       await withLaunchFiles(server.id, blueprint, env, async () => undefined);
@@ -816,7 +816,7 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     await requireStopped(driver, serverId, 'before');
     assertNotCancelled();
     const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
-    const allocations = bound.map((row) => toServerAllocation(row, blueprint));
+    const allocations = bound.map((row) => toServerAllocation(row, blueprint, bound));
     const env = buildEnv(server, blueprint, allocations);
     const containerId = await withLaunchFiles(serverId, blueprint, env, async () => {
       assertNotCancelled();
@@ -920,7 +920,7 @@ async function startInternal(serverId: string, message: string, expected?: strin
   // Re-bound here, not only at provision time: a blueprint that has since marked a port
   // loopback-only must take effect on the next boot of servers that already exist.
   const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
-  const allocations = bound.map((row) => toServerAllocation(row, blueprint));
+  const allocations = bound.map((row) => toServerAllocation(row, blueprint, bound));
   const env = buildEnv(server, blueprint, allocations);
   await withLaunchFiles(serverId, blueprint, env, async () => {
     await launchStorage(serverId, identity);

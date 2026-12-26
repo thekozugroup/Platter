@@ -7,7 +7,7 @@ import {
 } from './dont-starve-together.js';
 import { enshroudedBlueprint } from './enshrouded.js';
 import { factorioBlueprint } from './factorio.js';
-import { minecraftBedrockBlueprint } from './minecraft-bedrock.js';
+import { bedrockEnvironment, minecraftBedrockBlueprint } from './minecraft-bedrock.js';
 import { minecraftJavaBlueprint, minecraftJavaEnvironment } from './minecraft-java.js';
 import { palworldBlueprint, palworldEnvironment } from './palworld.js';
 import { projectZomboidBlueprint, projectZomboidEnvironment } from './project-zomboid.js';
@@ -90,6 +90,7 @@ export const ENVIRONMENT_HOOKS: ReadonlyMap<string, EnvironmentHook> = new Map([
   ['palworld', palworldEnvironment],
   ['rust', rustEnvironment],
   ['satisfactory', satisfactoryEnvironment],
+  ['minecraft-bedrock', bedrockEnvironment],
 ]);
 
 // Minecraft is the product's first-class game, and the mods, players and AI services all need

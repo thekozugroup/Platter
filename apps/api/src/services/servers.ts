@@ -10,6 +10,7 @@ import {
   SERVER_STATUSES,
   formatAddress,
   formatMegabytes,
+  bedrockTransport,
   minecraftHeapProblem,
   modpackJavaVersions,
   modpackProjectIdSchema,
@@ -67,7 +68,7 @@ import {
   withServerLock,
   withStoppedServer,
 } from './lifecycle.js';
-import { resolveConnectStrings } from './network.js';
+import { bedrockPlayerIp, resolveConnectStrings } from './network.js';
 import { detectModpack, type ModpackRef } from './modpacks.js';
 import { getPlayerCount } from './players.js';
 import {
@@ -297,7 +298,7 @@ function toAllocations(
   blueprint: Blueprint | null,
 ): ServerAllocation[] {
   return rows
-    .map((row) => toServerAllocation(row, blueprint))
+    .map((row) => toServerAllocation(row, blueprint, rows))
     .sort(
       (left, right) =>
         Number(right.primary) - Number(left.primary) || left.hostPort - right.hostPort,
@@ -311,7 +312,7 @@ export interface ServerWithAllocations extends ServerRecord {
 // Bind edits to saved settings, including masked passwords and pack pins.
 // A plain hash would allow guesses of hidden values. Domain-separate this
 // opaque precondition from session tokens. It conveys no authority.
-function settingsRevision(row: ServerRecord): string {
+export function settingsRevision(row: ServerRecord): string {
   return createHmac('sha256', config.jwtSecret)
     .update('platter:server-settings:v1\0')
     .update(
@@ -422,6 +423,7 @@ async function connectStringFor(row: ServerWithAllocations): Promise<string | nu
       id: row.id,
       blueprintKey: row.blueprintKey,
       publicHost: node.publicHost,
+      bedrockIp: bedrockPlayerIp(row, row.allocations),
       allocations: row.allocations,
     },
   ]);
@@ -531,6 +533,7 @@ export async function listServers(
       id: row.id,
       blueprintKey: row.blueprintKey,
       publicHost: row.node.publicHost,
+      bedrockIp: bedrockPlayerIp(row, row.allocations),
       allocations: row.allocations,
     })),
   );
@@ -1062,10 +1065,17 @@ export async function createServer(
   // defers installation to prepare an existing world.
   await getDriverForNode(node).assertDataMount();
 
+  const udpOnly =
+    blueprint.key === 'minecraft-bedrock' &&
+    bedrockTransport(variables['VERSION'] ?? 'LATEST') !== 'nethernet';
+  if (udpOnly && input.ports['signal'] !== undefined)
+    throw validationFailed({
+      'ports.signal': ['Choose a current Bedrock version to publish TCP.'],
+    });
   const allocations = await allocatePorts(
     node.id,
     input.ports,
-    blueprint.ports,
+    udpOnly ? blueprint.ports.filter((row) => row.name === 'game') : blueprint.ports,
     blueprint.key,
     node,
   );
@@ -1311,6 +1321,23 @@ export async function updateServer(
         permissions = scopes ? [...held].filter((key) => scopes.has(key)) : held;
       } else {
         permissions = authority;
+      }
+      // Changing the advertised address redirects players. Port managers
+      // must also be able to edit this server's current settings.
+      if (
+        current.blueprintKey === 'minecraft-bedrock' &&
+        input.variables?.['SERVER_PUBLIC_IP'] !== undefined &&
+        input.variables['SERVER_PUBLIC_IP'] !==
+          (parseServerVariables(current.variables, current.id, log)['SERVER_PUBLIC_IP'] ?? '')
+      ) {
+        const held = new Set(permissions);
+        if (!held.has('settings.write') || !held.has('server.view'))
+          throw forbidden(
+            'Changing the Bedrock address requires permission to view the server and edit its ports.',
+          );
+        if (input.expectedSettingsRevision === undefined)
+          throw conflict('Refresh the server settings before changing the Bedrock address.');
+        permissions = held;
       }
       assertEditCurrent(server, current, input);
       const { data, limits } = settingsPatch(current, input, blueprint, log);
