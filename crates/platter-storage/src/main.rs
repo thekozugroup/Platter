@@ -9,6 +9,8 @@
 //!   {"op":"rename","root":"/data/servers/srv_abc","from":"a","to":"b"}
 //!   {"op":"copy","root":"/data/servers/srv_abc","from":"a","to":"b","maxBytes":2147483648}
 //!   {"op":"delete","root":"/data/servers/srv_abc","paths":["a","b"]}
+//!   {"op":"removejar","root":"/data/servers/srv_abc","path":"mods/a.jar",
+//!    "expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
 //!   {"op":"list","root":"/data/servers/srv_abc","directory":"world","search":"",
 //!    "sort":"name","direction":"asc","offset":0,"limit":100,
@@ -30,6 +32,12 @@
 //! a big-endian u32 length and 1..=1048576 bytes. Only a zero length followed
 //! by EOF commits. Never send that marker on abort or a truncated multipart
 //! upload. Only blueprint writes may create missing parent directories.
+//! An optional write field jar:{expected,previous?} limits managed artifacts
+//! to 256 MiB. Each fingerprint is {sizeBytes,sha512,sha1}. A zero size means
+//! unknown. All supplied digests must match. A previous fingerprint is
+//! mandatory for replacement and forbidden for createOnly. Verified writes
+//! additionally return both computed digests. Removejar returns {removed,
+//! warning?} and never removes a directory or follows a link.
 //!
 //! Mkdir, rename and copy require a new destination and return its metadata
 //! {type,sizeBytes,mode,modifiedMs,text,warning?}. Copy rejects links. Rename
@@ -80,6 +88,12 @@ enum Request {
     List(storage::list::Options),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Write(storage::stream::WriteOptions),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Removejar {
+        root: PathBuf,
+        path: PathBuf,
+        expected: storage::jar::Fingerprint,
+    },
     Read {
         root: PathBuf,
         path: PathBuf,
@@ -158,6 +172,8 @@ enum Output {
     Edited(storage::list::Edited),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Deleted(storage::edit::Deleted),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Removed(storage::jar::Removed),
 }
 
 #[derive(Default, Serialize)]

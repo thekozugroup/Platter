@@ -1,6 +1,6 @@
 //! Stream only through verified descriptors. Upload bytes and control fields
 //! never share a parser. A missing final frame cannot publish a partial file.
-use super::{CHANGED, LIMIT, browser, caller_connected, list};
+use super::{CHANGED, LIMIT, browser, caller_connected, jar, list};
 use crate::{Error, Result};
 use rustix::fs::{self, AtFlags, FileType, Mode, RenameFlags, Stat};
 use rustix::io::Errno;
@@ -78,6 +78,7 @@ pub(crate) struct WriteOptions {
     max_bytes: u64,
     create_only: bool,
     blueprint: bool,
+    jar: Option<jar::Install>,
 }
 
 #[derive(Serialize)]
@@ -87,11 +88,19 @@ pub(crate) struct Written {
     mode: String,
     modified_ms: u64,
     text: bool,
+    #[serde(flatten)]
+    verified: Option<jar::Verified>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<&'static str>,
 }
 
-fn receive(mut input: impl Read, file: &mut File, limit: u64) -> Result<()> {
+fn receive(
+    mut input: impl Read,
+    file: &mut File,
+    limit: u64,
+    jar: Option<&jar::Install>,
+) -> Result<Option<jar::Verified>> {
+    let mut hashes = jar.map(|install| (&install.expected, jar::Hashes::default()));
     let mut buffer = [0; 64 * 1024];
     let mut file = io::BufWriter::with_capacity(buffer.len(), file);
     let mut total = 0;
@@ -105,7 +114,9 @@ fn receive(mut input: impl Read, file: &mut File, limit: u64) -> Result<()> {
                 return Err(INCOMPLETE);
             }
             file.flush()?;
-            return Ok(());
+            return hashes
+                .map(|(expected, hashes)| hashes.finish(expected, total))
+                .transpose();
         }
         if length > MAX_FRAME {
             return Err(INCOMPLETE);
@@ -113,6 +124,9 @@ fn receive(mut input: impl Read, file: &mut File, limit: u64) -> Result<()> {
         total += length as u64;
         if total > limit {
             return Err(TOO_LARGE);
+        }
+        if let Some((expected, _)) = &hashes {
+            expected.check_length(total)?;
         }
         if total >= next_poll {
             caller_connected()?;
@@ -124,6 +138,9 @@ fn receive(mut input: impl Read, file: &mut File, limit: u64) -> Result<()> {
                 .read_exact(&mut buffer[..count])
                 .map_err(|_| INCOMPLETE)?;
             file.write_all(&buffer[..count])?;
+            if let Some((_, hashes)) = &mut hashes {
+                hashes.update(&buffer[..count]);
+            }
             length -= count;
         }
     }
@@ -151,7 +168,7 @@ fn existing(dir: &File, name: &OsStr, opts: &WriteOptions) -> Result<Option<Stat
     Ok(Some(info))
 }
 
-fn same(old: &Stat, new: &Stat) -> bool {
+pub(super) fn same(old: &Stat, new: &Stat) -> bool {
     old.st_dev == new.st_dev
         && old.st_ino == new.st_ino
         && old.st_mode == new.st_mode
@@ -161,11 +178,18 @@ fn same(old: &Stat, new: &Stat) -> bool {
         && old.st_mtime_nsec == new.st_mtime_nsec
 }
 
+pub(super) fn unchanged(old: &Stat, now: &Stat) -> bool {
+    same(old, now) && old.st_ctime == now.st_ctime && old.st_ctime_nsec == now.st_ctime_nsec
+}
+
 pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
     if !(1..=UPLOAD).contains(&opts.max_bytes) {
         return Err(Error::REQUEST);
     }
     browser::validate(&opts.path)?;
+    if let Some(install) = &opts.jar {
+        install.check(&opts.path, opts.create_only, opts.blueprint)?;
+    }
     let (parent, name) = browser::split(&opts.path)?;
     let root = browser::server(&opts.root)?;
     let original = match browser::folder(&root, parent) {
@@ -189,7 +213,18 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
         .write(true)
         .mode(0o600)
         .open(&path)?;
-    receive(input, &mut file, opts.max_bytes)?;
+    let verified = receive(input, &mut file, opts.max_bytes, opts.jar.as_ref())?;
+    if let (Some(old), Some(expected)) = (
+        &previous,
+        opts.jar
+            .as_ref()
+            .and_then(|install| install.previous.as_ref()),
+    ) {
+        let (current, _) = browser::source(&root, &opts.path)?;
+        if !unchanged(old, &jar::verify_file(current, expected)?) {
+            return Err(CHANGED);
+        }
+    }
     if let Some(info) = &previous {
         fs::fchmod(&file, Mode::from_raw_mode(info.st_mode & 0o777))?;
     }
@@ -205,21 +240,22 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
             .unwrap_or_default()
             .as_millis() as u64,
         text: list::is_text(&file)?,
+        verified,
         warning: None,
     };
     caller_connected()?;
     let current = browser::server(&opts.root)?;
-    let unchanged = |a: &File, b: &File| -> Result<()> {
+    let same_folder = |a: &File, b: &File| -> Result<()> {
         let (a, b) = (a.metadata()?, b.metadata()?);
         if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
             return Err(CHANGED);
         }
         Ok(())
     };
-    unchanged(&root, &current)?;
+    same_folder(&root, &current)?;
     let dir = browser::open_folder(&current, parent, opts.blueprint && original.is_none())?;
     if let Some(before) = &original {
-        unchanged(before, &dir)?;
+        same_folder(before, &dir)?;
     }
     caller_connected()?;
     match (previous, existing(&dir, name, &opts)?) {
@@ -232,11 +268,7 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
                 return Err(error);
             }
         }
-        (Some(old), Some(now))
-            if same(&old, &now)
-                && old.st_ctime == now.st_ctime
-                && old.st_ctime_nsec == now.st_ctime_nsec =>
-        {
+        (Some(old), Some(now)) if unchanged(&old, &now) => {
             // Plain rename cannot check the destination inode atomically.
             // Exchange keeps the displaced object so we can validate the
             // actual winner of any race, without ever following a link.

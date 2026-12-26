@@ -6,6 +6,7 @@ mod backup;
 mod browser;
 pub(crate) mod edit;
 mod ignore;
+pub(crate) mod jar;
 pub(crate) mod list;
 mod stage;
 pub(crate) mod stream;
@@ -157,6 +158,11 @@ fn caller_connected() -> Result<()> {
 pub fn run(request: Request) -> Result<Output> {
     match request {
         Request::List(options) => return list::read(options).map(Output::List),
+        Request::Removejar {
+            root,
+            path,
+            expected,
+        } => return jar::remove(&root, &path, expected).map(Output::Removed),
         Request::Mkdir { root, path } => return edit::mkdir(&root, &path).map(Output::Edited),
         Request::Rename { root, from, to } => {
             return edit::rename(&root, &from, &to).map(Output::Edited);

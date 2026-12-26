@@ -363,3 +363,117 @@ fn pinned_download_survives_rotation_and_fails_on_short_read_or_disconnect() {
         assert_eq!(child.wait().unwrap().success(), limit.is_some());
     }
 }
+
+fn fingerprint(data: &[u8]) -> Value {
+    use sha1::Sha1;
+    use sha2::{Digest, Sha512};
+    json!({"sizeBytes":data.len(),"sha512":format!("{:x}",Sha512::digest(data)),"sha1":format!("{:x}",Sha1::digest(data))})
+}
+
+fn jar(f: &Files, path: &str, data: &[u8]) -> Value {
+    let mut request = f.write(path);
+    request["createOnly"] = json!(true);
+    request["jar"] = json!({"expected":fingerprint(data)});
+    request
+}
+
+#[test]
+fn jar_checks_the_path_cap_size_and_every_supplied_digest_before_publishing() {
+    let f = Files::new();
+    fs::create_dir(f.root.join("mods")).unwrap();
+    let data = b"test fixture";
+    for path in [
+        "a.jar",
+        "mods/A.zip",
+        "mods/.jar",
+        "mods/ a.jar",
+        "mods/sub/a.jar",
+        "other/a.jar",
+        "mods/a\n.jar",
+        "plugins/../mods/a.jar",
+    ] {
+        assert_eq!(
+            write(jar(&f, path, data), data)["code"],
+            "bad_request",
+            "{path}"
+        );
+    }
+    let path = "mods/example.JAR";
+    let mut request = jar(&f, path, data);
+    for (field, bad, code) in [
+        ("sha1", json!("0".repeat(40)), "conflict"),
+        ("sha512", json!("0".repeat(128)), "conflict"),
+        ("sha1", json!("bad"), "service_unavailable"),
+        ("sizeBytes", json!(data.len() - 1), "conflict"),
+        ("sizeBytes", json!(data.len() + 1), "conflict"),
+        (
+            "sizeBytes",
+            json!(256 * 1024 * 1024 + 1),
+            "payload_too_large",
+        ),
+    ] {
+        let mut wrong = request.clone();
+        wrong["jar"]["expected"][field] = bad;
+        assert_eq!(write(wrong, data)["code"], code, "{field}");
+        assert!(!f.root.join(path).exists());
+        f.clean();
+    }
+    let mut unchecked = request.clone();
+    unchecked["jar"]["expected"] = json!({"sizeBytes":0,"sha512":null,"sha1":null});
+    assert_eq!(write(unchecked, data)["code"], "service_unavailable");
+    assert_eq!(write(jar(&f, path, b""), b"")["code"], "conflict");
+    let mut missing = request.clone();
+    missing["createOnly"] = json!(false);
+    assert_eq!(write(missing, data)["code"], "bad_request");
+    request["jar"]["expected"]["sizeBytes"] = json!(0);
+    request["jar"]["expected"]["sha512"] = Value::Null;
+    let result = write(request.clone(), data);
+    assert_eq!(
+        result["data"]["sha512"],
+        fingerprint(data)["sha512"],
+        "{result}"
+    );
+    assert_eq!(result["data"]["sha1"], fingerprint(data)["sha1"]);
+    assert_eq!(write(request, data)["code"], "already_exists");
+    assert_eq!(fs::read(f.root.join(path)).unwrap(), data);
+    f.clean();
+}
+
+#[test]
+fn only_unchanged_owned_jars_can_be_replaced_or_removed() {
+    let f = Files::new();
+    let name = "plugins/name.jar";
+    let path = f.root.join(name);
+    fs::create_dir(f.root.join("plugins")).unwrap();
+    fs::write(&path, "old").unwrap();
+    let mut request = jar(&f, name, b"new");
+    request["createOnly"] = json!(false);
+    request["jar"]["previous"] = fingerprint(b"bad");
+    assert_eq!(write(request.clone(), b"new")["code"], "conflict");
+    request["jar"]["previous"] = fingerprint(b"old");
+    assert_eq!(write(request.clone(), b"bad")["code"], "conflict");
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert_eq!(write(request, b"new")["ok"], true);
+    let delete = |bytes: &[u8]| {
+        finish(
+            begin(
+                json!({"op":"removejar","root":f.root,"path":name,"expected":fingerprint(bytes)}),
+            ),
+            &[],
+        )
+        .0
+    };
+    assert_eq!(delete(b"old")["code"], "conflict");
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert_eq!(delete(b"new")["data"]["removed"], true);
+    assert_eq!(delete(b"new")["data"]["removed"], false);
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("keep"), "untouched").unwrap();
+    assert_eq!(delete(b"new")["code"], "bad_request");
+    assert_eq!(fs::read(path.join("keep")).unwrap(), b"untouched");
+    fs::rename(&path, f.root.join("outside")).unwrap();
+    symlink("../outside/keep", &path).unwrap();
+    assert_eq!(delete(b"untouched")["code"], "bad_request");
+    assert!(path.is_symlink());
+    f.clean();
+}
