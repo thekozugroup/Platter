@@ -79,7 +79,7 @@ model Session {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
-  @@index([familyId])
+  @@index([familyId, revokedAt, expiresAt])
   @@index([expiresAt])
 }
 

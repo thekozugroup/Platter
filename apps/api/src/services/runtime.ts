@@ -17,6 +17,7 @@ import { reconcile, startCrashSupervisor, stopCrashSupervisor } from './lifecycl
 import { startMetricsCollection, stopMetricsCollection } from './metrics.js';
 import { startPlayerTracking, stopPlayerTracking } from './players.js';
 import { drainScheduleRuns, startScheduler, stopScheduler } from './scheduler.js';
+import { startSessionCleanup, stopSessionCleanup } from './session-cleanup.js';
 import {
   closeTimeseriesDb,
   flushSamples,
@@ -95,6 +96,7 @@ export async function startBackgroundServices(logger: FastifyBaseLogger): Promis
   startMetricsCollection({ logger });
   startTimeseriesMaintenance({ logger });
   startPlayerTracking({ logger });
+  startSessionCleanup(logger);
 }
 
 /**
@@ -106,13 +108,14 @@ export async function stopBackgroundServices(logger: FastifyBaseLogger): Promise
   if (!started) return;
   started = false;
 
+  const sessionsDrained = stopSessionCleanup();
   const playersDrained = stopPlayerTracking();
   stopCrashSupervisor();
   stopScheduler();
   stopMetricsCollection();
   stopTimeseriesMaintenance();
   stopHealthPolling();
-  await playersDrained;
+  await Promise.all([playersDrained, sessionsDrained]);
   await drainBackupJobs();
   await drainScheduleRuns();
 
