@@ -272,6 +272,7 @@ export function DashboardPage() {
                       blueprintKey={server.blueprintKey}
                       serverId={server.id}
                       serverName={server.name}
+                      modpackSource={server.modpackSource}
                       size="md"
                     />
                     <div className="min-w-0 flex-1 basis-56">

@@ -17,6 +17,7 @@ import { Server } from 'pixelarticons/react/Server.js';
 import { connectAddress } from '@/components/common/connect-address';
 import { EmptyState } from '@/components/common/empty-state';
 import { ErrorState } from '@/components/common/error-state';
+import { PackChecks } from '@/components/servers/pack-checks';
 import { ServerMark } from '@/components/servers/server-mark';
 import { SERVER_STATUS_LABELS, StatusPill } from '@/components/common/status-pill';
 import { PageAction, PageBody, PageHeader } from '@/components/layout/page-header';
@@ -122,6 +123,7 @@ function ServerRow({
           blueprintKey={server.blueprintKey}
           serverId={server.id}
           serverName={server.name}
+          modpackSource={server.modpackSource}
           size="md"
         />
 
@@ -402,6 +404,8 @@ export function ServersPage() {
               {filtered ? ' matching your filters' : ''}
               {totalPages > 1 ? ` · page ${page} of ${totalPages}` : ''}
             </p>
+
+            {!servers.isPlaceholderData ? <PackChecks servers={rows} /> : null}
 
             {view === 'grid' ? (
               <div className="grid gap-4 md:grid-cols-2">

@@ -70,9 +70,26 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     const initialVariables = (await platter.server(id)).variables;
     expect(initialVariables).toMatchObject(pin);
 
-    await activate(page.getByRole('tab', { name: 'Mods' }));
     const check = button('Check for pack updates');
-    await activate(check);
+    if (mobile) {
+      await activate(page.getByRole('tab', { name: 'Mods' }));
+      await activate(check);
+    } else {
+      await page.getByRole('main').getByRole('link', { name: 'All servers' }).click();
+      const packs = page.getByRole('region', { name: 'Modrinth updates' });
+      await expect(packs.getByRole('status')).toContainText('Nothing is installed');
+      const summary = page.waitForResponse((response) =>
+        response.url().endsWith('/servers/' + id + '/modpack/update'),
+      );
+      await packs.getByRole('button', { name: 'Check pack updates' }).click();
+      expect(await (await summary).json()).toMatchObject({
+        current: { id: 'Trail100' },
+        update: { id: 'Trail110' },
+      });
+      const link = packs.getByRole('link', { name: 'Review update for ' + name });
+      await expect(link).toHaveAttribute('href', '/servers/' + id + '/mods');
+      await link.click();
+    }
     await expect(picker).toContainText('Configured · 1.0.0');
     await expect(picker).toContainText('A newer stable release is available · 1.1.0');
     const target = picker.getByRole('combobox', { name: 'Target version' });

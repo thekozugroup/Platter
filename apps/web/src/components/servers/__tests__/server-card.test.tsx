@@ -14,6 +14,7 @@ import {
 import { AdvancedModeProvider } from '@/lib/advanced-mode.js';
 import { AuthProvider } from '@/lib/auth.js';
 import { createQueryClient } from '@/lib/query.js';
+import { api } from '@/lib/api-client';
 import { CreateServerPage } from '@/pages/CreateServerPage';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { ServersPage } from '@/pages/ServersPage';
@@ -302,6 +303,32 @@ describe('blueprintSubtitle', () => {
 });
 
 describe('ServerCard', () => {
+  it('only requests pack artwork for published packs on a mixed page', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ modpack: null });
+    const rows = Array.from({ length: 24 }, (_, i) =>
+      serverFixture({ id: 'srv_' + i, modpackSource: i === 8 ? 'modrinth' : null }),
+    );
+    renderComponent(
+      <>
+        {rows.map((server) => (
+          <ServerCard key={server.id} server={server} />
+        ))}
+      </>,
+    );
+    await waitFor(() => expect(get).toHaveBeenCalledExactlyOnceWith('/servers/srv_8/modpack'));
+  });
+
+  it('keeps Minecraft artwork available from older panels without probing other games', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ modpack: null });
+    renderComponent(
+      <>
+        <ServerCard server={serverFixture({ id: 'srv_1', blueprintKey: 'minecraft-java' })} />
+        <ServerCard server={serverFixture({ id: 'srv_2', blueprintKey: 'valheim' })} />
+      </>,
+    );
+    await waitFor(() => expect(get).toHaveBeenCalledExactlyOnceWith('/servers/srv_1/modpack'));
+  });
+
   it('links to the server and names it, its game and its status in words', () => {
     renderComponent(<ServerCard blueprint={MINECRAFT} server={serverFixture()} />);
 

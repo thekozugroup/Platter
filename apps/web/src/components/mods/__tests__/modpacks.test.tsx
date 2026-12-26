@@ -97,7 +97,12 @@ function LiveReview({ initial = server }: { initial?: Server }) {
   return <PackUpdates server={data} />;
 }
 
-function renderWithApi(ui: React.ReactNode, data: ModpackDetail = detail, backups: Backup[] = []) {
+function renderWithApi(
+  ui: React.ReactNode,
+  data: ModpackDetail = detail,
+  backups: Backup[] = [],
+  state?: unknown,
+) {
   const client = createQueryClient();
   const get = vi.spyOn(api, 'get').mockImplementation(async (path) => {
     if (path.endsWith('/modpack')) return { modpack: null };
@@ -112,7 +117,7 @@ function renderWithApi(ui: React.ReactNode, data: ModpackDetail = detail, backup
   });
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>{ui}</MemoryRouter>
+      <MemoryRouter initialEntries={[{ pathname: '/', state }]}>{ui}</MemoryRouter>
     </QueryClientProvider>,
   );
   return { user: userEvent.setup(), client, get, post };
@@ -203,6 +208,50 @@ describe('Modrinth pack selection', () => {
     await user.click(screen.getByRole('button', { name: 'Open pack link' }));
     expect(await screen.findByRole('combobox', { name: 'Pack version' })).toHaveValue('');
     expect(screen.getByRole('alert')).toHaveTextContent('Could not match');
+  });
+});
+
+describe('updates from the server list', () => {
+  const packUpdate = {
+    serverId: server.id,
+    projectId: detail.project.id,
+    expectedVersion: current.id,
+    versionId: update.id,
+  };
+
+  it('refreshes an explicit suggestion before offering review without downloading or pinning', async () => {
+    const { get, post } = renderWithApi(<PackUpdates server={server} />, detail, [], {
+      packUpdate,
+    });
+    expect(await screen.findByRole('button', { name: 'Review update' })).toBeEnabled();
+    expect(screen.getByRole('combobox', { name: 'Target version' })).toHaveValue(update.id);
+    expect(get).toHaveBeenCalledWith('/servers/srv_1/modpack/versions', {
+      signal: expect.any(AbortSignal),
+    });
+    expect(post).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it.each([{ projectId: 'another1' }, { expectedVersion: 'another1' }, { versionId: 'another1' }])(
+    'never substitutes another release after the suggestion changes (%o)',
+    async (changed) => {
+      const { user, post } = renderWithApi(<PackUpdates server={server} />, detail, [], {
+        packUpdate: { ...packUpdate, ...changed },
+      });
+      await screen.findByText(/changed since you checked the server list/);
+      expect(screen.queryByRole('button', { name: 'Review update' })).toBeNull();
+      await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+      expect(await screen.findByRole('button', { name: 'Review update' })).toBeEnabled();
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
+  it('ignores navigation state for another server', () => {
+    const { get, post } = renderWithApi(<PackUpdates server={server} />, detail, [], {
+      packUpdate: { ...packUpdate, serverId: 'srv_2' },
+    });
+    expect(get.mock.calls.some(([path]) => path.endsWith('/versions'))).toBe(false);
+    expect(post).not.toHaveBeenCalled();
   });
 });
 

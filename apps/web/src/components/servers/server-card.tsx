@@ -99,6 +99,7 @@ export function ServerCard({ server, blueprint, className }: ServerCardProps) {
           blueprintKey={server.blueprintKey}
           serverId={server.id}
           serverName={server.name}
+          modpackSource={server.modpackSource}
           size="md"
         />
 

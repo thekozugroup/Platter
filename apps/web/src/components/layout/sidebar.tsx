@@ -259,6 +259,7 @@ function ServerRows() {
                 blueprintKey={server.blueprintKey}
                 serverId={server.id}
                 serverName={server.name}
+                modpackSource={server.modpackSource}
                 size="xs"
               />
               <span className={cn('min-w-0 flex-1 truncate text-start', COLLAPSED_LABEL)}>

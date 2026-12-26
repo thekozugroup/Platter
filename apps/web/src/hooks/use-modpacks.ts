@@ -41,7 +41,7 @@ export function useChooseModpack() {
   });
 }
 
-export function useModpackVersions(server: Server) {
+export function useModpackVersions(server: Server, checkOnOpen = false) {
   const { MODRINTH_MODPACK, MODRINTH_VERSION, VERSION, MODRINTH_LOADER } = server.variables;
   // A request is scoped to the configuration the operator actually saw.
   // The generation separates explicit checks, including a retry of the same ID.
@@ -52,11 +52,14 @@ export function useModpackVersions(server: Server) {
     VERSION,
     MODRINTH_LOADER,
   ]);
-  const [request, setRequest] = useState<{
-    config: string;
-    requestedVersion?: string;
-    generation: number;
-  }>();
+  const [request, setRequest] = useState<
+    | {
+        config: string;
+        requestedVersion?: string;
+        generation: number;
+      }
+    | undefined
+  >(() => (checkOnOpen ? { config, generation: 1 } : undefined));
   const active = request?.config === config ? request : undefined;
   const requestedVersion = active?.requestedVersion;
   const versions = useQuery({
@@ -82,6 +85,7 @@ export function useModpackVersions(server: Server) {
   return {
     ...versions,
     requestedVersion,
+    configChanged: !!request && !active,
     run(version?: string) {
       setRequest((prev) => ({
         config,

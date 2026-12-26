@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router';
+import { z } from 'zod';
 import {
   canPerformPowerAction,
+  idSchema,
+  modpackProjectIdSchema,
+  modpackVersionIdSchema,
   parseModrinthReference,
   type ModpackDetail,
   type Server,
@@ -211,12 +215,31 @@ export function PackUpdates({ server }: { server: Server }) {
   return <ServerPackUpdates key={server.id} server={server} />;
 }
 
+const packSuggestion = z.object({
+  packUpdate: z.object({
+    serverId: idSchema,
+    projectId: modpackProjectIdSchema,
+    expectedVersion: modpackVersionIdSchema,
+    versionId: modpackVersionIdSchema,
+  }),
+});
+
 function ServerPackUpdates({ server }: { server: Server }) {
   const location = useLocation();
   const [request, setRequest] = useState(() => backupReview(server, location.state));
   const recovery = backupReview(server, request);
   const artwork = useServerModpack(server.id);
-  const check = useModpackVersions(server);
+  // History identifies a previous suggestion. Resolve the server's own
+  // current catalog again and never use navigation state to stage a change.
+  const [suggestion, setSuggestion] = useState(() => {
+    if (request) return null;
+    const parsed = packSuggestion.safeParse(location.state);
+    return parsed.success && parsed.data.packUpdate.serverId === server.id
+      ? parsed.data.packUpdate
+      : null;
+  });
+  const oldPin = suggestion && suggestion.expectedVersion !== server.variables.MODRINTH_VERSION;
+  const check = useModpackVersions(server, !!suggestion && !oldPin);
   const pin = usePinModpack(server);
   const [targetId, setTargetId] = useState<string | null>(null);
   const [lookupProject, setLookupProject] = useState<ModpackDetail['project']>();
@@ -259,7 +282,17 @@ function ServerPackUpdates({ server }: { server: Server }) {
       found.gameVersion !== VERSION ||
       found.loader !== MODRINTH_LOADER);
   const expired = !!request && !recovery && !pin.isSuccess;
-  const detail = mismatch || expired || waitingForBackup || outdated ? null : result;
+  const staleSuggestion =
+    suggestion &&
+    !pin.isSuccess &&
+    (oldPin ||
+      check.configChanged ||
+      (result &&
+        (result.project.id !== suggestion.projectId ||
+          result.current?.id !== suggestion.expectedVersion ||
+          result.update?.id !== suggestion.versionId)));
+  const detail =
+    mismatch || expired || waitingForBackup || outdated || staleSuggestion ? null : result;
   // A reappearing archive or restored permission is not a new confirmation.
   // Discard the open state while the dialog is unmounted.
   useEffect(() => {
@@ -324,6 +357,8 @@ function ServerPackUpdates({ server }: { server: Server }) {
 
   function lookupMessage() {
     if (outdated) return outdated;
+    if (staleSuggestion)
+      return 'This update has changed since you checked the server list. Check for pack updates again.';
     if (expired) return 'The server settings or your access changed. Check for pack updates again.';
     if (waitingForBackup)
       return backup.list.isFetching
@@ -360,6 +395,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
       return;
     setReview(false);
     setOutdated(null);
+    setSuggestion(null);
     backup.resetFinished();
     pin.reset();
     checkButton.current?.focus();
@@ -373,6 +409,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
     // region so Enter and Recent versions both announce what happened.
     lookupStatus.current?.focus();
     setOutdated(null);
+    setSuggestion(null);
     setRequest(null);
     if (detail) setLookupProject(detail.project);
     setTargetId(null);
@@ -390,6 +427,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
       {
         onSuccess: () => {
           setRequest(null);
+          setSuggestion(null);
           setTargetId(null);
           backup.reset();
         },
