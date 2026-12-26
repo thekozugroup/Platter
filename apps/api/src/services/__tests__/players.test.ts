@@ -1,9 +1,13 @@
 import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { beforeAll, afterAll, beforeEach, it, expect } from 'vitest';
+import { Duplex } from 'node:stream';
+import { beforeAll, afterAll, beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { prisma } from '../../db.js';
 import { serverDataDir } from '../../lib/paths.js';
-import { getBans, getPlayerRoster, getWhitelist, rconStatus } from '../players.js';
+import { getDriver } from '../../orchestration/registry.js';
+import { RCON_TYPE, RconPacketReader, closeRcon, encodeRconPacket } from '../../minecraft/rcon.js';
+import * as query from '../../minecraft/query.js';
+import { getBans, getPlayerRoster, getWhitelist, rconStatus, sendRconCommand } from '../players.js';
 
 const id = 'srv_roster';
 const root = serverDataDir(id);
@@ -53,7 +57,16 @@ beforeAll(async () => {
 beforeEach(async () => {
   await rm(root, { recursive: true, force: true });
   await mkdir(root, { recursive: true });
-  await prisma.server.update({ where: { id }, data: { status: 'offline' } });
+  await prisma.server.update({
+    where: { id },
+    data: { status: 'offline', variables: '{}', containerId: null, blueprintKey: 'minecraft-java' },
+  });
+  await prisma.allocation.deleteMany({ where: { serverId: id } });
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  closeRcon(id);
 });
 afterAll(async () => {
   await prisma.$disconnect();
@@ -113,6 +126,117 @@ it('does not follow a properties link for RCON or cache an unavailable password 
   await rm(path.join(root, 'server.properties'));
   await put('server.properties', 'rcon.password=fixture-only');
   expect(await rconStatus(id)).toEqual({ available: true, reason: null, message: null });
+});
+
+async function bridgedGame() {
+  vi.stubEnv('PLATTER_CONTAINER_NETWORK', 'bridge');
+  const containerId = 'c'.repeat(64);
+  const variables = { TYPE: 'MODRINTH', RCON_PASSWORD: 'fixture-only', ENABLE_QUERY: 'true' };
+  await prisma.server.update({
+    where: { id },
+    data: { containerId, status: 'running', variables: JSON.stringify(variables) },
+  });
+  for (const [portName, hostPort, protocol] of [
+    ['rcon', 25004, 'tcp'],
+    ['query', 25005, 'udp'],
+  ] as const) {
+    await prisma.allocation.create({
+      data: {
+        id: 'alc_' + portName,
+        nodeId: 'nod_roster',
+        serverId: id,
+        hostPort,
+        portName,
+        protocol,
+        hostIp: portName === 'rcon' ? '127.0.0.1' : '0.0.0.0',
+      },
+    });
+  }
+  return { containerId, variables };
+}
+
+it('reaches the exact Modrinth game over one private stream without sharing credentials in launch arguments', async () => {
+  const { containerId, variables } = await bridgedGame();
+  const driver = await getDriver('nod_roster');
+  const frames = new RconPacketReader();
+  const received: string[] = [];
+  const privateStream = new Duplex({
+    read() {},
+    write(chunk: Buffer, _encoding, callback) {
+      for (const packet of frames.push(chunk)) {
+        if (packet.type === RCON_TYPE.auth) {
+          this.push(
+            encodeRconPacket({
+              id: packet.body === variables.RCON_PASSWORD ? packet.id : -1,
+              type: RCON_TYPE.command,
+              body: '',
+            }),
+          );
+        } else {
+          if (packet.type === RCON_TYPE.command) received.push(packet.body);
+          this.push(encodeRconPacket({ id: packet.id, type: RCON_TYPE.response, body: 'done' }));
+        }
+      }
+      callback();
+    },
+  });
+  const open = vi.fn(async (_id: string, _target: string, _signal: AbortSignal) => privateStream);
+  driver.openRcon = open;
+  try {
+    await expect(sendRconCommand(id, 'list')).resolves.toBe('done');
+    await expect(sendRconCommand(id, 'list uuids')).resolves.toBe('done');
+    expect(received).toEqual(['list', 'list uuids']);
+    expect(open).toHaveBeenCalledExactlyOnceWith(id, containerId, expect.any(AbortSignal));
+    expect(open.mock.calls[0]?.[2].aborted).toBe(false);
+    closeRcon(id);
+    expect(open.mock.calls[0]?.[2].aborted).toBe(true);
+    expect(privateStream.destroyed).toBe(true);
+  } finally {
+    delete driver.openRcon;
+  }
+});
+
+it('does not target panel loopback for a failed bridge, a missing game or a Minecraft query', async () => {
+  const { variables } = await bridgedGame();
+  const udp = vi.spyOn(query, 'tryQueryFull');
+  await expect(rconStatus(id)).resolves.toMatchObject({ available: false, reason: 'unreachable' });
+  await expect(getPlayerRoster(id)).resolves.toMatchObject({ unavailable: 'unreachable' });
+  expect(udp).not.toHaveBeenCalled();
+  const driver = await getDriver('nod_roster');
+  driver.openRcon = vi.fn(async () => {
+    throw new Error('unexpected');
+  });
+  try {
+    await prisma.server.update({ where: { id }, data: { containerId: null } });
+    await expect(rconStatus(id)).resolves.toMatchObject({
+      available: false,
+      reason: 'unreachable',
+    });
+    await prisma.server.update({
+      where: { id },
+      data: {
+        containerId: 'd'.repeat(64),
+        variables: JSON.stringify({ ...variables, RCON_PORT: '25580' }),
+      },
+    });
+    await expect(sendRconCommand(id, 'list')).rejects.toMatchObject({
+      details: { rcon: ['unreachable'] },
+    });
+    await prisma.server.update({
+      where: { id },
+      data: { variables: JSON.stringify({ ...variables, TYPE: 'unrecognized' }) },
+    });
+    await expect(rconStatus(id)).resolves.toMatchObject({
+      available: false,
+      reason: 'not_supported',
+    });
+    await prisma.server.update({ where: { id }, data: { blueprintKey: 'palworld' } });
+    await getPlayerRoster(id);
+    expect(udp).not.toHaveBeenCalled();
+    expect(driver.openRcon).toBeDefined();
+  } finally {
+    delete driver.openRcon;
+  }
 });
 
 it('matches the properties editor on literal, duplicate, escaped and continued settings', async () => {

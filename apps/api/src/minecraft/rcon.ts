@@ -1,14 +1,13 @@
 import { Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { PlatterError } from '@platter/shared';
 import type { FastifyBaseLogger } from 'fastify';
 
 /**
  * A Source RCON client.
  *
- * RCON is the remote console protocol Valve shipped with the Source engine and that
- * Minecraft, Rust, Project Zomboid and most other dedicated servers implement verbatim. It
- * is administration, not gameplay: everything Platter sends over it is a command an
- * operator could type at the server console. See docs/ARCHITECTURE.md §1.
+ * Platter uses this protocol for Minecraft Java. Both a native socket and a
+ * verified Docker relay carry the same framing, deadlines and authentication.
  *
  * The wire format is little-endian and length-prefixed:
  *
@@ -208,7 +207,14 @@ export class RconPacketReader {
 // Connection
 // ---------------------------------------------------------------------------
 
+export interface RconRelay {
+  /** The exact game container. A replacement must retire any pooled stream. */
+  containerId: string;
+  open: (signal: AbortSignal) => Promise<Duplex>;
+}
+
 export interface RconEndpoint {
+  relay?: RconRelay;
   host: string;
   port: number;
   password: string;
@@ -314,7 +320,8 @@ export class RconConnection {
   private readonly logger: FastifyBaseLogger | undefined;
   private readonly label: string;
 
-  private socket: Socket | null = null;
+  private socket: Duplex | null = null;
+  private relayController: AbortController | null = null;
   private readonly reader = new RconPacketReader();
   private pending: PendingCommand | null = null;
   /** Set only between writing the auth packet and resolving it; see `authenticate`. */
@@ -333,7 +340,12 @@ export class RconConnection {
   constructor(endpoint: RconEndpoint, options: RconConnectionOptions = {}) {
     // Keep a snapshot even if the caller later mutates its endpoint object.
     // No pool fingerprint, duplicated password or password-derived log field.
-    this.#endpoint = { host: endpoint.host, port: endpoint.port, password: endpoint.password };
+    this.#endpoint = {
+      host: endpoint.host,
+      port: endpoint.port,
+      password: endpoint.password,
+      ...(endpoint.relay ? { relay: { ...endpoint.relay } } : {}),
+    };
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.logger = options.logger;
@@ -344,7 +356,8 @@ export class RconConnection {
     return (
       endpoint.host === this.#endpoint.host &&
       endpoint.port === this.#endpoint.port &&
-      endpoint.password === this.#endpoint.password
+      endpoint.password === this.#endpoint.password &&
+      endpoint.relay?.containerId === this.#endpoint.relay?.containerId
     );
   }
 
@@ -511,51 +524,110 @@ export class RconConnection {
     return id;
   }
 
+  private openRelay(relay: RconRelay, job: QueuedCommand): Promise<Duplex> {
+    const controller = new AbortController();
+    this.relayController = controller;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = () => {
+        settled = true;
+        clearTimeout(timer);
+        this.handshakeReject = null;
+      };
+      const fail = (error: unknown) => {
+        if (settled) return;
+        finish();
+        reject(error);
+      };
+      const timer = handshakeTimer(
+        job,
+        fail,
+        'The private RCON connection to ' + this.label + ' timed out.',
+      );
+      this.handshakeReject = fail;
+      // Docker can complete a create after cancellation. Never authenticate on
+      // such a stream, even if the same server has already started again.
+      const unavailable = () =>
+        fail(rconError('unreachable', 'Could not open private RCON for ' + this.label + '.'));
+      try {
+        void relay.open(controller.signal).then((stream) => {
+          if (
+            settled ||
+            controller.signal.aborted ||
+            stream.destroyed ||
+            stream.readableEnded ||
+            stream.writableEnded
+          ) {
+            stream.on('error', () => undefined);
+            stream.destroy();
+            unavailable();
+            return;
+          }
+          finish();
+          resolve(stream);
+        }, unavailable);
+      } catch {
+        unavailable();
+      }
+    });
+  }
+
+  private openTcp(socket: Socket, job: QueuedCommand): Promise<void> {
+    // Don't delay the sentinel behind the command on an interactive channel.
+    socket.setNoDelay(true);
+    return new Promise<void>((resolve, reject) => {
+      const settle = (error?: unknown): void => {
+        clearTimeout(timer);
+        socket.removeListener('connect', onConnect);
+        this.handshakeReject = null;
+        if (error === undefined) resolve();
+        else reject(error);
+      };
+      const onConnect = () => settle();
+      const timer = handshakeTimer(
+        job,
+        settle,
+        'RCON on ' + this.label + ' did not accept a connection in time.',
+      );
+      this.handshakeReject = settle;
+      socket.once('connect', onConnect);
+      try {
+        socket.connect({ host: this.#endpoint.host, port: this.#endpoint.port });
+      } catch (error) {
+        settle(rconError('unreachable', 'Could not reach RCON on ' + this.label + '.', error));
+      }
+    });
+  }
+
   private async connect(job: QueuedCommand): Promise<void> {
     this.teardown();
-    const socket = new Socket();
-    // Nagle would hold the two-byte sentinel packet back waiting for more to send, adding
-    // up to 40ms to every command for no benefit on a control channel.
-    socket.setNoDelay(true);
-
-    // close() owns the socket from the first connect attempt, including
-    // DNS lookup, TCP setup and authentication.
-    this.socket = socket;
-    socket.on('error', (error: Error) => {
-      if (this.socket !== socket) return;
-      this.fail(
-        rconError('unreachable', 'The RCON connection to ' + this.label + ' failed.', error),
-      );
-    });
-    socket.on('close', () => {
-      if (this.socket !== socket) return;
-      this.fail(rconError('unreachable', 'The RCON connection to ' + this.label + ' closed.'));
-    });
     try {
-      await new Promise<void>((resolve, reject) => {
-        const settle = (error?: unknown): void => {
-          clearTimeout(timer);
-          socket.removeListener('connect', onConnect);
-          this.handshakeReject = null;
-          if (error === undefined) resolve();
-          else reject(error);
-        };
-        const onConnect = () => settle();
-        const timer = handshakeTimer(
-          job,
-          settle,
-          'RCON on ' + this.label + ' did not accept a connection in time.',
+      const relay = this.#endpoint.relay;
+      const socket = relay ? await this.openRelay(relay, job) : new Socket();
+      this.socket = socket;
+      socket.on('error', (error: Error) => {
+        if (this.socket !== socket) return;
+        this.fail(
+          rconError(
+            'unreachable',
+            'The RCON connection to ' + this.label + ' failed.',
+            relay ? undefined : error,
+          ),
         );
-        this.handshakeReject = settle;
-        socket.once('connect', onConnect);
-        try {
-          socket.connect({ host: this.#endpoint.host, port: this.#endpoint.port });
-        } catch (error) {
-          settle(rconError('unreachable', 'Could not reach RCON on ' + this.label + '.', error));
-        }
       });
+      const lost = () => {
+        if (this.socket !== socket) return;
+        this.fail(rconError('unreachable', 'The RCON connection to ' + this.label + ' closed.'));
+      };
+      socket.on('close', lost);
+      socket.on('end', lost);
+      if (this.disposed || socket.destroyed || socket.readableEnded || socket.writableEnded)
+        throw rconError('offline', 'The RCON connection was closed.');
+      if (!relay && socket instanceof Socket) await this.openTcp(socket, job);
       if (this.socket !== socket) throw rconError('offline', 'The RCON connection was closed.');
-      socket.on('data', (chunk: Buffer) => this.onData(chunk));
+      socket.on('data', (chunk: Buffer) => {
+        if (this.socket === socket) this.onData(chunk);
+      });
       if (job.deadline - performance.now() < job.minimumReplyMs) throw expired();
       await this.authenticate(socket, job);
       if (this.socket !== socket) throw rconError('offline', 'The RCON connection was closed.');
@@ -571,7 +643,7 @@ export class RconConnection {
    * message, not into a log line, not into the connection's label. An operator reading a
    * debug log must not come away holding their own server's RCON credentials.
    */
-  private async authenticate(socket: Socket, job: QueuedCommand): Promise<void> {
+  private async authenticate(socket: Duplex, job: QueuedCommand): Promise<void> {
     const id = this.takeId();
 
     await new Promise<void>((resolve, reject) => {
@@ -686,11 +758,11 @@ export class RconConnection {
     this.socket = null;
     this.authed = false;
     this.reader.reset();
-    if (!socket) return;
-    socket.removeAllListeners();
-    // A queued write or DNS failure can still emit an error after disposal.
-    socket.on('error', () => undefined);
-    socket.destroy();
+    // A relay needs its own close handlers to dispose the Docker attachment.
+    // Our listeners ignore retired streams, including a late DNS/write error.
+    this.relayController?.abort();
+    this.relayController = null;
+    socket?.destroy();
   }
 
   /** Idempotent. Anything in flight is rejected rather than left hanging forever. */

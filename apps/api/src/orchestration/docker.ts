@@ -8,6 +8,7 @@ import { Duplex, Readable } from 'node:stream';
 import Docker from 'dockerode';
 import { PlatterError } from '@platter/shared';
 import { LogDecoder, collectExecOutput } from './log-decoder.js';
+import { openRconRelay } from './rcon-relay.js';
 import { ImagePulls } from './image-pull.js';
 import { withTimeout } from '../lib/async.js';
 import { DRIVER_LABELS, containerNameFor } from './driver.js';
@@ -522,6 +523,11 @@ export class DockerDriver implements OrchestrationDriver {
       restarting: info.State.Restarting,
       oomKilled: info.State.OOMKilled,
     };
+  }
+
+  async openRcon(serverId: string, containerId: string, signal: AbortSignal): Promise<Duplex> {
+    if (!this.local) throw invalidState('A private RCON connection needs a local Docker socket.');
+    return openRconRelay(this.docker, this.nodeId, serverId, containerId, signal);
   }
 
   async usage(serverId: string): Promise<ContainerUsage | null> {

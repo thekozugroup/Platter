@@ -1,4 +1,4 @@
-import type { Readable } from 'node:stream';
+import type { Duplex, Readable } from 'node:stream';
 import type { ServerStatus } from '@platter/shared';
 
 /**
@@ -170,6 +170,9 @@ export interface OrchestrationDriver {
   remove(serverId: string, options?: { removeVolume?: boolean }): Promise<void>;
 
   inspect(serverId: string): Promise<ContainerState>;
+
+  /** An authenticated transport is established by the caller over this private byte stream. */
+  openRcon?(serverId: string, containerId: string, signal: AbortSignal): Promise<Duplex>;
 
   /** Point-in-time usage. Returns null when the container is not running. */
   usage(serverId: string): Promise<ContainerUsage | null>;

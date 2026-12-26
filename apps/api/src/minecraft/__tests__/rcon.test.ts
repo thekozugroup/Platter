@@ -1,4 +1,5 @@
-import { createServer, type Server as NetServer, type Socket } from 'node:net';
+import { connect, createServer, type Server as NetServer, type Socket } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { PlatterError } from '@platter/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -6,6 +7,7 @@ import {
   RconConnection,
   RconPacketReader,
   closeAllRcon,
+  closeRcon,
   encodeRconPacket,
   pooledRconCount,
   rconCommand,
@@ -371,6 +373,114 @@ describe('commands', () => {
     closeAllRcon();
     expect(pooledRconCount()).toBe(0);
   });
+});
+
+describe('private relay transport', () => {
+  function open(port: number): Promise<Socket> {
+    return new Promise((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1');
+      socket.once('connect', () => resolve(socket));
+      socket.once('error', reject);
+    });
+  }
+
+  it('uses the verified stream, pools by container and retires the old identity before switching', async () => {
+    const game = await fakeRcon({
+      password: 'protected',
+      respond: (line) => line + '-ready',
+      chunkBytes: 2,
+    });
+    const panel = await fakeRcon({ password: 'protected' });
+    const signals: AbortSignal[] = [];
+    const launch = vi.fn((signal: AbortSignal) => {
+      signals.push(signal);
+      return open(game.port);
+    });
+    const endpoint = (containerId: string) => ({
+      host: '127.0.0.1',
+      port: panel.port,
+      password: 'protected',
+      relay: { containerId, open: launch },
+    });
+    const key = 'srv_bridge';
+    const commands = ['list', 'players', 'health'].map((line) =>
+      rconCommand(endpoint('first'), line, { key }),
+    );
+    expect(await Promise.all(commands)).toEqual(['list-ready', 'players-ready', 'health-ready']);
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+    expect(await rconCommand(endpoint('second'), 'new', { key })).toBe('new-ready');
+    expect(launch).toHaveBeenCalledTimes(2);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(game.commands).toEqual(['list', 'players', 'health', 'new']);
+    expect(panel.connections).toBe(0);
+    closeRcon(key);
+    expect(signals[1]?.aborted).toBe(true);
+  });
+
+  it.each(['reject', 'throw'] as const)(
+    'does not fall back to panel TCP or disclose %s details after private launch failure',
+    async (mode) => {
+      const panel = await fakeRcon({ password: 'secret' });
+      const launch = vi.fn(() => {
+        const error = new Error('private-daemon-detail');
+        if (mode === 'throw') throw error;
+        return Promise.reject(error);
+      });
+      const endpoint = {
+        host: '127.0.0.1',
+        port: panel.port,
+        password: 'secret',
+        relay: { containerId: 'game', open: launch },
+      };
+      const key = 'srv_deny';
+      const send = () => rconCommand(endpoint, 'do once', { key }).catch((error: unknown) => error);
+      const responses = await Promise.all([send(), send()]);
+      expect(responses.map(rconFailureOf)).toEqual(['unreachable', 'unreachable']);
+      expect(String(responses[0]) + JSON.stringify(responses)).not.toMatch(
+        /private-daemon-detail|secret/,
+      );
+      expect(rconFailureOf(await send())).toBe('unreachable');
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(panel.connections).toBe(0);
+    },
+  );
+
+  it.each(['cancel', 'timeout'])(
+    'closes a late stream without writing credentials after %s',
+    async (mode) => {
+      const stream = new PassThrough();
+      const write = vi.spyOn(stream, 'write');
+      let finish!: (socket: PassThrough) => void;
+      const launch = vi.fn(
+        (_signal: AbortSignal) =>
+          new Promise<PassThrough>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const endpoint = {
+        host: '127.0.0.1',
+        port: 25575,
+        password: 'secret',
+        relay: { containerId: 'late', open: launch },
+      };
+      const key = 'srv_abandoned';
+      const response = rconCommand(endpoint, 'do once', {
+        key,
+        connectTimeoutMs: 75,
+        commandTimeoutMs: 2000,
+      }).catch((error: unknown) => error);
+      expect(launch).toHaveBeenCalledTimes(1);
+      if (mode === 'cancel') closeRcon(key);
+      expect(rconFailureOf(await response)).toBe(mode === 'cancel' ? 'offline' : 'timeout');
+      expect(launch.mock.calls[0]?.[0].aborted).toBe(true);
+      finish(stream);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(stream.destroyed).toBe(true);
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('pool identity and admission', () => {

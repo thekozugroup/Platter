@@ -28,6 +28,8 @@ import {
   type CompiledPlayerSignals,
 } from '../minecraft/players.js';
 import { PropertiesFile, readServerProperties } from '../minecraft/properties.js';
+import { minecraftSupportsQuery, minecraftSupportsRcon } from '../blueprints/index.js';
+import { panelOnlyAddress, panelUsesBridge, remoteDaemon } from '../net/host.js';
 import { tryQueryFull } from '../minecraft/query.js';
 import {
   closeAllRcon,
@@ -376,7 +378,10 @@ function configuredRcon(context: ServerContext): RconResolution {
   const { server, node, blueprint, variables } = context;
   const name = server.name;
 
-  if (!supportsPlayerAdministration(blueprint)) {
+  if (
+    !supportsPlayerAdministration(blueprint) ||
+    !minecraftSupportsRcon(variables['TYPE'] ?? 'VANILLA')
+  ) {
     return {
       ok: false,
       reason: 'not_supported',
@@ -403,14 +408,43 @@ function configuredRcon(context: ServerContext): RconResolution {
     };
   }
 
-  return {
-    ok: true,
-    endpoint: {
-      host: hostFor(node, allocation.hostIp),
-      port: allocation.hostPort,
-      password: variables['RCON_PASSWORD']?.trim() ?? '',
-    },
+  const host = hostFor(node, allocation.hostIp);
+  const endpoint: RconEndpoint = {
+    host,
+    port: allocation.hostPort,
+    password: variables['RCON_PASSWORD']?.trim() ?? '',
   };
+  if (panelUsesBridge() && !remoteDaemon(node)) {
+    // A host binding on 127.0.0.1 would reach the panel itself from its
+    // Compose bridge. Never fall back to that address or the public host.
+    const { id, containerId } = server;
+    const driver = getDriverForNode(node);
+    const open = driver.openRcon?.bind(driver);
+    if (
+      !open ||
+      !containerId ||
+      !/^[0-9a-f]{64}$/.test(containerId) ||
+      server.blueprintKey !== 'minecraft-java' ||
+      allocation.protocol !== 'tcp' ||
+      (variables['RCON_PORT'] && variables['RCON_PORT'] !== '25575')
+    ) {
+      return {
+        ok: false,
+        reason: 'unreachable',
+        message:
+          'Platter cannot open a private RCON connection to this game container. Check the game and Docker connection.',
+      };
+    }
+    endpoint.relay = { containerId, open: (signal) => open(id, containerId, signal) };
+  } else if (panelOnlyAddress(node, host)) {
+    return {
+      ok: false,
+      reason: 'unreachable',
+      message:
+        'The RCON address points back to Platter. Check the private connection to the game host.',
+    };
+  }
+  return { ok: true, endpoint };
 }
 
 // Include the generated credential only when this request will use it.
@@ -744,7 +778,13 @@ async function readOnline(context: ServerContext): Promise<LiveOnline> {
   }
 
   const queryPort = context.allocations.find((row) => row.portName === 'query');
-  if (queryPort && flag(context.variables['ENABLE_QUERY'], true)) {
+  if (
+    queryPort &&
+    context.blueprint?.key === 'minecraft-java' &&
+    minecraftSupportsQuery(context.variables['TYPE'] ?? 'VANILLA') &&
+    flag(context.variables['ENABLE_QUERY'], true) &&
+    !panelOnlyAddress(context.node, hostFor(context.node, queryPort.hostIp))
+  ) {
     const outcome = await tryQueryFull({
       host: hostFor(context.node, queryPort.hostIp),
       port: queryPort.hostPort,
