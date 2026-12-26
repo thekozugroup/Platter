@@ -130,6 +130,8 @@ export const compareModpackRequestSchema = z.strictObject({
   // Confirm the transfer the operator saw, even if the catalogue has since changed.
   currentSize: archiveSize,
   targetSize: archiveSize,
+  /** Only an explicit opt-in may read the server's bundled config paths. */
+  checkLocalConfig: z.boolean().optional(),
 });
 export type CompareModpackRequest = z.infer<typeof compareModpackRequestSchema>;
 
@@ -159,10 +161,39 @@ const loaderVersion = z
   .max(128)
   .regex(/^[A-Za-z0-9_.+-]+$/)
   .nullable();
+const configCount = z.number().int().min(0).max(512);
+const configFinding = z.object({
+  count: configCount,
+  paths: z.array(z.string().min(1).max(352)).max(30),
+});
+export const modpackConfigCheckSchema = z.object({
+  checkedAt: isoDateSchema,
+  complete: z.boolean(),
+  hashedBytes: z
+    .number()
+    .int()
+    .min(0)
+    .max(2 * MAX_PACK_COMPARISON_BYTES),
+  omitted: z.number().int().min(0).max(8192),
+  matchedTarget: configCount,
+  matchedCurrent: configCount,
+  pending: configCount,
+  missing: configFinding,
+  conflicts: configFinding,
+  modified: configFinding,
+  removedModified: configFinding,
+  unsafe: configFinding,
+  unchecked: configFinding,
+});
+export type ModpackConfigCheck = z.infer<typeof modpackConfigCheckSchema>;
+
 export const modpackComparisonSchema = z.object({
   current: serverIndex,
   target: serverIndex,
   ...changes,
+  // Absent for archive-only comparisons. Null means the separate disk
+  // check was requested but could not be performed safely.
+  localConfig: modpackConfigCheckSchema.nullable().optional(),
   // Earlier workers returned only the index. A null override report is
   // unavailable, which is distinct from a complete report with no changes.
   loaderVersions: z.object({ current: loaderVersion, target: loaderVersion }).optional(),
@@ -181,6 +212,7 @@ export type ModpackComparison = z.infer<typeof modpackComparisonSchema>;
 export const checkModpackFilesRequestSchema = compareModpackRequestSchema.omit({
   versionId: true,
   targetSize: true,
+  checkLocalConfig: true,
 });
 export type CheckModpackFilesRequest = z.infer<typeof checkModpackFilesRequestSchema>;
 

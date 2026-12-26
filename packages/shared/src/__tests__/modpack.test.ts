@@ -5,6 +5,8 @@ import {
   parseModrinthReference,
   modpackSearchQuerySchema,
   pinModpackRequestSchema,
+  compareModpackRequestSchema,
+  checkModpackFilesRequestSchema,
   modpackPreviewSchema,
   previewModpackRequestSchema,
 } from '../schemas/modpack.js';
@@ -23,6 +25,35 @@ describe('Modrinth modpack contracts', () => {
     overrides: null,
     clientOnly: 1,
   };
+
+  it('keeps disk configuration checks explicit and private worker inputs out of both APIs', () => {
+    const check = {
+      projectId: preview.projectId,
+      gameVersion: preview.gameVersion,
+      loader: preview.loader,
+      expectedVersion: preview.versionId,
+      currentSize: 32,
+    };
+    const compare = { ...check, versionId: 'Trail101', targetSize: 42 };
+    expect(compareModpackRequestSchema.parse(compare)).toEqual(compare);
+    for (const checkLocalConfig of [true, false]) {
+      expect(compareModpackRequestSchema.parse({ ...compare, checkLocalConfig })).toEqual({
+        ...compare,
+        checkLocalConfig,
+      });
+      expect(checkModpackFilesRequestSchema.safeParse({ ...check, checkLocalConfig }).success).toBe(
+        false,
+      );
+    }
+    for (const extra of [
+      { checkLocalConfig: 'true' },
+      { checkLocalConfig: 1 },
+      { configPlan: {} },
+      { path: 'config/secret' },
+      { root: '/' },
+    ])
+      expect(compareModpackRequestSchema.safeParse({ ...compare, ...extra }).success).toBe(false);
+  });
 
   it('keeps the catalog preview request independent of any server or download location', () => {
     const input = {

@@ -1377,6 +1377,193 @@ describe('Modrinth file comparison', () => {
     expect(downloads).toHaveLength(8);
   });
 
+  describe('optional bundled configuration check', () => {
+    const optedIn = { checkLocalConfig: true };
+    const grants = ['server.view', 'server.update', 'files.write'];
+    async function provision() {
+      const { id } = await configured();
+      await prisma.server.update({ where: { id }, data: { status: 'offline' } });
+      const root = serverDataDir(id);
+      await mkdir(join(root, 'config', 'nested'), { recursive: true });
+      return { id, root };
+    }
+
+    it('reads only explicitly requested configuration and separates local changes from pack changes', async () => {
+      const { id, root } = await provision();
+      const extras = (entries: Record<string, string>): [string, Buffer][] =>
+        Object.entries(entries).map(([name, value]) => [name, Buffer.from(value)]);
+      const first = indexArchive(
+        [shared],
+        extras({
+          'overrides/config/changed.toml': 'source',
+          'overrides/config/unchanged.ini': 'source',
+          'overrides/config/my.cfg': 'before',
+          'overrides/config/gone.txt': 'source',
+          'overrides/config/removed.txt': 'source',
+          'overrides/config/nested/changed.json': 'source',
+          'overrides/config/link.toml': 'source',
+          'overrides/server.properties': 'ignore',
+        }),
+      );
+      const second = indexArchive(
+        [shared],
+        extras({
+          'overrides/config/changed.toml': 'target',
+          'overrides/config/unchanged.ini': 'source',
+          'overrides/config/my.cfg': 'target',
+          'overrides/config/nested/changed.json': 'lower',
+          'server-overrides/config/nested/changed.json': 'actual',
+          'server-overrides/config/link.toml': 'target',
+          'overrides/defaultconfigs/new.txt': 'target',
+          'overrides/config/add.txt': 'target',
+          'client-overrides/config/client.txt': 'client',
+          'server-overrides/world/region/world.dat': 'ignore',
+        }),
+      );
+      rows = [published(old, first), published(next, second)];
+      fetchFile = (body) => file(body === current ? first : second);
+      const contents = {
+        'config/changed.toml': 'edited',
+        'config/unchanged.ini': 'edited',
+        'config/my.cfg': 'before',
+        'config/removed.txt': 'edited',
+        'config/nested/changed.json': 'actual',
+        'config/add.txt': 'edited',
+        'config/undeclared.toml': 'secret-setting',
+        'server.properties': 'password=secret-setting',
+      };
+      for (const [name, value] of Object.entries(contents))
+        await writeFile(join(root, name), value);
+      await symlink('../server.properties', join(root, 'config/link.toml'));
+
+      const sizes = { currentSize: first.length, targetSize: second.length };
+      const archiveOnly = await compare(id, sizes);
+      expect(archiveOnly.statusCode, archiveOnly.body).toBe(200);
+      expect(archiveOnly.json()).not.toHaveProperty('localConfig');
+      expect(archiveOnly.body).not.toMatch(/configPlan|sha256|secret-setting|undeclared/);
+      const result = await compare(id, { ...sizes, ...optedIn });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.headers['cache-control']).toBe('no-store');
+      const { localConfig, ...archives } = result.json();
+      expect(archives).toEqual(archiveOnly.json());
+      expect(localConfig).toMatchObject({
+        checkedAt: expect.any(String),
+        complete: false,
+        omitted: 0,
+        matchedCurrent: 1,
+        matchedTarget: 1,
+        pending: 1,
+        missing: { count: 1, paths: ['config/gone.txt'] },
+        conflicts: { count: 1, paths: ['config/add.txt'] },
+        modified: { count: 2, paths: ['config/changed.toml', 'config/unchanged.ini'] },
+        removedModified: { count: 1, paths: ['config/removed.txt'] },
+        unsafe: { count: 1, paths: ['config/link.toml'] },
+        unchecked: { count: 0, paths: [] },
+      });
+      expect(localConfig.hashedBytes).toBe(36);
+      expect(result.body).not.toMatch(
+        /configPlan|sha256|secret-setting|undeclared|edited|[a-f0-9]{64}|client\.txt/,
+      );
+      expect(result.body).not.toContain(root);
+      expect(downloads).toHaveLength(4);
+      for (const [name, value] of Object.entries(contents))
+        expect(await readFile(join(root, name), 'utf8')).toBe(value);
+    });
+
+    it('preserves the archive diff but skips local reads for ambiguous Unicode names', async () => {
+      const { id } = await provision();
+      const first = indexArchive(
+        [shared],
+        [
+          ['overrides/config/é.toml', Buffer.from('A')],
+          ['overrides/config/e\u0301.toml', Buffer.from('B')],
+        ],
+      );
+      rows = [published(old, first), published(next, proposed)];
+      fetchFile = (body) => file(body === current ? first : proposed);
+      const result = await compare(id, { ...optedIn, currentSize: first.length });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json()).toMatchObject({
+        localConfig: null,
+        overrides: { current: { count: 2 } },
+      });
+      expect(result.body).not.toMatch(/configPlan|sha256|[a-f0-9]{64}/);
+    });
+
+    it('reports a checked empty config plan separately from an unavailable one', async () => {
+      const { id } = await provision();
+      const result = await compare(id, optedIn);
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json().localConfig).toMatchObject({
+        complete: true,
+        omitted: 0,
+        matchedTarget: 0,
+        matchedCurrent: 0,
+        pending: 0,
+        hashedBytes: 0,
+        missing: { count: 0, paths: [] },
+      });
+    });
+
+    it('requires files.read for the disk check but preserves normal comparison for a pack writer', async () => {
+      const { id } = await provision();
+      const reader = await createTestUser('member');
+      const auth = authHeaders(reader);
+      await prisma.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: id,
+          userId: reader.id,
+          permissions: JSON.stringify(grants),
+        },
+      });
+      expect((await compare(id, optedIn, auth)).statusCode).toBe(403);
+      expect((await compare(id, optedIn, await key(SERVER_PERMISSIONS))).statusCode).toBe(403);
+      expect(requests).toHaveLength(0);
+      expect(downloads).toHaveLength(0);
+      const result = await compare(id, { checkLocalConfig: false }, auth);
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json()).not.toHaveProperty('localConfig');
+      expect(downloads).toHaveLength(2);
+    });
+
+    it('accepts neither client plans nor paths and rejects a stale loader or a transitional server before download', async () => {
+      const { id } = await provision();
+      expect((await compare(id, { ...optedIn, configPlan: { entries: [] } })).statusCode).toBe(422);
+      expect((await compare(id, { ...optedIn, path: 'config/add.txt' })).statusCode).toBe(422);
+      expect((await compare(id, { ...optedIn, loader: 'forge' })).statusCode).toBe(409);
+      await prisma.server.update({ where: { id }, data: { status: 'starting' } });
+      expect((await compare(id, optedIn)).statusCode).toBe(409);
+      expect(downloads).toHaveLength(0);
+      expect(requests).toHaveLength(0);
+    });
+
+    it('checks again after downloading and refuses a revoked collaborator', async () => {
+      const { id } = await provision();
+      const reader = await createTestUser('member');
+      const sub = await prisma.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: id,
+          userId: reader.id,
+          permissions: JSON.stringify([...grants, 'files.read']),
+        },
+      });
+      fetchFile = async (body) => {
+        if (body === proposed)
+          await prisma.serverSubuser.update({
+            where: { id: sub.id },
+            data: { permissions: JSON.stringify(grants) },
+          });
+        return file(body);
+      };
+      const result = await compare(id, optedIn, authHeaders(reader));
+      expect(result.statusCode, result.body).toBe(403);
+      expect(result.body).not.toMatch(/localConfig|configPlan/);
+      expect(downloads).toHaveLength(2);
+    });
+  });
+
   it('compares effective server overrides and loader versions without exposing private file contents', async () => {
     const { id } = await configured();
     const first = indexArchive(

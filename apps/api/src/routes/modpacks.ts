@@ -202,6 +202,9 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
       schema: {
         tags: ['mods'],
         summary: 'Compare pack indexes, bundled server overrides and loader versions',
+        description:
+          'With checkLocalConfig enabled, compare local config and defaultconfigs files ' +
+          'named by the bundled overrides. Requires files.read in addition to normal comparison permissions.',
         params: serverParams,
         body: compareModpackRequestSchema,
         response: { 200: modpackComparisonSchema },
@@ -210,13 +213,22 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
     async (request, reply) => {
       if (request.auth?.via !== 'jwt')
         throw forbidden('Compare modpack releases from the Platter web interface.');
-      await assertServerPermission(request, 'files.write');
-      await assertServerPermission(request, 'server.view');
+      const checkAccess = async () => {
+        await assertServerPermission(request, 'files.write');
+        await assertServerPermission(request, 'server.view');
+        if (request.body.checkLocalConfig) await assertServerPermission(request, 'files.read');
+      };
+      await checkAccess();
+      reply.header('Cache-Control', 'no-store');
       return comparePackVersions(
         requireServer(request),
         request.body,
         request.log,
         clientAbortSignal(reply),
+        async () => {
+          await assertServerPermission(request, 'server.update');
+          await checkAccess();
+        },
       );
     },
   );

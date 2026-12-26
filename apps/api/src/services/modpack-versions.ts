@@ -8,6 +8,7 @@ import {
 } from '@platter/shared';
 import type { FastifyBaseLogger } from 'fastify';
 import { prisma } from '../db.js';
+import { getDriver } from '../orchestration/registry.js';
 import { badRequest, conflict, invalidState } from '../lib/errors.js';
 import { inspectModpack, resolveModpackPin, type PackSelection } from '../mods/modpack-catalog.js';
 import { checkRequiredMods } from '../mods/pack-files.js';
@@ -98,18 +99,64 @@ export async function checkPackVersions(
   return inspectModpack({ ...pack, ...(requestedVersion && { requestedVersion }) }, signal);
 }
 
+function assertReadableState(server: ServerRecord) {
+  if (
+    server.suspended ||
+    !['running', 'offline', 'crashed', 'install_failed'].includes(server.status)
+  )
+    throw invalidState('Check server files when the server is running or stopped.');
+}
+
+// A slow archive download can outlive a change in owner, access, pack,
+// lifecycle or storage. Check before reading disk and again before disclosure.
+function diskReviewGuard(server: ServerRecord, checkAccess: () => Promise<void>) {
+  return async (signal: AbortSignal) => {
+    signal.throwIfAborted();
+    const matches = await prisma.server.findFirst({
+      where: {
+        id: server.id,
+        nodeId: server.nodeId,
+        ownerId: server.ownerId,
+        blueprintKey: server.blueprintKey,
+        variables: server.variables,
+        status: server.status,
+        suspended: false,
+      },
+      select: { id: true },
+    });
+    if (!matches) throw conflict('The server or pack changed. Check for updates again.');
+    await checkAccess();
+    signal.throwIfAborted();
+    const driver = await getDriver(server.nodeId);
+    await driver.assertDataMount(server.id);
+    signal.throwIfAborted();
+  };
+}
+
 export async function comparePackVersions(
   server: ServerRecord,
   input: CompareModpackRequest,
   log: FastifyBaseLogger,
   signal: AbortSignal,
+  checkAccess: () => Promise<void>,
 ) {
   if (server.suspended) throw invalidState('This server is suspended.');
   const { pack, expected } = configuredPack(server, log);
   if (input.expectedVersion !== expected || pack.currentVersion !== expected)
     throw conflict('The configured pack changed. Check for updates again.');
   if (input.versionId === expected) throw conflict('Select a different release to compare.');
-  const report = await compareIndexedFiles(server.id, pack, input, signal);
+  if (input.checkLocalConfig) {
+    assertReadableState(server);
+    if (pack.gameVersion !== input.gameVersion || pack.loader !== input.loader)
+      throw conflict('The configured pack changed. Check for updates again.');
+  }
+  const report = await compareIndexedFiles(
+    server.id,
+    pack,
+    input,
+    signal,
+    diskReviewGuard(server, checkAccess),
+  );
   await assertPackUnchanged(server, signal);
   return report;
 }
@@ -121,11 +168,7 @@ export async function checkPackFiles(
   signal: AbortSignal,
   checkReadAccess: () => Promise<void>,
 ) {
-  if (
-    server.suspended ||
-    !['running', 'offline', 'crashed', 'install_failed'].includes(server.status)
-  )
-    throw invalidState('Check server mods when the server is running or stopped.');
+  assertReadableState(server);
   const { pack, expected } = configuredPack(server, log);
   if (
     expected !== input.expectedVersion ||
@@ -135,23 +178,13 @@ export async function checkPackFiles(
   )
     throw conflict('The configured pack changed. Check for updates again.');
 
-  return checkRequiredMods(server.id, pack, input, signal, async (combined) => {
-    combined.throwIfAborted();
-    const matches = await prisma.server.findFirst({
-      where: {
-        id: server.id,
-        ownerId: server.ownerId,
-        blueprintKey: server.blueprintKey,
-        variables: server.variables,
-        status: server.status,
-        suspended: false,
-      },
-      select: { id: true },
-    });
-    if (!matches) throw conflict('The server or pack changed. Check for updates again.');
-    await checkReadAccess();
-    combined.throwIfAborted();
-  });
+  return checkRequiredMods(
+    server.id,
+    pack,
+    input,
+    signal,
+    diskReviewGuard(server, checkReadAccess),
+  );
 }
 
 export async function changePackVersion(

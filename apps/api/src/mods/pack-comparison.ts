@@ -19,6 +19,7 @@ import {
   resolveCurrentArchive,
   type PackSelection,
 } from './modpack-catalog.js';
+import { checkLocalConfig, configPlanSchema } from './pack-config.js';
 import { modrinthUserAgent } from './modrinth.js';
 
 type Pair = Awaited<ReturnType<typeof resolveComparisonArchives>>;
@@ -82,7 +83,7 @@ async function* download({ url, size }: Archive, signal: AbortSignal) {
   if (bytes !== size) throw unavailable('A pack archive was shorter than its published size.');
 }
 
-async function* request(source: Pair | Archive, signal: AbortSignal) {
+async function* request(source: Pair | Archive, signal: AbortSignal, includeConfigPlan: boolean) {
   // The worker has no network access requirement. Send the exact byte counts
   // and digests before the archive data. Never forward a URL or credential.
   const header = ({ size, sha512, loader, gameVersion }: Archive) => ({
@@ -97,6 +98,7 @@ async function* request(source: Pair | Archive, signal: AbortSignal) {
         current: header(source.current),
         target: header(source.target),
         includeOverrides: true,
+        ...(includeConfigPlan && { includeConfigPlan: true }),
       }) + '\n',
     );
     yield* download(source.current, signal);
@@ -109,15 +111,18 @@ async function* request(source: Pair | Archive, signal: AbortSignal) {
 
 async function review<T>(
   task:
-    | { operation: 'compare'; source: Pair }
+    | { operation: 'compare'; source: Pair; includeConfigPlan?: boolean }
     | { operation: 'required-jars' | 'preview'; source: Archive },
   schema: z.ZodType<T>,
   signal: AbortSignal,
 ): Promise<T> {
   const { source, operation } = task;
+  const includeConfigPlan = task.operation === 'compare' && task.includeConfigPlan === true;
   const limit =
     operation === 'compare'
-      ? COMPARISON_LIMIT
+      ? includeConfigPlan
+        ? 2 * COMPARISON_LIMIT
+        : COMPARISON_LIMIT
       : operation === 'preview'
         ? PREVIEW_LIMIT
         : JAR_PLAN_LIMIT;
@@ -161,7 +166,7 @@ async function review<T>(
     // A rejected first archive may close the worker's pipe early. Settle both
     // the upload and process before releasing this server's admission slot.
     const sent = pipeline(
-      Readable.from(request(source, transfer), { objectMode: false }),
+      Readable.from(request(source, transfer, includeConfigPlan), { objectMode: false }),
       worker.stdin,
       { signal: transfer },
     ).catch((error: unknown) => error);
@@ -177,17 +182,41 @@ async function review<T>(
   }
 }
 
+const archiveReport = modpackComparisonSchema.omit({ localConfig: true });
+const comparisonWithPlan = archiveReport.extend({
+  // Case and normalization rules vary across filesystems. If this host cannot
+  // safely map the private plan, keep the archive diff and skip every local read.
+  configPlan: configPlanSchema.nullable().optional().catch(null),
+});
+
 export function compareIndexedFiles(
   serverId: string,
   selection: PackSelection,
   input: CompareModpackRequest,
   signal: AbortSignal,
+  assertCurrent: (signal: AbortSignal) => Promise<void>,
 ): Promise<ModpackComparison> {
   return withPackReview(serverId, signal, async (combined) => {
     const pair = await resolveComparisonArchives(selection, input, combined);
     checkLocation(pair.current, input.projectId, input.expectedVersion);
     checkLocation(pair.target, input.projectId, input.versionId);
-    return review({ operation: 'compare', source: pair }, modpackComparisonSchema, combined);
+    if (!input.checkLocalConfig)
+      return review({ operation: 'compare', source: pair }, archiveReport, combined);
+
+    // Keep the review slot through the disk read. The archives are
+    // transferred only once, even if the operator checks local settings.
+    const { configPlan, ...report } = await review(
+      { operation: 'compare', source: pair, includeConfigPlan: true },
+      comparisonWithPlan,
+      combined,
+    );
+    await assertCurrent(combined);
+    const localConfig =
+      report.overrides && configPlan
+        ? await checkLocalConfig(serverId, configPlan, combined)
+        : null;
+    await assertCurrent(combined);
+    return { ...report, localConfig };
   });
 }
 
