@@ -1,3 +1,4 @@
+import { startModpackChecks, stopModpackChecks } from './modpack-watch-scheduler.js';
 import type { FastifyBaseLogger } from 'fastify';
 import { closeAllQueries } from '../minecraft/query.js';
 import { closeAllRcon } from '../minecraft/rcon.js';
@@ -98,6 +99,7 @@ export async function startBackgroundServices(logger: FastifyBaseLogger): Promis
   startTimeseriesMaintenance({ logger });
   startPlayerTracking({ logger });
   startSessionCleanup(logger);
+  startModpackChecks(logger);
 }
 
 /**
@@ -109,6 +111,7 @@ export async function stopBackgroundServices(logger: FastifyBaseLogger): Promise
   if (!started) return;
   started = false;
 
+  const watchesDrained = stopModpackChecks();
   const sessionsDrained = stopSessionCleanup();
   const playersDrained = stopPlayerTracking();
   stopCrashSupervisor();
@@ -116,7 +119,7 @@ export async function stopBackgroundServices(logger: FastifyBaseLogger): Promise
   stopMetricsCollection();
   stopTimeseriesMaintenance();
   stopHealthPolling();
-  await Promise.all([playersDrained, sessionsDrained]);
+  await Promise.all([playersDrained, sessionsDrained, watchesDrained]);
   await drainBackupJobs();
   await drainScheduleRuns();
 

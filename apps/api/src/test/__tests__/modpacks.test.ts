@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { serverDataDir } from '../../lib/paths.js';
@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
   API_PREFIX,
   modpackUpdateBatchResponseSchema,
+  modpackWatchSchema,
   SERVER_PERMISSIONS,
   type ModpackDetail,
   type ModpackFileCheck,
@@ -21,6 +22,18 @@ import { newId } from '../../lib/ids.js';
 import { generateApiKey } from '../../plugins/auth.js';
 import { invalidatePackSummaries } from '../../services/pack-summaries.js';
 import { resetModpackCache } from '../../services/modpacks.js';
+import { withModrinthCatalog } from '../../mods/modrinth.js';
+import {
+  cachedModpackWatches,
+  listWatchBadges,
+  setWatch,
+  watchSummary,
+} from '../../services/modpack-watch.js';
+import {
+  checkDueModpacks,
+  startModpackChecks,
+  stopModpackChecks,
+} from '../../services/modpack-watch-scheduler.js';
 import { updateServer } from '../../services/servers.js';
 import {
   apiKeyHeaders,
@@ -2347,5 +2360,589 @@ describe('Modrinth file comparison', () => {
     expect(response.json().error.message).toMatch(/settings changed/i);
     expect(response.body).not.toMatch(/loaderVersions|overrides|"gone"/);
     expect((await check(id)).json().current.id).toBe(next.id);
+  });
+});
+
+describe('daily Modrinth checks', () => {
+  // Each case models one independent operator. Keep the actual per-address
+  // request budget intact within the case, including repeated edits.
+  let client = 0;
+  beforeEach(() => {
+    client++;
+  });
+  const address = () => '192.0.2.' + (100 + client);
+  const selected = {
+    projectId: project.id,
+    versionId: old.id,
+    gameVersion: '1.21.1',
+    loader: 'fabric',
+  };
+  const get = (id: string, auth = headers) =>
+    app.inject({
+      url: servers + '/' + id + '/modpack/watch',
+      headers: auth,
+      remoteAddress: address(),
+    });
+  const put = (
+    id: string,
+    enabled: boolean,
+    expectedRevision: string | null = null,
+    auth = headers,
+    config = selected,
+  ) =>
+    app.inject({
+      method: 'PUT',
+      url: servers + '/' + id + '/modpack/watch',
+      headers: auth,
+      remoteAddress: address(),
+      payload: { enabled, expectedRevision, ...(enabled && { pin: config }) },
+    });
+  async function enable(id: string, auth = headers) {
+    const response = await put(id, true, null, auth);
+    expect(response.statusCode, response.body).toBe(200);
+    return modpackWatchSchema.parse(response.json());
+  }
+  const tick = () => checkDueModpacks(app.log, new AbortController().signal);
+  afterEach(async () => {
+    await stopModpackChecks();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('bounds repeated watch reads from one address without registry traffic', async () => {
+    const { id } = await configured();
+    for (let i = 0; i < 40; i++) expect((await get(id)).statusCode).toBe(200);
+    expect((await get(id)).statusCode).toBe(429);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('is off by default and never sends the registry private data or performs an upgrade', async () => {
+    const { id } = await configured();
+    const original = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const response = await get(id);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.json()).toMatchObject({
+      state: 'off',
+      status: null,
+      pin: selected,
+      revision: null,
+    });
+    const writes = vi.spyOn(prisma, '$transaction');
+    await tick();
+    expect(writes).not.toHaveBeenCalled();
+    expect(
+      (await put(id, true, null, headers, { ...selected, versionId: next.id })).statusCode,
+    ).toBe(409);
+    const initial = await enable(id);
+    expect(initial).toMatchObject({ state: 'on', status: null, summary: null });
+    expect(initial.revision).toBeTruthy();
+    expect(requests).toHaveLength(0);
+    const before = Date.now();
+    await Promise.all([tick(), tick()]);
+    const result = await get(id);
+    expect(result.json()).toMatchObject({
+      state: 'on',
+      status: 'ok',
+      revision: initial.revision,
+      summary: {
+        project: { id: project.id, title: project.title },
+        current: { id: old.id, versionNumber: '1.0' },
+        update: { id: next.id, versionNumber: '1.1' },
+      },
+    });
+    expect(result.body).not.toMatch(/actorId|ownerId|private|icon_url|\.mrpack|RCON/);
+    expect(Date.parse(result.json().checkedAt)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(result.json().nextCheckAt) - Date.parse(result.json().checkedAt)).toBe(
+      86_400_000,
+    );
+    const cached = await cachedModpackWatches(
+      [id],
+      await app.verifySocketToken(owner.accessToken),
+      app.log,
+    );
+    expect(cached.get(id)).toEqual(result.json());
+    await tick();
+    expect(requests.map((url) => url.pathname).sort()).toEqual([
+      '/v2/project/Pack1234',
+      '/v2/project/Pack1234/version',
+    ]);
+    expect(await prisma.server.findUniqueOrThrow({ where: { id } })).toEqual(original);
+    const audit = await prisma.auditLog.findMany({
+      where: { targetId: id, action: 'server.updated' },
+    });
+    expect(audit.some((row) => row.metadata?.includes('modpackWatch'))).toBe(true);
+    const disabled = await put(id, false, initial.revision);
+    expect(disabled.json()).toMatchObject({ state: 'off', status: null, summary: null });
+    expect((await put(id, true, null)).statusCode).toBe(409);
+    expect((await put(id, false, initial.revision)).statusCode).toBe(409);
+    expect(await prisma.modpackWatch.findUniqueOrThrow({ where: { serverId: id } })).toMatchObject({
+      actorId: null,
+      ownerId: null,
+      summary: null,
+      projectId: null,
+      checkedAt: null,
+      nextCheckAt: null,
+    });
+  });
+
+  it('shows only local, current watch status to owners and administrators on a polled page', async () => {
+    const { id } = await configured();
+    const member = await createTestUser('member');
+    await prisma.serverSubuser.create({
+      data: {
+        id: newId('sub'),
+        serverId: id,
+        userId: member.id,
+        permissions: JSON.stringify(SERVER_PERMISSIONS),
+      },
+    });
+    const listed = async (auth = headers) => {
+      const list = await app.inject({ url: servers, headers: auth });
+      expect(list.statusCode).toBe(200);
+      expect(list.headers['cache-control']).toContain('no-store');
+      return list.json().data.find((item: { id: string }) => item.id === id);
+    };
+    expect(await listed()).not.toHaveProperty('modpackWatch');
+    const consent = await enable(id);
+    expect((await listed()).modpackWatch).toEqual({ status: 'waiting', checkedAt: null });
+    expect(requests).toHaveLength(0);
+    await tick();
+    const full = (await get(id)).json();
+    const ready = { status: 'update', checkedAt: full.checkedAt };
+    expect(full.checkedAt).not.toBeNull();
+    const admin = authHeaders(await createTestUser('admin'));
+    const apiKey = await key([]);
+    const transactions = vi.spyOn(prisma, '$transaction');
+    expect((await listed()).modpackWatch).toEqual(ready);
+    expect((await listed(admin)).modpackWatch).toEqual(ready);
+    expect(await listed(authHeaders(member))).not.toHaveProperty('modpackWatch');
+    expect(await listed(apiKey)).not.toHaveProperty('modpackWatch');
+    expect(transactions).not.toHaveBeenCalled();
+    transactions.mockRestore();
+    const row = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const auth = await app.verifySocketToken(owner.accessToken);
+    for (const oldRow of [
+      { ...row, variables: '{}' },
+      { ...row, ownerId: member.id },
+      { ...row, blueprintKey: 'minecraft-bedrock' },
+    ]) {
+      expect((await listWatchBadges([oldRow], auth, app.log)).size).toBe(0);
+    }
+    expect((await put(id, false, consent.revision)).statusCode).toBe(200);
+    expect(await listed()).not.toHaveProperty('modpackWatch');
+    expect(requests).toHaveLength(2);
+  });
+
+  it('permits the server owner and administrators but no subusers or API keys', async () => {
+    const { id } = await configured();
+    const member = await createTestUser('member');
+    await prisma.serverSubuser.create({
+      data: {
+        id: newId('sub'),
+        serverId: id,
+        userId: member.id,
+        permissions: JSON.stringify(SERVER_PERMISSIONS),
+      },
+    });
+    for (const auth of [authHeaders(member), await key([])]) {
+      expect((await get(id, auth)).statusCode).toBe(403);
+      expect((await put(id, true, null, auth)).statusCode).toBe(403);
+    }
+    expect(
+      (await cachedModpackWatches([id], await app.verifySocketToken(member.accessToken), app.log))
+        .size,
+    ).toBe(0);
+    await prisma.server.update({ where: { id }, data: { ownerId: member.id } });
+    await enable(id, authHeaders(member));
+    expect((await get(id, authHeaders(await createTestUser('admin')))).json().state).toBe('on');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('requires a canonical pin and never inherits consent across staging even when reverted', async () => {
+    const { id } = await configured();
+    const initial = await enable(id);
+    const result = await pin(id);
+    expect(result.statusCode, result.body).toBe(200);
+    expect((await get(id)).json()).toMatchObject({ state: 'off', pin: { versionId: next.id } });
+    expect(
+      (await pin(id, { projectId: project.id, expectedVersion: next.id, versionId: old.id }))
+        .statusCode,
+    ).toBe(200);
+    expect((await get(id)).json()).toMatchObject({ state: 'off', pin: { versionId: old.id } });
+    expect((await put(id, true, initial.revision)).statusCode).toBe(409);
+    requests.length = 0;
+    const server = await prisma.server.findUniqueOrThrow({ where: { id } });
+    for (const edit of [
+      { MODRINTH_MODPACK: project.slug },
+      { MODRINTH_VERSION: '' },
+      { MODRINTH_LOADER: '' },
+      { VERSION: 'LATEST' },
+      { TYPE: 'PAPER' },
+    ]) {
+      await prisma.server.update({
+        where: { id },
+        data: { variables: JSON.stringify({ ...JSON.parse(server.variables), ...edit }) },
+      });
+      const saved = (await get(id)).json();
+      expect(saved).toMatchObject({ state: 'unsupported', pin: null, summary: null });
+      expect((await put(id, true, saved.revision)).statusCode).toBe(409);
+    }
+    await tick();
+    expect(requests).toHaveLength(0);
+  });
+
+  it('batches 24 due servers per project and advances the oldest waiting pin on the next pass', async () => {
+    const { id } = await configured();
+    await enable(id);
+    const base = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const watch = await prisma.modpackWatch.findUniqueOrThrow({ where: { serverId: id } });
+    for (let i = 0; i < 24; i++) {
+      const serverId = newId('srv');
+      await prisma.server.create({ data: { ...base, id: serverId } });
+      await prisma.modpackWatch.create({ data: { ...watch, serverId, revision: randomUUID() } });
+    }
+    await tick();
+    expect(requests).toHaveLength(2);
+    expect(await prisma.modpackWatch.count({ where: { status: 'ok' } })).toBe(24);
+    await tick();
+    expect(requests).toHaveLength(4);
+    expect(await prisma.modpackWatch.count({ where: { status: 'ok' } })).toBe(25);
+  });
+
+  it('rechecks every physical request after a retry wait and after a grant change', async () => {
+    const { id } = await configured();
+    const watch = await enable(id);
+    const first = new Deferred<void>(),
+      resume = new Deferred<void>();
+    let calls = 0;
+    vi.stubGlobal('fetch', async (_url: string, opts: RequestInit) => {
+      expect(opts.redirect).toBe('error');
+      calls++;
+      if (calls === 2) first.resolve();
+      await resume.promise;
+      return new Response('provider detail', { status: 503 });
+    });
+    const run = tick();
+    await first.promise;
+    expect((await put(id, false, watch.revision)).statusCode).toBe(200);
+    resume.resolve();
+    await run;
+    expect(calls).toBe(2);
+    expect((await get(id)).json()).toMatchObject({ state: 'off', status: null, summary: null });
+  });
+
+  it.each(['disabled', 'suspended', 'demoted', 'transferred', 'pin'] as const)(
+    'discards late registry reports after %s',
+    async (mode) => {
+      const { id } = await configured();
+      const admin = await createTestUser('admin');
+      const watch = await enable(id, authHeaders(admin));
+      const first = new Deferred<void>(),
+        resume = new Deferred<void>();
+      vi.stubGlobal('fetch', async (url: string) => {
+        if (url.endsWith('/version')) {
+          first.resolve();
+          await resume.promise;
+        }
+        return fetchRegistry(url);
+      });
+      const run = tick();
+      await first.promise;
+      if (mode === 'disabled') {
+        const response = await put(id, false, watch.revision);
+        const renewed = await put(id, true, response.json().revision);
+        expect(renewed.statusCode, renewed.body).toBe(200);
+      } else if (mode === 'demoted')
+        await prisma.user.update({ where: { id: admin.id }, data: { role: 'member' } });
+      else
+        await prisma.server.update({
+          where: { id },
+          data:
+            mode === 'transferred'
+              ? { ownerId: admin.id }
+              : mode === 'pin'
+                ? { variables: '{}' }
+                : { suspended: true },
+        });
+      resume.resolve();
+      await run;
+      const record = await prisma.modpackWatch.findUniqueOrThrow({ where: { serverId: id } });
+      expect(record.summary).toBeNull();
+      expect(record.status).toBeNull();
+      expect(record.nextCheckAt === null).toBe(mode !== 'disabled');
+      expect((await get(id)).body).not.toContain(project.title);
+    },
+  );
+
+  it.each(['demote', 'suspend'] as const)(
+    'pauses authorization on %s even when reversed between provider checks',
+    async (change) => {
+      const { id } = await configured();
+      const actor = await createTestUser('admin');
+      const enabled = await enable(id, authHeaders(actor));
+      const edit = async (payload: Record<string, unknown>) => {
+        const response = await app.inject({
+          method: 'PATCH',
+          url: API_PREFIX + '/users/' + actor.id,
+          headers,
+          payload,
+        });
+        expect(response.statusCode, response.body).toBe(200);
+      };
+      await edit(change === 'demote' ? { role: 'member' } : { suspended: true });
+      await edit(change === 'demote' ? { role: 'admin' } : { suspended: false });
+      const paused = modpackWatchSchema.parse((await get(id)).json());
+      expect(paused).toMatchObject({ state: 'paused', checkedAt: null, summary: null });
+      expect(paused.revision).not.toBe(enabled.revision);
+      await tick();
+      expect(requests).toHaveLength(0);
+      expect((await put(id, true, enabled.revision)).statusCode).toBe(409);
+      expect((await put(id, true, paused.revision)).statusCode).toBe(200);
+    },
+  );
+
+  it('never contacts the provider for suspended consent and requires a fresh decision to resume', async () => {
+    const { id } = await configured();
+    const enabled = await enable(id);
+    await prisma.server.update({ where: { id }, data: { suspended: true } });
+    await tick();
+    await prisma.server.update({ where: { id }, data: { suspended: false } });
+    const paused = modpackWatchSchema.parse((await get(id)).json());
+    expect(paused.state).toBe('paused');
+    expect(paused.revision).not.toBe(enabled.revision);
+    await tick();
+    expect(requests).toHaveLength(0);
+    expect((await put(id, true, enabled.revision)).statusCode).toBe(409);
+    expect((await put(id, true, paused.revision)).json().state).toBe('on');
+    await tick();
+    expect(requests).toHaveLength(2);
+  });
+
+  it('reports failed or interrupted checks without retaining provider errors or replaying', async () => {
+    const { id } = await configured();
+    await enable(id);
+    const failed = vi.fn(async () => new Response('private provider text', { status: 404 }));
+    vi.stubGlobal('fetch', failed);
+    await tick();
+    const response = await get(id);
+    expect(response.json()).toMatchObject({ state: 'on', status: 'failed', summary: null });
+    expect(response.body).not.toMatch(/private provider text|RCON_PASSWORD/);
+    const calls = failed.mock.calls.length;
+    await prisma.modpackWatch.update({
+      where: { serverId: id },
+      data: { status: 'checking', checkedAt: new Date(Date.now() - 120_000) },
+    });
+    await tick();
+    expect(failed).toHaveBeenCalledTimes(calls);
+    expect((await get(id)).json()).toMatchObject({ status: 'failed', summary: null });
+  });
+
+  it('drains an interrupted poll and never overlaps intervals or retries it on boot', async () => {
+    const { id } = await configured();
+    await enable(id);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const signal = init.signal!;
+      signals.push(signal);
+      return new Promise<Response>((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+      );
+    });
+    startModpackChecks(app.log);
+    startModpackChecks(app.log);
+    await vi.waitFor(() => expect(signals).toHaveLength(2), { timeout: 5000 });
+    vi.advanceTimersByTime(45_000);
+    await stopModpackChecks();
+    expect(signals).toHaveLength(2);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    await tick();
+    expect(signals).toHaveLength(2);
+    expect((await get(id)).json()).toMatchObject({ status: 'failed', summary: null });
+  });
+  it('drops unavailable watches while waiting for shared catalog admission', async () => {
+    const { id } = await configured();
+    const watch = await enable(id);
+    const slots = await Promise.all(Array.from({ length: 4 }, () => withModrinthCatalog.acquire()));
+    try {
+      const checked = tick();
+      // Invoking the pass immediately must not authorize a delayed registry request.
+      const result = await put(id, false, watch.revision);
+      expect(result.statusCode, result.body).toBe(200);
+      for (const release of slots) release();
+      await checked;
+      expect(requests).toHaveLength(0);
+    } finally {
+      for (const release of slots) release();
+    }
+  });
+
+  it('rejects revoked browser authority on an otherwise valid cached lookup and write', async () => {
+    const { id } = await configured();
+    const auth = await app.verifySocketToken(owner.accessToken);
+    await prisma.session.deleteMany({ where: { familyId: auth.familyId } });
+    await expect(cachedModpackWatches([id], auth, app.log)).rejects.toMatchObject({
+      code: 'token_expired',
+    });
+    await expect(
+      setWatch(
+        id,
+        { enabled: true, expectedRevision: null, pin: { ...selected, loader: 'fabric' } },
+        auth,
+        app.log,
+      ),
+    ).rejects.toMatchObject({ code: 'token_expired' });
+    expect(await prisma.modpackWatch.count()).toBe(0);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('bounds provider labels, drops extraneous fields and rejects a mismatched current ID', () => {
+    const targetPin = { ...selected, loader: 'fabric' as const };
+    const supplied = {
+      project: { id: project.id, title: '\u202e' + 'a'.repeat(500) },
+      current: { id: old.id, versionNumber: '1\n2' },
+      update: null,
+      source: 'not retained',
+    };
+    const safe = watchSummary(supplied, targetPin, 'ok');
+    expect(safe).toEqual({
+      project: { id: project.id, title: 'a'.repeat(128) },
+      current: { id: old.id, versionNumber: '1 2' },
+      update: null,
+    });
+    expect(watchSummary(supplied, { ...targetPin, versionId: next.id }, 'ok')).toBeNull();
+    expect(watchSummary(supplied, { ...targetPin, projectId: 'Else1234' }, 'ok')).toBeNull();
+  });
+
+  it.each(['incompatible', 'unknown', 'up to date'] as const)(
+    'stores the current pin outcome %s without guessing an upgrade',
+    async (kind) => {
+      const { id } = await configured();
+      await enable(id);
+      rows =
+        kind === 'unknown'
+          ? [next]
+          : kind === 'incompatible'
+            ? [{ ...old, loaders: ['quilt'] }, next]
+            : [old];
+      await tick();
+      const result = (await get(id)).json();
+      expect(result.status).toBe(kind === 'up to date' ? 'ok' : kind);
+      expect(result.summary?.update ?? null).toBeNull();
+      expect(result.summary?.current?.id ?? null).toBe(kind === 'up to date' ? old.id : null);
+    },
+  );
+  it.each(['deleted', 'demoted', 'transferred'] as const)(
+    'reloads durable authorization after the authorizing administrator is %s between runs',
+    async (mode) => {
+      const { id } = await configured();
+      const admin = await createTestUser('admin');
+      await enable(id, authHeaders(admin));
+      await tick();
+      expect((await get(id)).json().status).toBe('ok');
+      requests.length = 0;
+      await prisma.modpackWatch.update({
+        where: { serverId: id },
+        data: { nextCheckAt: new Date(0) },
+      });
+      if (mode === 'deleted') await prisma.user.delete({ where: { id: admin.id } });
+      if (mode === 'demoted')
+        await prisma.user.update({ where: { id: admin.id }, data: { role: 'member' } });
+      if (mode === 'transferred')
+        await prisma.server.update({ where: { id }, data: { ownerId: admin.id } });
+      startModpackChecks(app.log);
+      if (mode !== 'deleted')
+        await vi.waitFor(
+          async () =>
+            expect(
+              (await prisma.modpackWatch.findUniqueOrThrow({ where: { serverId: id } }))
+                .nextCheckAt,
+            ).toBeNull(),
+          { timeout: 5000 },
+        );
+      await stopModpackChecks();
+      expect(requests).toHaveLength(0);
+      expect((await get(id)).json()).toMatchObject({
+        state: mode === 'demoted' ? 'paused' : 'off',
+        summary: null,
+        nextCheckAt: null,
+        status: null,
+      });
+      if (mode === 'deleted') expect(await prisma.modpackWatch.count()).toBe(0);
+    },
+  );
+
+  it('lets an older project through a backlog and never replays missed days', async () => {
+    const { id } = await configured();
+    await enable(id);
+    const base = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const watch = await prisma.modpackWatch.findUniqueOrThrow({ where: { serverId: id } });
+    const other = newId('srv');
+    const earlier = new Date(0);
+    await prisma.server.create({
+      data: {
+        ...base,
+        id: other,
+        variables: JSON.stringify({ ...JSON.parse(base.variables), MODRINTH_MODPACK: 'Pack9999' }),
+      },
+    });
+    await prisma.modpackWatch.create({
+      data: {
+        ...watch,
+        serverId: other,
+        projectId: 'Pack9999',
+        nextCheckAt: earlier,
+        revision: randomUUID(),
+      },
+    });
+    await tick();
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every((u) => u.pathname.includes('Pack9999'))).toBe(true);
+    expect((await get(other)).json().status).toBe('failed');
+    requests.length = 0;
+    await tick();
+    await tick();
+    expect(requests).toHaveLength(2);
+    expect(requests.every((u) => u.pathname.includes(project.id))).toBe(true);
+    expect((await get(id)).json().status).toBe('ok');
+  });
+  it('joins the sibling transport before completing a failed check', async () => {
+    const { id } = await configured();
+    await enable(id);
+    const both = new Deferred<void>(),
+      aborted = new Deferred<void>(),
+      release = new Deferred<void>();
+    let calls = 0;
+    vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+      if (++calls === 1) {
+        await both.promise;
+        return new Response('missing', { status: 404 });
+      }
+      both.resolve();
+      return new Promise<Response>((_, reject) => {
+        options.signal!.addEventListener(
+          'abort',
+          () => {
+            aborted.resolve();
+            void release.promise.then(() => reject(options.signal!.reason));
+          },
+          { once: true },
+        );
+      });
+    });
+    let done = false;
+    const run = tick().then(() => {
+      done = true;
+    });
+    try {
+      await aborted.promise;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(done).toBe(false);
+    } finally {
+      release.resolve();
+    }
+    await run;
+    expect(calls).toBe(2);
+    expect((await get(id)).json()).toMatchObject({ status: 'failed', summary: null });
   });
 });

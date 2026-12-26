@@ -2,6 +2,8 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
+  modpackWatchSchema,
+  setModpackWatchRequestSchema,
   checkModpackFilesRequestSchema,
   modpackFileCheckSchema,
   compareModpackRequestSchema,
@@ -23,6 +25,7 @@ import { forbidden } from '../lib/errors.js';
 import { inspectModpack, searchModpacks } from '../mods/modpack-catalog.js';
 import { assertServerPermission, requireServer } from '../plugins/auth.js';
 import { previewModpack } from '../mods/pack-comparison.js';
+import { readWatch, setWatch } from '../services/modpack-watch.js';
 import { checkPackBatch } from '../services/pack-batch.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
@@ -144,6 +147,52 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         request.log,
         clientAbortSignal(reply),
       );
+    },
+  );
+
+  app.get(
+    '/servers/:serverId/modpack/watch',
+    {
+      config,
+      preHandler: app.requireServerAccess('server.view'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Read the saved daily pack check without contacting Modrinth',
+        params: serverParams,
+        response: { 200: modpackWatchSchema },
+      },
+    },
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return readWatch(request.params.serverId, request.auth, request.log);
+    },
+  );
+
+  app.put(
+    '/servers/:serverId/modpack/watch',
+    {
+      config,
+      preHandler: app.requireServerAccess('server.update'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Manage daily release metadata checks for the configured pin',
+        params: serverParams,
+        body: setModpackWatchRequestSchema,
+        response: { 200: modpackWatchSchema },
+      },
+    },
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const server = requireServer(request);
+      await setWatch(server.id, request.body, request.auth, request.log);
+      await recordAuditFromRequest(request, {
+        action: 'server.updated',
+        targetType: 'server',
+        targetId: server.id,
+        targetName: server.name,
+        metadata: { fields: ['modpackWatch'], enabled: request.body.enabled },
+      });
+      return readWatch(server.id, request.auth, request.log);
     },
   );
 

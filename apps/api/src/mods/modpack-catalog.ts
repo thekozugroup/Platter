@@ -107,16 +107,33 @@ export function searchModpacks(
   });
 }
 
-async function fetchProject(selection: PackSelection, signal: AbortSignal) {
+async function fetchProject(
+  selection: PackSelection,
+  signal: AbortSignal,
+  beforeSend?: (signal: AbortSignal) => Promise<void>,
+) {
   const project = modpackProjectRefSchema.safeParse(selection.projectRef);
   if (!project.success) throw badRequest('Choose a Modrinth pack ID or slug.');
   const path = `/project/${encodeURIComponent(project.data)}`;
   const client = modrinthClient();
-  const [metadata, versions] = await Promise.all([
-    client.getBytes(path, null, 2 * MIB, signal),
-    client.getBytes(`${path}/version`, null, 8 * MIB, signal),
-  ]);
-  return { projectRef: project.data, metadata, versions };
+  const stop = beforeSend ? new AbortController() : null;
+  const combined = stop ? AbortSignal.any([signal, stop.signal]) : signal;
+  const reads = [
+    client.getBytes(path, null, 2 * MIB, combined, beforeSend),
+    client.getBytes(`${path}/version`, null, 8 * MIB, combined, beforeSend),
+  ] as const;
+  try {
+    const [metadata, versions] = await Promise.all(reads);
+    return { projectRef: project.data, metadata, versions };
+  } catch (error) {
+    // Daily checks own two physical requests. Join both before releasing
+    // their slot, even if the sibling is still waiting to check consent.
+    if (stop) {
+      stop.abort();
+      await Promise.allSettled(reads);
+    }
+    throw error;
+  }
 }
 
 const release = modpackVersionSchema.pick({ id: true, versionNumber: true }).strict();
@@ -145,6 +162,7 @@ const groupedSchema = z
 export function inspectModpackUpdates<T extends PackSelection>(
   select: (signal: AbortSignal) => Promise<T[]>,
   signal: AbortSignal,
+  beforeSend?: (signal: AbortSignal) => Promise<void>,
 ) {
   return withCatalog(signal, async (combined) => {
     const items = await select(combined);
@@ -155,7 +173,7 @@ export function inspectModpackUpdates<T extends PackSelection>(
       throw conflict(
         'Check servers with the same Modrinth project together. Refresh the server list and try again.',
       );
-    const { projectRef, metadata, versions } = await fetchProject(first, combined);
+    const { projectRef, metadata, versions } = await fetchProject(first, combined, beforeSend);
     const controls = JSON.stringify({
       op: 'updates',
       projectRef,

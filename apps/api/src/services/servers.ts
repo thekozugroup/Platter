@@ -72,6 +72,7 @@ import {
 } from './lifecycle.js';
 import { bedrockConnection, resolveConnectStrings } from './network.js';
 import { detectModpack, type ModpackRef } from './modpacks.js';
+import { listWatchBadges, retireWatch } from './modpack-watch.js';
 import type { ContainerUsage } from '../orchestration/driver.js';
 import { getPlayerCount } from './players.js';
 import {
@@ -483,7 +484,13 @@ export async function loadServerDto(
 export async function listServers(
   query: ListServersQuery,
   user: Pick<AuthenticatedUser, 'id' | 'role'>,
-  { includePowerPermissions = false }: { includePowerPermissions?: boolean } = {},
+  {
+    includePowerPermissions = false,
+    viewer,
+  }: {
+    includePowerPermissions?: boolean;
+    viewer?: { auth: BrowserAuth; log: FastifyBaseLogger };
+  } = {},
 ): Promise<Paginated<ServerSummary>> {
   const admin = roleAtLeast(user.role, 'admin');
   const scope: Prisma.ServerWhereInput = admin
@@ -539,28 +546,40 @@ export async function listServers(
   // One pass for the whole page: the zone and the hostname assignment are per-install, not
   // per-server, so resolving them inside the map would repeat both for every card.
   const connections = rows.map((row) => bedrockConnection(row, row.allocations));
-  const connectStrings = await resolveConnectStrings(
-    rows.map((row, index) => ({
-      id: row.id,
-      blueprintKey: row.blueprintKey,
-      publicHost: row.node.publicHost,
-      bedrockIp: connections[index]?.ip ?? null,
-      allocations: row.allocations,
-    })),
-  );
+  const packs = rows.map((row) => (row.blueprintKey === 'minecraft-java' ? modpackFor(row) : null));
+  const [badges, connectStrings] = await Promise.all([
+    viewer
+      ? listWatchBadges(
+          rows.filter((_, i) => packs[i]?.source === 'modrinth'),
+          viewer.auth,
+          viewer.log,
+        )
+      : undefined,
+    resolveConnectStrings(
+      rows.map((row, index) => ({
+        id: row.id,
+        blueprintKey: row.blueprintKey,
+        publicHost: row.node.publicHost,
+        bedrockIp: connections[index]?.ip ?? null,
+        allocations: row.allocations,
+      })),
+    ),
+  ]);
 
   // Local to this page. Never expose a project identifier, persist a
   // fingerprint or call the registry while polling the server list.
   const groups = new Map<string, { index: number; first: ServerSummary }>();
   return {
     data: rows.map((row, index) => {
-      const pack = row.blueprintKey === 'minecraft-java' ? modpackFor(row) : null;
+      const pack = packs[index];
       const summary = toServerSummary(
         row,
         connectStrings.get(row.id),
         pack?.source,
         connections[index]?.issue,
       );
+      const badge = badges?.get(row.id);
+      if (badge) summary.modpackWatch = badge;
       if (!includePowerPermissions) return summary;
       const held =
         admin || row.ownerId === user.id
@@ -994,6 +1013,7 @@ export async function stageModrinthPack(
         data: { variables: JSON.stringify(values), modpackBoot: stagedPack(values) },
       });
       if (result.count !== 1) throw changed();
+      await retireWatch(tx, server.id);
       // The response must reflect the same settings and permissions as
       // the committed write, even if ownership changes during the audit.
       const row = await tx.server.findUniqueOrThrow({

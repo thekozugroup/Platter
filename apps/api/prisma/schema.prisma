@@ -55,6 +55,7 @@ model User {
   servers       Server[]
   subuserGrants ServerSubuser[]
   backups       Backup[]
+  modpackWatches ModpackWatch[]
 
   @@index([role])
 }
@@ -171,10 +172,35 @@ model Server {
   subusers      ServerSubuser[]
   backups       Backup[]
   schedules     Schedule[]
+  modpackWatch  ModpackWatch?
 
   @@index([ownerId])
   @@index([nodeId])
   @@index([status])
+}
+
+/// One explicit consent per server and pin. Revocation clears the stored
+/// consent and summary, retaining only a revision to reject stale editors.
+model ModpackWatch {
+  serverId    String    @id
+  revision    String
+  ownerId     String?
+  actorId     String?
+  projectId   String?
+  versionId   String?
+  gameVersion String?
+  loader      String?
+  nextCheckAt DateTime?
+  checkedAt   DateTime?
+  status      String?
+  summary     String?
+
+  server Server @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  actor  User?  @relation(fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([nextCheckAt, serverId])
+  @@index([projectId, nextCheckAt, serverId])
+  @@index([actorId])
 }
 
 /// A reserved host port on a node. Allocations outlive the servers that used them: on

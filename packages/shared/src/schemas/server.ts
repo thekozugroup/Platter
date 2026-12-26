@@ -7,6 +7,7 @@ import {
   SERVER_STATUSES,
 } from '../domain.js';
 import { idSchema, isoDateSchema, patchShape, portSchema } from './common.js';
+import { modpackWatchBadgeSchema } from './modpack-watch.js';
 
 export const serverNameSchema = z
   .string()
@@ -130,6 +131,8 @@ export const serverSummarySchema = z.object({
   powerPermissions: z.array(z.enum(POWER_PERMISSIONS)).optional(),
   /** Fast local hint for the grid. Older installations omit it. No pack IDs or variables. */
   modpackSource: serverModpackSchema.shape.source.nullable().optional(),
+  /** Local daily check result for a signed-in server owner or administrator. */
+  modpackWatch: modpackWatchBadgeSchema.optional(),
   /** Page-local position for packs sharing a project. Omitted for singletons. */
   modpackGroup: z.number().int().min(0).max(99).optional(),
   /** The address a player types — same rule as `serverSchema.connectString`. */

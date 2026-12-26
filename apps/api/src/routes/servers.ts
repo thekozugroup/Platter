@@ -149,6 +149,7 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
       reply.header('Cache-Control', 'private, no-store');
       return listServers(request.query, actor(request), {
         includePowerPermissions: request.auth?.via === 'jwt' && request.auth.scopes === null,
+        ...(request.auth?.via === 'jwt' && { viewer: { auth: request.auth, log: request.log } }),
       });
     },
   );

@@ -18,6 +18,7 @@ import { hashPassword } from '../lib/password.js';
 import { liveActor, type AuthenticatedUser, type BrowserAuth } from '../plugins/auth.js';
 import { pickAvatarColor } from '../lib/avatar.js';
 import { performPowerAction } from './lifecycle.js';
+import { pausePackChecks } from './modpack-watch.js';
 
 function isServerStatus(value: string): value is ServerStatus {
   return (SERVER_STATUSES as readonly string[]).includes(value);
@@ -250,6 +251,14 @@ export async function updateUser(
     if (passwordHash !== undefined) data.passwordHash = passwordHash;
 
     const updatedRow = await tx.user.update({ where: { id }, data });
+    // Pause in this same transaction. A short suspension or demotion may
+    // start and end between two scheduled reads. Losing administration
+    // rights still leaves an active owner in charge of their own games.
+    if (input.suspended === true) {
+      await pausePackChecks(tx, { OR: [{ actorId: id }, { ownerId: id }] });
+    } else if (input.role && !roleAtLeast(input.role, 'admin') && target.role !== input.role) {
+      await pausePackChecks(tx, { actorId: id, ownerId: { not: id } });
+    }
     // A credential reset and revocation either both commit or both roll back.
     if (passwordHash !== undefined || input.suspended === true) {
       await tx.session.updateMany({

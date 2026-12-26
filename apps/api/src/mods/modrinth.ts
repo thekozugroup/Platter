@@ -359,6 +359,7 @@ export class ModrinthClient {
     params: URLSearchParams | null,
     maxBytes: number,
     signal?: AbortSignal,
+    beforeSend?: (signal: AbortSignal) => Promise<void>,
   ): Promise<Buffer> {
     const query = params && [...params.keys()].length > 0 ? `?${params.toString()}` : '';
     const url = `${this.baseUrl}${path}${query}`;
@@ -369,8 +370,10 @@ export class ModrinthClient {
         const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
         try {
           await this.awaitBudget(combined);
+          if (beforeSend) await beforeSend(combined);
           combined.throwIfAborted();
           const response = await this.fetchImpl(url, {
+            ...(beforeSend && { redirect: 'error' as const }),
             method: 'GET',
             headers: { accept: 'application/json', 'user-agent': this.userAgent },
             signal: combined,

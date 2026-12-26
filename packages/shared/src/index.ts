@@ -14,6 +14,7 @@ export * from './schemas/diagnostics.js';
 export * from './schemas/world-version.js';
 export * from './schemas/files.js';
 export * from './schemas/modpack.js';
+export * from './schemas/modpack-watch.js';
 export * from './schemas/node.js';
 export * from './schemas/server.js';
 export * from './schemas/user.js';
