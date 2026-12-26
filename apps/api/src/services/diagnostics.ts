@@ -3,15 +3,39 @@ import { PlatterError, type ServerDiagnostics } from '@platter/shared';
 import { writeTransaction } from '../db.js';
 import { conflict, forbidden, unauthenticated } from '../lib/errors.js';
 import { workerPool } from '../lib/worker-pool.js';
-import type { ContainerState, DriverLogLine } from '../orchestration/driver.js';
+import type { ContainerState } from '../orchestration/driver.js';
 import { getDriver } from '../orchestration/registry.js';
 import { assertScope, liveActor, type AuthContext, type ServerRecord } from '../plugins/auth.js';
+import { LogTail } from './log-tail.js';
 import { analyzeLogs } from './log-analysis.js';
 import { serverPermissionsFor } from './servers.js';
 
 const LIMIT = 500;
+const DEADLINE_MS = 8000;
 const samples = workerPool(4, 8, 'Too many console checks are in progress.');
+// Optional diagnostics must not use all the slots needed for console
+// history when shared storage stalls. Do not queue a second backlog.
+const resourceReads = workerPool(2, 0, 'Resource readings are busy.');
 const changed = () => conflict('The server changed during the log check. Check again.');
+
+// Limit Docker history and diagnostic snapshots together across REST and
+// MCP. The caller can stop waiting immediately. Shared storage scans can
+// finish later and keep their slot until the underlying work settles.
+export async function withConsoleRead<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+  options?: { resources?: boolean },
+): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    const work = options?.resources ? () => resourceReads(read, signal) : read;
+    void samples(work, signal)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', abort));
+  });
+}
 
 /** Recheck the active credential, scope, grant and server together. Neither a
  * slow Docker request nor a pending classifier holds a database lock. */
@@ -23,7 +47,7 @@ export async function assertConsoleSnapshot(
 ) {
   signal.throwIfAborted();
   if (!auth) throw unauthenticated();
-  await writeTransaction(async (tx) => {
+  const canView = await writeTransaction(async (tx) => {
     const actor = await liveActor(tx, auth);
     assertScope(actor, 'console.read');
     const current = await tx.server.findUnique({
@@ -50,8 +74,10 @@ export async function assertConsoleSnapshot(
       server.startedAt?.getTime() !== current.startedAt?.getTime()
     )
       throw changed();
+    return permissions.has('server.view') && (!actor.scopes || actor.scopes.has('server.view'));
   });
   signal.throwIfAborted();
+  return canView;
 }
 
 function validTime(value: string | null) {
@@ -90,9 +116,7 @@ async function checkSample(server: ServerRecord, signal: AbortSignal): Promise<S
   // the exact start before admitting it to the worker. A run may be over
   // already (the case in which this check is most useful).
   const since = new Date(container.startedAt);
-  const lines: DriverLogLine[] = [];
-  let seen = 0;
-  let partial = false;
+  const tail = new LogTail(LIMIT, DEADLINE_MS);
   let failed = false;
   try {
     for await (const row of driver.streamLogs(server.id, {
@@ -104,14 +128,7 @@ async function checkSample(server: ServerRecord, signal: AbortSignal): Promise<S
       signal.throwIfAborted();
       if (row.boot && (row.boot.id !== before.id || row.boot.startedAt !== before.startedAt))
         throw changed();
-      if (row.timestamp > since) lines.push(row);
-      // The decoder keeps milliseconds. The boundary millisecond could
-      // include part of a previous run when Docker provides nanoseconds.
-      else if (!(row.timestamp < since)) partial = true;
-      if (++seen >= LIMIT) {
-        partial = true;
-        break;
-      }
+      if (!tail.push(row)) break;
     }
   } catch (error) {
     if (error instanceof PlatterError && error.code === 'conflict') throw error;
@@ -132,6 +149,14 @@ async function checkSample(server: ServerRecord, signal: AbortSignal): Promise<S
     throw changed();
   signal.throwIfAborted();
   if (failed) return noLines('unavailable', container);
+  let partial = tail.full || tail.limited;
+  const lines = tail.lines().filter((row) => {
+    // The decoder keeps milliseconds. Docker may include part of the
+    // previous run within the same millisecond.
+    if (row.timestamp > since) return true;
+    if (!(row.timestamp < since)) partial = true;
+    return false;
+  });
   if (!lines.length && !partial) return noLines('empty', container);
   const { findings, skipped } = await analyzeLogs(server.blueprintKey, lines, signal);
   return {
@@ -152,10 +177,10 @@ export async function getServerDiagnostics(
   log: FastifyBaseLogger,
   client: AbortSignal,
 ): Promise<ServerDiagnostics> {
-  const signal = AbortSignal.any([client, AbortSignal.timeout(8_000)]);
+  const signal = AbortSignal.any([client, AbortSignal.timeout(DEADLINE_MS)]);
   let sample: Sample;
   try {
-    sample = await samples(() => checkSample(server, signal), signal);
+    sample = await withConsoleRead(signal, () => checkSample(server, signal));
   } catch (error) {
     if (error instanceof PlatterError && ['conflict', 'rate_limited'].includes(error.code))
       throw error;

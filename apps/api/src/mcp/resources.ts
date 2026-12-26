@@ -237,6 +237,7 @@ async function readServerLogs(serverId: string, context: ToolContext): Promise<R
     return text(uri, `# ${row.name} (${presentStatus(row)})\n# ${read.unavailable}\n`);
   }
 
+  const note = read.unavailable ?? (read.dropped ? 'Older wrapped output was omitted.' : null);
   const body = toLogEntries(read.lines)
     .map(
       (entry) => `${entry.timestamp} ${entry.stream === 'stderr' ? 'ERR' : 'OUT'} ${entry.content}`,
@@ -245,7 +246,7 @@ async function readServerLogs(serverId: string, context: ToolContext): Promise<R
 
   return text(
     uri,
-    `# ${row.name} (${presentStatus(row)}) — last ${read.lines.length} lines\n${body}\n`,
+    `# ${row.name} (${presentStatus(row)}) — ${read.lines.length} lines\n${note ? '# ' + note + '\n' : ''}${body}\n`,
   );
 }
 

@@ -313,3 +313,59 @@ it('bounds JSON escape expansion and preserves the original index of the latest 
   expect(result.skipped).toBeGreaterThan(0);
   expect(result.findings).toMatchObject([{ code: 'jvm_out_of_memory', line: 499 }]);
 });
+
+it('keeps the newest complete message after Docker wraps earlier records', async () => {
+  vi.spyOn(driver, 'inspect').mockResolvedValue(stopped);
+  const wrapped = row('x'.repeat(2000), { wrapped: true });
+  replay([...Array<DriverLogLine>(500).fill(wrapped), row(example)]);
+  const answer = await check();
+  expect(answer.statusCode).toBe(200);
+  expect(answer.json()).toMatchObject({
+    state: 'available',
+    partial: true,
+    linesRead: 1,
+    findings: [{ code: 'jvm_out_of_memory' }],
+  });
+});
+
+it('caps the bytes spent looking past wrapped output and closes history', async () => {
+  vi.spyOn(driver, 'inspect').mockResolvedValue(stopped);
+  const wrapped = row('界'.repeat(2000), { wrapped: true });
+  let reads = 0;
+  let closed = false;
+  vi.spyOn(driver, 'streamLogs').mockImplementation(async function* () {
+    try {
+      while (reads++ < 5000) yield wrapped;
+    } finally {
+      closed = true;
+    }
+  });
+  expect((await check()).json()).toMatchObject({ partial: true, linesRead: 0, findings: [] });
+  expect(reads).toBe(Math.floor((8 * 1024 * 1024) / 6000) + 1);
+  expect(closed).toBe(true);
+});
+
+it('retains busy slots until underlying reads close and leaves room for console history', async () => {
+  const { withConsoleRead } = await import('../../services/diagnostics.js');
+  const controller = new AbortController();
+  const fresh = new AbortController();
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const started = vi.fn(async () => pending);
+  const optional = () => withConsoleRead(controller.signal, started, { resources: true });
+  const held = Promise.allSettled([optional(), optional()]);
+  try {
+    await expect(optional()).rejects.toMatchObject({ code: 'rate_limited' });
+    controller.abort();
+    expect((await held).map((r) => r.status)).toEqual(['rejected', 'rejected']);
+    await expect(withConsoleRead(fresh.signal, started, { resources: true })).rejects.toMatchObject(
+      { code: 'rate_limited' },
+    );
+    expect(started).toHaveBeenCalledTimes(2);
+    expect(await withConsoleRead(fresh.signal, async () => 42)).toBe(42);
+  } finally {
+    finish();
+  }
+});

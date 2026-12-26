@@ -183,6 +183,12 @@ async function truncate(): Promise<void> {
   await prisma.user.deleteMany();
 }
 
+function resourceText(result: Awaited<ReturnType<Client['readResource']>>) {
+  const first = result.contents[0];
+  if (!first || !('text' in first)) throw new Error('Expected a text resource.');
+  return first.text;
+}
+
 interface Session {
   client: Client;
   close(): Promise<void>;
@@ -579,11 +585,7 @@ describe('authorisation', () => {
         const config = await session.client.readResource({
           uri: `platter://servers/${SERVER_ID}/config`,
         });
-        for (const text of [
-          result.text,
-          JSON.stringify(result.structured),
-          String(config.contents[0]?.text),
-        ]) {
+        for (const text of [result.text, JSON.stringify(result.structured), resourceText(config)]) {
           expect(text).toContain('ENABLE_WHITELIST');
           if (key === viewOnlyKey) {
             expect(text).toContain('[redacted]');
@@ -996,7 +998,7 @@ describe('resources', () => {
     const session = await connect(fullKey.token);
     try {
       const catalogue = await session.client.readResource({ uri: 'platter://blueprints' });
-      const body = JSON.parse(String(catalogue.contents[0]?.text)) as {
+      const body = JSON.parse(resourceText(catalogue)) as {
         blueprints: { key: string }[];
         minecraftServerTypes: { type: string }[];
       };
@@ -1006,7 +1008,7 @@ describe('resources', () => {
       const config = await session.client.readResource({
         uri: `platter://servers/${SERVER_ID}/config`,
       });
-      const text = String(config.contents[0]?.text);
+      const text = resourceText(config);
       expect(text).not.toContain('super-secret-value');
       expect(text).not.toMatch(/modpackBoot|private-boot-checkpoint/);
       expect(text).toContain('[redacted]');
@@ -1070,7 +1072,7 @@ describe('resources', () => {
     const session = await connect(auditOnly.token);
     try {
       const catalogue = await session.client.readResource({ uri: 'platter://blueprints' });
-      expect(String(catalogue.contents[0]?.text)).toContain('minecraft-java');
+      expect(resourceText(catalogue)).toContain('minecraft-java');
     } finally {
       await session.close();
     }
@@ -1561,5 +1563,230 @@ describe('java version diagnosis', () => {
     );
     expect(findings[0]?.code).toBe('unsupported_java_version');
     expect(findings[0]?.detail).not.toMatch(/Java \d+/);
+  });
+});
+
+it('keeps a bounded chronological suffix for logs, search and crash diagnosis', async () => {
+  const { getDriver } = await import('../../orchestration/registry.js');
+  const driver = await getDriver(NODE_ID);
+  const session = await connect(fullKey.token);
+  const timestamp = new Date();
+  const latest = 'java.lang.OutOfMemoryError: Java heap space';
+  const spy = vi.spyOn(driver, 'streamLogs').mockImplementation(async function* () {
+    for (let i = 0; i < 11; i++)
+      yield { stream: 'stdout', content: 'part-' + i, timestamp, wrapped: true };
+    yield { stream: 'stderr', content: latest, timestamp };
+  });
+  try {
+    const tail = await call(session.client, 'get_logs', { serverId: SERVER_ID, lines: 10 });
+    expect(tail.structured).toMatchObject({ capped: true, returned: 10 });
+    const rows = tail.structured['lines'] as Array<{ content: string }>;
+    expect(rows[0]?.content).toBe('part-2');
+    expect(rows.at(-1)?.content).toBe(latest);
+    const search = await call(session.client, 'search_logs', {
+      serverId: SERVER_ID,
+      window: 10,
+      pattern: 'OutOfMemoryError',
+    });
+    expect(search.structured).toMatchObject({
+      truncated: true,
+      matched: 1,
+      matches: [{ index: 9, content: latest }],
+    });
+    const report = await call(session.client, 'diagnose_crash', { serverId: SERVER_ID, lines: 10 });
+    expect(report.structured['observations']).toContainEqual(
+      expect.objectContaining({ code: 'jvm_out_of_memory' }),
+    );
+    expect(report.structured['observations']).toContainEqual(
+      expect.objectContaining({ code: 'log_sample_incomplete' }),
+    );
+  } finally {
+    spy.mockRestore();
+    await session.close();
+  }
+});
+
+it('warns when a fragmented response never reaches the latest log output', async () => {
+  const { getDriver } = await import('../../orchestration/registry.js');
+  const driver = await getDriver(NODE_ID);
+  const session = await connect(fullKey.token);
+  const timestamp = new Date();
+  let closed = false;
+  let reads = 0;
+  const spy = vi.spyOn(driver, 'streamLogs').mockImplementation(async function* () {
+    try {
+      while (reads++ < 5000) yield { stream: 'stdout', content: 'x', timestamp, wrapped: true };
+    } finally {
+      closed = true;
+    }
+  });
+  try {
+    const tail = await call(session.client, 'get_logs', { serverId: SERVER_ID, lines: 10 });
+    expect(tail.structured).toMatchObject({
+      returned: 10,
+      capped: true,
+      unavailable: expect.stringContaining('Newer lines'),
+    });
+    expect(reads).toBe(4096);
+    expect(closed).toBe(true);
+    reads = 0;
+    closed = false;
+    const resource = await session.client.readResource({
+      uri: `platter://servers/${SERVER_ID}/logs`,
+    });
+    expect(resourceText(resource)).toContain('Newer lines may be missing');
+    expect(reads).toBe(4096);
+    expect(closed).toBe(true);
+  } finally {
+    spy.mockRestore();
+    await session.close();
+  }
+});
+
+describe('diagnostic resources', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  async function fixture() {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    const driver = await getDriver(NODE_ID);
+    vi.spyOn(driver, 'inspect').mockResolvedValue({
+      exists: true,
+      id: 'mock',
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      running: true,
+      exitCode: null,
+      state: 'running',
+      restarting: false,
+      oomKilled: false,
+    });
+    const usage = vi.spyOn(driver, 'usage').mockResolvedValue({
+      cpuPercent: 12,
+      memoryBytes: 1234,
+      memoryLimitBytes: 2048,
+      blockReadBytes: 0,
+      blockWriteBytes: 0,
+      pids: 1,
+      networkRxBytes: 0,
+      networkTxBytes: 0,
+      sampledAt: new Date(),
+    });
+    const disk = vi.spyOn(driver, 'diskUsage').mockResolvedValue(5678);
+    return { usage, disk };
+  }
+
+  it.each(['console only', 'lost view'])(
+    'withholds resources from %s while preserving console access',
+    async (mode) => {
+      const key = await seedKey(
+        'diagnostics',
+        OWNER_ID,
+        mode === 'console only' ? ['console.read'] : [],
+      );
+      const session = await connect(key.token);
+      const { usage, disk } = await fixture();
+      disk.mockImplementation(async () => {
+        await prisma.apiKey.update({
+          where: { id: key.id },
+          data: { scopes: JSON.stringify(['console.read']) },
+        });
+        return 11 * 1024 ** 3;
+      });
+      try {
+        const result = await call(session.client, 'diagnose_crash', { serverId: SERVER_ID });
+        expect(result.isError).toBe(false);
+        expect(result.structured['resources']).toEqual({
+          memoryLimitMb: null,
+          memoryBytes: null,
+          diskLimitMb: null,
+          diskBytes: null,
+        });
+        const calls = mode === 'console only' ? 0 : 1;
+        expect(disk).toHaveBeenCalledTimes(calls);
+        expect(usage).toHaveBeenCalledTimes(calls);
+        expect(result.structured['observations']).toContainEqual(
+          expect.objectContaining({ code: 'resources_withheld' }),
+        );
+        expect(result.text).not.toContain('disk_pressure');
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  it('distinguishes verified zero disk bytes from an unavailable passive scan', async () => {
+    const session = await connect(fullKey.token);
+    const { disk } = await fixture();
+    disk.mockResolvedValueOnce(0).mockRejectedValueOnce(new Error('internal disk detail'));
+    try {
+      for (const diskBytes of [0, null]) {
+        const result = await call(session.client, 'diagnose_crash', { serverId: SERVER_ID });
+        expect(result.isError).toBe(false);
+        expect(disk).toHaveBeenCalledWith(SERVER_ID, expect.any(AbortSignal), { passive: true });
+        expect(result.structured['resources']).toEqual({
+          memoryLimitMb: 4096,
+          memoryBytes: 1234,
+          diskLimitMb: 10240,
+          diskBytes,
+        });
+        expect(result.text.includes('resources_unavailable')).toBe(diskBytes === null);
+        expect(result.text).not.toContain('internal disk detail');
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('keeps a completed memory reading when the passive disk scan exceeds the deadline', async () => {
+    const session = await connect(fullKey.token);
+    const { disk } = await fixture();
+    const deadline = new AbortController();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
+      ms === 3000 ? deadline.signal : timeout(ms),
+    );
+    let finish!: (n: number) => void;
+    const pending = new Promise<number>((resolve) => {
+      finish = resolve;
+    });
+    disk.mockImplementationOnce(() => {
+      setImmediate(() => deadline.abort());
+      return pending;
+    });
+    try {
+      const result = await call(session.client, 'diagnose_crash', { serverId: SERVER_ID });
+      expect(result.isError).toBe(false);
+      expect(result.structured['resources']).toMatchObject({ memoryBytes: 1234, diskBytes: null });
+      expect(result.structured['observations']).toContainEqual(
+        expect.objectContaining({ code: 'resources_unavailable' }),
+      );
+      expect(disk.mock.calls[0]?.[1]?.aborted).toBe(true);
+    } finally {
+      finish(0);
+      await session.close();
+    }
+  });
+
+  it('propagates cancellation to resource reads and never opens history after cancellation', async () => {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    const { getTool } = await import('../tools.js');
+    const principal = await resolveApiKeyPrincipal(fullKey.token, { ip: '10.0.0.1' });
+    const controller = new AbortController();
+    const { usage, disk } = await fixture();
+    const stream = vi.spyOn(await getDriver(NODE_ID), 'streamLogs');
+    disk.mockImplementationOnce(async () => {
+      controller.abort();
+      return 0;
+    });
+    await expect(
+      getTool('diagnose_crash')!.run(
+        { serverId: SERVER_ID },
+        { principal, signal: controller.signal, actorName: 'operator', logger: silentLogger() },
+      ),
+    ).rejects.toBeDefined();
+    expect(usage.mock.calls[0]?.[1]?.aborted).toBe(true);
+    expect(disk.mock.calls[0]?.[1]?.aborted).toBe(true);
+    expect(stream).not.toHaveBeenCalled();
   });
 });

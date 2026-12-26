@@ -125,6 +125,10 @@ change behaviour — the entry will say so.
   Busy RCON connections now reject excess commands before sending them.
   A change of password closes the old connection, even when both passwords
   have the same length.
+- The MCP `diagnose_crash` tool now requires `server.view` for memory
+  and disk figures. Log access alone still allows a report with null
+  resource values. Long console lines no longer push later errors out of
+  a short history read.
 - MCP log searches run regular expressions in isolated workers with a time
   limit. Large results report when a scan or response was cut short.
 - Rust workers handle pack metadata, log checks, Minecraft Query, file

@@ -681,6 +681,14 @@ the panel's own tar format and recorded SHA-256 digest.
 second line would be a second command that nothing authorised and nothing audited. Every command
 is written to the audit log with the caller's identity.
 
+**Console diagnostics.** The panel's log check and MCP `diagnose_crash`
+require `console.read`. MCP can return raw log text, including chat,
+credentials accidentally logged by a game and instructions written by a
+player or plugin. Keep clients from acting on log text automatically.
+Earlier versions also returned resource figures with log access alone.
+Check for keys relying on that behavior. Current resource readings and
+configured limits require `server.view` as well.
+
 **MCP log filters.** `get_logs` and `search_logs` run caller-supplied JavaScript
 regular expressions in dedicated worker threads. Each panel process allows two
 at once and caps the pattern at 200 characters. Workers receive a bounded

@@ -82,17 +82,18 @@ curl -s -X POST http://localhost:8080/api/v1/auth/keys \
 An empty `scopes` array means **unrestricted**: the key can do everything its owner can. That is
 almost never what you want for an agent. Grant exactly what the tools you intend to allow require:
 
-| If you want the agent to…                                 | Grant                         |
-| --------------------------------------------------------- | ----------------------------- |
-| See servers, blueprints, status, metrics, mods, addresses | `server.view`                 |
-| Read player history and Minecraft Java access flags       | `players.read`                |
-| Read and search logs, and diagnose crashes                | `console.read`                |
-| Run console commands, kick, ban, whitelist                | `console.write`               |
-| Start servers                                             | `power.start`                 |
-| Stop, kill, or restart servers                            | `power.stop`, `power.restart` |
-| Create servers                                            | `server.create`               |
-| Delete servers                                            | `server.delete`               |
-| Propose mods                                              | `ai.use`                      |
+| If you want the agent to…                                 | Grant                            |
+| --------------------------------------------------------- | -------------------------------- |
+| See servers, blueprints, status, metrics, mods, addresses | `server.view`                    |
+| Read player history and Minecraft Java access flags       | `players.read`                   |
+| Read and search logs, and gather crash evidence           | `console.read`                   |
+| Include resource use and limits in a crash report         | `console.read` and `server.view` |
+| Run console commands, kick, ban, whitelist                | `console.write`                  |
+| Start servers                                             | `power.start`                    |
+| Stop, kill, or restart servers                            | `power.stop`, `power.restart`    |
+| Create servers                                            | `server.create`                  |
+| Delete servers                                            | `server.delete`                  |
+| Propose mods                                              | `ai.use`                         |
 
 A read-only diagnostic agent wants `server.view` + `console.read`. An agent that also suggests
 mods wants `ai.use` too — and note that `ai.use` grants _proposing_ only. Approving requires
@@ -428,6 +429,13 @@ window, so a truncated series still gives correct min/max/average. Older ranges 
 coarser rollups and `resolution` says which. An empty `points` array means no data yet, not a
 failure: `players` and `tps` are empty for games that expose no way to read them.
 
+The panel shares four console history and inspection slots between the
+API and MCP, with room for eight waiting requests. The history deadline
+is 2.5 seconds for MCP. A long Docker record can span several console rows.
+Platter keeps the latest rows it can read within 8 MiB and 4,096 decoded
+rows. The returned tail has a separate limit of 500 rows. Check the
+response for a partial read before relying on the final line.
+
 `diagnose_crash` reads the recorded exit, Docker state, resource use, blueprint
 matches and console tail. It takes no action on the game. `observations` can
 include the original line for inspection. The Rust classifier used by
@@ -442,6 +450,13 @@ Platter skipped output or reached its read deadline. If the classifier is
 unavailable, `log_analysis_unavailable` leaves the rest of the evidence
 accessible. The MCP tail may include earlier runs. Compare timestamps with
 the container start and finish times.
+
+Resource values require `server.view` in addition to `console.read`. A key
+with only log access gets `resources_withheld` and null limits and readings.
+`resources_unavailable` indicates missing measurements for an authorized
+viewer. Preserve nulls in your client. Zero is a measured value. The
+runtime check allows three seconds. A disk reading uses previously verified
+shared storage. It cannot launch a probe or execute a command in the game.
 
 ### Mods
 
