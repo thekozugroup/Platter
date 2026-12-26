@@ -685,6 +685,7 @@ export async function readServerProperties(serverId: string): Promise<Properties
       SERVER_PROPERTIES_FILE,
       MAX_PROPERTY_BYTES,
       timeout,
+      'internal',
     );
     if (sizeBytes > MAX_PROPERTY_BYTES) stream.destroy();
     checkSize(sizeBytes);

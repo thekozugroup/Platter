@@ -17,7 +17,7 @@ import {
 } from '../mods/registry.js';
 import { resolutionSchema, type InstalledMod, type Resolution } from '../mods/resolve.js';
 import { recordAudit } from './audit.js';
-import { type ModInstaller, planModInstall, withModChange } from './mods.js';
+import { canFinishInstall, type ModInstaller, planModInstall, withModChange } from './mods.js';
 
 /**
  * The human-approval gate.
@@ -640,7 +640,13 @@ async function approveOnCurrentFiles(
   // nothing either way, and "the loader changed under it" is a more useful thing to tell a
   // reviewer than "re-acknowledge a digest". Nothing is skipped by the reorder — an
   // unblocked retry still meets the drift gate before a byte is written.
-  if (!plan.resolution.installable) {
+  if (
+    !plan.resolution.installable &&
+    !(
+      proposal.snapshot.resolution.installable &&
+      canFinishInstall(plan.resolution, plan.context.installed, proposal.id)
+    )
+  ) {
     return {
       status: 'blocked',
       proposal,
@@ -679,7 +685,9 @@ async function approveOnCurrentFiles(
     // proposal that is still pending with no explanation. A *retryable* failure — the CDN was
     // down, the node was busy — leaves it pending, because burning a proposal over a network
     // blip would force the whole review round again.
-    const retryable = error instanceof PlatterError && error.retryable;
+    const retryable =
+      (error instanceof PlatterError && error.retryable) ||
+      (options.signal?.aborted && error === options.signal.reason);
     await save({
       ...proposal,
       status: retryable ? 'pending' : 'failed',
@@ -721,7 +729,9 @@ async function approveOnCurrentFiles(
       projectId: proposal.projectId,
       mod: proposal.title,
       version: plan.version.versionNumber,
-      dependencies: installed.length - 1,
+      dependencies: installed.filter(
+        (mod) => mod.source !== proposal.source || mod.projectId !== proposal.projectId,
+      ).length,
       acknowledgedDrift: drifted,
     },
     ip: options.ip ?? null,
@@ -735,8 +745,8 @@ async function approveOnCurrentFiles(
       targetType: 'server',
       targetId: server.id,
       targetName: server.name,
-      actorId: options.reviewerId,
-      actorName: options.reviewerName,
+      actorId: record.installedById,
+      actorName: record.installedByName,
       metadata: {
         kind: 'mod',
         path: `${record.target}/${record.filename}`,

@@ -7,14 +7,14 @@ import { withSnapshotGuard } from '../lib/restore-guard.js';
 import { withIdleServerLock } from './lifecycle.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import {
-  forgetInstalledMod,
   installAndRecord,
   MAX_TRACKED_MODS,
   safeModFilename,
   readModManifest,
   recordInstalledMod,
-  removeModFile,
+  uninstallAndForget,
 } from '../mods/install.js';
+import { verifyInstalledJars } from '../mods/verify.js';
 import {
   getModProvider,
   searchAllSources,
@@ -429,6 +429,29 @@ export interface ApplyOptions {
   signal?: AbortSignal;
 }
 
+/** A crash can leave every file recorded before the review is marked
+ * complete. Reconcile only files already attributed to this proposal. */
+export function canFinishInstall(
+  resolution: Resolution,
+  manifest: readonly InstalledMod[],
+  proposalId: string | null,
+) {
+  return (
+    !!proposalId &&
+    resolution.install.length === 0 &&
+    !resolution.problems.some((problem) => problem.severity === 'error') &&
+    resolution.satisfied.some((entry) =>
+      manifest.some(
+        (mod) =>
+          mod.proposalId === proposalId &&
+          mod.source === entry.source &&
+          mod.projectId === entry.projectId &&
+          mod.versionId === entry.version.versionId,
+      ),
+    )
+  );
+}
+
 /**
  * Downloads and records every entry in a resolved plan.
  *
@@ -444,13 +467,14 @@ async function applyResolution(
   resolution: Resolution,
   options: ApplyOptions,
 ): Promise<InstalledMod[]> {
+  const manifest = await readModManifest(server.id, true);
+  const entries = [...resolution.install, ...resolution.satisfied];
   if (
-    !resolution.installable ||
-    resolution.install.some((entry) => !versionBelongsTo(entry.version, entry))
+    (!resolution.installable && !canFinishInstall(resolution, manifest, options.proposalId)) ||
+    entries.some((entry) => !versionBelongsTo(entry.version, entry))
   ) {
     throw new PlatterError('conflict', 'That plan has unresolved problems and was not installed.');
   }
-  const manifest = await readModManifest(server.id, true);
   const previous = new Map(manifest.map((mod) => [modKey(mod.source, mod.projectId), mod]));
   const owners = new Map<string, string>();
   const claim = (key: string, target: string, filename: string) => {
@@ -463,7 +487,7 @@ async function applyResolution(
   for (const entry of manifest)
     claim(modKey(entry.source, entry.projectId), entry.target, entry.filename);
   const projects = new Set<string>();
-  for (const planned of resolution.install) {
+  for (const planned of entries) {
     const key = modKey(planned.source, planned.projectId);
     if (projects.has(key)) throw conflict('The installation plan contains a duplicate project.');
     projects.add(key);
@@ -471,7 +495,31 @@ async function applyResolution(
   }
   if (new Set([...projects, ...previous.keys()]).size > MAX_TRACKED_MODS)
     throw conflict('This server cannot track more than ' + MAX_TRACKED_MODS + ' mods.');
-  const installed: InstalledMod[] = [];
+  // A matching provider ID is only a hint. Check both the public artifact
+  // and the actual bytes before omitting a file from this installation.
+  const satisfied = resolution.satisfied.map((entry) => {
+    const mod = previous.get(modKey(entry.source, entry.projectId));
+    const file = entry.version.file;
+    if (
+      !mod ||
+      mod.versionId !== entry.version.versionId ||
+      mod.target !== entry.target ||
+      mod.filename !== safeModFilename(file.filename) ||
+      (file.sizeBytes !== 0 && mod.sizeBytes !== file.sizeBytes) ||
+      (!file.sha512 && !file.sha1) ||
+      (file.sha512 && file.sha512.toLowerCase() !== mod.sha512?.toLowerCase()) ||
+      (file.sha1 && file.sha1.toLowerCase() !== mod.sha1?.toLowerCase())
+    ) {
+      throw conflict(
+        'The recorded file for ' + entry.title + ' does not match the reviewed version.',
+      );
+    }
+    return mod;
+  });
+  await verifyInstalledJars(server.id, satisfied, options.signal);
+  const installed = satisfied.filter(
+    (mod) => options.proposalId && mod.proposalId === options.proposalId,
+  );
   for (const planned of resolution.install) {
     const superseded = previous.get(modKey(planned.source, planned.projectId));
     const replacing =
@@ -486,6 +534,7 @@ async function applyResolution(
         file: planned.version.file,
         signal: options.signal,
         previous: replacing ? superseded : undefined,
+        superseded: replacing ? undefined : superseded,
       },
       async (downloaded) => {
         const record: InstalledMod = {
@@ -508,27 +557,11 @@ async function applyResolution(
           installedByName: options.actorName,
           proposalId: options.proposalId,
         };
-        await recordInstalledMod(server.id, record);
+        await recordInstalledMod(server.id, record, superseded ?? null);
         return record;
       },
     );
     installed.push(saved);
-    if (superseded && !replacing) {
-      try {
-        await removeModFile(server.id, superseded.target, superseded.filename, superseded);
-      } catch (error) {
-        throw new PlatterError(
-          'conflict',
-          saved.filename +
-            ' was installed, but Platter could not remove the old ' +
-            superseded.target +
-            '/' +
-            superseded.filename +
-            '. Review both files before starting the server.',
-          { cause: error },
-        );
-      }
-    }
   }
 
   return installed;
@@ -548,25 +581,15 @@ export async function removeInstalledMod(
 ): Promise<InstalledMod> {
   return withModChange(server, async () => {
     const manifest = await readModManifest(server.id, true);
-    const match = manifest.find(
-      (mod) => mod.source === source && (mod.projectId === ref || mod.slug === ref),
-    );
+    const exact = manifest.find((mod) => mod.source === source && mod.projectId === ref);
+    const slugs = manifest.filter((mod) => mod.source === source && mod.slug === ref);
+    if (!exact && slugs.length > 1) {
+      throw conflict('Several projects share this slug. Choose the project by ID.');
+    }
+    const match = exact ?? slugs[0];
     if (!match) throw notFound('installed mod');
 
-    if (
-      manifest.some(
-        (other) =>
-          other !== match &&
-          other.target === match.target &&
-          other.filename.normalize('NFC').toLowerCase() ===
-            match.filename.normalize('NFC').toLowerCase(),
-      )
-    )
-      throw conflict(
-        match.filename + ' is also tracked by another project. Check the mod manifest.',
-      );
-    await removeModFile(server.id, match.target, match.filename, match);
-    const removed = await forgetInstalledMod(server.id, source, match.projectId);
+    const removed = await uninstallAndForget(server.id, match);
     if (!removed) throw notFound('installed mod');
     return removed;
   });

@@ -11,6 +11,8 @@
 //!   {"op":"delete","root":"/data/servers/srv_abc","paths":["a","b"]}
 //!   {"op":"removejar","root":"/data/servers/srv_abc","path":"mods/a.jar",
 //!    "expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}
+//!   {"op":"verifyjar","root":"/data/servers/srv_abc","entries":[
+//!    {"path":"mods/a.jar","expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}]}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
 //!   {"op":"roster","root":"/data/servers/srv_abc","scope":"players"}
 //!   {"op":"list","root":"/data/servers/srv_abc","directory":"world","search":"",
@@ -44,6 +46,9 @@
 //! mandatory for replacement and forbidden for createOnly. Verified writes
 //! additionally return both computed digests. Removejar returns {removed,
 //! warning?} and never removes a directory or follows a link.
+//! Verifyjar reads 1..64 existing artifacts, at most 2 GiB combined. Sizes
+//! must be known. Check data.verified, not just ok: a missing or changed
+//! entry returns {verified:false,index} with its zero-based request index.
 //!
 //! Mkdir, rename and copy require a new destination and return its metadata
 //! {type,sizeBytes,mode,modifiedMs,text,warning?}. Copy rejects links. Rename
@@ -105,6 +110,11 @@ enum Request {
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Write(storage::stream::WriteOptions),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Verifyjar {
+        root: PathBuf,
+        entries: Vec<storage::jar::Entry>,
+    },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Removejar {
         root: PathBuf,
@@ -193,6 +203,8 @@ enum Output {
     Deleted(storage::edit::Deleted),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Removed(storage::jar::Removed),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Verification(storage::jar::Verification),
 }
 
 #[derive(Default, Serialize)]

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testPaths } from '../../test/setup.js';
@@ -44,6 +44,7 @@ vi.mock('../modrinth.js', () => ({
 }));
 
 const { prisma } = await import('../../db.js');
+const { serverDataDir } = await import('../../lib/paths.js');
 const { resetModProviders } = await import('../registry.js');
 const { readModManifest, recordInstalledMod } = await import('../install.js');
 const proposals = await import('../../services/proposals.js');
@@ -490,6 +491,101 @@ describe('approve', () => {
     expect((await proposals.getProposal(SERVER_ID, proposal.id)).status).toBe('approved');
   });
 
+  it.each(['unchanged', 'deleted', 'replaced', 'wrong record'] as const)(
+    'rechecks a previously installed JAR on retry when it is %s',
+    async (state) => {
+      const row = await server();
+      const proposal = await propose();
+      serveJar
+        .mockResolvedValueOnce(new Response(JAR))
+        .mockResolvedValueOnce(new Response(null, { status: 503 }));
+      await expect(proposals.approve(row, proposal.id, REVIEWER)).rejects.toMatchObject({
+        retryable: true,
+      });
+      expect((await proposals.getProposal(SERVER_ID, proposal.id)).status).toBe('pending');
+      const [first] = await readModManifest(SERVER_ID);
+      expect(first?.projectId).toBe('carpet');
+      const jar = path.join(serverDataDir(SERVER_ID), first!.target, first!.filename);
+      if (state === 'deleted') await rm(jar);
+      if (state === 'replaced') await writeFile(jar, Buffer.alloc(JAR.length));
+      if (state === 'wrong record')
+        await recordInstalledMod(SERVER_ID, { ...first!, target: 'plugins' });
+      serveJar.mockClear();
+      const attempt = proposals.approve(row, proposal.id, REVIEWER);
+      if (state === 'unchanged') {
+        expect((await attempt).installed.map((entry) => entry.projectId)).toEqual([
+          'carpet',
+          'fabric-api',
+        ]);
+        expect(serveJar).toHaveBeenCalledTimes(1);
+      } else {
+        await expect(attempt).rejects.toMatchObject({ code: 'conflict' });
+        expect(serveJar).not.toHaveBeenCalled();
+        expect(await readModManifest(SERVER_ID)).toHaveLength(1);
+      }
+    },
+  );
+
+  it('reconciles a completed install whose proposal acknowledgement was interrupted', async () => {
+    const row = await server();
+    const proposal = await propose();
+    await applyResolution(row, proposal.snapshot.resolution, {
+      actorId: OWNER_ID,
+      actorName: 'Ada',
+      proposalId: proposal.id,
+    });
+    serveJar.mockClear();
+    const outcome = await proposals.approve(row, proposal.id, REVIEWER);
+    expect(outcome.status).toBe('installed');
+    expect(outcome.installed).toHaveLength(2);
+    expect(serveJar).not.toHaveBeenCalled();
+    expect((await proposals.getProposal(row.id, proposal.id)).status).toBe('approved');
+  });
+
+  it('leaves an interrupted CDN response retryable without publishing partial bytes', async () => {
+    const proposal = await propose();
+    let first = true;
+    const response = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (first) controller.enqueue(new Uint8Array([1, 2, 3]));
+        else controller.error(new Error('network interrupted'));
+        first = false;
+      },
+    });
+    serveJar.mockResolvedValueOnce(new Response(response));
+    await expect(proposals.approve(await server(), proposal.id, REVIEWER)).rejects.toMatchObject({
+      code: 'service_unavailable',
+      retryable: true,
+    });
+    expect(await readModManifest(SERVER_ID)).toEqual([]);
+    expect((await proposals.getProposal(SERVER_ID, proposal.id)).status).toBe('pending');
+    await expect(proposals.approve(await server(), proposal.id, REVIEWER)).resolves.toMatchObject({
+      status: 'installed',
+    });
+  });
+
+  it('prefers a project ID to a colliding slug and refuses ambiguous slug removal', async () => {
+    const row = await server();
+    const proposal = await propose();
+    const [a, b] = await applyResolution(row, proposal.snapshot.resolution, {
+      actorId: OWNER_ID,
+      actorName: 'Ada',
+      proposalId: null,
+    });
+    if (!a || !b) throw new Error('Missing fixtures');
+    await recordInstalledMod(SERVER_ID, { ...a, slug: 'duplicate' });
+    await recordInstalledMod(SERVER_ID, { ...b, slug: 'duplicate' });
+    await expect(removeInstalledMod(row, 'modrinth', 'duplicate')).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    await recordInstalledMod(SERVER_ID, { ...a, slug: b.projectId });
+    await recordInstalledMod(SERVER_ID, b);
+    await expect(removeInstalledMod(row, 'modrinth', b.projectId)).resolves.toMatchObject({
+      projectId: b.projectId,
+    });
+    expect(await readModManifest(SERVER_ID)).toMatchObject([{ projectId: a.projectId }]);
+  });
+
   it('audits the approval and every file it wrote', async () => {
     const proposal = await propose();
     await proposals.approve(await server(), proposal.id, REVIEWER);
@@ -780,8 +876,6 @@ describe('serialized mod changes', () => {
   });
 
   it('keeps the installation record if a JAR changed on disk', async () => {
-    const { writeFile } = await import('node:fs/promises');
-    const { serverDataDir } = await import('../../lib/paths.js');
     const proposal = await propose();
     const row = await server();
     await applyResolution(row, proposal.snapshot.resolution, options);

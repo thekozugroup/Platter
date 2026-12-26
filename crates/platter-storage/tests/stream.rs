@@ -579,3 +579,94 @@ fn revisions_reject_disallowed_options_and_do_not_hash_large_files() {
     assert_eq!(path.metadata().unwrap().len(), length);
     f.clean();
 }
+
+fn verify(f: &Files, entries: Value) -> Value {
+    let request = json!({"op":"verifyjar","root":f.root, "entries":entries});
+    let (result, extra) = finish(begin(request), &[]);
+    assert!(extra.is_empty());
+    assert!(!result.to_string().contains(".jar"));
+    result
+}
+
+#[test]
+fn verifyjar_checks_both_hashes_and_rejects_missing_or_unsafe_files_without_mutation() {
+    let f = Files::new();
+    fs::create_dir(f.root.join("mods")).unwrap();
+    fs::create_dir(f.root.join("plugins")).unwrap();
+    let one = f.root.join("plugins/ok.jar");
+    let two = f.root.join("mods/retry.jar");
+    let data = vec![42; 128 * 1024 + 5];
+    fs::write(&one, b"first").unwrap();
+    fs::write(&two, &data).unwrap();
+    let mut request = json!([
+       {"path":"plugins/ok.jar","expected":fingerprint(b"first")},
+       {"path":"mods/retry.jar","expected":fingerprint(&data)}
+    ]);
+    request[0]["expected"]["sha512"] = Value::Null;
+    let check = |entries: &Value, expected: Value| {
+        assert_eq!(
+            verify(&f, entries.clone()),
+            json!({"ok":true,"data":expected})
+        );
+    };
+    check(&request, json!({"verified":true}));
+    let bad = json!({"verified":false,"index":1});
+    for algorithm in ["sha512", "sha1"] {
+        let mut wrong = request.clone();
+        wrong[1]["expected"][algorithm] = fingerprint(b"wrong")[algorithm].clone();
+        check(&wrong, bad.clone());
+    }
+    let mut changed = data.clone();
+    *changed.last_mut().unwrap() = 0;
+    fs::write(&two, &changed).unwrap();
+    check(&request, bad.clone());
+    assert_eq!(fs::read(&two).unwrap(), changed);
+    fs::remove_file(&two).unwrap();
+    check(&request, bad.clone());
+    assert!(!two.exists());
+    let outside = f.tmp.path().join("outside");
+    fs::write(&outside, &data).unwrap();
+    fs::hard_link(&outside, &two).unwrap();
+    check(&request, bad.clone());
+    fs::remove_file(&two).unwrap();
+    symlink(&outside, &two).unwrap();
+    check(&request, bad.clone());
+    fs::remove_file(&two).unwrap();
+    fs::create_dir(&two).unwrap();
+    check(&request, bad);
+    assert_eq!(fs::read(&one).unwrap(), b"first");
+    assert_eq!(fs::read(&outside).unwrap(), data);
+    assert_eq!(fs::read_dir(&f.root).unwrap().count(), 2);
+}
+
+#[test]
+fn verifyjar_bounds_the_entire_job_before_reading_the_first_file() {
+    let f = Files::new();
+    let mut item = json!({"path":"mods/test.jar","expected":fingerprint(b"abc")});
+    let mut batch = Vec::new();
+    item["expected"]["sizeBytes"] = json!(256 * 1024 * 1024);
+    for index in 0..9 {
+        item["path"] = json!(format!("mods/{index}.jar"));
+        batch.push(item.clone());
+    }
+    assert_eq!(verify(&f, json!(batch))["code"], "payload_too_large");
+    for invalid in [
+        json!([]),
+        json!([item, item]),
+        json!(vec![item.clone(); 65]),
+    ] {
+        assert_eq!(verify(&f, invalid)["code"], "bad_request");
+    }
+    for size in [0, 256 * 1024 * 1024 + 1] {
+        item["expected"]["sizeBytes"] = json!(size);
+        assert_eq!(verify(&f, json!([item]))["code"], "bad_request");
+    }
+    item["expected"] = fingerprint(b"abc");
+    item["path"] = json!("../mods/a.jar");
+    assert_eq!(verify(&f, json!([item]))["code"], "bad_request");
+    item["path"] = json!("mods/example.jar");
+    item["expected"]["sha1"] = json!("not-a-hash");
+    assert_eq!(verify(&f, json!([item]))["code"], "bad_request");
+    assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
+    f.clean();
+}

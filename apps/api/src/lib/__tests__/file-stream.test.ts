@@ -2,20 +2,25 @@ import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
 import { expect, it, vi } from 'vitest';
-import { writeNativeFile } from '../file-stream.js';
+import { UnconfirmedWrite, writeNativeFile } from '../file-stream.js';
 
 vi.mock('node:child_process', async (load) => ({
   ...(await load<Record<string, unknown>>()),
   spawn: vi.fn(),
 }));
 
-it('keeps the acknowledgement channel open if a client leaves after the commit frame', async () => {
+function worker() {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
     stdout: new PassThrough(),
     kill: vi.fn(),
   });
   vi.mocked(spawn).mockReturnValueOnce(child as unknown as ReturnType<typeof spawn>);
+  return child;
+}
+
+it('keeps the acknowledgement channel open if a client leaves after the commit frame', async () => {
+  const child = worker();
   const controller = new AbortController();
   const data = { sizeBytes: 4, mode: '0600', modifiedMs: 1000, text: true };
   const chunks: Buffer[] = [];
@@ -34,4 +39,46 @@ it('keeps the acknowledgement channel open if a client leaves after the commit f
   child.emit('close', 0);
   await expect(result).resolves.toEqual(data);
   expect(child.kill).not.toHaveBeenCalled();
+});
+
+it('bounds a stalled acknowledgement without reporting a definite rejection', async () => {
+  vi.useFakeTimers();
+  try {
+    const child = worker();
+    child.stdin.resume();
+    const finished = once(child.stdin, 'finish');
+    const result = writeNativeFile(
+      { root: '/servers/srv_test', path: 'note', createOnly: true },
+      'text',
+    );
+    const check = expect(result).rejects.toBeInstanceOf(UnconfirmedWrite);
+    await finished;
+    await vi.advanceTimersByTimeAsync(300_001);
+    const stopped = child.stdout.destroyed;
+    await vi.advanceTimersByTimeAsync(5_001);
+    child.emit('close', null);
+    await check;
+    expect(stopped).toBe(true);
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('distinguishes a lost acknowledgement from a verified rejection', async () => {
+  for (const lost of [false, true]) {
+    const child = worker();
+    const finished = once(child.stdin, 'finish');
+    child.stdin.resume();
+    const result = writeNativeFile(
+      { root: '/servers/srv_test', path: 'note', createOnly: true },
+      'text',
+    );
+    await finished;
+    if (lost) child.stdout.end();
+    else child.stdout.end('{"ok":false,"code":"conflict","message":"File changed."}\n');
+    child.emit('close', lost ? 1 : 0);
+    if (lost) await expect(result).rejects.toBeInstanceOf(UnconfirmedWrite);
+    else await expect(result).rejects.toMatchObject({ code: 'conflict' });
+  }
 });

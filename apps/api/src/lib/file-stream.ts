@@ -9,11 +9,16 @@ import { workerPool } from './worker-pool.js';
 // Keep interactive transfers separate from backups and the small writes needed
 // to start a game. Slow clients must never consume all of those slots.
 const reads = workerPool(8, 32, 'Too many file downloads are pending.');
+// JAR rollback and manifest reads cannot wait behind a browser holding an
+// upload or download open. Neither pool is exposed to interactive transfers.
+const internalReads = workerPool(4, 16, 'Too many server files are being checked.');
+const jars = workerPool(4, 12, 'Too many mods are being saved.');
 const uploads = workerPool(4, 12, 'Too many uploads are pending.');
 const configs = workerPool(2, 32, 'Too many server configurations are pending.');
 const MAX_HEADER = 16 * 1024;
 const MAX_FRAME = 1024 * 1024;
 const IDLE_MS = 120_000;
+const COMMIT_MS = 300_000;
 const readSchema = z.object({
   sizeBytes: z.number().int().nonnegative().safe(),
   bytes: z.number().int().nonnegative().safe(),
@@ -45,6 +50,7 @@ function start(signal?: AbortSignal) {
   let failed = false;
   let sealed = false;
   let reap: NodeJS.Timeout | undefined;
+  let acknowledgement: NodeJS.Timeout | undefined;
   const idle = setTimeout(stop, IDLE_MS).unref();
   function stop() {
     if (closed || reap) return;
@@ -69,6 +75,7 @@ function start(signal?: AbortSignal) {
       closed = true;
       clearTimeout(idle);
       clearTimeout(reap);
+      clearTimeout(acknowledgement);
       signal?.removeEventListener('abort', stop);
       resolve(code === 0 && !failed);
     });
@@ -86,6 +93,9 @@ function start(signal?: AbortSignal) {
       if (failed || closed) throw nativeUnavailable();
       sealed = true;
       clearTimeout(idle);
+      // Slow disks have their own deadline. A stalled worker is always
+      // treated as unconfirmed and must exit before the guard is released.
+      acknowledgement = setTimeout(stop, COMMIT_MS).unref();
       signal?.removeEventListener('abort', stop);
     },
     get sealed() {
@@ -125,8 +135,9 @@ export async function readNativeFile(
   path: string,
   maxBytes: number | null,
   signal?: AbortSignal,
+  purpose: 'download' | 'internal' = 'download',
 ) {
-  const release = await reads.acquire(signal);
+  const release = await (purpose === 'internal' ? internalReads : reads).acquire(signal);
   let job: Job;
   try {
     job = start(signal);
@@ -175,6 +186,18 @@ export async function readNativeFile(
     await done;
     signal?.throwIfAborted();
     throw error instanceof PlatterError ? error : nativeUnavailable(error);
+  }
+}
+
+/** A lost acknowledgement is not evidence that publication failed. Callers
+ * updating a second file must reconcile both before attempting compensation. */
+export class UnconfirmedWrite extends PlatterError {
+  constructor(relative: string, cause?: unknown) {
+    super(
+      'service_unavailable',
+      'Could not confirm the write to ' + relative + '. Check the file before trying again.',
+      { retryable: false, cause },
+    );
   }
 }
 
@@ -255,6 +278,9 @@ async function publish(job: Job, source: Upload, target: Destination, signal?: A
     return data;
   } catch (error) {
     if (!job.sealed) signal?.throwIfAborted();
+    if (job.sealed && (!(error instanceof PlatterError) || error.code === 'service_unavailable')) {
+      throw new UnconfirmedWrite(target.path, error);
+    }
     if (sourceError) throw sourceError;
     throw error instanceof PlatterError ? error : nativeUnavailable(error);
   } finally {
@@ -273,7 +299,7 @@ export function writeNativeFile(
   content: string | Upload,
   signal?: AbortSignal,
 ) {
-  const pool = target.blueprint ? configs : uploads;
+  const pool = target.jar ? jars : target.blueprint ? configs : uploads;
   return pool(async () => {
     const source = typeof content === 'string' ? Readable.from([Buffer.from(content)]) : content;
     return publish(start(signal), source, target, signal);

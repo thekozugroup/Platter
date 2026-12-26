@@ -160,6 +160,9 @@ pub fn run(request: Request) -> Result<Output> {
     match request {
         Request::List(options) => return list::read(options).map(Output::List),
         Request::Roster { root, scope } => return roster::read(&root, scope).map(Output::Roster),
+        Request::Verifyjar { root, entries } => {
+            return jar::verify(&root, &entries).map(Output::Verification);
+        }
         Request::Removejar {
             root,
             path,

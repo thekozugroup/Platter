@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 /**
  * The download boundary.
@@ -28,8 +28,15 @@ process.env['DATA_DIR'] = path.join(workdir, 'data');
 process.env['DATABASE_URL'] = `file:${path.join(workdir, 'unused.db')}`;
 process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
 
-const { installModFile, installAndRecord, removeModFile, readModManifest, recordInstalledMod } =
-  await import('../install.js');
+const streams = await import('../../lib/file-stream.js');
+const {
+  installModFile,
+  installAndRecord,
+  uninstallAndForget,
+  removeModFile,
+  readModManifest,
+  recordInstalledMod,
+} = await import('../install.js');
 import type { ModFile } from '../registry.js';
 
 afterAll(async () => {
@@ -367,4 +374,101 @@ it('does not overwrite a damaged manifest when another install is recorded', asy
   expect(await readModManifest(serverId)).toHaveLength(1);
   await expect(recordInstalledMod(serverId, oldJar())).rejects.toMatchObject({ code: 'conflict' });
   expect(await readFile(file, 'utf8')).toBe(raw);
+});
+
+describe('recovery across JAR and manifest writes', () => {
+  it('preserves the old copy when the manifest was published but its acknowledgement was lost', async () => {
+    const initial = request('srv_jar_lost_ack');
+    const { root, jar, backupNames } = await fixture(initial.serverId);
+    await recordInstalledMod(initial.serverId, oldJar());
+    const controller = new AbortController();
+    await expect(
+      installAndRecord(
+        { ...initial, previous: oldJar(), signal: controller.signal },
+        async (file) => {
+          // Model the worker losing its output immediately after the manifest rename.
+          const record = {
+            ...oldJar(),
+            versionId: 'v2',
+            sizeBytes: file.sizeBytes,
+            sha512: file.sha512,
+            sha1: file.sha1,
+          };
+          await recordInstalledMod(initial.serverId, record, oldJar());
+          controller.abort();
+          throw new streams.UnconfirmedWrite('.platter/mods.json');
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'service_unavailable', retryable: false });
+    expect(await readFile(jar, 'utf8')).toEqual(BODY);
+    expect(await readModManifest(initial.serverId)).toMatchObject([
+      { versionId: 'v2', sha512: SHA512 },
+    ]);
+    const names = await backupNames();
+    expect(names).toHaveLength(1);
+    const backup = path.join(path.dirname(root), names[0]!);
+    const marker = await readFile(path.join(backup, 'operation.json'), 'utf8');
+    expect(JSON.parse(marker)).toMatchObject({
+      serverId: initial.serverId,
+      before: { path: 'mods/' + base.filename, sha512: oldJar().sha512 },
+      after: { path: 'mods/' + base.filename, sha512: SHA512 },
+    });
+    expect(marker).not.toContain('https://');
+    expect(await readFile(path.join(backup, 'mods', base.filename), 'utf8')).toBe('old');
+    await rm(backup, { recursive: true });
+  });
+
+  it('restores an uninstalled file if another writer changes the manifest before publication', async () => {
+    const id = 'srv_jar_uninstall_race';
+    const { root, jar, backupNames } = await fixture(id);
+    const record = oldJar();
+    await recordInstalledMod(id, record);
+    const pathOnDisk = path.join(root, '.platter/mods.json');
+    const edited = JSON.stringify({ version: 1, mods: [{ ...record, title: 'Renamed' }] });
+    const write = streams.writeNativeFile;
+    const spy = vi.spyOn(streams, 'writeNativeFile').mockImplementation(async (dest, ...args) => {
+      if (dest.path === '.platter/mods.json') await writeFile(pathOnDisk, edited);
+      return write(dest, ...args);
+    });
+    try {
+      await expect(uninstallAndForget(id, record)).rejects.toThrow('undone');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await readFile(pathOnDisk, 'utf8')).toBe(edited);
+    expect(await readFile(jar, 'utf8')).toBe('old');
+    expect(await backupNames()).toEqual([]);
+  });
+
+  it('does not replace another installation record added during a fetch', async () => {
+    const id = 'srv_jar_conflicting_record';
+    await recordInstalledMod(id, oldJar());
+    for (const expected of [null, { ...oldJar(), versionId: 'another' }]) {
+      await expect(recordInstalledMod(id, oldJar(), expected)).rejects.toMatchObject({
+        code: 'conflict',
+      });
+    }
+    expect(await readModManifest(id)).toMatchObject([{ versionId: 'v1' }]);
+  });
+
+  it('checks the old JAR before installing an update with a new filename', async () => {
+    const initial = request('srv_jar_rename_update');
+    const { root, jar, backupNames } = await fixture(initial.serverId);
+    await writeFile(jar, 'manual edit');
+    const fetch = vi.fn(initial.fetch);
+    await expect(
+      installAndRecord(
+        {
+          ...initial,
+          fetch,
+          file: { ...base, filename: 'v2.jar' },
+          superseded: oldJar(),
+        },
+        async () => oldJar(),
+      ),
+    ).rejects.toMatchObject({ code: 'conflict' });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await readdir(path.join(root, 'mods'))).toEqual([base.filename]);
+    expect(await backupNames()).toEqual([]);
+  });
 });

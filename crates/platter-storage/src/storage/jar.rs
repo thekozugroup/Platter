@@ -11,7 +11,7 @@ use sha2::{Digest, Sha512};
 use std::fs::{File, Permissions};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const INVALID: Error = Error::new(
@@ -184,6 +184,89 @@ pub(super) fn verify_file(mut file: File, expected: &Fingerprint) -> Result<Stat
         return Err(CHANGED_FILE);
     }
     Ok(initial)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Entry {
+    path: PathBuf,
+    expected: Fingerprint,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Verification {
+    verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<usize>,
+}
+
+impl Verification {
+    fn failed(index: usize, error: Error) -> Result<Self> {
+        match error.code {
+            "not_found" | "bad_request" | "conflict" => Ok(Self {
+                verified: false,
+                index: Some(index),
+            }),
+            _ => Err(error),
+        }
+    }
+}
+
+/// A retry may skip a dependency only if the exact file is still present.
+/// Validate the whole request before hashing, then revisit each name so a
+/// file swapped out while checking later entries cannot pass on its old hash.
+pub(super) fn verify(root: &Path, entries: &[Entry]) -> Result<Verification> {
+    if !(1..=64).contains(&entries.len()) {
+        return Err(Error::REQUEST);
+    }
+    let mut paths = std::collections::HashSet::new();
+    let mut bytes = 0;
+    for entry in entries {
+        validate(&entry.path)?;
+        entry.expected.check().map_err(|_| Error::REQUEST)?;
+        if entry.expected.size_bytes == 0 || !paths.insert(&entry.path) {
+            return Err(Error::REQUEST);
+        }
+        bytes += entry.expected.size_bytes;
+    }
+    if bytes > 2 * 1024 * 1024 * 1024 {
+        return Err(Error::new(
+            "payload_too_large",
+            "Verify at most 2 GiB of JARs at a time.",
+        ));
+    }
+    let live = match browser::server(root) {
+        Ok(dir) => dir,
+        Err(error) => return Verification::failed(0, error),
+    };
+    let mut checked = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let check = browser::source(&live, &entry.path).and_then(|(file, info)| {
+            if !info.is_file() {
+                return Err(INVALID);
+            }
+            verify_file(file, &entry.expected)
+        });
+        match check {
+            Ok(info) => checked.push(info),
+            Err(error) => return Verification::failed(index, error),
+        }
+    }
+    let current = match browser::server(root) {
+        Ok(dir) => dir,
+        Err(error) => return Verification::failed(0, error),
+    };
+    for (index, (entry, old)) in entries.iter().zip(checked).enumerate() {
+        match browser::source(&current, &entry.path) {
+            Ok((file, _)) if stream::unchanged(&old, &fs::fstat(&file)?) => (),
+            Ok(_) => return Verification::failed(index, CHANGED),
+            Err(error) => return Verification::failed(index, error),
+        }
+    }
+    Ok(Verification {
+        verified: true,
+        index: None,
+    })
 }
 
 #[derive(Default, Serialize)]
