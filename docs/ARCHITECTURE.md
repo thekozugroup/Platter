@@ -141,6 +141,11 @@ file fails the view so stale privileges are never inferred from an empty list.
   an identity for the synced stage. After checking the game process, the API
   asks Rust to promote that exact file or discard it. A running game can
   still change files between reads. Stop it for a consistent backup.
+- The [backup inventory](../crates/platter-storage/src/storage/inventory.rs)
+  compares database records with directory entries. At most two checks run
+  at once, one per server. A writer cancels the active check. Before
+  returning the report, the worker rechecks file metadata and the API
+  rereads the server and records. An observed change invalidates the scan.
 - A manual verification shares an archive worker slot with backups and
   restores. It reads the archive without opening the live directory. Only
   one check per server can run at once. The API rechecks the backup record

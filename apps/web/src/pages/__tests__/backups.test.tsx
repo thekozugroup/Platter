@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Backup } from '@platter/shared';
-import { api } from '@/lib/api-client';
+import { api, ApiError } from '@/lib/api-client';
 import { createQueryClient, queryKeys } from '@/lib/query';
 import { BackupsPage } from '@/pages/server/BackupsPage';
 
@@ -71,6 +71,139 @@ const read = 'backups.read';
 const restore = 'backups.restore';
 const create = 'backups.create';
 const manage = 'backups.delete';
+
+describe('Backup storage', () => {
+  const base = {
+    checkedAt: '2026-05-08T12:00:00.000Z',
+    complete: true,
+    checkedBackups: 1,
+    recognizedFiles: 1,
+    issues: [],
+  };
+  const button = () => screen.findByRole('button', { name: 'Check storage' });
+
+  it('lets a reader check missing and leftover archives without verifying or deleting them', async () => {
+    const { get, user, post, remove } = setup([read], [archive('bak_a')]);
+    const check = await button();
+    expect(get).toHaveBeenCalledTimes(1);
+    get.mockResolvedValueOnce({
+      ...base,
+      complete: false,
+      recognizedFiles: 2,
+      issues: [
+        {
+          backupId: 'bak_a',
+          file: 'archive',
+          reason: 'missing',
+          sizeBytes: null,
+          expectedSizeBytes: 100,
+        },
+        {
+          backupId: 'bak_b',
+          file: 'partial',
+          reason: 'partial',
+          sizeBytes: 1,
+          expectedSizeBytes: null,
+        },
+        {
+          backupId: 'bak_c',
+          file: 'archive',
+          reason: 'size_mismatch',
+          sizeBytes: 10,
+          expectedSizeBytes: 110,
+        },
+      ],
+    });
+    await user.click(check);
+    expect(get).toHaveBeenLastCalledWith(
+      '/servers/srv_a/backups/storage',
+      expect.objectContaining({ signal: expect.any(AbortSignal), cache: 'no-store' }),
+    );
+    expect(await screen.findByText('Incomplete check · 3 issues shown')).toBeVisible();
+    const list = screen.getByRole('list', { name: 'Storage issues' });
+    expect(list).toHaveAttribute('tabindex', '0');
+    expect(list).toHaveTextContent('Archive missing');
+    expect(list).toHaveTextContent('Snapshot bak_a');
+    expect(list).toHaveTextContent('bak_b.tar.gz.part');
+    expect(list).toHaveTextContent('1 byte');
+    expect(list).toHaveTextContent('10 bytes · expected 110 bytes');
+    expect(screen.getByText(/at least 2 files found/)).toBeVisible();
+    expect(screen.queryByText('No storage issues found')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Hide report' }));
+    expect(check).toHaveFocus();
+    expect(screen.queryByText('bak_b.tar.gz.part')).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it('can inspect an empty list and never calls an incomplete or malformed response clean', async () => {
+    const { user, get } = setup([read], []);
+    const check = await button();
+    get.mockResolvedValueOnce({ ...base, checkedBackups: 0, recognizedFiles: 0, complete: false });
+    await user.click(check);
+    expect(await screen.findByText('Incomplete check')).toBeVisible();
+    expect(screen.getByText(/no backups yet/i)).toBeVisible();
+    get.mockResolvedValueOnce({ ...base, issues: [{ backupId: 'other/unrelated/file' }] });
+    await user.click(check);
+    expect(await screen.findByText(/invalid storage report/i)).toBeVisible();
+    expect(screen.queryByText('No storage issues found')).toBeNull();
+    get.mockResolvedValueOnce({ ...base, checkedBackups: 0, recognizedFiles: 0 });
+    await user.click(check);
+    expect(await screen.findByText('No storage issues found')).toBeVisible();
+    expect(screen.getByText(/open its menu and choose Verify archive/)).toBeVisible();
+  });
+
+  it('ignores delayed responses after cancellation, a row change and permission loss', async () => {
+    const { get, user, client, update } = setup([read]);
+    const check = await button();
+    let resolve!: (value: unknown) => void;
+    get.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolve = r;
+        }),
+    );
+    await user.click(check);
+    const first = get.mock.calls.at(-1)?.[1]?.signal;
+    await user.click(await screen.findByRole('button', { name: 'Cancel check' }));
+    expect(first?.aborted).toBe(true);
+    expect(check).toHaveFocus();
+    get.mockResolvedValueOnce({ ...base, complete: false });
+    await user.click(check);
+    resolve(base);
+    expect(await screen.findByText('Incomplete check')).toBeVisible();
+    expect(screen.queryByText('No storage issues found')).toBeNull();
+    client.setQueryData(queryKeys.backups.all('srv_a'), { data: [archive('bak_new')] });
+    await waitFor(() => expect(screen.queryByText('Incomplete check')).toBeNull());
+    get.mockImplementationOnce(() => new Promise(() => {}));
+    await user.click(await button());
+    const active = get.mock.calls.at(-1)?.[1]?.signal;
+    expect(active?.aborted).toBe(false);
+    update([]);
+    await waitFor(() => expect(active?.aborted).toBe(true));
+    expect(screen.queryByRole('button', { name: 'Check storage' })).toBeNull();
+  });
+
+  it('waits for writes and explains conflicts and rate limits with an explicit retry', async () => {
+    const { get, client, user } = setup([read], [{ ...archive(), status: 'running' }]);
+    expect(await button()).toBeDisabled();
+    client.setQueryData(queryKeys.backups.all('srv_a'), { data: [archive()] });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Check storage' })).toBeEnabled(),
+    );
+    const check = await button();
+    for (const [status, message] of [
+      [409, /storage is busy or the backups changed/i],
+      [429, /wait a minute/i],
+      [403, /no longer have permission/i],
+    ] as const) {
+      get.mockRejectedValueOnce(new ApiError({ status, code: 'conflict', message: 'ignored' }));
+      await user.click(check);
+      expect(await screen.findByText(message)).toBeVisible();
+    }
+    expect(get).toHaveBeenCalledTimes(4);
+  });
+});
 
 describe('Server backups', () => {
   it('keeps read-only downloads available and hides cached data when access changes', async () => {

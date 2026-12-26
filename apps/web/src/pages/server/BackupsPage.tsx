@@ -8,6 +8,7 @@ import { MoreVertical } from 'pixelarticons/react/MoreVertical.js';
 import { Shield } from 'pixelarticons/react/Shield.js';
 import { Reload } from 'pixelarticons/react/Reload.js';
 import { Unlock } from 'pixelarticons/react/Unlock.js';
+import { BackupStorageCheck } from '@/components/servers/backup-storage';
 import { BackupPack, backupPin } from '@/components/servers/backup-pack';
 import { EmptyState } from '@/components/common/empty-state';
 import { ErrorState } from '@/components/common/error-state';
@@ -308,6 +309,14 @@ function ServerBackups() {
             onRetry={() => void backups.refetch()}
             title="Could not list the backups"
             variant="inline"
+          />
+        ) : null}
+
+        {canRead && backups.isSuccess ? (
+          <BackupStorageCheck
+            serverId={server.id}
+            rows={rows}
+            busy={busy || restoring || create.isPending || remove.isPending}
           />
         ) : null}
 

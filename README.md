@@ -78,7 +78,7 @@ then rerun the original command from the updated checkout.
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | Run games           | Allocate ports and memory, watch startup in the live console, and [schedule actions](docs/DEPLOYMENT.md#running-schedules). |
 | Manage files        | Browse large folders, upload a world before first boot, edit configuration and extract ZIP or tar archives.                 |
-| Protect worlds      | Schedule and lock backups, verify an archive while the game runs, and stage a restore before replacing files.               |
+| Protect worlds      | Schedule and lock backups, [check storage](docs/DEPLOYMENT.md#check-backup-storage), verify archives and stage a restore.   |
 | Monitor a host      | Inspect CPU, memory, disk and network history. Check node capacity before adding another server.                            |
 | Share access        | Grant permissions per server and review actions in the audit log.                                                           |
 | Connect other tools | Use the REST API at `/api/v1`, interactive documentation at `/docs` or a [scoped MCP client](docs/MCP.md).                  |

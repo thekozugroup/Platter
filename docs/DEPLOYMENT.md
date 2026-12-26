@@ -354,6 +354,13 @@ After a panel restart, Platter checks interrupted backup runs against their
 saved results. If it cannot confirm an outcome, check **Backups** and the
 console before trying again. Platter never replays an interrupted command.
 
+When several people manage a server, the panel checks that the action,
+command and timing still match what you saw before running, editing,
+pausing or deleting a schedule. Refresh after a conflict and review the
+new settings. API clients can send the schedule's `revision` in the
+`X-Platter-Schedule-Revision` header on PATCH, DELETE and POST to `/run`.
+Ordinary run history and the next run time leave the revision unchanged.
+
 ### Automatic backup retention
 
 Each server keeps its 10 newest unlocked, completed automatic backups. Failed
@@ -365,6 +372,29 @@ All records count toward the 50-backup limit per server. At the limit, a
 scheduled job can replace an unlocked failed automatic record. If there is
 no such record, free a slot before the next run. Download and verify copies
 you need before deleting them.
+
+---
+
+## Check backup storage
+
+After a restart or an interrupted backup, open **Backups** and select
+**Check storage**. It works even when the list is empty. The check compares
+file names, types and sizes to the panel's records without opening archives or
+changing files. Older records can lack a size. Use **Verify archive** from
+a completed backup's menu to check its contents.
+
+| Finding                                              | What to do                                                                                          |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Missing archive or different size                    | Check the backup volume and its mount. Find a known good copy before attempting a restore.          |
+| Unfinished archive (`.part`)                         | Confirm no worker is still writing it. Preserve the file while you investigate the interrupted job. |
+| Archive for a failed backup or a file with no record | Save a separate copy. The panel cannot vouch for the file or restore it by name.                    |
+| Entry Platter cannot open safely                     | Inspect the path, ownership, links and mounts on the host.                                          |
+| Incomplete check                                     | Retry after active jobs finish. On a large directory, inspect the remaining files on the host.      |
+
+Host operators can find these files under the server ID in the backup
+directory. The check only recognises Platter archive names. It cannot tell
+when a same-size file has been replaced or whether a game will load a world.
+Starting a backup, deletion or restore takes priority over an active check.
 
 ---
 

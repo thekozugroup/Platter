@@ -575,6 +575,14 @@ window of 500 lines and an empty environment. A five-second startup deadline
 and a separate 250 ms matching deadline keep a slow search off the API event
 loop. Results identify partial scans.
 
+**Backup storage checks.** `backups.read` permits a read-only inventory of
+one server's Platter archives and partial files. The Rust worker checks known
+records directly before scanning up to 4,096 directory entries. It considers
+up to 512 additional archive names and shows up to 128 issues. A limit
+produces an incomplete report. Linked files and special files are unsafe.
+Reports omit unrelated names and file contents. A later change on the host
+can invalidate the result. See [Check backup storage](DEPLOYMENT.md#check-backup-storage).
+
 **Backups.** Anyone with `backups.read` can check a completed archive while
 the game runs. Rust checks the recorded SHA-256 and size, rejects unsupported
 entries, links, unsafe paths and incomplete data, and enforces the expanded

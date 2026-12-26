@@ -18,6 +18,8 @@ change behaviour — the entry will say so.
   discards a comparison if the configured pin changes during the transfer.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
+- Use **Check storage** in Backups to find missing or unfinished files,
+  archives without records and size mismatches. It works with the game online.
 - Choose **Verify archive** in Backups to check a copy without stopping
   the game. The result includes the check time, entry count and expanded
   size. Restores also check the archive against the server's disk limit
