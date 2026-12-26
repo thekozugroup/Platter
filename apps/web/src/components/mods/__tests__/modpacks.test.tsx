@@ -442,6 +442,41 @@ describe('Modrinth file comparison', () => {
     expect(post).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps version selection available when a download lacks verification data', async () => {
+    const target = { ...update, fileChecksAvailable: false };
+    const { user, post } = renderWithApi(<PackUpdates server={server} />, {
+      ...detail,
+      update: target,
+      versions: [target, current],
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await screen.findByText(/Comparison unavailable.*SHA-512/);
+    expect(screen.queryByRole('button', { name: 'Compare pack files' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Review update' })).toBeEnabled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('keeps a usable review and dismisses a rejected index without another download', async () => {
+    const { user, post } = renderWithApi(<PackUpdates server={server} />);
+    post.mockRejectedValueOnce(
+      new ApiError({
+        code: 'service_unavailable',
+        status: 503,
+        message: 'PRIVATE PATH',
+        details: { packCheck: ['index'] },
+      }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Compare pack files' }));
+    const dismiss = await screen.findByRole('button', { name: 'Dismiss comparison error' });
+    expect(dismiss).toHaveAccessibleDescription(/pack index/);
+    expect(screen.queryByText(/PRIVATE PATH/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Review update' })).toBeEnabled();
+    await user.click(dismiss);
+    expect(await screen.findByRole('button', { name: 'Compare pack files' })).toHaveFocus();
+    expect(post).toHaveBeenCalledOnce();
+  });
+
   it('explains an oversized archive without attempting the download', async () => {
     const large = { ...update, size: 256 * 1024 * 1024 + 1 };
     const { user, post } = renderWithApi(<PackUpdates server={server} />, {

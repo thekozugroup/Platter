@@ -6,6 +6,7 @@ import {
   type CompareModpackRequest,
   type ModpackComparison,
 } from '@platter/shared';
+import { missingFileMetadata, packCheckProblem } from './pack-check-problem';
 import { packLoaderName } from './pack-version';
 import { PageAction } from '@/components/layout/page-header';
 import { usePackComparison } from '@/hooks/use-modpacks';
@@ -182,11 +183,13 @@ function Changes({ data, loader }: { data: ModpackComparison; loader: string }) 
 export function PackComparison({
   serverId,
   input,
+  metadataAvailable,
   onExpired,
   returnFocus,
 }: {
   serverId: string;
   input: CompareModpackRequest;
+  metadataAvailable: boolean;
   onExpired: (message: string) => void;
   returnFocus: RefObject<HTMLButtonElement | null>;
 }) {
@@ -196,8 +199,13 @@ export function PackComparison({
   const root = useRef<HTMLDivElement>(null);
   const client = useQueryClient();
   const error = cancelled ? null : comparison.error;
+  const issue = packCheckProblem(error);
+  const dismiss = issue?.retryable === false;
   useEffect(() => {
-    if (!(error instanceof ApiError) || error.retryable) return;
+    // A release without a readable index can still be selected. Invalidate
+    // the review only on changed access, configuration or invalid input.
+    if (!(error instanceof ApiError) || ![400, 401, 403, 404, 409, 422].includes(error.status))
+      return;
     onExpired(errorMessage(error));
     void client.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId), exact: true });
   }, [client, error, onExpired, serverId]);
@@ -219,6 +227,12 @@ export function PackComparison({
         File comparison supports archives up to 256 MiB each. Review the release notes on Modrinth.
       </p>
     );
+  if (!metadataAvailable)
+    return (
+      <p className="max-w-prose text-subhead text-label-secondary">
+        Comparison unavailable. {missingFileMetadata} See the release notes on Modrinth.
+      </p>
+    );
   const action = isFetching
     ? 'Cancel comparison'
     : data
@@ -226,7 +240,9 @@ export function PackComparison({
         ? 'Hide comparison'
         : 'Show comparison'
       : error
-        ? 'Retry comparison'
+        ? dismiss
+          ? 'Dismiss'
+          : 'Retry comparison'
         : 'Compare pack files';
 
   return (
@@ -240,12 +256,14 @@ export function PackComparison({
           variant="outline"
           className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
           aria-describedby={description}
+          aria-label={dismiss ? 'Dismiss comparison error' : undefined}
           {...(data && { 'aria-expanded': expanded, 'aria-controls': report })}
           onClick={() => {
             if (isFetching) {
               setCancelled(true);
               void comparison.cancel();
-            } else if (data) setExpanded((open) => !open);
+            } else if (dismiss) void comparison.dismiss();
+            else if (data) setExpanded((open) => !open);
             else {
               setCancelled(false);
               void comparison.refetch();
@@ -255,12 +273,21 @@ export function PackComparison({
           {action}
         </PageAction>
         {error ? (
-          <p role="alert" className="max-w-prose text-danger">
-            {errorMessage(error)} You can still review the version on Modrinth.
+          <p
+            role="alert"
+            id={dismiss ? description : undefined}
+            className="max-w-prose text-danger"
+          >
+            {issue?.message ?? errorMessage(error)} You can still review the version on Modrinth.
           </p>
         ) : null}
-        <p role="status" aria-atomic="true" id={description} className="min-w-0">
-          {isFetching ? (
+        <p
+          role="status"
+          aria-atomic="true"
+          id={dismiss ? undefined : description}
+          className="min-w-0"
+        >
+          {dismiss ? null : isFetching ? (
             'Downloading and verifying both pack archives…'
           ) : data ? (
             <ComparisonSummary data={data} loader={input.loader} />

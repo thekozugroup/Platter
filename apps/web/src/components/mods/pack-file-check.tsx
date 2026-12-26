@@ -13,6 +13,7 @@ import {
 import { PageAction } from '@/components/layout/page-header';
 import { api, ApiError } from '@/lib/api-client';
 import { queryKeys } from '@/lib/query';
+import { missingFileMetadata, packCheckProblem } from './pack-check-problem';
 import { FileGroup } from './pack-comparison';
 import { packTarget } from './pack-version';
 
@@ -61,6 +62,9 @@ export function PackFileCheck({
           : 'Checking server mods requires an exact pack version ID, Minecraft version and loader.'}
       </p>
     );
+
+  if (current.fileChecksAvailable === false)
+    return <p className="max-w-prose text-subhead text-label-secondary">{missingFileMetadata}</p>;
 
   // Do not retain results across servers, restarts, permission changes or a new lookup.
   return (
@@ -187,6 +191,8 @@ function Check({
   const settled = !pending && !cancelled && check.isFetchedAfterMount;
   const data = settled && check.isSuccess ? check.data : null;
   const error = settled ? check.error : null;
+  const issue = packCheckProblem(error);
+  const dismiss = issue?.retryable === false;
   const action = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const row = action.current;
@@ -206,9 +212,11 @@ function Check({
           variant="outline"
           className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
           aria-describedby={description}
+          aria-label={dismiss ? 'Dismiss file check error' : undefined}
           onClick={() => {
             setCancelled(pending);
-            if (pending) void client.cancelQueries({ queryKey: key, exact: true });
+            if (dismiss) void client.resetQueries({ queryKey: key, exact: true });
+            else if (pending) void client.cancelQueries({ queryKey: key, exact: true });
             else void check.refetch({ cancelRefetch: false });
           }}
         >
@@ -217,7 +225,9 @@ function Check({
             : data
               ? 'Check again'
               : error
-                ? 'Retry file check'
+                ? dismiss
+                  ? 'Dismiss'
+                  : 'Retry file check'
                 : 'Check server mods'}
         </PageAction>
         <div className="min-w-0 flex-1 basis-64 max-w-prose">
@@ -236,11 +246,18 @@ function Check({
             ) : null}
           </p>
           {error ? (
-            <p role="alert" className="max-w-prose text-danger">
-              {problem(error)}
+            <p
+              role="alert"
+              id={dismiss ? description : undefined}
+              className="max-w-prose text-danger"
+            >
+              {issue?.message ?? problem(error)}
             </p>
           ) : null}
-          <p id={description} className={pending || cancelled || settled ? 'sr-only' : undefined}>
+          <p
+            id={dismiss ? undefined : description}
+            className={pending || cancelled || settled ? 'sr-only' : undefined}
+          >
             Downloads {formatBytes(input.currentSize)} for the configured release (ID{' '}
             <bdi>{input.expectedVersion}</bdi>). Checks required <code>mods/*.jar</code> files
             without uploading or running them.

@@ -234,6 +234,56 @@ it('stops reading on permission loss and removes results on server, lifecycle or
   expect(post).toHaveBeenCalledTimes(2);
 });
 
+it('explains missing verification metadata before any disk check or download', async () => {
+  const { lookup, post } = setup(server, {
+    ...detail,
+    current: { ...current, fileChecksAvailable: false },
+  });
+  await lookup();
+  expect(await screen.findByText(/published SHA-512 checksum/)).toBeVisible();
+  expect(screen.queryByText('Check server mods')).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['limits', /2,048 required mod JARs/, false],
+  ['index', /read the pack index/, false],
+  ['metadata', /direct Modrinth release/, false],
+  ['overrides', /bundled files replace/, false],
+  ['scratch', /free space/, true],
+  ['integrity', /failed its checksum/, true],
+  ['SECRET', /Could not verify/, true],
+] as const)(
+  'offers safe guidance for %s and waits for a deliberate transfer',
+  async (reason, hint, retry) => {
+    const { lookup, post, user } = setup();
+    post.mockRejectedValueOnce(
+      new ApiError({
+        status: 503,
+        code: 'service_unavailable',
+        message: 'SECRET',
+        details: { packCheck: [reason], paths: ['SECRET'] },
+      }),
+    );
+    await lookup();
+    await user.click(start());
+    expect(await screen.findByRole('alert')).toHaveTextContent(hint);
+    expect(screen.queryByText(/SECRET/)).toBeNull();
+    if (!retry) {
+      const dismiss = button('Dismiss file check error');
+      expect(dismiss).toHaveAccessibleDescription(hint);
+      expect(dismiss).toHaveFocus();
+      await user.keyboard('{Enter}');
+      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+      expect(start()).toHaveFocus();
+      expect(post).toHaveBeenCalledOnce();
+    }
+    await user.click(retry ? button('Retry file check') : start());
+    expect(await screen.findByText(/2 of 2 eligible/)).toBeVisible();
+    expect(post).toHaveBeenCalledTimes(2);
+  },
+);
+
 it('never checks oversized archives, legacy pins, unsupported states or missing rights', async () => {
   const { lookup, post, update } = setup({ ...server, permissions: ['files.read'] });
   await lookup();

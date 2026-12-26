@@ -113,6 +113,7 @@ export function usePackComparison(serverId: string, input: CompareModpackRequest
   return {
     ...result,
     cancel: () => client.cancelQueries({ queryKey, exact: true }),
+    dismiss: () => client.resetQueries({ queryKey, exact: true }),
   };
 }
 

@@ -137,8 +137,10 @@ and loader changes visible when you collapse the list.
 
 - The comparison skips client-only files. It never downloads individual mods,
   reads the live world or predicts which local changes an installer will keep.
-- Each download needs an exact release ID and a published size of at most
-  256 MiB. For larger packs, use the author's release notes.
+- Each download needs an exact release ID, a direct Modrinth download, a
+  SHA-512 checksum and a published size of at most 256 MiB. If a release
+  lacks the required metadata, the panel explains why the check is
+  unavailable. You can still review the release notes and pin the version.
 - If the panel cannot check every bundled override safely within its limits,
   it still shows the index and marks the override comparison unavailable.
   Check the release notes and back up important settings before proceeding.
@@ -171,6 +173,12 @@ whether the world opened or whether a mod is safe to run.
 The check reads up to 2,048 JARs totaling 4 GiB, with a limit of 256 MiB
 per file. On a busy host this can compete with game saves. Cancel a check
 to stop the work. The panel never uploads local files or installs missing mods.
+
+If the index or bundled files are ambiguous, or the pack exceeds the check
+limit, use **Dismiss** to close the message without another download.
+Contact the pack author about index errors. For an incomplete transfer or
+checksum mismatch, try again later. If temporary storage is unavailable,
+check free space and write access on the panel's data volume.
 
 ## Recover from a broken update
 
@@ -234,6 +242,14 @@ All paths below are under `/api/v1`. The interactive API reference is served at
 | POST   | `/servers/:serverId/modpack/compare`                       | Compare indexes, loader versions and bundled server overrides.          |
 | POST   | `/servers/:serverId/modpack/check-files`                   | Compare required JARs with the configured pack.                         |
 | POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                           |
+
+Version details include `fileChecksAvailable` for direct download and
+checksum availability. Check the size separately. Older panels omit this
+field. The two file check endpoints revalidate the metadata on every request.
+A 503 response can carry a category in `error.details.packCheck[0]`.
+Review `metadata`, `index`, `limits` and `overrides` before requesting
+the same files again. `integrity` and `scratch` indicate a transfer or
+temporary storage problem.
 
 Checking installed files requires a signed-in session with `server.view` and
 `files.read`. Send `projectId`, `expectedVersion`, `gameVersion`, `loader` and

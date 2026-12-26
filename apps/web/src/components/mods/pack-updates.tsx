@@ -598,6 +598,10 @@ function ServerPackUpdates({ server }: { server: Server }) {
                 <PackComparison
                   key={`${detail.current.id}-${version.id}`}
                   serverId={server.id}
+                  metadataAvailable={
+                    detail.current.fileChecksAvailable !== false &&
+                    version.fileChecksAvailable !== false
+                  }
                   onExpired={setOutdated}
                   returnFocus={checkButton}
                   input={{
