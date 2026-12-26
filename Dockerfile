@@ -153,7 +153,8 @@ COPY --from=build --chown=platter:platter /app/apps/api/dist ./apps/api/dist
 COPY --from=build --chown=platter:platter /app/apps/api/prisma ./apps/api/prisma
 COPY --from=build --chown=platter:platter /app/apps/api/package.json ./apps/api/
 COPY --from=build --chown=platter:platter /app/apps/web/dist ./web
-COPY --from=native /src/target/release/platter-modpacks ./target/release/platter-modpacks
+COPY --from=native --chmod=755 /src/target/release/platter-modpacks ./target/release/platter-modpacks
+COPY --from=native --chmod=755 /src/target/release/platter-storage ./target/release/platter-storage
 COPY --chown=platter:platter package.json pnpm-workspace.yaml ./
 COPY --chown=platter:platter docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh

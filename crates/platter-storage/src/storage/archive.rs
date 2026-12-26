@@ -1,0 +1,196 @@
+//! Platter writes portable node-tar archives of "." in one gzip member. Only
+//! accept the regular file, directory and path metadata subset needed here.
+//! No archive field is ever passed to a generic unpack operation.
+use super::{CORRUPT, LIMIT, MAX_DEPTH, MAX_ENTRIES, MAX_PATH, Stage, UNSAFE};
+use crate::{Error, Result};
+use flate2::bufread::GzDecoder;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+use tar::{Archive, EntryType, PaxExtensions};
+
+struct Hashed<R> {
+    source: R,
+    digest: Sha256,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.source.read(buf)?;
+        self.digest.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+// Normalize leading "./" from node-tar before duplicate detection, but never
+// collapse a ".." traversal or accept Windows drive paths on a Linux host.
+fn relative(bytes: &[u8]) -> Result<PathBuf> {
+    if bytes.is_empty() || bytes.len() > MAX_PATH || bytes.iter().any(|b| matches!(*b, 0 | b'\\')) {
+        return Err(UNSAFE);
+    }
+    let mut path = PathBuf::new();
+    let mut depth = 0;
+    for component in Path::new(std::ffi::OsStr::from_bytes(bytes)).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                depth += 1;
+                if depth > MAX_DEPTH || name.len() > 255 {
+                    return Err(LIMIT);
+                }
+                if name.as_bytes().get(1) == Some(&b':') && depth == 1 {
+                    return Err(UNSAFE);
+                }
+                path.push(name);
+            }
+            _ => return Err(UNSAFE),
+        }
+    }
+    Ok(path)
+}
+
+#[derive(Default)]
+struct Extension {
+    path: Option<PathBuf>,
+    size: Option<u64>,
+}
+
+fn extension(kind: EntryType, data: &[u8]) -> Result<Extension> {
+    let mut ext = Extension::default();
+    if kind == EntryType::GNULongName {
+        ext.path = Some(relative(data.strip_suffix(&[0]).unwrap_or(data))?);
+        return Ok(ext);
+    }
+    if !data.ends_with(b"\n") || data.starts_with(b"\n") || data.windows(2).any(|w| w == b"\n\n") {
+        return Err(CORRUPT);
+    }
+    for pair in PaxExtensions::new(data) {
+        let pair = pair.map_err(|_| CORRUPT)?;
+        match pair.key().map_err(|_| CORRUPT)? {
+            "path" if ext.path.is_none() => ext.path = Some(relative(pair.value_bytes())?),
+            "size" if ext.size.is_none() => {
+                ext.size = Some(
+                    pair.value()
+                        .map_err(|_| CORRUPT)?
+                        .parse()
+                        .map_err(|_| CORRUPT)?,
+                );
+            }
+            "linkpath" if pair.value_bytes().is_empty() => {}
+            "mtime" | "atime" | "ctime" | "uid" | "gid" | "uname" | "gname" | "charset"
+            | "comment" | "SCHILY.dev" | "SCHILY.ino" | "SCHILY.nlink" => {}
+            _ => return Err(UNSAFE),
+        }
+    }
+    Ok(ext)
+}
+
+pub fn extract(file: File, checksum: &str, stage: &mut Stage) -> Result<()> {
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(UNSAFE);
+    }
+    if info.len() > stage.max_bytes + 256 * 1024 * 1024 {
+        return Err(LIMIT);
+    }
+    let compressed = Hashed {
+        source: file.take(info.len() + 1),
+        digest: Sha256::new(),
+    };
+    let decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, compressed));
+    let mut tar = Archive::new(decoder);
+    let mut pending = None;
+    let mut found_member = false;
+    let mut expansion = info
+        .len()
+        .saturating_mul(1000)
+        .saturating_add(16 * 1024 * 1024);
+
+    // Raw iteration leaves the PAX and GNU long-name headers visible so a
+    // declared metadata size can be checked before allocating its buffer.
+    for (index, item) in tar.entries().map_err(|_| CORRUPT)?.raw(true).enumerate() {
+        let mut item = item.map_err(|_| CORRUPT)?;
+        let size = item.size();
+        if index as u64 >= MAX_ENTRIES || size > expansion {
+            return Err(LIMIT);
+        }
+        expansion -= size;
+        let kind = item.header().entry_type();
+        if matches!(kind, EntryType::XHeader | EntryType::GNULongName) {
+            if size > 65536 {
+                return Err(LIMIT);
+            }
+            if pending.is_some() {
+                return Err(CORRUPT);
+            }
+            stage.metadata(size)?;
+            let mut data = vec![0; size as usize];
+            item.read_exact(&mut data).map_err(|_| CORRUPT)?;
+            pending = Some(extension(kind, &data)?);
+            continue;
+        }
+        if !matches!(kind, EntryType::Regular | EntryType::Directory)
+            || item.link_name_bytes().is_some()
+        {
+            return Err(UNSAFE);
+        }
+        let ext = pending.take().unwrap_or_default();
+        if ext.size.is_some_and(|s| s != size) {
+            return Err(CORRUPT);
+        }
+        let path = match ext.path {
+            Some(path) => path,
+            None => relative(&item.path_bytes())?,
+        };
+        let mode = item.header().mode().map_err(|_| CORRUPT)?;
+        match kind {
+            EntryType::Directory if size == 0 => stage.directory(&path, mode, false)?,
+            EntryType::Regular if !path.as_os_str().is_empty() => {
+                let modified = item
+                    .header()
+                    .mtime()
+                    .ok()
+                    .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
+                stage.file(&path, size, mode, modified, item)?
+            }
+            _ => return Err(CORRUPT),
+        }
+        found_member = true;
+    }
+    if !found_member || pending.is_some() {
+        return Err(CORRUPT);
+    }
+    // tar stops at the first zero block and would accept a short archive
+    // ending immediately after the last file. Require the second end block,
+    // then drain to gzip EOF for CRC/length verification. Reject extra members.
+    let mut decoder = tar.into_inner();
+    let mut buf = [0; 8192];
+    let mut padding = 0;
+    loop {
+        let n = decoder.read(&mut buf).map_err(|_| CORRUPT)?;
+        if n == 0 {
+            break;
+        }
+        padding += n;
+        if padding > 1024 * 1024 || buf[..n].iter().any(|b| *b != 0) {
+            return Err(CORRUPT);
+        }
+    }
+    let mut reader = decoder.into_inner();
+    if padding < 512 || padding % 512 != 0 || !reader.fill_buf()?.is_empty() {
+        return Err(CORRUPT);
+    }
+    let hashed = reader.into_inner();
+    if hashed.source.limit() != 1
+        || !format!("{:x}", hashed.digest.finalize()).eq_ignore_ascii_case(checksum)
+    {
+        return Err(Error::new(
+            "conflict",
+            "That backup archive failed its checksum check and will not be restored.",
+        ));
+    }
+    Ok(())
+}
