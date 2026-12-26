@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { writeNativeFile } from '../lib/file-stream.js';
 import { withSnapshotGuard } from '../lib/restore-guard.js';
-import { removeServerStorage } from '../lib/storage.js';
+import { planFactorioSave, removeServerStorage } from '../lib/storage.js';
 import type { Allocation, Node as NodeRow, Prisma, Server as ServerRow } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import {
@@ -390,6 +390,28 @@ function buildEnv(
   return env;
 }
 
+// Factoriotools can generate a named save *before* loading the latest
+// world. Hold off uploads between the read-only decision and container
+// launch. Never persist the derived flag over the operator's preference.
+async function withLaunchFiles<T>(
+  serverId: string,
+  blueprint: Blueprint,
+  env: Record<string, string>,
+  prepare: () => Promise<T>,
+): Promise<T> {
+  if (blueprint.key !== 'factorio') return prepare();
+  return withSnapshotGuard(serverId, async () => {
+    const { generate } = await planFactorioSave(
+      serverDataDir(serverId),
+      env['SAVE_NAME'] ?? '',
+      env['LOAD_LATEST_SAVE'] === 'true',
+      env['GENERATE_NEW_SAVE'] === 'true',
+    );
+    env['GENERATE_NEW_SAVE'] = String(generate);
+    return prepare();
+  });
+}
+
 /**
  * Writes the blueprint's rendered files into the data directory.
  *
@@ -640,14 +662,22 @@ export async function installServer(serverId: string): Promise<void> {
 async function checkBeforeRebuild(server: ServerRow): Promise<void> {
   const driver = await getDriver(server.nodeId);
   await driver.assertDataMount(server.id);
-  if (server.blueprintKey === 'satisfactory') {
+  if (server.blueprintKey === 'counter-strike-2' && config.cs2ImageId && driver.kind === 'docker') {
+    // An exact local CS2 ID takes the driver's inspection-only path. Check
+    // that the operator's image is still available before stopping the game.
+    await driver.pullImage(config.cs2ImageId);
+  }
+  if (['satisfactory', 'valheim', 'factorio'].includes(server.blueprintKey)) {
     const blueprint = await loadBlueprint(server);
     const rows = await prisma.allocation.findMany({ where: { serverId: server.id } });
-    buildEnv(
+    const env = buildEnv(
       server,
       blueprint,
       rows.map((row) => toServerAllocation(row, blueprint)),
     );
+    if (blueprint.key === 'factorio' && server.installedAt !== null) {
+      await withLaunchFiles(server.id, blueprint, env, async () => undefined);
+    }
   }
 }
 
@@ -751,13 +781,16 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
     const allocations = bound.map((row) => toServerAllocation(row, blueprint));
     const env = buildEnv(server, blueprint, allocations);
-    await writeBlueprintFiles(serverId, blueprint, env, { force: options.force });
-    assertNotCancelled();
+    const containerId = await withLaunchFiles(serverId, blueprint, env, async () => {
+      assertNotCancelled();
+      await writeBlueprintFiles(serverId, blueprint, env, { force: options.force });
+      assertNotCancelled();
 
-    // recreate, not create: a container left behind by an interrupted install is replaced
-    // rather than colliding with it. The data directory is a bind mount, so nothing the
-    // install produced is lost by rebuilding the container around it.
-    const containerId = await driver.recreate(buildSpec(loaded, blueprint, allocations, env));
+      // recreate, not create: a container left behind by an interrupted install is replaced
+      // rather than colliding with it. The data directory is a bind mount, so nothing the
+      // install produced is lost by rebuilding the container around it.
+      return driver.recreate(buildSpec(loaded, blueprint, allocations, env));
+    });
 
     await setStatus(serverId, 'offline', {
       containerId,
@@ -850,39 +883,41 @@ async function startInternal(serverId: string, message: string): Promise<void> {
   const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
   const allocations = bound.map((row) => toServerAllocation(row, blueprint));
   const env = buildEnv(server, blueprint, allocations);
-  await writeBlueprintFiles(serverId, blueprint, env);
+  await withLaunchFiles(serverId, blueprint, env, async () => {
+    await writeBlueprintFiles(serverId, blueprint, env);
 
-  if (blueprint.key === 'rust' && env['RUST_RCON_WEB'] === '0') {
-    getLogHub(serverId).system(
-      'WebSocket RCON is disabled. The Rust shutdown helper may be unable to request a clean exit. Confirm a recent save before stopping.',
-    );
-  }
-  if (driver.kind === 'docker' && blueprint.key === 'counter-strike-2') {
-    const hub = getLogHub(serverId);
-    if (config.cs2ImageId) hub.system(`Using local CS2 image ${config.cs2ImageId}.`);
-    else if (process.getuid?.() !== 1000)
-      hub.system(
-        'The stock CS2 image runs as UID 1000. If Steam cannot write game files, ask the operator to configure PLATTER_CS2_IMAGE_ID for the panel UID.',
+    if (blueprint.key === 'rust' && env['RUST_RCON_WEB'] === '0') {
+      getLogHub(serverId).system(
+        'WebSocket RCON is disabled. The Rust shutdown helper may be unable to request a clean exit. Confirm a recent save before stopping.',
       );
-  }
+    }
+    if (driver.kind === 'docker' && blueprint.key === 'counter-strike-2') {
+      const hub = getLogHub(serverId);
+      if (config.cs2ImageId) hub.system(`Using local CS2 image ${config.cs2ImageId}.`);
+      else if (process.getuid?.() !== 1000)
+        hub.system(
+          'The stock CS2 image runs as UID 1000. If Steam cannot write game files, ask the operator to configure PLATTER_CS2_IMAGE_ID for the panel UID.',
+        );
+    }
 
-  const containerId = await driver.recreate(buildSpec(loaded, blueprint, allocations, env));
-  await setStatus(serverId, 'starting', {
-    containerId,
-    startedAt: new Date(),
-    exitCode: null,
-    message,
-  });
-
-  try {
-    await driver.start(serverId);
-  } catch (error) {
-    await setStatus(serverId, 'offline', {
-      startedAt: null,
-      message: `${server.name} could not be started: ${messageOf(error)}`,
+    const containerId = await driver.recreate(buildSpec(loaded, blueprint, allocations, env));
+    await setStatus(serverId, 'starting', {
+      containerId,
+      startedAt: new Date(),
+      exitCode: null,
+      message,
     });
-    throw error;
-  }
+
+    try {
+      await driver.start(serverId);
+    } catch (error) {
+      await setStatus(serverId, 'offline', {
+        startedAt: null,
+        message: `${server.name} could not be started: ${messageOf(error)}`,
+      });
+      throw error;
+    }
+  });
 
   if (cancelledOperations.has(serverId)) {
     // Killed while this start was in flight. `killServer` runs outside the lock precisely so

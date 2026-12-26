@@ -50,6 +50,23 @@ const withDirectorySlot = workerPool(
   32,
   'Too many folders are being listed. Try again shortly.',
 );
+/** Only send save selection settings. Never send the server environment or RCON password. */
+export function planFactorioSave(
+  root: string,
+  saveName: string,
+  loadLatest: boolean,
+  generateNew: boolean,
+) {
+  return withDirectorySlot(() =>
+    runNative(
+      'platter-storage',
+      [JSON.stringify({ op: 'factorioSave', root, saveName, loadLatest, generateNew })],
+      z.object({ generate: z.boolean() }),
+      { timeoutMs: 10_000 },
+    ),
+  );
+}
+
 const directoryPageSchema = z.object({
   total: z.number().int().nonnegative().max(1_000_000),
   unavailable: z.number().int().nonnegative().max(1_000_000),

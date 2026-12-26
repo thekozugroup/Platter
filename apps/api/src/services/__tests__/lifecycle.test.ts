@@ -340,6 +340,108 @@ describe('installServer', () => {
   });
 });
 
+describe('Factorio world selection', () => {
+  async function fixture(overrides: Record<string, string> = {}) {
+    const id = await seed({ blueprintKey: 'factorio' });
+    const variables = {
+      RCON_PASSWORD: 'test-only',
+      SAVE_NAME: '_autosave1',
+      LOAD_LATEST_SAVE: 'true',
+      GENERATE_NEW_SAVE: 'true',
+      ...overrides,
+    };
+    await prisma.server.update({ where: { id }, data: { variables: JSON.stringify(variables) } });
+    const root = lifecycle.serverDataDir(id);
+    const saves = path.join(root, 'saves');
+    const driver = await driverFor();
+    vi.spyOn(driver, 'pullImage').mockResolvedValue(undefined);
+    const recreate = vi.spyOn(driver, 'recreate');
+    return { root, id, saves, driver, recreate, variables };
+  }
+
+  it('uses uploaded saves for install and boot without changing future generation preferences', async () => {
+    const { saves, id, recreate, variables } = await fixture();
+    await mkdir(saves, { recursive: true });
+    await writeFile(path.join(saves, 'factory.zip'), 'original');
+    await lifecycle.startServer(id);
+    expect(recreate).toHaveBeenCalledTimes(2);
+    for (const [spec] of recreate.mock.calls) {
+      expect(spec.env).toMatchObject({ GENERATE_NEW_SAVE: 'false', LOAD_LATEST_SAVE: 'true' });
+    }
+    expect((await prisma.server.findUniqueOrThrow({ where: { id } })).variables).toEqual(
+      JSON.stringify(variables),
+    );
+    expect(await readFile(path.join(saves, 'factory.zip'), 'utf8')).toBe('original');
+  });
+
+  it('can start an empty world and checks again if a save was uploaded after install', async () => {
+    const { id, saves, recreate, driver } = await fixture();
+    await lifecycle.installServer(id);
+    expect(recreate.mock.calls[0]?.[0].env['GENERATE_NEW_SAVE']).toBe('true');
+    await mkdir(saves, { recursive: true });
+    await writeFile(path.join(saves, 'upload.zip'), 'loaded');
+    const { withDataEdit } = await import('../../lib/restore-guard.js');
+    await withDataEdit(id, async () => {
+      await expect(lifecycle.startServer(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    });
+    expect(recreate).toHaveBeenCalledTimes(1);
+    const start = driver.start.bind(driver);
+    vi.spyOn(driver, 'start').mockImplementationOnce(async (serverId) => {
+      await expect(withDataEdit(id, async () => undefined)).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      return start(serverId);
+    });
+    await lifecycle.startServer(id);
+    expect(recreate.mock.calls[1]?.[0].env['GENERATE_NEW_SAVE']).toBe('false');
+    await withDataEdit(id, async () => undefined);
+  });
+
+  it.each([
+    ['a disabled first save', { GENERATE_NEW_SAVE: 'false' }, null, 'conflict'],
+    [
+      'a mistyped name',
+      { SAVE_NAME: 'Factor', LOAD_LATEST_SAVE: 'false' },
+      'Factory.zip',
+      'conflict',
+    ],
+    ['an old unsafe setting', { SAVE_NAME: '../old' }, null, 'bad_request'],
+    ['an interrupted save', {}, 'local.tmp.zip', 'conflict'],
+  ] as const)(
+    'refuses %s before rendering or replacing files',
+    async (_case, settings, file, code) => {
+      const { id, root, saves, recreate } = await fixture(settings);
+      const config = path.join(root, 'config', 'server-settings.json');
+      await mkdir(path.dirname(config), { recursive: true });
+      await writeFile(config, 'keep existing settings');
+      if (file) {
+        await mkdir(saves, { recursive: true });
+        await writeFile(path.join(saves, file), 'keep existing save');
+      }
+      await expect(lifecycle.startServer(id)).rejects.toMatchObject({ code });
+      expect(recreate).not.toHaveBeenCalled();
+      expect(await readFile(config, 'utf8')).toBe('keep existing settings');
+      if (file) expect(await readFile(path.join(saves, file), 'utf8')).toBe('keep existing save');
+    },
+  );
+
+  it('keeps a running game online when restart would discard an interrupted world', async () => {
+    const { id, saves, driver, recreate } = await fixture();
+    await lifecycle.startServer(id);
+    getLogHub(id).append({ stream: 'stdout', content: 'Hosting game at IP ADDR' });
+    await waitForStatus('running');
+    await mkdir(saves, { recursive: true });
+    await writeFile(path.join(saves, 'keep.tmp.zip'), 'interrupted');
+    const stop = vi.spyOn(driver, 'stop');
+    recreate.mockClear();
+    await expect(lifecycle.restartServer(id)).rejects.toMatchObject({ code: 'conflict' });
+    await expect(lifecycle.reinstallServer(id)).rejects.toMatchObject({ code: 'conflict' });
+    expect(stop).not.toHaveBeenCalled();
+    expect(recreate).not.toHaveBeenCalled();
+    expect(await statusOf(id)).toBe('running');
+  });
+});
+
 describe('game console capabilities', () => {
   it('signals the Zomboid wrapper once and refuses direct commands including scheduled ones', async () => {
     await seed({ blueprintKey: 'project-zomboid', autoStart: true });

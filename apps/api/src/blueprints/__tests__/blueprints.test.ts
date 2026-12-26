@@ -477,6 +477,31 @@ describe('renderFileTemplates', () => {
     expect(file?.content).toContain('seed=\n');
   });
 
+  it('uses one Factorio save stem and avoids temporary or doubled file extensions', () => {
+    const problem = (name: string) =>
+      validateVariables(factorio, {
+        RCON_PASSWORD: 'fixture-password',
+        SAVE_NAME: name,
+      }).errors['variables.SAVE_NAME'];
+    for (const name of [
+      '.',
+      '..',
+      '../old',
+      'a/b',
+      'order\\2',
+      '--help',
+      'a\0b',
+      'name.tmp',
+      'MAP.ZIP',
+      'name ',
+    ]) {
+      expect(problem(name), name).toBeDefined();
+    }
+    for (const name of ['Blue circuits 2.0', '_autosave1', '世界 2', 'a'.repeat(64)]) {
+      expect(problem(name), name).toBeUndefined();
+    }
+  });
+
   it('produces valid JSON for a JSON template', () => {
     const { values } = validateVariables(factorio, {
       RCON_PASSWORD: 'hunter2hunter2',

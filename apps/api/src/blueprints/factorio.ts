@@ -80,7 +80,7 @@ export const factorioBlueprint: BlueprintDefinition = {
       key: 'RCON_PASSWORD',
       label: 'RCON password',
       description:
-        'At least eight characters. Required: the console, scheduled commands and the player list all go through RCON.',
+        'Use at least eight characters for remote administration. Keep the RCON port private.',
       type: 'password',
       default: null,
       required: true,
@@ -140,16 +140,22 @@ export const factorioBlueprint: BlueprintDefinition = {
     {
       key: 'SAVE_NAME',
       label: 'Save name',
-      description: 'Which save under saves/ to load, when not loading the most recent one.',
+      description:
+        'Enter the filename from saves/ without .zip. Match the capitalization. A new world uses this name only when the folder is empty.',
       type: 'string',
       default: '_autosave1',
+      min: 1,
+      // The image appends .zip, removes interrupted .tmp.zip files and
+      // passes this value as a single argument to --start-server.
+      pattern: String.raw`^(?![-\s])(?!\.{1,2}$)(?!.*(?:\.[zZ][iI][pP]|\.[tT][mM][pP]|\s)$)[^/\\\x00-\x1f\x7f-\x9f]+$`,
       max: 64,
       advanced: true,
     },
     {
       key: 'LOAD_LATEST_SAVE',
       label: 'Load the most recent save',
-      description: 'Off loads the named save above instead.',
+      description:
+        'Turn off to load the exact save name above. A missing name stops startup if other saves exist.',
       type: 'boolean',
       default: true,
       advanced: true,
@@ -157,6 +163,8 @@ export const factorioBlueprint: BlueprintDefinition = {
     {
       key: 'GENERATE_NEW_SAVE',
       label: 'Generate a save if none exists',
+      description:
+        'Turn off to require an existing world. Upload your .zip directly into saves/ before starting.',
       type: 'boolean',
       default: true,
       advanced: true,
