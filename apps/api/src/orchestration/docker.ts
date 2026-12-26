@@ -157,6 +157,53 @@ function blkioBytesFrom(stats: Docker.ContainerStats, operation: 'read' | 'write
 // Driver
 // ---------------------------------------------------------------------------
 
+function validDestination(target: string): boolean {
+  return (
+    path.posix.isAbsolute(target) &&
+    target !== '/' &&
+    !target.endsWith('/') &&
+    !target.includes(':') &&
+    path.posix.normalize(target) === target
+  );
+}
+
+// Only old Platter containers used the data bind as their working directory.
+// The label identifies a destination, never a host path or proof of shared storage.
+function gameBind(info: Docker.ContainerInspectInfo, expectedSource?: string) {
+  const label = info.Config.Labels?.[DRIVER_LABELS.dataPath];
+  const target = label === undefined ? info.Config.WorkingDir : label;
+  const candidates = info.Mounts.filter((mount) => mount.Destination === target);
+  const bind = candidates[0];
+  if (
+    !target ||
+    !validDestination(target) ||
+    candidates.length !== 1 ||
+    bind?.Type !== 'bind' ||
+    bind.RW === false ||
+    (expectedSource !== undefined && bind.Source !== expectedSource)
+  ) {
+    throw invalidState(
+      'The game container uses a different data directory. Check the server mounts before continuing.',
+    );
+  }
+  if (info.Mounts.some((mount) => mount.Destination.startsWith(target + '/'))) {
+    throw invalidState(
+      'A nested Docker mount hides some game files from Platter. Stop the server and recover the mounted files into its data directory before replacing the container.',
+    );
+  }
+  return bind;
+}
+
+function checkDataSpec(spec: ContainerSpec): void {
+  if (
+    !isId(spec.serverId, 'srv') ||
+    spec.dataHostPath !== serverDataDir(spec.serverId) ||
+    !validDestination(spec.dataPath)
+  ) {
+    throw invalidState('The container must use this server’s data directory.');
+  }
+}
+
 export class DockerDriver implements OrchestrationDriver {
   readonly kind = 'docker' as const;
   readonly nodeId: string;
@@ -226,22 +273,13 @@ export class DockerDriver implements OrchestrationDriver {
       throw invalidState(
         'Cannot verify that Docker shares the server files. Check the data mount and PLATTER_IMAGE, then retry.',
       );
-    if (!serverId) return;
+    if (serverId) await this.assertReplaceable(serverId);
+  }
+
+  async assertReplaceable(serverId: string): Promise<void> {
     const info = await this.withContainer(serverId, 'inspect', (container) => container.inspect());
     if (!info) return; // A deferred install or an absent game still has a local data directory.
-    const root = serverDataDir(serverId);
-    if (
-      !info.Mounts.some(
-        (mount) =>
-          mount.Type === 'bind' &&
-          mount.Source === root &&
-          mount.Destination === info.Config.WorkingDir,
-      )
-    ) {
-      throw invalidState(
-        'The game container uses a different data directory. Check the server mounts before continuing.',
-      );
-    }
+    gameBind(info, serverDataDir(serverId));
   }
 
   /**
@@ -327,6 +365,7 @@ export class DockerDriver implements OrchestrationDriver {
      * inspect keeps the common case offline-safe: an image already present is never
      * re-fetched, so a start does not depend on a registry being reachable.
      */
+    checkDataSpec(spec);
     await this.ensureImage(spec.image);
 
     try {
@@ -353,15 +392,21 @@ export class DockerDriver implements OrchestrationDriver {
   }
 
   async recreate(spec: ContainerSpec): Promise<string> {
-    // The data volume is a host bind mount, so removing the container cannot touch it —
-    // that is what makes create-or-replace safe for a limits or image change.
-    await this.remove(spec.serverId);
+    checkDataSpec(spec);
+    // Recheck the actual container being removed. An image-declared nested
+    // volume can hide the only copy of a world from the host data directory.
+    await this.withContainer(spec.serverId, 'replace', async (container) => {
+      gameBind(await container.inspect(), spec.dataHostPath);
+      await container.remove({ force: true, v: false });
+    });
+    this.idCache.delete(spec.serverId);
     return this.create(spec);
   }
 
   async start(serverId: string): Promise<void> {
     const started = await this.withContainer(serverId, 'start', async (container) => {
       try {
+        gameBind(await container.inspect(), serverDataDir(serverId));
         await container.start();
       } catch (error) {
         // 304 is Docker's "already running", which is success for an idempotent start.
@@ -395,6 +440,7 @@ export class DockerDriver implements OrchestrationDriver {
 
   async remove(serverId: string, options: { removeVolume?: boolean } = {}): Promise<void> {
     await this.withContainer(serverId, 'remove', async (container) => {
+      gameBind(await container.inspect(), serverDataDir(serverId));
       await container.remove({ force: true, v: options.removeVolume === true });
     });
     this.idCache.delete(serverId);
@@ -610,10 +656,8 @@ export class DockerDriver implements OrchestrationDriver {
       await this.assertDataMount();
       return measureDiskUsage(root);
     }
-    const bind = info.Mounts.find(
-      (mount) => mount.Type === 'bind' && mount.Destination === info.Config.WorkingDir,
-    );
-    if (bind && bind.Source === root) {
+    const bind = gameBind(info);
+    if (bind.Source === root) {
       // A Unix socket can proxy another daemon and a TCP proxy can be
       // local. Only a matching marker proves both see the same files.
       if (this.local || info.State?.Running === false || this.mountProof) {
@@ -623,9 +667,7 @@ export class DockerDriver implements OrchestrationDriver {
     }
     if (info.State?.Running === false)
       throw invalidState('Cannot measure files on a stopped game without verified shared storage.');
-    const target = bind?.Destination ?? '/data';
-    if (!path.posix.isAbsolute(target))
-      throw new PlatterError('driver_error', 'Invalid container data directory.');
+    const target = bind.Destination;
     // Slow remote du processes can outlive a live snapshot. Share a running
     // command across polls and keep the number pending on each node bounded.
     const current = this.diskCommands.get(serverId);
@@ -709,6 +751,7 @@ export class DockerDriver implements OrchestrationDriver {
         [DRIVER_LABELS.serverId]: spec.serverId,
         [DRIVER_LABELS.serverName]: spec.name,
         [DRIVER_LABELS.nodeId]: this.nodeId,
+        [DRIVER_LABELS.dataPath]: spec.dataPath,
       },
       Tty: false,
       OpenStdin: spec.interactive,
@@ -718,7 +761,7 @@ export class DockerDriver implements OrchestrationDriver {
       // closed pipe. Each `writeStdin` attaches and detaches.
       StdinOnce: false,
       ExposedPorts: exposed,
-      WorkingDir: spec.dataPath,
+      // Preserve image WORKDIR: some entrypoints invoke relative launchers.
       HostConfig: {
         Binds: [`${spec.dataHostPath}:${spec.dataPath}`],
         PortBindings: bindings,

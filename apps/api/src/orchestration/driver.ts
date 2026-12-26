@@ -19,11 +19,12 @@ export interface ContainerSpec {
   /** Human name, used for the container name so `docker ps` is readable. */
   name: string;
   image: string;
-  /** Overrides the image ENTRYPOINT/CMD when non-empty. */
+  /** Overrides the image CMD when non-empty, preserving ENTRYPOINT. */
   command: string[] | null;
   env: Record<string, string>;
   /** Host path mounted at `dataPath`. Created by the caller before this runs. */
   dataHostPath: string;
+  /** Container bind destination. Its working directory belongs to the image. */
   dataPath: string;
   ports: PortBinding[];
   limits: ContainerLimits;
@@ -140,6 +141,9 @@ export interface OrchestrationDriver {
   /** Verify shared storage before provisioning, backup or restore. */
   assertDataMount(serverId?: string): Promise<void>;
 
+  /** Refuse destructive operations on containers with untracked or hidden storage. */
+  assertReplaceable?(serverId: string): Promise<void>;
+
   /** Pull the image, reporting progress. Resolves once the image is locally available. */
   pullImage(image: string, onProgress?: (progress: PullProgress) => void): Promise<void>;
 
@@ -232,4 +236,5 @@ export const DRIVER_LABELS = {
   serverName: 'platter.server.name',
   blueprint: 'platter.blueprint.key',
   nodeId: 'platter.node.id',
+  dataPath: 'platter.data.path',
 } as const;

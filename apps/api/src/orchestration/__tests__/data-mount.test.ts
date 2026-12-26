@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Deferred } from '../../lib/async.js';
 import { serverDataDir } from '../../lib/paths.js';
 import { measureDiskUsage } from '../../lib/storage.js';
+import { DRIVER_LABELS, type ContainerSpec } from '../driver.js';
 import { DockerDriver } from '../docker.js';
 
 const engine = vi.hoisted(() => ({
@@ -21,7 +22,13 @@ vi.mock('dockerode', () => ({
   default: class {
     createContainer = engine.create;
     listContainers = engine.list;
-    getContainer = () => ({ inspect: engine.inspect, attach: engine.attach });
+    getContainer = () => ({
+      inspect: engine.inspect,
+      attach: engine.attach,
+      remove: engine.remove,
+      start: engine.start,
+    });
+    getImage = () => ({ inspect: async () => ({}) });
   },
 }));
 vi.mock('../../lib/storage.js', () => ({ measureDiskUsage: vi.fn() }));
@@ -277,4 +284,127 @@ describe('storage on the selected daemon', () => {
       await expect(d.diskUsage(id)).rejects.toMatchObject({ code: 'driver_error' });
     }
   });
+});
+
+describe('image working directory and server data bind', () => {
+  const spec: ContainerSpec = {
+    serverId: id,
+    name: 'Test',
+    image: 'test:local',
+    command: null,
+    env: { PASSWORD: 'private' },
+    dataHostPath: root,
+    dataPath: '/game',
+    ports: [],
+    interactive: true,
+    labels: { [DRIVER_LABELS.dataPath]: '/app' },
+    limits: { memoryMb: 512, swapMb: 0, cpuCores: 1, ioWeight: 500, pidsLimit: 64 },
+  };
+
+  function labelled(target = '/game', source = root) {
+    return {
+      ...container(source),
+      Config: {
+        WorkingDir: '/app',
+        Labels: { [DRIVER_LABELS.dataPath]: target },
+      },
+    };
+  }
+
+  it('replaces an old stopped container without overriding the image working directory', async () => {
+    const d = driver();
+    engine.inspect.mockResolvedValueOnce({ ...container(root), State: { Running: false } });
+    await d.recreate(spec);
+    expect(engine.remove).toHaveBeenCalledWith({ force: true, v: false });
+    const options = engine.create.mock.calls[0]![0];
+    expect(options).not.toHaveProperty('WorkingDir');
+    expect(options).toMatchObject({
+      Labels: { [DRIVER_LABELS.dataPath]: '/game' },
+      HostConfig: { Binds: [root + ':/game'] },
+    });
+    expect(JSON.stringify(options.Labels)).not.toContain('private');
+    engine.inspect.mockResolvedValue(labelled());
+    await d.start(id);
+    await driver().assertDataMount(id);
+    vi.mocked(measureDiskUsage).mockResolvedValueOnce(5);
+    expect(await d.diskUsage(id)).toBe(5);
+    expect(measureDiskUsage).toHaveBeenCalledWith(root);
+  });
+
+  it('uses the data bind for live remote measurements even with a relative launcher', async () => {
+    const d = driver(tcp);
+    engine.inspect.mockResolvedValue(labelled());
+    const exec = vi
+      .spyOn(d, 'exec')
+      .mockResolvedValue({ exitCode: 0, stdout: '55 /game', stderr: '' });
+    expect(await d.diskUsage(id)).toBe(55);
+    expect(exec).toHaveBeenCalledWith(id, ['du', '-sb', '/game'], expect.anything());
+  });
+
+  it.each(['', '/', '/game/', '/app', '/x/../game', 'game', '/game:ro'])(
+    'rejects invalid or unmatched label %j without falling back to a matching working directory',
+    async (target) => {
+      const d = driver();
+      const info = labelled(target);
+      info.Config.WorkingDir = '/game';
+      engine.inspect.mockResolvedValue(info);
+      await expect(d.assertDataMount(id)).rejects.toMatchObject({ code: 'invalid_state' });
+      await expect(d.diskUsage(id)).rejects.toMatchObject({ code: 'invalid_state' });
+      await expect(d.recreate(spec)).rejects.toMatchObject({ code: 'invalid_state' });
+      expect(engine.remove).toHaveBeenCalledTimes(1); // Only the read-only marker probe.
+      expect(measureDiskUsage).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects foreign data sources despite a valid label or an attempted spec override', async () => {
+    const d = driver();
+    engine.inspect.mockResolvedValue(labelled('/game', '/wrong'));
+    await expect(d.assertDataMount(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    engine.remove.mockClear();
+    await expect(d.start(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    await expect(d.recreate(spec)).rejects.toMatchObject({ code: 'invalid_state' });
+    await expect(d.recreate({ ...spec, dataHostPath: '/wrong' })).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    expect(engine.remove).not.toHaveBeenCalled();
+  });
+
+  it('preflights a deletion without a marker and checks the actual mounts again at removal', async () => {
+    const d = driver();
+    vi.stubEnv('PLATTER_IMAGE', '');
+    engine.list.mockResolvedValueOnce([]);
+    await expect(d.assertReplaceable(id)).resolves.toBeUndefined();
+    expect(engine.inspect).not.toHaveBeenCalled();
+    await d.assertReplaceable(id);
+    expect(engine.create).not.toHaveBeenCalled();
+
+    engine.inspect.mockResolvedValueOnce(labelled('/game', '/moved'));
+    await expect(d.remove(id, { removeVolume: true })).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    expect(engine.remove).not.toHaveBeenCalled();
+    await d.remove(id, { removeVolume: true });
+    expect(engine.remove).toHaveBeenCalledWith({ force: true, v: true });
+  });
+
+  it.each([true, false])(
+    'blocks shadowed worlds before backup, start, replacement and deletion (running=%s)',
+    async (running) => {
+      const d = driver();
+      const info = running ? labelled() : container(root);
+      info.Mounts.push({ Type: 'volume', Source: '/host/private', Destination: '/game/Worlds' });
+      engine.inspect.mockResolvedValue({ ...info, State: { Running: running } });
+      await expect(d.assertDataMount(id)).rejects.toThrow('recover the mounted files');
+      engine.remove.mockClear();
+      engine.start.mockClear();
+      await expect(d.diskUsage(id)).rejects.toThrow('nested Docker mount');
+      await expect(d.start(id)).rejects.toThrow('nested Docker mount');
+      await expect(d.recreate(spec)).rejects.toThrow('nested Docker mount');
+      await expect(d.assertReplaceable(id)).rejects.toThrow('nested Docker mount');
+      await expect(d.remove(id, { removeVolume: true })).rejects.toThrow('nested Docker mount');
+      expect(measureDiskUsage).not.toHaveBeenCalled();
+      expect(engine.start).not.toHaveBeenCalled();
+      expect(engine.remove).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -33,17 +33,17 @@ setTimeout(() => process.exit(1), 90_000).unref();
 // of the /data bind, including a synchronous save before clean shutdown.
 const program = `
   const fs = require('node:fs');
-  if (process.getuid() !== 1001 || process.cwd() !== '/data') process.exit(1);
+  if (process.getuid() !== 1001 || process.cwd() !== '/app') process.exit(1);
   process.on('SIGTERM', () => {
-    fs.appendFileSync('world', '!');
+    fs.appendFileSync('/data/world', '!');
     process.exit(0);
   });
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     if (line !== 'A' && line !== 'B') process.exit(2);
-    fs.appendFileSync('world', line);
+    fs.appendFileSync('/data/world', line);
     process.stderr.write('saved ' + line + '\\n');
   });
-  process.stdout.write(process.env.BUILD + ' ' + fs.readFileSync('world', 'utf8') + '\\n');
+  process.stdout.write(process.env.BUILD + ' ' + fs.readFileSync('/data/world', 'utf8') + '\\n');
 `;
 const spec = {
   serverId,
@@ -99,6 +99,8 @@ await writeFile(root + '/world', 'seed', { flag: 'wx' });
 try {
   const first = await driver.create(spec);
   const info = await docker.getContainer(first).inspect();
+  assert.equal(info.Config.WorkingDir, '/app');
+  assert.equal(info.Config.Labels['platter.data.path'], '/data');
   assert.equal(info.HostConfig.Memory, 128 * 1024 * 1024);
   assert.equal(info.HostConfig.NanoCpus, 500_000_000);
   assert.equal(info.HostConfig.PidsLimit, 64);
