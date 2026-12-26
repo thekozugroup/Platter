@@ -7,6 +7,7 @@ import {
   SERVER_STATUSES,
   formatAddress,
   formatMegabytes,
+  minecraftHeapProblem,
   modpackJavaVersions,
   modpackProjectIdSchema,
   modpackVersionIdSchema,
@@ -566,6 +567,8 @@ export function resolveVariables(
   blueprint: Blueprint,
   provided: Record<string, string>,
   log?: FastifyBaseLogger,
+  memoryMb?: number,
+  previousHeap?: { value: string | undefined; memoryMb: number },
 ): Record<string, string> {
   const errors = new FieldErrors();
   const values: Record<string, string> = {};
@@ -582,6 +585,13 @@ export function resolveVariables(
       continue;
     }
 
+    if (blueprint.key === 'minecraft-java' && variable.key === 'MEMORY') {
+      const problem = minecraftHeapProblem(raw, memoryMb, previousHeap);
+      if (problem) errors.add('variables.MEMORY', problem);
+      // An unchanged byte count predates the blueprint's explicit-unit rule.
+      else values[variable.key] = raw;
+      continue;
+    }
     const value = validateOne(variable, raw, blueprint.key, errors, log);
     if (value !== null) values[variable.key] = value;
   }
@@ -771,6 +781,8 @@ export async function stageModrinthPack(
         TYPE: 'MODRINTH',
       },
       log,
+      fresh.memoryMb,
+      { value: stored['MEMORY'], memoryMb: fresh.memoryMb },
     );
     const result = await prisma.server.updateMany({
       where: {
@@ -868,6 +880,7 @@ export async function createServer(
     blueprint,
     pin ? pinnedVariables(input.variables, pin) : input.variables,
     log,
+    limits.memoryMb,
   );
   const isJava = blueprint.key === 'minecraft-java';
   const isPack = isJava && variables['TYPE'] === 'MODRINTH';
@@ -985,8 +998,18 @@ export async function updateServer(
   if (input.autoStart !== undefined) data.autoStart = input.autoStart;
   if (input.autoRestart !== undefined) data.autoRestart = input.autoRestart;
 
+  const checksHeap =
+    server.blueprintKey === 'minecraft-java' && Boolean(input.variables || input.limits);
+  const stored =
+    input.variables || checksHeap ? parseServerVariables(server.variables, server.id, log) : {};
+  const previousHeap = { value: stored['MEMORY'], memoryMb: server.memoryMb };
+
   if (input.limits) {
     const limits: ResourceLimits = { ...toLimits(server), ...input.limits };
+    if (checksHeap && !input.variables) {
+      const problem = minecraftHeapProblem(previousHeap.value, limits.memoryMb, previousHeap);
+      if (problem) throw validationFailed({ 'limits.memoryMb': [problem] });
+    }
     if (blueprint) {
       assertMeetsBlueprintMinimums(blueprint, limits);
       const node = await prisma.node.findUnique({ where: { id: server.nodeId } });
@@ -1007,7 +1030,6 @@ export async function updateServer(
     }
     // Merged with what is stored: a form that only submits the fields it rendered must
     // not silently clear the variables it did not.
-    const stored = parseServerVariables(server.variables, server.id, log);
     const merged = { ...stored, ...withoutEchoedSecrets(input.variables, stored, blueprint) };
     if (blueprint.key === 'minecraft-java') {
       // Older rows can use the image's case-insensitive spelling. A runtime-only
@@ -1019,7 +1041,13 @@ export async function updateServer(
         if (loader) variables['MODRINTH_LOADER'] = loader.trim().toLowerCase();
       }
     }
-    const values = resolveVariables(blueprint, merged, log);
+    const values = resolveVariables(
+      blueprint,
+      merged,
+      log,
+      input.limits?.memoryMb ?? server.memoryMb,
+      previousHeap,
+    );
     if (blueprint.key === 'minecraft-java') {
       const pack = stored['TYPE'] === 'MODRINTH' || values['TYPE'] === 'MODRINTH';
       if (
@@ -1050,7 +1078,10 @@ export async function updateServer(
         // A PATCH that started before a pack update must never put the old version back.
         where: {
           id: server.id,
-          ...(input.variables ? { variables: server.variables } : {}),
+          ...(input.variables || checksHeap ? { variables: server.variables } : {}),
+          // A concurrent heap edit and a limit reduction must not both pass
+          // against the previous settings and leave a non-starting container.
+          ...(input.limits || checksHeap ? { memoryMb: server.memoryMb } : {}),
           ...(input.limits && { diskMb: server.diskMb }),
         },
         data,

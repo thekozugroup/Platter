@@ -1,6 +1,7 @@
 import {
   formatMegabytes,
   jvmHeapMb,
+  minecraftHeapProblem,
   modpackJavaVersions,
   type BlueprintVariable,
 } from '@platter/shared';
@@ -36,6 +37,12 @@ export function packMemoryHint(
   variables: Readonly<Partial<Record<string, string>>>,
 ) {
   const limit = formatMegabytes(memoryMb);
+  if (variables.MEMORY) {
+    if (/^\d+$/.test(variables.MEMORY))
+      return `Custom Java heap. Unitless values are bytes. Use K, M or G when editing the heap and keep it below the ${limit} limit.`;
+    const problem = minecraftHeapProblem(variables.MEMORY, memoryMb);
+    if (problem) return 'Custom Java heap. ' + problem;
+  }
   // The image accepts either one heap size, separate sizes or explicit JVM flags.
   const custom =
     variables.MEMORY ||

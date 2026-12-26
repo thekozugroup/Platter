@@ -5,6 +5,7 @@ import { prisma } from '../../db.js';
 import { newId } from '../../lib/ids.js';
 import { generateApiKey } from '../../plugins/auth.js';
 import { resetModpackCache } from '../../services/modpacks.js';
+import { updateServer } from '../../services/servers.js';
 import {
   apiKeyHeaders,
   authHeaders,
@@ -428,6 +429,66 @@ describe('Modrinth version staging', () => {
     expect(stale.statusCode, stale.body).toBe(409);
     const valid = await pin(id, { ...target, gameVersion: '1.21.1', loader: 'fabric' });
     expect(valid.statusCode, valid.body).toBe(200);
+  });
+
+  it('validates the Java heap against the resulting memory limit, including combined edits', async () => {
+    for (const MEMORY of ['4096', '0M', '4G']) {
+      const invalid = await create({ MEMORY });
+      expect(invalid.statusCode, invalid.body).toBe(422);
+      expect(invalid.json().error.details['variables.MEMORY'][0]).toMatch(/Java heap/);
+    }
+    const created = await create({ MEMORY: '3G' });
+    expect(created.statusCode, created.body).toBe(201);
+    const url = servers + '/' + created.json().id;
+    const patch = (payload: object) => app.inject({ method: 'PATCH', url, headers, payload });
+    const reduced = await patch({ limits: { memoryMb: 3072 } });
+    expect(reduced.statusCode, reduced.body).toBe(422);
+    expect(reduced.json().error.details['limits.memoryMb'][0]).toMatch(/below/);
+    const both = await patch({ limits: { memoryMb: 2048 }, variables: { MEMORY: '2G' } });
+    expect(both.statusCode, both.body).toBe(422);
+    expect(both.json().error.details['variables.MEMORY'][0]).toMatch(/below/);
+    const valid = await patch({ limits: { memoryMb: 2048 }, variables: { MEMORY: '1536m' } });
+    expect(valid.statusCode, valid.body).toBe(200);
+    expect(valid.json()).toMatchObject({
+      limits: { memoryMb: 2048 },
+      variables: { MEMORY: '1536m' },
+    });
+    const cleared = await patch({ variables: { MEMORY: '' } });
+    expect(cleared.statusCode, cleared.body).toBe(200);
+    expect(cleared.json().variables.MEMORY).toBeUndefined();
+  });
+
+  it('does not combine a stale heap edit with a concurrent limit reduction', async () => {
+    const { id } = await configured();
+    const before = await prisma.server.findUniqueOrThrow({ where: { id } });
+    await updateServer(before, { limits: { memoryMb: 2048 } }, SERVER_PERMISSIONS, app.log);
+    await expect(
+      updateServer(before, { variables: { MEMORY: '3G' } }, SERVER_PERMISSIONS, app.log),
+    ).rejects.toMatchObject({ code: 'conflict' });
+    const after = await prisma.server.findUniqueOrThrow({ where: { id } });
+    await updateServer(after, { variables: { MEMORY: '1G' } }, SERVER_PERMISSIONS, app.log);
+    await expect(
+      updateServer(after, { limits: { memoryMb: 1024 } }, SERVER_PERMISSIONS, app.log),
+    ).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('preserves a legacy Java byte count on unrelated updates and pack changes', async () => {
+    const { id, variables } = await configured();
+    const MEMORY = '2147483648';
+    await prisma.server.update({
+      where: { id },
+      data: { variables: JSON.stringify({ ...variables, MEMORY }) },
+    });
+    const patch = (payload: object) =>
+      app.inject({ method: 'PATCH', url: servers + '/' + id, headers, payload });
+    const edited = await patch({ variables: { MOTD: 'Updated', MEMORY }, limits: { cpuCores: 2 } });
+    expect(edited.statusCode, edited.body).toBe(200);
+    expect(edited.json().variables.MEMORY).toBe(MEMORY);
+    expect((await patch({ limits: { memoryMb: 2048 } })).statusCode).toBe(422);
+    expect((await patch({ variables: { MEMORY: '1073741824' } })).statusCode).toBe(422);
+    const updated = await pin(id);
+    expect(updated.statusCode, updated.body).toBe(200);
+    expect(updated.json().variables).toMatchObject({ MEMORY, MODRINTH_VERSION: next.id });
   });
 
   it('adopts an old unpinned server without inventing an installed version', async () => {

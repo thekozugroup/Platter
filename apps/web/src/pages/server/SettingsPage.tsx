@@ -9,6 +9,7 @@ import {
   formatCpu,
   formatMegabytes,
   formatRelativeTime,
+  minecraftHeapProblem,
 } from '@platter/shared';
 import { Reload } from 'pixelarticons/react/Reload.js';
 import { Trash } from 'pixelarticons/react/Trash.js';
@@ -379,6 +380,13 @@ function LimitsCard() {
   }, [server.limits.memoryMb, server.limits.diskMb, server.limits.cpuCores]);
 
   const bounds = blueprint ? resourceBounds(blueprint, capacity) : null;
+  const heapError =
+    server.blueprintKey === 'minecraft-java'
+      ? minecraftHeapProblem(server.variables.MEMORY, value.memoryMb, {
+          value: server.variables.MEMORY,
+          memoryMb: server.limits.memoryMb,
+        })
+      : null;
   const dirty =
     value.memoryMb !== server.limits.memoryMb ||
     value.diskMb !== server.limits.diskMb ||
@@ -421,6 +429,7 @@ function LimitsCard() {
         <ResourceFields
           blueprint={blueprint}
           capacity={capacity}
+          errors={{ memoryMb: heapError ?? undefined }}
           onChange={(next) => setValue(clampResources(next, bounds))}
           value={value}
         />
@@ -434,9 +443,9 @@ function LimitsCard() {
 
         <div className="flex flex-wrap items-center gap-3">
           <Button
-            {...(dirty ? {} : { 'aria-describedby': 'limits-save-hint' })}
+            {...(dirty && !heapError ? {} : { 'aria-describedby': 'limits-save-hint' })}
             className={ACTION}
-            disabled={!dirty}
+            disabled={!dirty || Boolean(heapError)}
             isLoading={update.isPending}
             onClick={() =>
               update.mutate(
@@ -451,7 +460,9 @@ function LimitsCard() {
                   onError: (cause: unknown) =>
                     toast.create({
                       title: 'Could not save the limits',
-                      description: errorMessage(cause),
+                      description:
+                        (cause instanceof ApiError && cause.fieldErrors['limits.memoryMb']) ||
+                        errorMessage(cause),
                       type: 'error',
                     }),
                 },
@@ -463,6 +474,10 @@ function LimitsCard() {
           </Button>
           {!dirty ? (
             <DisabledHint id="limits-save-hint">Nothing has changed yet.</DisabledHint>
+          ) : heapError ? (
+            <DisabledHint id="limits-save-hint">
+              Save a smaller Java heap first, or increase the memory limit.
+            </DisabledHint>
           ) : null}
         </div>
       </CardContent>
@@ -522,6 +537,15 @@ function VariablesCard() {
   useEffect(() => setValues({ ...server.variables }), [server.variables]);
 
   const localErrors = variableErrors(variables, values);
+  if (server.blueprintKey === 'minecraft-java') {
+    const problem = minecraftHeapProblem(values.MEMORY, server.limits.memoryMb, {
+      value: server.variables.MEMORY,
+      memoryMb: server.limits.memoryMb,
+    });
+    if (problem) localErrors.MEMORY = problem;
+    // Existing unitless byte counts predate the blueprint pattern.
+    else delete localErrors.MEMORY;
+  }
   const errors = { ...localErrors, ...apiErrors };
   const changes = variables.filter(
     (variable) => (values[variable.key] ?? '') !== (server.variables[variable.key] ?? ''),
@@ -601,7 +625,13 @@ function VariablesCard() {
                     });
                   },
                   onError: (cause: unknown) => {
-                    setApiErrors(cause instanceof ApiError ? cause.fieldErrors : {});
+                    const fields = cause instanceof ApiError ? cause.fieldErrors : {};
+                    const messages: Record<string, string> = {};
+                    for (const [key, message] of Object.entries(fields)) {
+                      if (key.startsWith('variables.'))
+                        messages[key.slice('variables.'.length)] = message;
+                    }
+                    setApiErrors(messages);
                     toast.create({
                       title: 'Could not save the settings',
                       description: errorMessage(cause),

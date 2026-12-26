@@ -1063,11 +1063,11 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
       key: 'MEMORY',
       label: 'Java heap override',
       description:
-        'Leave empty. Platter sizes the heap from the container memory limit, keeping enough outside the heap that the kernel does not kill the server. Set this (e.g. 6G) only to override that.',
+        'Leave blank for automatic sizing. To set the heap yourself, use K, M or G (for example, 768M). Keep it below the memory limit to leave room for Java and the server.',
       type: 'string',
       default: '',
       max: 16,
-      pattern: '^(?:\\d+[KMGkmg]?)?$',
+      pattern: '^\\d+[KMGkmg]$',
       advanced: true,
     },
     {

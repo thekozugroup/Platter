@@ -345,6 +345,14 @@ describe('validateVariables', () => {
     expect(result.errors['variables.VERSION']).toBeDefined();
   });
 
+  it('rejects unitless and too-small Minecraft heaps before rendering the environment', () => {
+    for (const MEMORY of ['4096', '0G', '2M', '2048K']) {
+      const result = validateVariables(minecraft, { EULA: 'true', MEMORY });
+      expect(result.errors['variables.MEMORY']?.[0]).toMatch(/Java heap/);
+    }
+    expect(validateVariables(minecraft, { EULA: 'true', MEMORY: '128m' }).ok).toBe(true);
+  });
+
   it('reports every bad field at once, not just the first', () => {
     const result = validateVariables(minecraft, { TYPE: 'NOPE', MAX_PLAYERS: '-5' });
     expect(Object.keys(result.errors).sort()).toEqual([

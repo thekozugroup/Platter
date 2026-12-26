@@ -1,6 +1,7 @@
 import {
   blueprintSchema,
   blueprintSummarySchema,
+  minecraftHeapProblem,
   type Blueprint,
   type BlueprintCategory,
   type BlueprintFileTemplate,
@@ -434,6 +435,13 @@ export function validateVariables(
       continue;
     }
 
+    if (blueprint.key === 'minecraft-java' && variable.key === 'MEMORY') {
+      const problem = minecraftHeapProblem(raw);
+      if (problem) {
+        addError(errors, variable.key, problem);
+        continue;
+      }
+    }
     const value = validateOne(blueprint.key, variable, raw, errors);
     if (value !== null) values[variable.key] = value;
   }

@@ -1,7 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
-import { LIMITS, formatMegabytes, type Blueprint, type Node, type Server } from '@platter/shared';
+import {
+  LIMITS,
+  formatMegabytes,
+  minecraftHeapProblem,
+  type Blueprint,
+  type Node,
+  type Server,
+} from '@platter/shared';
 import { GameIcon } from '@/components/common/game-icon';
 import { ErrorState } from '@/components/common/error-state';
 import { PageBody, PageHeader } from '@/components/layout/page-header';
@@ -246,12 +253,16 @@ export function CreateServerPage() {
   const settingsErrors = useMemo(() => {
     if (!settingsVariables) return {};
     const live = variableErrors(settingsVariables, settingsValues, omitKeys);
+    if (blueprintKey === 'minecraft-java') {
+      const problem = minecraftHeapProblem(settingsValues.MEMORY, limits?.memoryMb);
+      if (problem) live.MEMORY = problem;
+    }
     // The API's own complaints win: it knows things the client cannot check.
     for (const [key, message] of Object.entries(apiErrors)) {
       if (key.startsWith('variables.')) live[key.slice('variables.'.length)] = message;
     }
     return live;
-  }, [settingsVariables, settingsValues, omitKeys, apiErrors]);
+  }, [settingsVariables, settingsValues, omitKeys, apiErrors, blueprintKey, limits?.memoryMb]);
 
   const packError = omitKeys.map((key) => settingsErrors[key]).find(Boolean);
   const packBlocker = !choosingPack
@@ -306,6 +317,7 @@ export function CreateServerPage() {
         case 'settings': {
           if (packBlocker) return packBlocker;
           const outstanding = Object.keys(settingsErrors).length;
+          if (outstanding === 1 && settingsErrors.MEMORY) return settingsErrors.MEMORY;
           if (minecraftEula && outstanding === 1 && settingsErrors.EULA) {
             return (
               apiErrors['variables.EULA'] ?? 'Accept the Minecraft EULA to create this server.'
@@ -597,9 +609,18 @@ export function CreateServerPage() {
                           blueprint={blueprint}
                           capacity={capacity}
                           errors={resourceErrors}
-                          onChange={(next) =>
-                            setLimits(bounds ? clampResources(next, bounds) : next)
-                          }
+                          onChange={(next) => {
+                            setLimits(bounds ? clampResources(next, bounds) : next);
+                            if (next.memoryMb !== limits.memoryMb) {
+                              setApiErrors(
+                                ({
+                                  ['variables.MEMORY']: _heap,
+                                  ['limits.memoryMb']: _limit,
+                                  ...rest
+                                }) => rest,
+                              );
+                            }
+                          }}
                           value={limits}
                         />
                       ) : null}

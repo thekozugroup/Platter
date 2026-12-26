@@ -250,6 +250,9 @@ describe('Modrinth version review', () => {
   it('keeps heap guidance aligned with small and large servers and explicit JVM options', () => {
     expect(packMemoryHint(1024, {})).toMatch(/512 MB of 1.0 GB/);
     expect(packMemoryHint(16384, {})).toMatch(/14 GB of 16 GB/);
+    expect(packMemoryHint(4096, { MEMORY: '4096' })).toMatch(/Unitless values are bytes/);
+    expect(packMemoryHint(4096, { MEMORY: '2M' })).toMatch(/larger than 2 MiB/);
+    expect(packMemoryHint(4096, { MEMORY: '1536M' })).toMatch(/Custom Java heap/);
     for (const values of [{ INIT_MEMORY: '1G' }, { MAX_MEMORY: '5G' }, { JVM_OPTS: '-Xmx2G' }]) {
       expect(packMemoryHint(4096, values)).toMatch(/Custom Java heap/);
     }
