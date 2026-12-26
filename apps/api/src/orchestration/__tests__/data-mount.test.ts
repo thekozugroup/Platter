@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import * as timers from '../../lib/async.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Deferred } from '../../lib/async.js';
 import { serverDataDir } from '../../lib/paths.js';
@@ -8,6 +10,7 @@ import { DockerDriver } from '../docker.js';
 
 const engine = vi.hoisted(() => ({
   inspect: vi.fn(),
+  attach: vi.fn(),
   start: vi.fn(),
   wait: vi.fn(),
   remove: vi.fn(),
@@ -18,7 +21,7 @@ vi.mock('dockerode', () => ({
   default: class {
     createContainer = engine.create;
     listContainers = engine.list;
-    getContainer = () => ({ inspect: engine.inspect });
+    getContainer = () => ({ inspect: engine.inspect, attach: engine.attach });
   },
 }));
 vi.mock('../../lib/storage.js', () => ({ measureDiskUsage: vi.fn() }));
@@ -52,11 +55,81 @@ beforeEach(() => {
   engine.inspect.mockResolvedValue(container(root));
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.resetAllMocks();
 });
 
+function expireCallers(ms: number) {
+  const timeout = new Deferred<never>();
+  const original = timers.withTimeout;
+  vi.spyOn(timers, 'withTimeout').mockImplementation(
+    <T>(work: Promise<T>, delay: number, message: string) =>
+      delay === ms ? Promise.race([work, timeout.promise]) : original(work, delay, message),
+  );
+  return timeout;
+}
+
+describe('console deadlines', () => {
+  it('does not send a stale pause after a timed out attach resolves', async () => {
+    const timeout = expireCallers(5000);
+    const attaching = new Deferred<PassThrough>();
+    engine.attach.mockReturnValue(attaching.promise);
+    const command = driver().writeStdin(id, 'save-off');
+    await vi.waitFor(() => expect(engine.attach).toHaveBeenCalled());
+    timeout.reject(new Error('timeout'));
+    await expect(command).rejects.toThrow('timeout');
+    expect(engine.attach.mock.calls[0]![0].abortSignal.aborted).toBe(true);
+    const late = new PassThrough();
+    const write = vi.spyOn(late, 'write');
+    attaching.resolve(late);
+    await vi.waitFor(() => expect(late.destroyed).toBe(true));
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('disconnects a stalled writer and leaves the next console command usable', async () => {
+    const timeout = expireCallers(5000);
+    const stream = new PassThrough();
+    const stalled = vi.spyOn(stream, 'write').mockReturnValue(false);
+    engine.attach.mockResolvedValueOnce(stream);
+    const d = driver();
+    const command = d.writeStdin(id, 'save-off');
+    await vi.waitFor(() => expect(stalled).toHaveBeenCalled());
+    timeout.reject(new Error('timeout'));
+    await expect(command).rejects.toThrow('timeout');
+    expect(stream.destroyed).toBe(true);
+    vi.restoreAllMocks();
+    const live = new PassThrough();
+    engine.attach.mockResolvedValueOnce(live);
+    await d.writeStdin(id, 'save-on');
+    expect(live.read().toString()).toBe('save-on\n');
+    expect(live.writableEnded).toBe(true);
+  });
+});
+
 describe('storage on the selected daemon', () => {
+  it('shares a cold image copy after a caller times out, including during cleanup', async () => {
+    const timeout = expireCallers(3000);
+    const creating = new Deferred<unknown>();
+    const cleanup = new Deferred<void>();
+    engine.create.mockReturnValueOnce(creating.promise);
+    engine.remove.mockReturnValueOnce(cleanup.promise);
+    const d = driver();
+    const check = d.dataMountStatus();
+    await vi.waitFor(() => expect(engine.create).toHaveBeenCalledTimes(1));
+    timeout.reject(new Error('cold image'));
+    expect(await check).toMatchObject({ skipped: true });
+    expect(await d.dataMountStatus()).toMatchObject({ skipped: true });
+    creating.resolve({ start: engine.start, wait: engine.wait, remove: engine.remove });
+    await vi.waitFor(() => expect(engine.remove).toHaveBeenCalledTimes(1));
+    expect(await d.dataMountStatus()).toMatchObject({ skipped: true });
+    cleanup.resolve();
+    vi.restoreAllMocks();
+    await expect(d.assertDataMount()).resolves.toBeUndefined();
+    expect(engine.create).toHaveBeenCalledTimes(1);
+    expect(engine.start).toHaveBeenCalledTimes(1);
+  });
+
   it.each([local, tcp])(
     'proves a read-only marker on %s and shares only the successful result',
     async (endpoint) => {
@@ -67,6 +140,8 @@ describe('storage on the selected daemon', () => {
         const mount = options.HostConfig.Mounts[0];
         expect(mount.ReadOnly).toBe(true);
         expect(options.HostConfig.NetworkMode).toBe('none');
+        expect(options.HostConfig.ReadonlyRootfs).toBe(true);
+        expect(options.HostConfig.CapDrop).toEqual(['ALL']);
         expect(options.Entrypoint).toEqual(['/usr/bin/test']);
         const token = path.basename(options.Cmd[1]);
         marker = path.join(mount.Source, token);

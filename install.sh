@@ -31,7 +31,7 @@ PLATTER_DATA_DIR="${PLATTER_DATA_DIR:-}"
 
 CONTAINER_NAME=platter
 READY_PATH=/api/v1/system/ready
-READY_TIMEOUT=180
+READY_TIMEOUT=300
 
 # Enough for the image (~900 MB) and a little room. Game server worlds land in the Docker
 # volume and dwarf this, hence the separate, larger advisory threshold.
@@ -849,15 +849,14 @@ step "Waiting for Platter to answer"
 READY_HOST=$PLATTER_BIND
 [ "$READY_HOST" != 0.0.0.0 ] || READY_HOST=127.0.0.1
 READY_URL="http://$READY_HOST:$PLATTER_PORT$READY_PATH"
-elapsed=0
+deadline=$(( $(date +%s) + READY_TIMEOUT ))
 ready=no
-while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
+while [ "$(date +%s)" -lt "$deadline" ]; do
   if http_ok "$READY_URL"; then
     ready=yes
     break
   fi
-  # A container that has already exited is never going to answer; fail now rather than in
-  # three minutes' time.
+  # A container that has exited cannot answer.
   if [ "$(docker inspect -f '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || echo missing)" = exited ]; then
     say ''
     compose logs --tail 40 2>&1 | sed 's/^/    /' || true
@@ -865,7 +864,6 @@ while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
       "The last of its log is above. Full output:" \
       "  cd $DIR && docker compose logs"
   fi
-  elapsed=$((elapsed + 2))
   sleep 2
   printf '.'
 done

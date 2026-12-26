@@ -13,7 +13,11 @@ export type MountCheck =
   | { ok: true; skipped: true; reason: string }
   | { ok: false; skipped: false; reason: string; remedy: string };
 
-const PROBE_MS = 10_000;
+// VFS and cold network-backed data roots can spend minutes materializing
+// the image. The driver gives callers a separate short deadline and shares
+// the in-flight check until Docker has finished creating and cleaning it up.
+const CREATE_MS = 240_000;
+const PROBE_MS = 15_000;
 const LIMIT_MESSAGE = 'Docker did not finish checking the server directory in time.';
 
 export async function verifyDataMount(
@@ -46,6 +50,9 @@ export async function verifyDataMount(
         Mounts: [{ Type: 'bind', Source: dir, Target: '/platter-probe', ReadOnly: true }],
         AutoRemove: false,
         NetworkMode: 'none',
+        ReadonlyRootfs: true,
+        CapDrop: ['ALL'],
+        SecurityOpt: ['no-new-privileges'],
       },
       Labels: { 'sh.platter.probe': 'mount' },
     });
@@ -54,11 +61,13 @@ export async function verifyDataMount(
       withTimeout(container.remove({ force: true, v: true }), PROBE_MS, LIMIT_MESSAGE).catch(
         (err: unknown) => log?.warn({ err }, 'could not remove the data mount probe'),
       );
-    const container = await withTimeout(creating, PROBE_MS, LIMIT_MESSAGE).catch((err: unknown) => {
-      // The daemon can still complete a timed-out create. Reap a late container, too.
-      void creating.then(cleanup, () => undefined);
-      throw err;
-    });
+    const container = await withTimeout(creating, CREATE_MS, LIMIT_MESSAGE).catch(
+      (err: unknown) => {
+        // The daemon can still complete a timed-out create. Reap a late container, too.
+        void creating.then(cleanup, () => undefined);
+        throw err;
+      },
+    );
     try {
       await withTimeout(container.start(), PROBE_MS, LIMIT_MESSAGE);
       const { StatusCode } = await withTimeout(container.wait(), PROBE_MS, LIMIT_MESSAGE);

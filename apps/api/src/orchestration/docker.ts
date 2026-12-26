@@ -3,7 +3,7 @@ import { isId } from '../lib/ids.js';
 import { measureDiskUsage } from '../lib/storage.js';
 import { serverDataDir } from '../lib/paths.js';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Duplex, Readable } from 'node:stream';
 import Docker from 'dockerode';
 import { LIMITS, PlatterError } from '@platter/shared';
 import { withTimeout } from '../lib/async.js';
@@ -37,6 +37,7 @@ const NANO = 1e9;
 const MIN_NANO_CPUS = 1e7;
 const HEALTH_TIMEOUT_MS = 5000;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
+const CONSOLE_TIMEOUT_MS = 5000;
 const DEFAULT_PIDS_LIMIT = 512;
 
 /** Socket-level failures that mean "the node is down", not "the request was bad". */
@@ -277,27 +278,43 @@ export class DockerDriver implements OrchestrationDriver {
   /** A TCP proxy can point at the local daemon. Transport cannot prove path identity. */
   private mountProof?: Promise<MountCheck>;
 
+  private async probeDataMount(log?: FastifyBaseLogger): Promise<MountCheck> {
+    const image = await this.resolveProbeImage();
+    if (!image) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: 'Set PLATTER_IMAGE to a local Platter image to check the data mount.',
+      };
+    }
+    return verifyDataMount(this.docker as never, image, log);
+  }
+
   async dataMountStatus(log?: FastifyBaseLogger): Promise<MountCheck> {
-    if (this.mountProof) return this.mountProof;
-    const probe = (async (): Promise<MountCheck> => {
-      const image = await this.resolveProbeImage();
-      if (!image)
-        return {
-          ok: true,
-          skipped: true,
-          reason: 'Set PLATTER_IMAGE to a local Platter image to check the data mount.',
-        };
-      return verifyDataMount(this.docker as never, image, log);
-    })();
-    this.mountProof = probe;
-    let verified = false;
+    if (!this.mountProof) {
+      const proof = this.probeDataMount(log);
+      this.mountProof = proof;
+      const release = () => {
+        if (this.mountProof === proof) this.mountProof = undefined;
+      };
+      // Only the worker can release this slot. A timed-out HTTP request
+      // must not start a second container while Docker is copying the first.
+      void proof.then((result) => {
+        if (!result.ok || result.skipped) release();
+      }, release);
+    }
     try {
-      const result = await probe;
-      verified = result.ok && !result.skipped;
-      return result;
-    } finally {
-      // A replacement node gets a new driver. Never cache a transient failure.
-      if (!verified && this.mountProof === probe) this.mountProof = undefined;
+      return await withTimeout(
+        this.mountProof,
+        3000,
+        'Docker is still checking shared server storage.',
+      );
+    } catch (error) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 
@@ -621,30 +638,55 @@ export class DockerDriver implements OrchestrationDriver {
   }
 
   async writeStdin(serverId: string, line: string): Promise<void> {
-    const written = await this.withContainer(serverId, 'attach', async (container) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    // This also covers container discovery. A delayed lookup or attach must
+    // never deliver a stale save-off command after a backup has unwound.
+    const send = this.withContainer(serverId, 'attach', async (container) => {
+      signal.throwIfAborted();
       const stream = await container.attach({
         stream: true,
         stdin: true,
-        // Without hijack the daemon answers with an http response body instead of handing
-        // over the raw connection, and nothing typed ever reaches the process.
         hijack: true,
+        abortSignal: signal,
       });
+      const disconnect = () => {
+        if (stream instanceof Duplex) stream.destroy();
+        else stream.end();
+      };
+      if (signal.aborted) {
+        disconnect();
+        return false;
+      }
+      signal.addEventListener('abort', disconnect, { once: true });
       try {
         const payload = line.endsWith('\n') ? line : `${line}\n`;
         await new Promise<void>((resolve, reject) => {
+          // Socket errors may be emitted after the write callback.
+          stream.once('error', reject);
           stream.write(payload, (error) => {
             if (error) reject(error);
             else resolve();
           });
         });
+        return true;
       } finally {
-        // Detaching does not close the container's stdin because `StdinOnce` is false;
-        // holding the connection open instead would leak one socket per command.
-        stream.end();
+        signal.removeEventListener('abort', disconnect);
+        // StdinOnce is false, so detaching leaves the game console open.
+        if (!signal.aborted) stream.end();
       }
-      return true;
     });
-    if (written === null) throw new PlatterError('not_found', 'That container no longer exists.');
+    try {
+      const written = await withTimeout(
+        send,
+        CONSOLE_TIMEOUT_MS,
+        'The game console did not respond in time.',
+      );
+      if (written === null) throw new PlatterError('not_found', 'That container no longer exists.');
+    } catch (error) {
+      controller.abort();
+      throw error;
+    }
   }
 
   async exec(
