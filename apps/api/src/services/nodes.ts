@@ -340,10 +340,33 @@ export async function ensureDefaultNode(): Promise<NodeRow> {
 // for the single-server view. The web client refreshes every 15 seconds.
 const sampleUsage = measurementPass(32);
 const fleetUsage = workerPool(32, 128, 'Node readings are busy.');
+// Admit a node's first wave before launching it. Otherwise a synchronized
+// dashboard refresh can fill every per-server queue and drop later nodes.
+// Reserve only the calls this node can actually make. The FIFO prevents
+// two waiting nodes from each holding a partial reservation indefinitely.
+function admitScan(capacity: number, width: number) {
+  const queue = workerPool(1, 32, 'Node scans are busy.');
+  const slots = workerPool(capacity, 1, 'Node readings are busy.');
+  return async <T>(size: number, signal: AbortSignal, work: () => Promise<T>) => {
+    const held: (() => void)[] = [];
+    try {
+      await queue(async () => {
+        for (let i = 0; i < Math.min(size, width); i++) held.push(await slots.acquire(signal));
+      }, signal);
+      signal.throwIfAborted();
+      return await work();
+    } finally {
+      for (const release of held) release();
+    }
+  };
+}
+const usagePasses = admitScan(128, 32);
+// liveDiskUsage submits four at a time. Leave room for interactive reads.
+const diskPasses = admitScan(24, 4);
 const fleetHealth = workerPool(4, 16, 'Host readings are busy.');
 const liveCapacity = sharedSnapshot<{
   memoryUsedBytes: number;
-  cpuPercentSum: number;
+  cpuPercentSum: number | null;
   count: number;
   containers: number | null;
   resourceWarnings: DriverHealth['resourceWarnings'];
@@ -391,33 +414,47 @@ export async function getNodeCapacity(nodeId: string, client?: AbortSignal): Pro
   const { memoryUsedBytes, cpuPercentSum, count, containers, resourceWarnings, disk } =
     await liveCapacity(driver, identity, client, async (signal) => {
       let memoryUsedBytes = 0;
-      let cpuPercentSum = 0;
+      let cpuPercentSum: number | null = 0;
       let count = 0;
-      const usage = sampleUsage(driver, running, signal, async (server) => {
+      const read = async (server: (typeof running)[number]) => {
         try {
-          const sample = await fleetUsage(() => driver.usage(server.id, signal), signal);
+          const sample = await fleetUsage(
+            () => driver.usage(server.id, signal, { allowPartialCpu: true }),
+            signal,
+          );
           if (!sample || signal.aborted) return;
           memoryUsedBytes += sample.memoryBytes;
-          cpuPercentSum += sample.cpuPercent;
+          if (sample.cpuPercent === null) cpuPercentSum = null;
+          else if (cpuPercentSum !== null) cpuPercentSum += sample.cpuPercent;
           count++;
         } catch {
           // Keep valid readings. The response marks incomplete totals.
         }
-      });
+      };
+      // The shared deadline includes time waiting for admission. A caller
+      // can leave while the physical worker finishes closing its socket.
+      const usage = usagePasses(running.length, signal, () =>
+        measured(sampleUsage(driver, running, signal, read), signal),
+      );
       const [health, disk] = await Promise.all([
         measured(
           fleetHealth(() => driver.health(signal), signal),
           signal,
         ),
-        liveDiskUsage(driver, installed, signal),
-        measured(usage, signal),
+        diskPasses(installed.length, signal, () => liveDiskUsage(driver, installed, signal)).catch(
+          () => ({
+            bytes: 0,
+            available: installed.length === 0,
+          }),
+        ),
+        usage.catch(() => null),
       ]);
       // A health check may discover a changed daemon during this pass.
       // Never return an earlier aggregate from a shared host cgroup.
       const disabled = health?.resourceWarnings?.includes('cgroups_disabled');
       return {
         memoryUsedBytes: disabled ? 0 : memoryUsedBytes,
-        cpuPercentSum: disabled ? 0 : cpuPercentSum,
+        cpuPercentSum: disabled ? null : cpuPercentSum,
         count: disabled ? 0 : count,
         containers: health?.reachable ? health.containersRunning : null,
         resourceWarnings: health?.resourceWarnings,
@@ -430,14 +467,19 @@ export async function getNodeCapacity(nodeId: string, client?: AbortSignal): Pro
     status: isNodeStatus(node.status) ? node.status : 'unknown',
     memoryTotalMb: node.memoryTotalMb,
     memoryAllocatedMb: allocated.memoryMb,
-    usageAvailable: count === running.length && (!count || node.cpuCores > 0),
+    usageAvailable: count === running.length,
     memoryUsedMb: Math.round(memoryUsedBytes / MIB),
     diskTotalMb: node.diskTotalMb,
     diskAllocatedMb: allocated.diskMb,
     diskUsedMb: Math.round(disk.bytes / MIB),
     diskUsageAvailable: disk.available,
     cpuCores: node.cpuCores,
-    cpuPercent: node.cpuCores > 0 ? cpuPercentSum / node.cpuCores : 0,
+    cpuPercent:
+      running.length === 0
+        ? 0
+        : count === running.length && cpuPercentSum !== null && node.cpuCores > 0
+          ? cpuPercentSum / node.cpuCores
+          : null,
     portsTotal: Math.max(0, node.portRangeEnd - node.portRangeStart + 1),
     portsUsed,
     // Host-wide, not Platter-scoped: `DriverHealth.containersRunning` comes straight from

@@ -849,6 +849,22 @@ Plan any required daemon restart around running games. Test again after
 making changes. Platter normally refreshes the capability check within
 30 seconds.
 
+**Monitoring** opens on memory. Availability also
+uses memory samples because the first reading can arrive before CPU
+usage is known. A gap means Platter lacks a reading for that interval.
+The server may have been offline or the measurement may have failed.
+
+For a game, 100% CPU means one full core. A node shows its games' total
+as a percentage of all cores on the host. CPU usually averages 1–20
+seconds. Memory and network counters use the most recent reading.
+A new container or a restart can leave CPU blank until Platter has two
+usable samples.
+
+When integrating with the API, treat `cpuPercent: null` as unknown. If
+`usageAvailable` is false, ignore the server's CPU, memory and network
+usage. On a node it means the reported memory may be a partial total.
+Check `diskUsageAvailable` separately.
+
 A slow or unreachable game can leave a capacity total incomplete.
 Platter shows the allocated memory and disk when it cannot measure the
 whole node. **Ports** counts occupied numbers inside the automatic range.

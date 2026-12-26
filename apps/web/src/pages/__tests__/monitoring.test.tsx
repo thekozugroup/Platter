@@ -266,6 +266,39 @@ it('applies the same independent clock reference to a requested snapshot', async
   expect(screen.queryByText('25.0%')).toBeNull();
 });
 
+it('reports unknown CPU without hiding a live memory reading or its availability record', () => {
+  const { state, update } = setup();
+  const now = Date.now();
+  hooks.metrics.mockImplementation((...args: unknown[]) =>
+    args[1] === 'memory'
+      ? {
+          data: {
+            serverId: 'srv_one',
+            from: new Date(now - 21600000).toISOString(),
+            to: new Date(now).toISOString(),
+            points: [{ timestamp: new Date(now - 10_000).toISOString(), samples: 1, avg: 128 }],
+          },
+        }
+      : {},
+  );
+  state.console.stats = sample({ usageAvailable: true, cpuPercent: null });
+  update();
+  expect(screen.getByText(/CPU usage needs two recent readings/)).toBeInTheDocument();
+  expect(screen.getByText(/CPU usage unavailable/)).toBeVisible();
+  expect(screen.queryByText('0%')).toBeNull();
+  expect(screen.getAllByText('128 B')).toHaveLength(2);
+  expect(screen.getByRole('meter', { name: 'Memory' })).toBeVisible();
+  expect(screen.getByText(/Observed running in 1 of 48 intervals/)).toBeVisible();
+  expect(hooks.chart).toHaveBeenLastCalledWith(
+    expect.objectContaining({ metric: 'memory' }),
+    undefined,
+  );
+  state.console.stats = sample({ cpuPercent: 150 });
+  update();
+  expect(screen.getByText('150%')).toBeVisible();
+  expect(screen.queryByText(/CPU usage unavailable/)).toBeNull();
+});
+
 it('keeps disk, limits, players and uptime when live CPU, memory and network cannot be measured', () => {
   const { state, update, get } = setup();
   state.console.stats = sample({ usageAvailable: false });

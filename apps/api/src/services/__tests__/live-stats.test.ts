@@ -65,15 +65,15 @@ function fleet(count: number) {
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  io.node.mockResolvedValue({
-    id: nodeId,
+  io.node.mockImplementation(async ({ where }) => ({
+    id: where.id,
     status: 'online',
     memoryTotalMb: 2048,
     diskTotalMb: 4096,
     cpuCores: 4,
     portRangeStart: 1000,
     portRangeEnd: 1009,
-  });
+  }));
   io.health.mockResolvedValue({ reachable: true, containersRunning: 8 });
   io.usage.mockResolvedValue(sample);
   io.diskUsage.mockResolvedValue(MIB);
@@ -136,7 +136,7 @@ it('distinguishes a missing sample from an actual zero for stopped games, live g
   io.health.mockResolvedValueOnce({ reachable: false, containersRunning: null });
   expect(await getNodeCapacity(nodeId)).toMatchObject({
     memoryUsedMb: 1,
-    cpuPercent: 3,
+    cpuPercent: null,
     diskUsedMb: 3,
     usageAvailable: false,
     diskUsageAvailable: true,
@@ -218,7 +218,7 @@ it('keeps completed node readings after the deadline and aborts stalled requests
   await result;
   expect(fast).toMatchObject({
     memoryUsedMb: 39,
-    cpuPercent: 117,
+    cpuPercent: null,
     diskUsedMb: 40,
     usageAvailable: false,
     diskUsageAvailable: true,
@@ -329,9 +329,104 @@ it('redacts raced container totals if the host just reported disabled cgroups', 
     resourceWarnings: ['cgroups_disabled'],
     usageAvailable: false,
     memoryUsedMb: 0,
-    cpuPercent: 0,
+    cpuPercent: null,
     diskUsedMb: 2,
     diskUsageAvailable: true,
     containersRunning: 2,
   });
+});
+
+it('keeps complete memory totals when only CPU is unknown, independent of the full server poll', async () => {
+  const [row] = fleet(2);
+  io.usage.mockImplementation(async (_id, _signal, options) =>
+    options?.allowPartialCpu ? { ...sample, cpuPercent: null } : sample,
+  );
+  const [capacity, server] = await Promise.all([getNodeCapacity(nodeId), getServerStats(row!)]);
+  expect(nodeCapacitySchema.parse(capacity)).toMatchObject({
+    usageAvailable: true,
+    memoryUsedMb: 2,
+    cpuPercent: null,
+  });
+  expect(serverStatsSchema.parse(server)).toMatchObject({
+    usageAvailable: true,
+    memoryBytes: MIB,
+    cpuPercent: 12,
+  });
+  expect(io.usage).toHaveBeenCalledTimes(3);
+  io.usage.mockResolvedValueOnce({ ...sample, cpuPercent: null });
+  expect(serverStatsSchema.parse(await getServerStats(row!))).toMatchObject({
+    usageAvailable: true,
+    memoryBytes: MIB,
+    cpuPercent: null,
+  });
+});
+
+it('queues whole node scans so one refresh cannot exhaust every driver slot and erase later cards', async () => {
+  const rows = fleet(32);
+  const ids = Array.from({ length: 12 }, (_, i) => 'nod_batch_' + i);
+  io.servers.mockImplementation(async ({ where }) =>
+    rows.map((row) => ({ ...row, nodeId: where.nodeId, id: where.nodeId + '_' + row.id })),
+  );
+  const gate = new Deferred<void>();
+  io.usage.mockImplementation(async () => {
+    await gate.promise;
+    return sample;
+  });
+  io.diskUsage.mockImplementation(async () => {
+    await gate.promise;
+    return MIB;
+  });
+  const queued = new AbortController(),
+    shared = new AbortController();
+  const reads = Promise.allSettled([
+    ...ids.map((id, i) => getNodeCapacity(id, i === 11 ? queued.signal : undefined)),
+    getNodeCapacity(ids[10]!, shared.signal),
+  ]);
+  await settle();
+  const peaks = [io.usage.mock.calls.length, io.diskUsage.mock.calls.length];
+  queued.abort();
+  shared.abort();
+  await settle();
+  gate.resolve();
+  const results = await reads;
+  expect(peaks).toEqual([32, 8]);
+  for (const [i, result] of results.entries()) {
+    if (i >= 11) expect(result.status).toBe('rejected');
+    else
+      expect(result).toMatchObject({
+        status: 'fulfilled',
+        value: {
+          nodeId: ids[i],
+          usageAvailable: true,
+          diskUsageAvailable: true,
+          memoryUsedMb: 32,
+          diskUsedMb: 32,
+        },
+      });
+  }
+  expect(io.usage).toHaveBeenCalledTimes(11 * 32);
+  expect(io.diskUsage).toHaveBeenCalledTimes(11 * 32);
+  for (const calls of [io.usage.mock.calls, io.diskUsage.mock.calls]) {
+    expect(calls.some(([id]) => id.startsWith(ids[11] + '_'))).toBe(false);
+  }
+});
+
+it('does not reserve a whole worker batch for a node with one running game', async () => {
+  const rows = fleet(1);
+  io.servers.mockImplementation(async ({ where }) => [{ ...rows[0], nodeId: where.nodeId }]);
+  const gate = new Deferred<void>();
+  io.usage.mockImplementation(async () => {
+    await gate.promise;
+    return sample;
+  });
+  io.diskUsage.mockImplementation(async () => {
+    await gate.promise;
+    return MIB;
+  });
+  const batch = Promise.all(Array.from({ length: 8 }, (_, i) => getNodeCapacity('nod_small_' + i)));
+  await settle();
+  const started = [io.usage.mock.calls.length, io.diskUsage.mock.calls.length];
+  gate.resolve();
+  await batch;
+  expect(started).toEqual([8, 8]);
 });

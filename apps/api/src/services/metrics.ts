@@ -293,7 +293,8 @@ const usage = sampler(
     const signal = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
     const reading = await getDriverForNode(server.node).usage(server.id, signal);
     if (signal.aborted || !reading) return;
-    recordSample(server.id, 'cpu', reading.cpuPercent, reading.sampledAt);
+    if (reading.cpuPercent !== null)
+      recordSample(server.id, 'cpu', reading.cpuPercent, reading.sampledAt);
     recordSample(server.id, 'memory', reading.memoryBytes, reading.sampledAt);
     // The network series stores cumulative counters.
     recordSample(server.id, 'networkRx', reading.networkRxBytes, reading.sampledAt);

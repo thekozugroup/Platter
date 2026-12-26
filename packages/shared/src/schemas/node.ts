@@ -73,7 +73,7 @@ export const nodeCapacitySchema = z.object({
   status: z.enum(NODE_STATUSES),
   memoryTotalMb: z.number().int(),
   memoryAllocatedMb: z.number().int(),
-  /** When false, CPU and memory use cover only the games that could be measured. */
+  /** When false, memory use covers only the games that could be measured. */
   usageAvailable: z.boolean().optional(),
   resourceWarnings: z.array(nodeResourceWarningSchema).optional(),
   memoryUsedMb: z.number().int(),
@@ -83,7 +83,9 @@ export const nodeCapacitySchema = z.object({
   diskUsageAvailable: z.boolean().optional(),
   diskUsedMb: z.number().int(),
   cpuCores: z.number(),
-  cpuPercent: z.number(),
+  /** CPU averages the last sampling interval (usually 1–20 s). It can be
+   * unknown even when the latest memory reading is available. */
+  cpuPercent: z.number().nullable(),
   portsTotal: z.number().int(),
   portsUsed: z.number().int(),
   /** False means Docker could not supply the host-wide container count. */

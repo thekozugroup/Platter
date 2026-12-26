@@ -392,6 +392,9 @@ second delivery over stdin.
 `get_server_status` supplies a separate availability flag for each group
 of readings. When `usageAvailable` is false, ignore CPU, memory usage and
 network counters. `memoryLimitBytes` then shows the configured allocation.
+When `cpuPercent` is `null`, CPU usage is unknown even if memory and
+network readings are available. A measured 100% means one full core
+over the last sampling interval, usually 1–20 seconds.
 Check [resource limits on the node](DEPLOYMENT.md#check-docker-resource-limits)
 before relying on enforcement. When `diskUsageAvailable` is false, disk
 usage is unknown. `playersOnline` is `null` when no count is available.

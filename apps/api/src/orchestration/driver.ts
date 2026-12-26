@@ -75,7 +75,7 @@ export interface ContainerState {
 }
 
 export interface ContainerUsage {
-  cpuPercent: number;
+  cpuPercent: number | null;
   memoryBytes: number;
   memoryLimitBytes: number;
   networkRxBytes: number;
@@ -186,8 +186,14 @@ export interface OrchestrationDriver {
   /** An authenticated transport is established by the caller over this private byte stream. */
   openRcon?(serverId: string, containerId: string, signal: AbortSignal): Promise<Duplex>;
 
-  /** Point-in-time usage. Returns null when the container is not running. */
-  usage(serverId: string, signal?: AbortSignal): Promise<ContainerUsage | null>;
+  /** Point-in-time usage. Returns null when the container is not running.
+   * Fleet callers can skip waiting for a CPU baseline. A missing CPU interval
+   * leaves cpuPercent null even when memory and network readings are valid. */
+  usage(
+    serverId: string,
+    signal?: AbortSignal,
+    options?: { allowPartialCpu?: boolean },
+  ): Promise<ContainerUsage | null>;
 
   /**
    * Live log stream. The returned iterator ends when the container exits or the

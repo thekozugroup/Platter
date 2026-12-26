@@ -306,6 +306,17 @@ it('shows only permitted current readings and distinguishes unavailable usage fr
   expect(screen.getByText('Unavailable · 4.0 GB allocated')).toBeVisible();
   scope.console.stats = {
     ...scope.console.stats,
+    usageAvailable: true,
+    cpuPercent: null,
+    memoryLimitBytes: 1024,
+  };
+  rerender(<ConsolePage />);
+  expect(screen.getByText('CPU reading unavailable.')).toBeInTheDocument();
+  expect(screen.getByText('Unavailable')).toBeVisible();
+  expect(screen.getByText('512 B / 1.0 KB')).toBeVisible();
+  expect(screen.queryByText('0%')).toBeNull();
+  scope.console.stats = {
+    ...scope.console.stats,
     usageAvailable: undefined,
     memoryLimitBytes: 1024,
     cpuPercent: 0,

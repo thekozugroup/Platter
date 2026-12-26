@@ -407,6 +407,7 @@ describe('authorisation', () => {
         playersOnline: 8,
         playersMax: 60,
         usageAvailable: false,
+        cpuPercent: null,
       });
       expect(count).toHaveBeenCalledTimes(1);
       const second = await call(session.client, 'get_server_status', { serverId: SERVER_ID });
@@ -418,6 +419,35 @@ describe('authorisation', () => {
       expect(count).toHaveBeenCalledTimes(2);
     } finally {
       count.mockRestore();
+      await session.close();
+    }
+  });
+
+  it('preserves measured memory when CPU has no baseline over MCP', async () => {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    const session = await connect(viewOnlyKey.token);
+    const driver = await getDriver(NODE_ID);
+    const usage = vi.spyOn(driver, 'usage').mockResolvedValue({
+      cpuPercent: null,
+      memoryBytes: 1234,
+      memoryLimitBytes: 4096,
+      blockReadBytes: 0,
+      blockWriteBytes: 0,
+      pids: 1,
+      networkRxBytes: 99,
+      networkTxBytes: 20,
+      sampledAt: new Date(),
+    });
+    try {
+      const result = await call(session.client, 'get_server_status', { serverId: SERVER_ID });
+      expect(result.structured).toMatchObject({
+        usageAvailable: true,
+        cpuPercent: null,
+        memoryBytes: 1234,
+        networkRxBytes: 99,
+      });
+    } finally {
+      usage.mockRestore();
       await session.close();
     }
   });

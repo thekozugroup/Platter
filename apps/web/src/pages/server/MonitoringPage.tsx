@@ -149,7 +149,7 @@ const MonitoringView = memo(function MonitoringView({
   connection: ConnectionState;
   reading: ServerStats | null;
 }) {
-  const [metric, setMetric] = useState<ChartMetric>('cpu');
+  const [metric, setMetric] = useState<ChartMetric>('memory');
   const [range, setRange] = useState<ChartRange>('6h');
   const isRunning = status === 'running';
   const refetchInterval = isRunning ? 30_000 : (false as const);
@@ -194,6 +194,7 @@ const MonitoringView = memo(function MonitoringView({
   const sample = live ?? (recentSnapshot && !snapshot.isError ? snapshot.data : null);
   const stats = isRunning ? sample : null;
   const usage = stats?.usageAvailable === false ? null : stats;
+  const cpuPercent = usage?.cpuPercent ?? null;
   const heading = useRef<HTMLHeadingElement>(null);
   const recover = useCallback((button: HTMLButtonElement | null) => {
     if (button)
@@ -212,7 +213,9 @@ const MonitoringView = memo(function MonitoringView({
   const notice = live
     ? stats?.usageAvailable === false
       ? 'Live CPU and memory readings are unavailable.'
-      : 'Live readings are available.'
+      : stats?.cpuPercent === null
+        ? 'Memory readings are available. CPU usage needs two recent readings.'
+        : 'Live readings are available.'
     : snapshot.isFetching
       ? 'Checking usage…'
       : snapshot.isError
@@ -250,19 +253,15 @@ const MonitoringView = memo(function MonitoringView({
   });
   const playersHour = useMetricSeries(serverId, 'players', { range: '1h', refetchInterval });
 
-  /*
-   * The availability strip reads the CPU series over the selected range. CPU is only sampled
-   * while a server is `running`, so the presence of a sample is a genuine record that it was
-   * up — and the absence of one is genuinely ambiguous, which `UptimeStrip` says out loud.
-   * When the chart is already showing CPU at this range the two share a cache entry.
-   */
-  const cpuRange = useMetricSeries(serverId, 'cpu', { range, refetchInterval });
+  // Running containers can provide memory before a second CPU sample.
+  // The initial history chart and availability strip share this query.
+  const memoryRange = useMetricSeries(serverId, 'memory', { range, refetchInterval });
 
   const uptimeBuckets = useMemo(() => {
-    const to = cpuRange.data ? Date.parse(cpuRange.data.to) : Date.now();
-    const from = cpuRange.data ? Date.parse(cpuRange.data.from) : to - RANGE_MS[range];
+    const to = memoryRange.data ? Date.parse(memoryRange.data.to) : Date.now();
+    const from = memoryRange.data ? Date.parse(memoryRange.data.from) : to - RANGE_MS[range];
     return buildUptimeBuckets({
-      timestamps: (cpuRange.data?.points ?? [])
+      timestamps: (memoryRange.data?.points ?? [])
         .filter((point) => point.samples > 0)
         .map((point) => Date.parse(point.timestamp)),
       from,
@@ -270,7 +269,7 @@ const MonitoringView = memo(function MonitoringView({
       segments: 48,
       crashedAt: lastCrashAt ? Date.parse(lastCrashAt) : null,
     });
-  }, [cpuRange.data, range, lastCrashAt]);
+  }, [memoryRange.data, range, lastCrashAt]);
 
   const memoryLimitBytes = stats?.memoryLimitBytes || limits.memoryMb * MB;
   const cpuNotice = stats
@@ -344,8 +343,8 @@ const MonitoringView = memo(function MonitoringView({
               history={historyOf(cpuHour.data)}
               icon={<Cpu />}
               label="CPU"
-              {...(usage ? {} : { unavailable: cpuNotice })}
-              value={usage ? formatPercent(usage.cpuPercent) : null}
+              unavailable={cpuPercent === null ? cpuNotice : undefined}
+              value={cpuPercent === null ? null : formatPercent(cpuPercent)}
             />
 
             <StatTile
@@ -436,12 +435,14 @@ const MonitoringView = memo(function MonitoringView({
                     emptyHint:
                       'Usage readings are unavailable. History resumes when Platter can measure this server.',
                   }
-                : startedAt === null
-                  ? {
-                      emptyHint:
-                        'This server has not started yet. History begins the first time it runs.',
-                    }
-                  : {})}
+                : metric === 'cpu' && usage?.cpuPercent === null
+                  ? { emptyHint: 'CPU history needs two readings from the same running container.' }
+                  : startedAt === null
+                    ? {
+                        emptyHint:
+                          'This server has not started yet. History begins the first time it runs.',
+                      }
+                    : {})}
             live={isRunning || metric === 'disk'}
             metric={metric}
             onMetricChange={setMetric}
@@ -482,19 +483,19 @@ const MonitoringView = memo(function MonitoringView({
           <h2 className={MONITORING_HEADING} id="monitoring-uptime">
             Availability
           </h2>
-          {cpuRange.isError ? (
+          {memoryRange.isError ? (
             <p className="text-subhead text-label-secondary">
-              Could not read CPU history for this range.
+              Could not read memory history for this range.
             </p>
           ) : (
             <UptimeStrip
               buckets={uptimeBuckets}
-              isLoading={cpuRange.isPending}
+              isLoading={memoryRange.isPending}
               rangeLabel={describeRange(range)}
             />
           )}
           <p className="text-caption text-label-tertiary">
-            Based on CPU samples in the selected range. Gaps can mean the server was stopped or
+            Based on memory samples in the selected range. Gaps can mean the server was stopped or
             usage readings were unavailable.
           </p>
         </section>

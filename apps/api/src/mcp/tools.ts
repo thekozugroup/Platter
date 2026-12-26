@@ -1127,6 +1127,7 @@ const getServerStatusTool = defineTool({
     'and disk bytes, network counters, and the player count when the game exposes one. Read-only ' +
     'and cheap enough to poll while waiting for an install or a boot to finish.\n' +
     'Ignore CPU, memory use and network counters if usageAvailable is false. In that case memoryLimitBytes is the configured allocation.\n' +
+    'CPU averages the last sampling interval, usually 1–20 seconds. A null cpuPercent means unknown, even if memory is available.\n' +
     'Ignore diskBytes if diskUsageAvailable is false. The server files could not be measured.\n' +
     '`playersOnline` is null when the count could not be read — the server is off, or the game has ' +
     'no way to report it. Null is not zero. For history rather than a single sample use get_metrics.',
@@ -1135,7 +1136,7 @@ const getServerStatusTool = defineTool({
     serverId: z.string(),
     status: z.string(),
     uptimeSeconds: z.number().int(),
-    cpuPercent: z.number(),
+    cpuPercent: z.number().nullable(),
     memoryBytes: z.number(),
     memoryLimitBytes: z.number(),
     diskBytes: z.number(),

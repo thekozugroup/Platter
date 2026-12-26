@@ -442,3 +442,23 @@ it('never records missing container counters as zero and still samples disk and 
   expect(readings('disk')).toEqual([['srv_0', 256]]);
   expect(readings('players')).toEqual([['srv_0', 0]]);
 });
+
+it('retains memory and network samples without writing missing CPU as an idle interval', async () => {
+  fleet(1);
+  start();
+  await settle();
+  io.usage.mockResolvedValueOnce({ ...usage, cpuPercent: null, memoryBytes: 900 });
+  await tick();
+  expect(readings('cpu')).toEqual([['srv_0', 12]]);
+  expect(readings('memory')).toEqual([
+    ['srv_0', 256],
+    ['srv_0', 900],
+  ]);
+  expect(readings('networkRx')).toHaveLength(2);
+  io.usage.mockResolvedValueOnce({ ...usage, cpuPercent: 0 });
+  await tick();
+  expect(readings('cpu')).toEqual([
+    ['srv_0', 12],
+    ['srv_0', 0],
+  ]);
+});

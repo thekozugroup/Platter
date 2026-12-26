@@ -114,6 +114,8 @@ export function ConsolePage() {
           <span className="font-medium text-label-secondary">{connection?.label}</span>
           {usageMissing ? (
             <span className="sr-only">CPU and memory readings unavailable.</span>
+          ) : stats?.cpuPercent === null ? (
+            <span className="sr-only">CPU reading unavailable.</span>
           ) : null}
           {connection?.detail ? (
             <span className="hidden sm:inline">{connection.detail}</span>
@@ -138,7 +140,9 @@ export function ConsolePage() {
             <div className="flex min-w-0 flex-wrap gap-x-1.5">
               <dt>CPU</dt>
               <dd className="text-label-secondary">
-                {usageMissing ? 'Unavailable' : formatPercent(stats.cpuPercent)}
+                {usageMissing || stats.cpuPercent === null
+                  ? 'Unavailable'
+                  : formatPercent(stats.cpuPercent)}
               </dd>
             </div>
             <div className="flex min-w-0 flex-wrap gap-x-1.5">

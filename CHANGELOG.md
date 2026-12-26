@@ -125,6 +125,10 @@ change behaviour — the entry will say so.
 
 ### Changed
 
+- [Monitoring](docs/DEPLOYMENT.md#check-docker-resource-limits) opens on memory.
+  If a CPU reading needs another sample, memory and network measurements
+  stay available. **API and MCP clients** must handle `cpuPercent: null`,
+  including on the console socket and in node capacity responses.
 - New keys created in **Account → API keys** expire after 90 days by
   default. Pick another lifetime or **No expiry** before creating the
   key. Existing keys and the API's default lifetime stay unchanged.

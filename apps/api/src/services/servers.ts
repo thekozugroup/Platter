@@ -1450,7 +1450,7 @@ export async function getServerStats(
     serverId: server.id,
     status,
     usageAvailable: usage !== null,
-    cpuPercent: usage?.cpuPercent ?? 0,
+    cpuPercent: usage?.cpuPercent ?? null,
     memoryBytes: usage?.memoryBytes ?? 0,
     memoryLimitBytes: usage?.memoryLimitBytes ?? server.memoryMb * 1024 * 1024,
     diskBytes: disk.bytes,

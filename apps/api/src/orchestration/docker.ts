@@ -1,4 +1,5 @@
 import { invalidState } from '../lib/errors.js';
+import { sampleDocker, InspectionTooLarge } from './docker-stats.js';
 import { config } from '../config.js';
 import { checkCs2Spec, inspectCs2Image } from './cs2-image.js';
 import { isId } from '../lib/ids.js';
@@ -109,24 +110,83 @@ function numberAt(source: unknown, key: string): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-/**
- * Docker reports CPU as monotonic nanosecond counters, so a percentage only exists
- * between two samples. `stats?stream=false` normally carries `precpu_stats` from the
- * previous read, but the very first sample after a container starts has it zeroed —
- * reporting the ratio against zero would show a several-thousand-percent spike on every
- * console open, so that case is 0 instead.
- */
-function cpuPercentFrom(stats: Docker.ContainerStats): number {
-  const cpuDelta =
-    (numberAt(stats.cpu_stats.cpu_usage, 'total_usage') ?? 0) -
-    (numberAt(stats.precpu_stats?.cpu_usage, 'total_usage') ?? 0);
-  const previousSystem = numberAt(stats.precpu_stats, 'system_cpu_usage') ?? 0;
-  const systemDelta = (numberAt(stats.cpu_stats, 'system_cpu_usage') ?? 0) - previousSystem;
-  if (previousSystem === 0 || systemDelta <= 0 || cpuDelta <= 0) return 0;
+// A warm read can skip Docker's second snapshot. Retain only raw counters
+// for that exact physical container, never a percentage or a usage response.
+const MAX_CPU_INTERVAL = 20_000;
+const MAX_CPU_SAMPLES = 1024;
+const BOOT_CHECK_MARGIN_MS = 750;
+const SINGLE_READ_BACKOFF = 300_000;
 
-  const percpu = (stats.cpu_stats.cpu_usage as { percpu_usage?: number[] }).percpu_usage;
-  const onlineCpus = numberAt(stats.cpu_stats, 'online_cpus') ?? percpu?.length ?? 1;
-  return Number(((cpuDelta / systemDelta) * onlineCpus * 100).toFixed(2));
+interface StatsReading {
+  id: string;
+  stats: Docker.ContainerStats;
+  sampledAt: Date;
+  point?: CpuSample;
+  previous?: CpuSample;
+}
+
+interface CpuHistory {
+  latest: CpuSample;
+  earlier?: CpuSample;
+  inspectionDisabledUntil?: number;
+}
+
+interface CpuSample {
+  at: number;
+  read: number;
+  total: number;
+  system: number;
+  cores: number;
+}
+
+function cpuSample(id: string, stats: Docker.ContainerStats): CpuSample | undefined {
+  const read = Date.parse(stats.read);
+  const total = numberAt(stats.cpu_stats?.cpu_usage, 'total_usage');
+  const system = numberAt(stats.cpu_stats, 'system_cpu_usage');
+  const cores = numberAt(stats.cpu_stats, 'online_cpus');
+  if (
+    stats.id !== id ||
+    !(read > 0) ||
+    total === null ||
+    total < 0 ||
+    system === null ||
+    system <= 0 ||
+    cores === null ||
+    cores <= 0 ||
+    !Number.isInteger(cores)
+  )
+    return;
+  return { at: performance.now(), read, total, system, cores };
+}
+
+function inSamplingInterval(ms: number) {
+  return ms >= 1000 && ms <= MAX_CPU_INTERVAL;
+}
+
+// A missing previous counter on a cold read is unknown. Only an
+// unchanged total across a valid interval establishes an idle CPU.
+function cpuPercentFrom(stats: Docker.ContainerStats, previous?: CpuSample): number | null {
+  const total = numberAt(stats.cpu_stats?.cpu_usage, 'total_usage');
+  const system = numberAt(stats.cpu_stats, 'system_cpu_usage');
+  const priorTotal = previous?.total ?? numberAt(stats.precpu_stats?.cpu_usage, 'total_usage');
+  const priorSystem = previous?.system ?? numberAt(stats.precpu_stats, 'system_cpu_usage');
+  const cores =
+    numberAt(stats.cpu_stats, 'online_cpus') ?? stats.cpu_stats?.cpu_usage?.percpu_usage?.length;
+  if (
+    total === null ||
+    priorTotal === null ||
+    priorTotal < 0 ||
+    total < priorTotal ||
+    system === null ||
+    priorSystem === null ||
+    priorSystem <= 0 ||
+    system <= priorSystem ||
+    !cores ||
+    cores < 0 ||
+    !Number.isInteger(cores)
+  )
+    return null;
+  return Number((((total - priorTotal) / (system - priorSystem)) * cores * 100).toFixed(2));
 }
 
 /**
@@ -243,6 +303,8 @@ export class DockerDriver implements OrchestrationDriver {
   private readonly relayLifetime = new AbortController();
   /** serverId -> container id. Saves a list call per operation; refreshed on any 404. */
   private readonly idCache = new Map<string, string>();
+  private cpuSamples = new Map<string, CpuHistory>();
+  private singleReadDisabledUntil = 0;
   private readonly imagePulls = new ImagePulls();
   private readonly diskCommands = new Map<string, Promise<number>>();
 
@@ -365,6 +427,7 @@ export class DockerDriver implements OrchestrationDriver {
         supported: !resourceWarnings(info).includes('cgroups_disabled'),
         until: performance.now() + 30_000,
       };
+      if (!this.accounting.supported) this.cpuSamples = new Map();
       return info;
     });
   }
@@ -377,6 +440,7 @@ export class DockerDriver implements OrchestrationDriver {
       await this.hostInfo(signal);
     } catch {
       signal?.throwIfAborted();
+      this.cpuSamples = new Map();
       this.accounting = { supported: false, until: performance.now() + 5000 };
       return false;
     }
@@ -638,21 +702,154 @@ export class DockerDriver implements OrchestrationDriver {
     );
   }
 
-  async usage(serverId: string, signal?: AbortSignal): Promise<ContainerUsage | null> {
+  private async readUsage(id: string, allowPartialCpu: boolean, signal?: AbortSignal) {
+    const read = async (mode: 'single' | 'full'): Promise<StatsReading | null> => {
+      const stats = await sampleDocker(this.docker, id, mode, signal);
+      signal?.throwIfAborted();
+      if (
+        (stats.id && stats.id !== id) ||
+        (numberAt(stats.memory_stats, 'limit') ?? 0) <= 0 ||
+        (numberAt(stats.memory_stats, 'usage') ?? -1) < 0
+      )
+        return null;
+      return { id, stats, sampledAt: new Date(), point: cpuSample(id, stats) };
+    };
+    const history = this.cpuSamples.get(id);
+    const now = performance.now();
+    // An interactive poll can finish just before the periodic collector. A
+    // previous eligible counter avoids a cold read in the same second.
+    const previous = history && now - history.latest.at < 1000 ? history.earlier : history?.latest;
+    const warm =
+      history &&
+      previous &&
+      now >= (history.inspectionDisabledUntil ?? 0) &&
+      inSamplingInterval(now - previous.at);
+    if (now < this.singleReadDisabledUntil || (!warm && !allowPartialCpu)) return read('full');
+    let result: StatsReading | null;
+    try {
+      result = await read('single');
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (![400, 403, 501].includes(statusOf(error) ?? 0)) throw error;
+      this.singleReadDisabledUntil = performance.now() + SINGLE_READ_BACKOFF;
+      return read('full');
+    }
+    if (!result) return null;
+    if (!result.stats.id || cpuPercentFrom(result.stats) !== null) {
+      // Legacy engines can omit identity or ignore one-shot and supply a pair.
+      this.singleReadDisabledUntil = performance.now() + SINGLE_READ_BACKOFF;
+      return result;
+    }
+    const point = result.point;
+    if (
+      warm &&
+      point &&
+      inSamplingInterval(point.at - previous.at) &&
+      inSamplingInterval(point.read - previous.read) &&
+      point.system > previous.system &&
+      point.total >= previous.total &&
+      point.cores === previous.cores
+    ) {
+      // A restart retains the container id. Check after reading so both
+      // counters belong to this boot even if the new total is larger.
+      // This optional second request must not consume an entire fleet
+      // deadline and discard a valid memory snapshot.
+      const check = new AbortController();
+      // Allow a similar round trip to the stats request on remote nodes.
+      const budget = Math.min(1250, BOOT_CHECK_MARGIN_MS + point.at - now);
+      const timer = setTimeout(() => check.abort(), budget);
+      try {
+        const { Id, State } = await sampleDocker(
+          this.docker,
+          id,
+          'boot',
+          signal ? AbortSignal.any([signal, check.signal]) : check.signal,
+        );
+        signal?.throwIfAborted();
+        if (Id !== id || !State.Running || State.Restarting || State.Status !== 'running')
+          return null;
+        const started = Date.parse(State.StartedAt);
+        if (started > 0 && started < previous.read) return { ...result, previous };
+      } catch (error) {
+        signal?.throwIfAborted();
+        // Oversized or restricted inspection. Keep 404s on the driver's
+        // normal physical container rediscovery path.
+        const code = statusOf(error);
+        const incompatible =
+          error instanceof InspectionTooLarge || [400, 403, 501].includes(code ?? 0);
+        const transport = failure(error).code;
+        const interrupted =
+          check.signal.aborted ||
+          (code ?? 0) >= 500 ||
+          transport === 'ERR_STREAM_PREMATURE_CLOSE' ||
+          (transport !== undefined && UNREACHABLE_CODES.has(transport));
+        if (code === 404 || (!incompatible && !interrupted)) throw error;
+        // One large configuration should never slow down the rest of a fleet.
+        history.inspectionDisabledUntil =
+          performance.now() + (incompatible ? SINGLE_READ_BACKOFF : 30_000);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return allowPartialCpu ? result : read('full');
+  }
+
+  async usage(
+    serverId: string,
+    signal?: AbortSignal,
+    options?: { allowPartialCpu?: boolean },
+  ): Promise<ContainerUsage | null> {
     if (!(await this.canMeasure(signal))) return null;
-    const stats = await this.withContainer(
+    // Replacing this map invalidates even in-flight samples if accounting
+    // temporarily disappears and then returns before the request finishes.
+    const samples = this.cpuSamples;
+    const result = await this.withContainer(
       serverId,
       'stats',
-      async (container) =>
-        container.stats({ stream: false, ...(signal && { abortSignal: signal }) }),
+      (container) => this.readUsage(container.id, options?.allowPartialCpu === true, signal),
       signal,
     );
     signal?.throwIfAborted();
-    // A newer health check may have disabled accounting during this read.
-    if (!stats || !this.accounting?.supported) return null;
-    // A stopped container still answers, with everything zeroed. `null` is the honest
-    // answer for "not running" and keeps the caller from charting a flat line.
-    if ((numberAt(stats.memory_stats, 'limit') ?? 0) === 0) return null;
+    // A newer health check or container replacement can invalidate a read.
+    if (
+      !result ||
+      !this.accounting?.supported ||
+      samples !== this.cpuSamples ||
+      this.idCache.get(serverId) !== result.id
+    )
+      return null;
+    const { stats, id, point, previous, sampledAt } = result;
+    if (point) {
+      const history = samples.get(id);
+      const latest = history?.latest;
+      // Concurrent interactive and scheduled reads can complete out of order.
+      const now = performance.now();
+      if (
+        now - point.at > MAX_CPU_INTERVAL ||
+        (latest && point.read < latest.read && now - latest.at <= MAX_CPU_INTERVAL)
+      )
+        return null;
+      // Retain active entries under pressure. Replacing a fresh entry on
+      // every miss would flush the entire cache on a large ordered scan.
+      if (!history && samples.size >= MAX_CPU_SAMPLES) {
+        const oldest = samples.entries().next().value!;
+        if (now - oldest[1].latest.at > MAX_CPU_INTERVAL) samples.delete(oldest[0]);
+      }
+      if (history || samples.size < MAX_CPU_SAMPLES) {
+        const earlier = history?.earlier;
+        const retain =
+          earlier &&
+          latest &&
+          point.at - latest.at < 1000 &&
+          point.at - earlier.at <= MAX_CPU_INTERVAL;
+        samples.delete(id);
+        samples.set(id, {
+          latest: point,
+          earlier: retain ? earlier : latest,
+          inspectionDisabledUntil: history?.inspectionDisabledUntil,
+        });
+      }
+    }
 
     let rx = 0;
     let tx = 0;
@@ -662,7 +859,7 @@ export class DockerDriver implements OrchestrationDriver {
     }
 
     return {
-      cpuPercent: cpuPercentFrom(stats),
+      cpuPercent: cpuPercentFrom(stats, previous),
       memoryBytes: memoryBytesFrom(stats),
       memoryLimitBytes: numberAt(stats.memory_stats, 'limit') ?? 0,
       networkRxBytes: rx,
@@ -670,7 +867,7 @@ export class DockerDriver implements OrchestrationDriver {
       blockReadBytes: blkioBytesFrom(stats, 'read'),
       blockWriteBytes: blkioBytesFrom(stats, 'write'),
       pids: numberAt(stats.pids_stats, 'current') ?? 0,
-      sampledAt: new Date(),
+      sampledAt,
     };
   }
 

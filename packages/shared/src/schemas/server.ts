@@ -201,7 +201,9 @@ export const serverStatsSchema = z.object({
   usageAvailable: z.boolean().optional(),
   serverId: idSchema,
   status: z.enum(SERVER_STATUSES),
-  cpuPercent: z.number(),
+  /** CPU averages the last sampling interval (usually 1–20 s). It can be
+   * unknown even when the latest memory reading is available. */
+  cpuPercent: z.number().nullable(),
   memoryBytes: z.number(),
   memoryLimitBytes: z.number(),
   /** When false, diskBytes is a legacy placeholder. Older servers omit this field. */

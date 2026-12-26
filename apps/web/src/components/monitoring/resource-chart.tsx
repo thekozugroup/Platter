@@ -293,7 +293,7 @@ const bytesPerSecond = (value: number): string => `${formatBytes(value)}/s`;
 export const CHART_METRICS: Record<ChartMetric, MetricDefinition> = {
   cpu: {
     label: 'CPU',
-    caption: 'Share of the allocated cores in use.',
+    caption: '100% means one full CPU core. Readings usually average 1–20 seconds.',
     mode: 'value',
     series: [{ key: 'cpu', metric: 'cpu', label: 'CPU', color: 'var(--chart-1)' }],
     format: (value) => formatPercent(value),

@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils';
 /**
  * A compact history of when this server was up.
  *
- * CPU samples establish that the server ran at some point in an interval,
+ * Memory samples establish that the server ran at some point in an interval,
  * never the total duration. Missing samples cannot establish downtime.
  *
  * Colour is not the signal. A crashed segment is taller than the others and an unrecorded one
@@ -122,7 +122,7 @@ export function UptimeStrip({
   const unknown = buckets.length - running - crashes;
   const summary =
     unknown === buckets.length
-      ? `No CPU samples for ${rangeLabel}. Uptime is unknown.`
+      ? `No memory samples for ${rangeLabel}. Uptime is unknown.`
       : `Observed running in ${running} of ${buckets.length} intervals over ${rangeLabel}.` +
         (crashes > 0 ? ' The most recent crash is marked separately.' : '') +
         (unknown > 0

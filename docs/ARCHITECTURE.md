@@ -330,6 +330,19 @@ and game readings. A busy node can leave gaps in the charts. Java
 readings share a connection lookup for the player count and tick rate.
 A local stop event discards a pending process reading for that run.
 
+A [Docker reading](../apps/api/src/orchestration/docker-stats.ts) uses
+at most 256 KiB for statistics and 64 KiB for a restart check. The
+driver keeps counters for up to 1,024 containers. A second sample
+from the same boot can measure CPU without waiting for Docker to
+produce a pair on each poll. A missing interval leaves a gap in the
+CPU series. Platter still saves the latest memory and network readings.
+A node reports CPU only when all running games have a measurement.
+
+Node scans share a bounded queue. Each node reserves capacity for its
+first group of servers before submitting work. Closing a page releases
+the request when nobody else needs the scan. The ten-second deadline
+includes the time in the queue.
+
 The [time series store](../apps/api/src/services/timeseries.ts) keeps a
 separate `metrics.db`. It flushes buffered readings every ten seconds.
 The normal retention periods are three hours for ten-second samples,

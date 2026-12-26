@@ -49,7 +49,7 @@ export function useNodeCapacity(
 ): UseQueryResult<NodeCapacity> {
   return useQuery({
     queryKey: queryKeys.nodes.capacity(nodeId ?? ''),
-    queryFn: () => api.get<NodeCapacity>(`/nodes/${nodeId}/capacity`),
+    queryFn: ({ signal }) => api.get<NodeCapacity>(`/nodes/${nodeId}/capacity`, { signal }),
     enabled: Boolean(nodeId),
     refetchInterval: options.refetchInterval ?? 15_000,
   });
