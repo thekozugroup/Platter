@@ -289,8 +289,9 @@ const usage = sampler(
       where: { status: 'running' },
       select: { ...processIdentity, node: true },
     }),
-  async (server, signal) => {
-    const reading = await getDriverForNode(server.node).usage(server.id);
+  async (server, lifetime) => {
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
+    const reading = await getDriverForNode(server.node).usage(server.id, signal);
     if (signal.aborted || !reading) return;
     recordSample(server.id, 'cpu', reading.cpuPercent, reading.sampledAt);
     recordSample(server.id, 'memory', reading.memoryBytes, reading.sampledAt);
@@ -309,8 +310,9 @@ const disk = sampler(
       where: { status: { in: [...HAS_DATA_DIR_STATUSES] } },
       select: { ...identity, node: true },
     }),
-  async (server, signal) => {
-    const bytes = await getDriverForNode(server.node).diskUsage(server.id);
+  async (server, lifetime) => {
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(60_000)]);
+    const bytes = await getDriverForNode(server.node).diskUsage(server.id, signal);
     if (!signal.aborted) recordSample(server.id, 'disk', bytes, new Date());
   },
 );

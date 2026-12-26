@@ -186,7 +186,7 @@ export interface OrchestrationDriver {
   openRcon?(serverId: string, containerId: string, signal: AbortSignal): Promise<Duplex>;
 
   /** Point-in-time usage. Returns null when the container is not running. */
-  usage(serverId: string): Promise<ContainerUsage | null>;
+  usage(serverId: string, signal?: AbortSignal): Promise<ContainerUsage | null>;
 
   /**
    * Live log stream. The returned iterator ends when the container exits or the
@@ -208,7 +208,13 @@ export interface OrchestrationDriver {
   ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
   /** Byte size of the server's data directory, for quota display and enforcement. */
-  diskUsage(serverId: string): Promise<number>;
+  // Passive diagnostics may only reuse a verified local mount. No new
+  // mount probe or process in the game container.
+  diskUsage(
+    serverId: string,
+    signal?: AbortSignal,
+    options?: { passive?: boolean },
+  ): Promise<number>;
 
   /** Stream a tar archive of a path inside the container, for backups and downloads. */
   archivePath(serverId: string, path: string): Promise<Readable>;

@@ -574,10 +574,15 @@ export class DockerDriver implements OrchestrationDriver {
     );
   }
 
-  async usage(serverId: string): Promise<ContainerUsage | null> {
-    const stats = await this.withContainer(serverId, 'stats', async (container) =>
-      container.stats({ stream: false }),
+  async usage(serverId: string, signal?: AbortSignal): Promise<ContainerUsage | null> {
+    const stats = await this.withContainer(
+      serverId,
+      'stats',
+      async (container) =>
+        container.stats({ stream: false, ...(signal && { abortSignal: signal }) }),
+      signal,
     );
+    signal?.throwIfAborted();
     if (!stats) return null;
     // A stopped container still answers, with everything zeroed. `null` is the honest
     // answer for "not running" and keeps the caller from charting a flat line.
@@ -728,16 +733,28 @@ export class DockerDriver implements OrchestrationDriver {
     }
   }
 
-  async diskUsage(serverId: string): Promise<number> {
+  async diskUsage(
+    serverId: string,
+    signal?: AbortSignal,
+    options?: { passive?: boolean },
+  ): Promise<number> {
     if (!isId(serverId, 'srv')) throw new PlatterError('not_found', 'Unknown server.');
-    const info = await this.withContainer(serverId, 'inspect', async (container) =>
-      container.inspect(),
+    const info = await this.withContainer(
+      serverId,
+      'inspect',
+      (container) => (signal ? container.inspect({ abortSignal: signal }) : container.inspect()),
+      signal,
     );
+    signal?.throwIfAborted();
+    // A diagnostic must not launch containers or execute game commands.
+    if (options?.passive && !this.mountProof)
+      throw invalidState('Shared storage has not been verified.');
     const root = serverDataDir(serverId);
     if (!info) {
       // The container may have been removed with its files kept intact. With
       // no bind to inspect, require an independent proof of shared storage.
       await this.assertDataMount();
+      signal?.throwIfAborted();
       return measureDiskUsage(root);
     }
     const bind = gameBind(info);
@@ -746,9 +763,11 @@ export class DockerDriver implements OrchestrationDriver {
       // local. Only a matching marker proves both see the same files.
       if (this.local || info.State?.Running === false || this.mountProof) {
         const proof = await this.dataMountStatus();
+        signal?.throwIfAborted();
         if (proof.ok && !proof.skipped) return measureDiskUsage(root);
       }
     }
+    if (options?.passive) throw invalidState('No verified local game files are available.');
     if (info.State?.Running === false)
       throw invalidState('Cannot measure files on a stopped game without verified shared storage.');
     const target = bind.Destination;

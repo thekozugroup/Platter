@@ -32,7 +32,8 @@ export async function liveDiskUsage(
     servers,
     async ({ id }) => {
       try {
-        const reading = await driver.diskUsage(id);
+        const reading = await driver.diskUsage(id, controller.signal);
+        if (controller.signal.aborted) return;
         bytes += reading;
         measured++;
       } catch {

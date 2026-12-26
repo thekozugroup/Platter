@@ -20,6 +20,7 @@ async function engine(
   handle: (url: URL, response: ServerResponse) => void,
   tty = false,
   startedAt?: string,
+  intercept?: string,
 ) {
   const calls: URL[] = [];
   const server = createServer((req, res) => {
@@ -27,7 +28,8 @@ async function engine(
     const url = new URL(req.url!, 'http://localhost');
     calls.push(url);
     res.setHeader('Content-Type', 'application/json');
-    if (url.pathname === '/containers/json') res.end(JSON.stringify([{ Id: 'game' }]));
+    if (url.pathname === intercept) handle(url, res);
+    else if (url.pathname === '/containers/json') res.end(JSON.stringify([{ Id: 'game' }]));
     else if (url.pathname === '/containers/game/json')
       res.end(
         JSON.stringify({
@@ -179,4 +181,46 @@ describe('a Docker daemon streaming to Platter', () => {
     const { driver } = await engine((_url, res) => res.end(body));
     await expect(driver.pullImage('test/image:latest')).rejects.toThrow(message);
   });
+});
+
+it.each([
+  ['usage', '/containers/json'],
+  ['usage', '/containers/game/stats'],
+  ['diskUsage', '/containers/game/json'],
+] as const)(
+  'aborts a stalled %s response at %s and closes its transport',
+  async (method, path) => {
+    const opened = new Deferred<void>();
+    const closed = new Deferred<void>();
+    const { driver, calls } = await engine(
+      (_url, res) => {
+        res.on('close', () => closed.resolve());
+        res.write('{');
+        opened.resolve();
+      },
+      false,
+      undefined,
+      path,
+    );
+    const controller = new AbortController();
+    const read = driver[method]('srv_test', controller.signal);
+    await opened.promise;
+    controller.abort();
+    await expect(read).rejects.toBeDefined();
+    await closed.promise;
+    expect(calls.at(-1)?.pathname).toBe(path);
+  },
+  5000,
+);
+
+it('never starts a probe container or game process on a passive disk request', async () => {
+  const { driver, calls } = await engine((_url, res) => res.end('{}'));
+  const probe = vi.spyOn(driver, 'dataMountStatus');
+  const exec = vi.spyOn(driver, 'exec');
+  await expect(driver.diskUsage('srv_test', undefined, { passive: true })).rejects.toThrow(
+    /verified/,
+  );
+  expect(probe).not.toHaveBeenCalled();
+  expect(exec).not.toHaveBeenCalled();
+  expect(calls.map((url) => url.pathname)).toEqual(['/containers/json', '/containers/game/json']);
 });

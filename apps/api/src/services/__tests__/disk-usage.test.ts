@@ -102,7 +102,7 @@ it('adds parallel readings once and keeps fleet reads bounded', async () => {
 it('returns an unavailable snapshot on timeout and stops starting queued reads', async () => {
   const servers = Array.from({ length: 10 }, (_, i) => ({ id: String(i) }));
   const gate = new asyncUtils.Deferred<number>();
-  const diskUsage = vi.fn(() => gate.promise);
+  const diskUsage = vi.fn((_id: string, _signal?: AbortSignal) => gate.promise);
   const timeout = vi.spyOn(asyncUtils, 'withTimeout').mockRejectedValueOnce(new Error('timeout'));
   try {
     const result = await liveDiskUsage({ diskUsage }, servers);
@@ -110,6 +110,7 @@ it('returns an unavailable snapshot on timeout and stops starting queued reads',
     gate.resolve(10);
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(diskUsage).toHaveBeenCalledTimes(4);
+    expect(diskUsage.mock.calls.every(([, signal]) => signal?.aborted)).toBe(true);
     expect(result).toEqual({ bytes: 0, available: false });
   } finally {
     timeout.mockRestore();

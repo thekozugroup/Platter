@@ -230,7 +230,11 @@ it('stops accepting old results and queued work before the final flush', async (
   });
   start();
   await settle();
+  const probes = [...io.usage.mock.calls, ...io.diskUsage.mock.calls].map(([, signal]) => signal);
+  expect(probes).toHaveLength(36);
+  expect(probes.every((signal) => signal && !signal.aborted)).toBe(true);
   stopMetricsCollection();
+  expect(probes.every((signal) => signal.aborted)).toBe(true);
   hold.release();
   await settle();
   await tick();
