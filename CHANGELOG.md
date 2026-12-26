@@ -72,6 +72,10 @@ change behaviour — the entry will say so.
 - Use Minecraft Java player actions from the Compose panel with
   [private RCON](docs/DEPLOYMENT.md#private-rcon-in-docker). A small Rust
   helper connects inside the local game container's network namespace.
+- Enable [daily Modrinth checks](docs/MODRINTH.md#check-a-pack-daily) for a
+  pinned release. Owners and administrators can see the latest result on
+  the dashboard. The server stays on its configured release until someone
+  reviews and stages a change.
 - Search Modrinth for Minecraft Java modpacks, paste an exact version link,
   review compatible releases and stage a pin while the server is stopped.
   [Check a page of servers](docs/MODRINTH.md#check-several-servers) with

@@ -90,6 +90,41 @@ previous result.
   an older release beyond that list. If a release label matches more than one build,
   use its unique Modrinth version ID.
 
+## Check a pack daily
+
+Daily checks start **off**. A server owner or panel administrator can
+enable them for one server at a time.
+
+1. Open the server’s **Mods** tab. Under **Modrinth pack**, choose
+   **Set up daily checks**.
+2. Review the project and release IDs, Minecraft version and loader.
+   Select **Enable daily checks** to queue the first check. An older
+   server using a moving version, URL or slug needs an exact pin first.
+   You can still check it manually.
+3. Look in **Daily pack checks** on the dashboard for servers in the
+   dashboard list. Follow a server link to **Mods** to see the last check.
+   When an update is available, select **Check for pack updates** for a
+   fresh comparison before changing the server.
+4. To cancel, use **Stop daily checks** in **Mods**. This clears the
+   stored result and stops future checks. An HTTP request already sent
+   to Modrinth cannot be recalled.
+
+The panel sends the public project ID to the configured Modrinth service
+to read project and release metadata. The Rust worker compares the saved
+pin against stable releases for the same Minecraft version and loader.
+A check never downloads pack files, changes the pin or restarts a server.
+Everyone who can manage daily checks on a server sees the same result.
+Signing out leaves the schedule in place. Staging a release ends the
+schedule, even if you later return to the old release.
+
+**Timing and failures.** The next attempt is due 24 hours after a check
+starts. Startup and a 15-second timer process the oldest due project
+first. Up to 24 servers on the same project share an attempt. Missed
+days count as one pending check. A queue, service limits or an offline
+panel can delay the result. A failed or unmatched check says nothing
+about whether the pack is current. Use the manual check for a new
+result without waiting for the next day.
+
 ## Check several servers
 
 On **Servers**, filter the list to the games you want to review. Select
@@ -385,11 +420,21 @@ All paths below are under `/api/v1`. The interactive API reference is served at
 | GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version.                             |
 | POST   | `/modpacks/modrinth/:project/preview`                      | Inspect the selected archive before creating a server.                                      |
 | POST   | `/modpacks/updates`                                        | Check a group with `{"serverIds":["srv_A","srv_B"]}`. Responses follow the requested order. |
+| GET    | `/servers/:serverId/modpack/watch`                         | Read the daily check setting and its latest result from this panel.                         |
+| PUT    | `/servers/:serverId/modpack/watch`                         | Enable or stop checks for the exact configured release.                                     |
 | GET    | `/servers/:serverId/modpack/update`                        | Get the pack name, configured version and suggested release for a list.                     |
 | GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.                                   |
 | POST   | `/servers/:serverId/modpack/compare`                       | Compare indexes, loader versions and bundled server overrides.                              |
 | POST   | `/servers/:serverId/modpack/check-files`                   | Compare required JARs with the configured pack.                                             |
 | POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                                               |
+
+The two `/modpack/watch` endpoints require a browser session for the
+server owner or a panel administrator. GET returns `state`, `pin`,
+`revision`, `checkedAt`, `nextCheckAt`, `status` and `summary`. To enable,
+send `enabled: true`, the exact `pin` object and `expectedRevision` from
+the current `revision`, including null for a first change. To disable,
+send `enabled: false` and `expectedRevision` only. On HTTP 409, reload
+the server and setting and review the change before trying again.
 
 Add `includeReleaseNotes=true` to the server's `/modpack/versions` request
 for optional `releaseNotes` rows. Each `id` matches the same position in

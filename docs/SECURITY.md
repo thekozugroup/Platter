@@ -543,6 +543,17 @@ The Minecraft image downloads and installs
 the pack on start. See [pack recovery](MODRINTH.md#recover-from-a-broken-update)
 for the difference between a file restore and a version change.
 
+**Daily checks** are optional. Only the server owner and panel administrators
+can manage them or see their results, using a signed-in browser. The panel
+records the account, server, project and release IDs, Minecraft version and
+loader for each enabled check. Public metadata requests include the Modrinth
+project ID. The registry also sees the panel’s outgoing IP and user agent.
+Platter keeps the latest bounded summary, checks authorization again before
+requests and discards results after a change of access or pin. Suspending
+the author or owner in Users pauses checks. Losing administrator access
+pauses checks that person enabled on other people's servers. Review the
+current pin before resuming. See [daily checks](MODRINTH.md#check-a-pack-daily).
+
 **Compare pack files** contacts Modrinth only after an operator requests a
 comparison. The panel checks both exact release IDs and published sizes. It
 restricts each archive to the matching project and version on

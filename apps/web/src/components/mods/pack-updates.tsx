@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import { z } from 'zod';
 import {
@@ -219,9 +219,14 @@ function useReviewBackup(server: Server, reviewing: boolean, recovering: boolean
   };
 }
 
-export function PackUpdates({ server }: { server: Server }) {
+interface PackUpdatesProps {
+  server: Server;
+  dailyChecks?: ReactNode;
+}
+
+export function PackUpdates({ server, dailyChecks }: PackUpdatesProps) {
   // Never carry a selection, dialog or backup request between servers.
-  return <ServerPackUpdates key={server.id} server={server} />;
+  return <ServerPackUpdates key={server.id} server={server} dailyChecks={dailyChecks} />;
 }
 
 const packSuggestion = z.object({
@@ -233,7 +238,7 @@ const packSuggestion = z.object({
   }),
 });
 
-function ServerPackUpdates({ server }: { server: Server }) {
+function ServerPackUpdates({ server, dailyChecks }: PackUpdatesProps) {
   const location = useLocation();
   const [request, setRequest] = useState(() => backupReview(server, location.state));
   const recovery = backupReview(server, request);
@@ -519,6 +524,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
           {recovery ? 'Check backup version' : 'Check for pack updates'}
         </PageAction>
       </div>
+      {dailyChecks}
       {recovery ? (
         <div className="flex flex-wrap items-center gap-x-4 text-subhead text-label-secondary">
           {archiveVerified && archive ? (

@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { DailyPackChecks } from '@/components/mods/daily-pack-checks';
 import { InstalledMods } from '@/components/mods/installed-mods';
 import { ModDetailSheet } from '@/components/mods/mod-detail-sheet';
 import { PackUpdates } from '@/components/mods/pack-updates';
@@ -86,7 +87,9 @@ export function ModsPage() {
   return (
     <PageBody>
       <div className="flex flex-col gap-16 sm:gap-24">
-        {modrinthPack ? <PackUpdates server={server} /> : null}
+        {modrinthPack ? (
+          <PackUpdates server={server} dailyChecks={<DailyPackChecks server={server} />} />
+        ) : null}
         {hasSuggestions ? suggestions : null}
 
         <section aria-labelledby="mods-browse" className="flex flex-col gap-5">

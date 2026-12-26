@@ -20,6 +20,7 @@ import { PageAction, PageBody, PageHeader } from '@/components/layout/page-heade
 import { StatTile } from '@/components/monitoring/stat-tile';
 import { useSidebarServers } from '@/components/layout/sidebar';
 import { useBlueprintIndex } from '@/components/servers/blueprint-picker';
+import { PackWatchList } from '@/components/servers/pack-watch-list';
 import { PowerControls } from '@/components/servers/power-controls';
 import {
   ServerCard,
@@ -426,6 +427,8 @@ export function DashboardPage() {
               </p>
             ) : null}
           </section>
+
+          {servers.isSuccess ? <PackWatchList servers={rows} /> : null}
 
           {/* ---- The servers themselves ---- */}
           <section aria-labelledby="servers-heading" className="flex flex-col gap-4">

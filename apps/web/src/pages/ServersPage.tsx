@@ -17,6 +17,7 @@ import { Server } from 'pixelarticons/react/Server.js';
 import { connectAddress } from '@/components/common/connect-address';
 import { EmptyState } from '@/components/common/empty-state';
 import { ErrorState } from '@/components/common/error-state';
+import { PackWatchList } from '@/components/servers/pack-watch-list';
 import { PackChecks } from '@/components/servers/pack-checks';
 import { ServerMark } from '@/components/servers/server-mark';
 import { SERVER_STATUS_LABELS, StatusPill } from '@/components/common/status-pill';
@@ -417,6 +418,7 @@ export function ServersPage() {
             </h2>
 
             <PackChecks servers={rows} />
+            <PackWatchList servers={rows} />
 
             {view === 'grid' ? (
               <div className={serverGrid}>
