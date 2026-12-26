@@ -1,139 +1,135 @@
 # Platter architecture
 
-Platter is a **control plane**. It starts, stops, configures, monitors and backs up game
-servers that run as Docker containers. It does not implement any part of a game.
+Platter runs one API process and a browser application. Each game runs in its
+own container. Two Rust workers handle registry metadata and filesystem jobs.
+The API owns authorization, server state, scheduling and the Docker connection.
 
----
+## 1. How a game starts
 
-## 1. Scope boundary — what Platter is not
+A [blueprint](../apps/api/src/blueprints) describes an existing server image,
+its variables, resource limits, network ports and shutdown commands. Platter
+checks the request against the blueprint, chooses a node, allocates ports and
+prepares a server directory. You can upload an existing world before the first
+start. The game image owns installation, gameplay and the world format.
 
-This section exists because the boundary is easy to drift across, and crossing it would be a
-serious mistake.
-
-**Platter does not reimplement Minecraft, or any game server.** Servers run the container
-images the community already runs and trusts — `itzg/minecraft-server`,
-`itzg/minecraft-bedrock-server`, `lloesche/valheim-server`, `factoriotools/factorio` and so on,
-each pinned to a tag. Platter's job stops at the container boundary.
-
-Specifically **out of scope, permanently**:
-
-- Any reimplementation of the Minecraft server, its world format, chunk storage, entity
-  simulation, or the client-facing game protocol.
-- A custom server jar, a fork of Paper/Fabric/Forge, or a patched runtime.
-- Anything that would make a Platter-managed server behave differently from the same image run
-  by hand. An operator must be able to `docker run` the same image and get the same server.
-
-**In scope**, and the reason there is any game-specific code at all — every item here is
-_administration_, the same operations an operator performs from a terminal:
-
-| Component                         | What it is                           | Why it is not "reimplementing Minecraft"                                                      |
-| --------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------- |
-| RCON client                       | The standard remote-console protocol | It is how you run `whitelist add` without attaching to the container. A client, not a server. |
-| Query/ping client                 | Read-only player counts              | Same protocol any server-list website speaks.                                                 |
-| `server.properties` reader/writer | Config file parsing                  | It is an INI-ish text file. Editing it is what a settings page does.                          |
-| Log pattern matching              | Regex over stdout                    | Deriving "ready" / "crashed" / "player joined" from output the server already prints.         |
-| Version and loader matrix         | Which loaders support which versions | Metadata used to check mod compatibility before downloading.                                  |
-
-If a future change requires modifying how the game itself executes, that is the signal that it
-belongs upstream in the image, not in Platter.
-
----
-
-## 2. Language choice: TypeScript, and the Rust detour we backed out of
-
-The backend is **TypeScript on Node 22** (Fastify, Prisma, dockerode).
-
-We spent part of a build cycle moving it to Rust and then reverted. That is worth recording
-honestly, because the reasoning applies to anyone tempted to try it again.
-
-**The case for Rust was real but narrow.** A statically linked binary makes the runtime image a
-base layer plus one file, which serves the "easily deployable" promise; the daemon idles in tens
-of megabytes instead of low hundreds; there are no collector pauses on the log-streaming path;
-and memory safety matters in code that parses untrusted input. None of that was wrong.
-
-**The case against it was decisive:**
-
-- **It does not make games faster.** A game server's performance is entirely its own image and
-  the host CPU. Nothing in a control plane can influence it. The performance argument for Rust
-  here was always about the panel's own footprint, never about Minecraft, and the panel is not
-  the bottleneck on any realistic box.
-- **One language beats two.** The web client is TypeScript. A TypeScript backend shares the
-  domain types, the zod schemas, the validation rules, the tooling and the mental model with it.
-  For a small team, that is a larger and more durable win than a smaller container image.
-- **Maintainability and iteration speed are features.** Slower builds, a stricter compiler and a
-  smaller contributor pool are real costs paid on every future change, not once.
-- **The ecosystem is here.** dockerode, Prisma, the Modrinth clients, RCON libraries and the
-  Fastify plugin surface are mature and well-trodden for exactly this use case.
-
-The deployment gap is smaller than it looks: a multi-stage build with production-only
-dependencies lands in the low hundreds of megabytes, which is unremarkable for a self-hosted
-service that is already pulling multi-gigabyte game images.
-
-**What it cost:** the reversal was cheap because everything was in git. The API was restored
-from history intact. The design system, the web foundation and the documentation were never
-language-specific and were untouched throughout.
-
-**If Rust ever returns**, it should be for a specific measured bottleneck — and there is not one
-today.
-
----
-
-## 3. Package layout
-
-```
-packages/shared     Domain vocabulary, the lifecycle state machine, error codes, and the
-                    zod schemas for every request and response. Imported by BOTH the API
-                    and the web client, so the wire format has one source of truth and a
-                    contract change is a type error rather than a runtime surprise.
-apps/api            Fastify server. Auth, routes, WebSocket console, orchestration,
-                    scheduler, mods, MCP endpoint. Serves the built SPA, so the whole
-                    product is one origin and one container.
-  src/orchestration   OrchestrationDriver interface; Docker (dockerode) and Mock
-                      implementations, log fan-out, stats sampling.
-  src/services        Lifecycle, allocations, files, backups, scheduler, players, mods.
-  src/blueprints      The game catalogue, Minecraft first.
-  src/mcp             MCP server exposing Platter to AI agents.
-  src/routes          The HTTP surface.
-apps/web            React SPA — Shark UI components on the Ghost design system.
+```mermaid
+flowchart LR
+  Browser[Web dashboard] -->|Session| API[Fastify API]
+  Client[MCP client] -->|Scoped key| API
+  API -->|Records and audit log| DB[(SQLite)]
+  API -->|Read catalog| Registry[Modrinth]
+  API -->|Validate and select| Packs[Rust pack worker]
+  API -->|Transfer, measure, archive, restore| Files[Rust storage worker]
+  API -->|Orchestration driver| Docker[Docker daemon]
+  Docker --> Game[Game container]
+  Game <-->|Bind mount| Data[(Server files)]
+  Files <-->|Local filesystem| Data
 ```
 
-Dependencies flow one way: `packages/shared` knows nothing about either app. The
-`OrchestrationDriver` interface exists so the Mock driver is a complete stand-in — CI and the
-entire test suite run with no Docker daemon and no network.
+The panel and the Docker daemon must agree on the absolute path of each server
+directory. A driver writes a random marker and asks the daemon to read it in a
+temporary, network-isolated container. Concurrent requests share the check.
+Successful checks live with the driver. Changing the node connection replaces
+the driver. For an existing game, a mount-sensitive operation also checks the
+actual bind source and game working directory.
 
----
+On startup, Platter reconciles persisted status with the daemon before enabling
+crash recovery. Power, backup and restore jobs acquire a per-server lock. The
+file-edit guard prevents changes during a snapshot and prevents a restore from
+replacing files while an upload is in flight. These locks are local to a single
+API process. Run one API process per installation.
 
-## 4. The AI story, and why it is safe
+## 2. Rust workers
 
-Platter exposes an **MCP server**, so an agent can create servers, read logs, monitor status
-and suggest mods. The property that makes this acceptable to point at real infrastructure:
+The [Cargo workspace](../Cargo.toml) builds two standalone executables with
+Rust 2024. Both inherit `unsafe_code = "forbid"`. Dependencies and the game
+images have their own safety properties. The browser and API are TypeScript.
 
-**An agent can propose a mod. It cannot install one.**
+| Executable                                     | Responsibility                                                                                                                   |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| [platter-modpacks](../crates/platter-modpacks) | Validate Modrinth projects and versions, match exact pins, enforce Minecraft and loader constraints, select eligible updates     |
+| [platter-storage](../crates/platter-storage)   | Transfer, list and measure files, stream archive data, verify checksums, stage restores and detect retained recovery directories |
 
-`propose_mod` snapshots the full mod detail and the chosen version at proposal time and creates
-a pending record. A human reviews it in the web UI — description, images, author, license,
-downloads, dependencies — and approves or rejects. Approval re-resolves against current state
-and surfaces any change since the proposal was raised, so the human cannot approve one thing
-and get another. The MCP crate has no code path to the installer at all; this is enforced by
-the dependency graph, not by convention.
+The API launches a fixed executable with no shell and an empty environment.
+A job receives its input over stdin. Replies use a bounded JSON envelope,
+validated again at the [API boundary](../apps/api/src/lib/native.ts). The
+process exits after each job, releasing its buffers. This costs a process
+launch. It also keeps large registry JSON trees and filesystem walks out of
+the API's JavaScript heap. A worker runs with the panel user's filesystem
+permissions. Process separation alone provides no filesystem sandbox.
 
-Destructive tools require explicit confirmation arguments, every call is authorised against the
-API key's scopes and the same per-server permissions a human faces, and everything is audited
-with the agent's identity. An agent is a principal, not an exception.
+The Modrinth worker accepts up to 12 MiB of input and returns at most 1 MiB.
+Only the API contacts the registry. A successful pin records the exact project,
+release, Minecraft version, loader and Java choice. The game image downloads
+the pack on the next start. The configured pin says what should launch.
+Use the console to check what actually launched.
 
----
+The [storage queue](../apps/api/src/lib/storage.ts) gives archive jobs,
+directory pages and disk walks separate concurrency limits. Two workers can
+run in each group. Disk requests for the same path share a scan and reuse
+recent results for up to ten seconds. The browser requests 100 rows at a time.
+The storage worker filters and sorts before it reads text samples for the page.
+An unavailable disk measurement stays distinct from an empty directory.
 
-## 5. Addressing: why servers have names, not IP:port
+The [transfer bridge](../apps/api/src/lib/file-stream.ts) reads a bounded JSON
+header followed by raw file bytes. Uploads use length-prefixed chunks of up
+to 1 MiB. The API sends a final zero-length marker only after a complete
+transfer. The Rust worker requires the marker and end of input before publishing
+the staged file. Slow transfers have their own limits, separate from the jobs
+that prepare configuration files at startup.
 
-Typing `192.168.1.50:25565` is the first thing that makes self-hosting feel like work.
+### Publication and recovery
 
-Platter allocates host ports automatically from a configured range and advertises every running
-server over **mDNS** as `<slug>.platter.local`, alongside a `_minecraft._tcp` **SRV record**.
-The Minecraft Java client performs an SRV lookup, so with that record a player types
-`survival.platter.local` — no port at all.
+- Backups stream regular files and directories into a compressed tar archive.
+  Platter records SHA-256 over the archive bytes. A running game can still
+  change files outside the panel. Stop it for a consistent backup.
+- A restore checks the recorded digest before stopping a live game. The worker
+  checks the archive again as it stages files beside the server directory.
+  It publishes a completed tree with a same-filesystem exchange on supported
+  systems. A failed preflight leaves the original tree in place.
+- Manual extraction rejects links and existing destination files. A new folder
+  can be published with a single rename. An existing directory may require
+  several moves. A crash can interrupt that merge.
+- Shutdown drains active jobs within the service's grace period. Startup
+  reports interrupted jobs and retained recovery directories. Inspect both the
+  current world and retained files before cleaning up or starting the server.
 
-This works with zero configuration on macOS and iOS, where Bonjour is built in, and on Linux
-and Windows with mDNS available. For a public deployment, the operator points a wildcard record
-at the host and Platter renders the exact zone-file lines to paste.
+## 3. Code map
 
-mDNS failing never prevents a server from starting; the address simply falls back to `host:port`.
+| Location                                                | What to change here                                                                       |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [packages/shared](../packages/shared/src)               | Wire schemas, permissions, status transitions, Java compatibility and identifiers         |
+| [apps/api](../apps/api/src)                             | Fastify routes, authentication, SQLite access, registry requests and application services |
+| [Orchestration](../apps/api/src/orchestration)          | Docker and simulated drivers, container state, metrics and mount checks                   |
+| [Game lifecycle](../apps/api/src/services/lifecycle.ts) | Installation, rendering, start, shutdown and recreation                                   |
+| [apps/web](../apps/web/src)                             | The dashboard, server pages, file browser, dialogs and query cache                        |
+| [Browser tests](../apps/web/e2e)                        | User journeys against a local API with disposable storage                                 |
+
+Run `pnpm setup:dev` after installing dependencies. Rebuild Rust sources with
+`pnpm build:native` before an isolated API test. The API locates the executables
+in `target/release` relative to the repository or image root.
+
+## 4. People, API keys and MCP
+
+The [MCP server](MCP.md) exposes scoped operations such as reading logs,
+inspecting allocations and proposing individual mods. The API checks a caller's
+key scopes and server permissions. A proposal records the details shown to the
+reviewer. A signed-in operator approves or rejects it through the dashboard.
+Approval rechecks the release against current data.
+
+Creating a managed Modrinth server and changing its pack version require a
+user session. The version endpoint checks permissions, the expected old pin,
+release compatibility and the stopped container before updating the saved
+configuration. A pack change leaves the server stopped. See the
+[pack guide](MODRINTH.md) and [security model](SECURITY.md).
+
+## 5. Player connections
+
+The allocator reserves host ports on the chosen node. The panel builds player
+addresses from the node's public host and those allocations. Where local
+multicast is supported, mDNS and Minecraft SRV records can also advertise
+friendly names. Across routers, use the actual host and mapped port, or configure
+DNS. A reverse proxy for the dashboard handles HTTP and WebSockets. Game ports
+need their own routing and firewall rules.
+
+See [deployment](DEPLOYMENT.md) for storage layout, upgrades and recovery.

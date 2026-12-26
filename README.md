@@ -1,249 +1,130 @@
 <div align="center">
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-paper.svg">
-  <img alt="" src="docs/assets/logo-ink.svg" width="64" height="64">
-</picture>
-
-# Platter
-
-**Simple, clean, easily deployable game servers driven by AI.**
-
-Self-hosted control panel for game servers. Minecraft-first, with the whole thing
-drivable by an AI agent over MCP.
-
-[![CI](https://github.com/thekozugroup/Platter/actions/workflows/ci.yml/badge.svg)](https://github.com/thekozugroup/Platter/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-
-[Quick start](#quick-start) · [What it looks like](#what-it-looks-like) ·
-[What it does](#what-it-does) · [AI and MCP](#ai-and-mcp) ·
-[Architecture](docs/ARCHITECTURE.md) · [Design](docs/DESIGN.md) · [Changelog](CHANGELOG.md)
-
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-paper.svg">
+    <img src="docs/assets/logo-ink.svg" width="104" height="104" alt="">
+  </picture>
+  <h1>Platter</h1>
+  <a href="https://github.com/thekozugroup/Platter/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/thekozugroup/Platter/ci.yml?branch=main&style=flat-square&label=CI" alt="CI on main"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024-292927?style=flat-square&logo=rust" alt="Rust, edition 2024"></a>
+  <a href="docker-compose.yml"><img src="https://img.shields.io/badge/Docker-Compose-2563ae?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-387450?style=flat-square" alt="MIT license"></a>
+  <p>
+    <a href="#installation">Install</a> ·
+    <a href="docs/MODRINTH.md">Minecraft modpacks</a> ·
+    <a href="docs/DEPLOYMENT.md">Operations</a> ·
+    <a href="docs/MCP.md">MCP</a> ·
+    <a href="CONTRIBUTING.md">Contribute</a>
+  </p>
 </div>
 
----
+**Platter** is a self-hosted game server panel. Run games in Docker, share access
+with friends, and manage worlds, consoles and backups from your browser. The
+panel and its SQLite database run on your own machine.
 
-## Why
+![Platter dashboard with three game servers, their status and resource allocations](docs/assets/screenshot-dashboard.png)
 
-Running a game server for friends is mostly not about the game. It is port forwarding,
-`server.properties`, a JVM flag someone copied off a forum in 2016, and a mod that silently does
-nothing because it went in the wrong folder.
+## Installation
 
-Platter is the layer that handles those, and stays out of the way of the game itself. It runs the
-same community container images you would run by hand — it does not fork, patch or reimplement
-any part of a game server. See the [scope boundary](docs/ARCHITECTURE.md#1-scope-boundary--what-platter-is-not).
-
-## Quick start
+On a Linux host with Git, Docker Engine, Compose v2 and OpenSSL, build the current
+checkout. The installer creates a private configuration and checks that the panel
+can access the host's server directory.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/thekozugroup/Platter/main/install.sh | sh
-```
-
-Open the address it prints and create the first account — that account owns the installation.
-There is no default password and no account is made for you.
-
-[`install.sh`](install.sh) is written to be read before it is run. It checks Docker and the
-port first, generates your `JWT_SECRET`, reads the Docker socket's group instead of guessing
-`999`, and detects this host's address instead of leaving `PUBLIC_HOST` at `127.0.0.1` — which
-would show every player an address nobody can reach. It writes `.env` and `docker-compose.yml`
-into `./platter` and nothing outside it. Run it again and it upgrades in place, never rewriting
-your `.env`. `--help` lists the options; `PLATTER_PORT` and `PLATTER_DIR` are honoured.
-
-<details>
-<summary>Or from a clone — needed until the first release is published, and for building it yourself</summary>
-
-```bash
 git clone https://github.com/thekozugroup/Platter.git
 cd Platter
-cp .env.example .env
-
-openssl rand -base64 48                 # paste as JWT_SECRET
-stat -c '%g' /var/run/docker.sock       # paste as DOCKER_GID
-
-docker compose up -d                    # builds the image when it is not already present
+sh ./install.sh --build --yes
 ```
 
-The one-line installer pulls `ghcr.io/thekozugroup/platter:latest`, which the
-[release workflow](.github/workflows/release.yml) publishes on a version tag. Before that tag
-exists, use this path.
+Open **[127.0.0.1:8080](http://127.0.0.1:8080)** on the host. Create your owner
+account, select **New server** and choose a game. For a remote host, use an
+[SSH tunnel](docs/DEPLOYMENT.md#install-from-a-checkout) to complete setup.
 
-</details>
+> [!WARNING]
+> Anyone who can control a rootful Docker socket can control the host. Keep the
+> panel private. Give players the game address and port. Read the
+> [security guide](docs/SECURITY.md) before making the panel reachable off-host.
 
-Either way it is one container and one volume. The API serves the built client from the same
-origin, so there is no reverse proxy to configure and no CORS policy to get wrong.
+By default, `platter/` holds the generated Compose file, private `.env` and
+`data/` directory. Run `sh ./install.sh --help` to change the install location,
+panel port or player address. For upgrades, back up the **whole installation**,
+then rerun the original command from the updated checkout.
 
-> **Docker socket access is equivalent to root on the host.** Platter needs it to manage
-> containers. Read [DEPLOYMENT.md](docs/DEPLOYMENT.md) before exposing an instance to the
-> internet, and prefer a rootless daemon or a socket proxy for anything multi-tenant.
+[Manual Compose setup](docs/DEPLOYMENT.md#install-with-docker-compose) ·
+[Backup and recovery](docs/DEPLOYMENT.md#backing-up-platter-itself) ·
+[Troubleshooting](docs/DEPLOYMENT.md#troubleshooting)
 
-## What it looks like
+## Features
 
-<img alt="Platter's dashboard: three servers with their game marks, allocation meters, and status" src="docs/assets/screenshot-dashboard.png" width="100%">
+### Minecraft Java and Bedrock
 
-Every server you run, what is allocated, and what has happened lately. Colour is never the only
-signal — a status is always a word as well as a dot.
+- **Modrinth packs for Java.** Search by name or paste a pack or version link.
+  Select a specific release, then check for updates that keep the same Minecraft
+  version and loader.
+- **Review before changing a world.** Stop the server, take a backup from the
+  review, pin the new version and start when your players are ready.
+- **Individual mods and plugins.** Browse compatible files and verify downloads
+  against the registry's published checksums. Review agent proposals in the panel.
+- **Player management.** Inspect the player list, manage access and send console
+  commands. Available actions depend on the game and server configuration.
 
-<img alt="The mod browser: Modrinth results filtered to what a Paper 1.21.4 server runs" src="docs/assets/screenshot-mods.png" width="100%">
+[Create, update or recover a Modrinth server →](docs/MODRINTH.md)
 
-The mod browser, searching Modrinth live and narrowed to what this Paper 1.21.4 server can
-actually run. Mod artwork is proxied through Platter rather than fetched from a registry CDN, so
-the content security policy stays at `img-src 'self'` — your browser never tells Modrinth which
-mods you are reading about.
+### Server operations
 
-## What it does
+| Task                | In Platter                                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Run games           | Allocate ports and memory, watch startup in the live console, and schedule power actions.                        |
+| Manage files        | Browse large folders, upload a world before first boot, edit configuration and extract archives.                 |
+| Protect worlds      | Schedule backups, lock copies you want to keep, and restore into a staged directory before replacing live files. |
+| Monitor a host      | Inspect CPU, memory, disk and network history. Check node capacity before adding another server.                 |
+| Share access        | Grant permissions per server and review actions in the audit log.                                                |
+| Connect other tools | Use the REST API at `/api/v1`, interactive documentation at `/docs` or a [scoped MCP client](docs/MCP.md).       |
 
-### Servers people can actually reach
+The [blueprint catalog](apps/api/src/blueprints) also includes **Valheim,
+Terraria, Factorio, Palworld, Rust, Satisfactory, Enshrouded, Project Zomboid,
+Counter-Strike 2** and **Don't Starve Together**. Each blueprint configures an
+existing game server image. Review its license, resource requirements and CPU
+architecture support before starting it.
 
-Ports are allocated automatically, and every server is advertised over mDNS as
-`<name>.platter.local`. For Minecraft, Platter also publishes an SRV record — so a player types
+## Repository layout
 
-```
-survival.platter.local
-```
-
-with **no port at all**. It works with zero configuration on macOS and iOS, where Bonjour is
-built in. If mDNS is unavailable the address falls back to `host:port` and nothing breaks.
-
-There is a reachability probe that tells you the truth: _"reachable on your local network but not
-from the internet"_ is the common real answer, and Platter says so rather than showing a green
-tick.
-
-### Minecraft, properly
-
-The server type is the most consequential choice a new operator makes, so Platter explains it
-instead of offering a dropdown of twenty jar names. Supported via `itzg/minecraft-server`:
-
-| Group                 | Types                                                          |
-| --------------------- | -------------------------------------------------------------- |
-| Vanilla               | `VANILLA`                                                      |
-| Plugins (Bukkit API)  | `PAPER` `PURPUR` `SPIGOT` `BUKKIT` `FOLIA` `PUFFERFISH` `LEAF` |
-| Mod loaders           | `FABRIC` `FORGE` `NEOFORGE` `QUILT`                            |
-| Hybrid mods + plugins | `MOHIST` `MAGMA` `ARCLIGHT` `KETTING` `CRUCIBLE`               |
-| Modpacks              | `AUTO_CURSEFORGE` `MODRINTH` `FTBA`                            |
-| Other                 | `SPONGEVANILLA` `LIMBO` `GLOWSTONE` `CUSTOM`                   |
-
-Platter knows which of those take **mods** (`mods/`) and which take **plugins** (`plugins/`), so a
-Fabric mod never lands in a Paper plugins folder where it would quietly do nothing.
-
-Also: RCON and query clients, `server.properties` editing that preserves your comments and key
-order, player management (whitelist, ops, bans, kick) that falls back to log-derived history when
-RCON is off, and TPS where the server reports it — reported as unavailable where it does not,
-rather than invented.
-
-Eleven other games ship alongside: Valheim, Palworld, Rust, Terraria, Factorio, Satisfactory,
-Enshrouded, Project Zomboid, Counter-Strike 2, Don't Starve Together, and Minecraft Bedrock.
-
-### Everything else
-
-- **Console** — live, streamed, with history and search. One connection per server, fanned out.
-- **Files** — browse, edit, upload, compress. Writes are atomic, so a crash mid-save never
-  truncates a config.
-- **Backups** — streamed `tar.gz` with a SHA-256 verified before any restore, retention rules,
-  and a save-flush/resume pair so a world is not archived mid-write.
-- **Schedules** — cron with a plain-English preview and the next few run times. Nobody should
-  have to parse `0 4 * * *` in their head.
-- **Monitoring** — CPU, memory, disk, network, players and TPS over time, with rollup tiers so a
-  long-running install does not fill the disk with samples.
-- **Mods** — Modrinth and CurseForge, with dependency resolution and a hash check before any jar
-  is put in place.
-- **Users** — roles, per-server permissions for collaborators, scoped API keys, TOTP, audit log.
-
-### Mods: two paths, and it is obvious which one you are in
-
-**You browsing** press **Add to \<server\>** and it installs. If the plan holds a surprise — extra
-dependencies, a version that is not the one you were looking at — it stops and shows you the exact
-files first. If it does not, it just happens. Either way the jar's SHA-512 is checked before it is
-put in place.
-
-**An agent** cannot do that. See below.
-
-## AI and MCP
-
-Platter exposes an **MCP server** over stdio and streamable HTTP, so Claude or any MCP client can
-create servers, read logs, diagnose a crash, watch metrics and manage players.
-
-```jsonc
-// Claude Desktop / any MCP client
-{
-  "mcpServers": {
-    "platter": {
-      "command": "docker",
-      "args": ["exec", "-i", "platter", "node", "apps/api/dist/mcp/cli.js"],
-      "env": { "PLATTER_API_KEY": "plt_..." },
-    },
-  },
-}
-```
-
-**The agent can propose a mod. It cannot install one.**
-
-`propose_mod` snapshots the full mod detail and the chosen version at proposal time and creates a
-pending record. You review it in the web UI — description, images, author, license, downloads,
-dependencies — and approve or reject. Approval re-resolves against current state and surfaces
-anything that changed since, so you cannot approve one thing and get another.
-
-This is enforced structurally, not by convention: the MCP module has no code path to the
-installer, and a test parses the MCP source for banned imports, dynamic ones included.
-Destructive tools need an explicit confirmation argument, every call is authorised against the
-API key's scopes and the same per-server permissions a human faces, and everything is audited
-with the agent's identity.
-
-Platter holds no model API key and calls no model itself. The assistant is whichever MCP
-client you point at it, using its own account.
-
-## Configuration
-
-Everything is environment variables; see [`.env.example`](.env.example) for the annotated set.
-The ones that matter:
-
-| Variable               | Default         | Notes                                             |
-| ---------------------- | --------------- | ------------------------------------------------- |
-| `JWT_SECRET`           | —               | **Required.** `openssl rand -base64 48`           |
-| `PUBLIC_HOST`          | `127.0.0.1`     | The address players use. Set this deliberately.   |
-| `PORT_RANGE_START/END` | `25000`–`25999` | Host ports Platter may allocate                   |
-| `DOCKER_GID`           | `999`           | `stat -c '%g' /var/run/docker.sock`               |
-| `REGISTRATION_ENABLED` | `false`         | Off by default — invite users from the admin area |
-| `DATABASE_URL`         | SQLite          | Postgres supported; see DEPLOYMENT.md             |
-
-`install.sh` fills in the first four for you.
+| Path                                                 | Responsibility                                                                            |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [`crates/platter-modpacks`](crates/platter-modpacks) | Rust validation and selection of Modrinth releases                                        |
+| [`crates/platter-storage`](crates/platter-storage)   | Rust file transfers, disk scans, streamed archives and atomic restores                    |
+| [`apps/api`](apps/api)                               | Fastify, Docker orchestration, scheduling, access control, Prisma and SQLite              |
+| [`apps/web`](apps/web)                               | React dashboard, server console and browser tests                                         |
+| [`packages/shared`](packages/shared)                 | API schemas, permissions and lifecycle rules shared across clients                        |
+| [`docs`](docs)                                       | [Architecture](docs/ARCHITECTURE.md), [design](docs/DESIGN.md), deployment and operations |
 
 ## Development
 
-```bash
-pnpm install
-pnpm --filter @platter/shared build
-pnpm --filter @platter/api exec prisma migrate deploy
-pnpm dev            # API on :8080, web on :5173
+Use Linux or macOS, Node.js 22.13 or newer, pnpm 10.33 and Rust 1.88 or newer.
+The [development setup](CONTRIBUTING.md#setup) uses a simulated game runtime
+and a local SQLite database. Docker is optional for this workflow.
 
-pnpm verify         # typecheck + lint + test
+```sh
+pnpm install --frozen-lockfile
+pnpm setup:dev
+pnpm dev
 ```
 
-The orchestration layer sits behind a driver interface with a faithful in-memory mock, so the
-entire test suite and CI run with **no Docker daemon and no network**:
+Open [localhost:5173](http://localhost:5173). The development API listens on
+loopback at port 8080.
 
-```bash
-DEFAULT_NODE_DRIVER=mock pnpm test
+### Development checks
+
+```sh
+pnpm verify
+pnpm --filter @platter/web exec playwright install chromium
+pnpm test:e2e
 ```
 
-## Project layout
-
-```
-packages/shared   Domain vocabulary, lifecycle state machine, zod schemas — imported by
-                  both sides, so the wire format has one source of truth
-apps/api          Fastify server: auth, routes, console WebSocket, orchestration,
-                  scheduler, mods, MCP. Serves the built SPA, so it is one origin
-apps/web          React SPA — Shark UI components on the Ghost design system
-docs/             Architecture, design contract, deployment, security, MCP
-install.sh        The one-line installer
-```
-
-## Contributing
-
-Issues and pull requests welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). `pnpm verify` must
-pass. Adding a game is usually a [blueprint](apps/api/src/blueprints/) — data, not code.
-
-Security issues go through [SECURITY.md](SECURITY.md), never a public issue.
+See [Contributing](CONTRIBUTING.md) to add a game or run individual test suites.
+Read the [changelog](CHANGELOG.md) for upgrade notes. Report security issues
+using the [private disclosure process](SECURITY.md).
 
 ## License
 
-MIT © The Kozu Group
+[MIT](LICENSE) · The Kozu Group. Games, container images and third-party mods
+remain subject to their own licenses.

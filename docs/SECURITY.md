@@ -98,29 +98,28 @@ That describes most self-hosting, and it is why the default `docker-compose.yml`
 
 ### Rootless Docker
 
-The strongest available mitigation, and it is not exotic. In [rootless
-mode](https://docs.docker.com/engine/security/rootless/) the daemon runs as an unprivileged user
-in a user namespace; its "root" maps to a normal uid on the host. A compromise gets root inside
-the namespace, which is your unprivileged user outside it.
+In [rootless mode](https://docs.docker.com/engine/security/rootless/) the Docker
+daemon runs under an unprivileged user. A process controlling the socket can still
+control that user's containers and access the files available to the daemon. Use
+a dedicated account and give it access only to the data it needs.
 
-```bash
+```sh
 dockerd-rootless-setuptool.sh install
-export DOCKER_HOST=unix:///run/user/$UID/docker.sock
+export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+docker info
 ```
 
-Then point Platter at that socket instead:
+Verify the actual socket path and use it for `PLATTER_DOCKER_SOCKET`. Both the
+daemon and the panel must see `PLATTER_DATA_DIR` at the same absolute path. Keep
+the bind mounts in the [Compose file](../docker-compose.yml). Group and user
+IDs can differ inside the container. The installer measures the socket group
+for fresh installs. For manual deployments, use the
+[read-only group check](DEPLOYMENT.md#install-with-docker-compose) and confirm
+UID 1001 inside the container can write the data directory.
 
-```yaml
-volumes:
-  - platter-data:/data
-  - /run/user/1000/docker.sock:/var/run/docker.sock
-group_add:
-  - '1000' # stat -c '%g' /run/user/1000/docker.sock
-```
-
-Trade-offs, so you are not surprised: binding ports below 1024 needs extra configuration
-(irrelevant here — the default range is 25000–25999), some storage drivers behave differently,
-and overall performance is slightly lower. For a game panel none of that is likely to matter.
+Rootless deployments may need extra configuration for low ports, resource
+limits and storage drivers. Verify readiness and the game port mapping on
+your host before inviting players.
 
 ### Socket proxy
 
@@ -482,12 +481,13 @@ review screen shows them.
 
 Notes on the paths where untrusted input meets something dangerous.
 
-**File manager.** Every path starts as a client string. The shared schema rejects `..` segments
-and NUL bytes, but that is lexical. The real boundary is `resolveServerPath`, which canonicalises
-with `fs.realpath` and re-checks containment _after_ symlinks resolve — because a symlink planted
-inside the volume by an uploaded mod, a careless plugin, or the game itself can point anywhere,
-and every subsequent `fs` call would follow it. Writes are atomic (write-then-rename), so a crash
-mid-save cannot truncate a config.
+**File manager.** The API rejects absolute paths, parent traversal and NUL
+bytes. For reads it resolves links and verifies the result stays under the
+server root. The Rust worker opens the resulting path one component at a time,
+rejects links at open time and reads from the same file descriptor after
+checking its type. Uploads and blueprint files use a private staging directory
+beside the server tree. An incomplete or oversized upload cannot publish.
+Creating a file refuses to overwrite a name claimed by another writer.
 
 **Console commands.** A command may not contain a newline. Container stdin is line-oriented, so a
 second line would be a second command that nothing authorised and nothing audited. Every command
@@ -498,10 +498,15 @@ pattern. It is length-capped at 200 characters and always runs over a corpus alr
 500 lines, under a 250 ms wall-clock budget with a `filterGaveUp` flag in the response. A
 catastrophically backtracking pattern costs a slow response, not a wedged process.
 
-**Backups.** The archive's SHA-256 is recorded at write time and verified before a restore
-touches anything; a mismatch is refused with `That backup archive failed its checksum check and
-will not be restored.` Extraction runs in `strict` mode. A backup with no recorded checksum
-cannot be restored at all.
+**Backups.** The API checks the recorded SHA-256 before stopping the server.
+The Rust worker checks the archive again during restore and rejects unsupported
+entries, links, unsafe paths and incomplete data. The staged tree is exchanged
+with the server directory on a supported local filesystem. A checksum detects
+damage. An attacker who can replace the archive and the database can replace
+the recorded checksum too. Maintain an independent, access-controlled copy.
+If an interruption leaves a `.platter-restore-*` directory, inspect both trees
+before removing anything. A game running during backup may change several
+files between reads. For a consistent world, stop it first.
 
 **Request ids.** A client-supplied `X-Request-Id` is echoed into responses and logs, so it is
 constrained to `[A-Za-z0-9._:-]{1,128}`; anything else is replaced with a generated id. An id is a

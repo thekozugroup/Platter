@@ -1,178 +1,101 @@
 # Contributing to Platter
 
-Issues and pull requests are welcome. This file covers getting a working checkout, the one thing
-that makes development pleasant (the mock driver), what `pnpm verify` must say before you open a
-PR, and how to add a game — which is the most likely contribution and is **data, not code**.
+Use the mock driver to try a change with a fresh owner account and local server
+files. You can exercise creation, console output and backups without downloading
+a game or connecting to Docker.
 
-- [Setup](#setup)
-- [The mock driver](#the-mock-driver)
-- [Running the app](#running-the-app)
-- [`pnpm verify`](#pnpm-verify)
-- [Adding a game blueprint](#adding-a-game-blueprint)
-- [Commits and pull requests](#commits-and-pull-requests)
-- [Where the contracts live](#where-the-contracts-live)
-
----
+[Setup](#setup) · [Checks](#checks) · [Add a game](#adding-a-game-blueprint) ·
+[Pull requests](#commits-and-pull-requests) · [Contracts](#where-the-contracts-live)
 
 ## Setup
 
-You need **Node ≥ 22** and **pnpm ≥ 10**. The repository pins `pnpm@10.33.0` via `packageManager`,
-so `corepack enable` gets you the right one.
+Use Linux or macOS with Node.js 22.13 or newer, pnpm 10.33.0 and Rust 1.88 or
+newer. Install Rust's `rustfmt` and `clippy` components for the checks. Start
+from a fresh checkout with no exported deployment settings.
 
-You do **not** need Docker to develop, and you do not need it to run the tests.
-
-```bash
+```sh
 git clone https://github.com/thekozugroup/Platter.git
 cd Platter
-
-pnpm install
-pnpm --filter @platter/shared build            # the API and web compile against its dist
-pnpm --filter @platter/api exec prisma generate
-pnpm --filter @platter/api exec prisma migrate deploy
+pnpm install --frozen-lockfile
+pnpm setup:dev
+pnpm dev
 ```
 
-Order matters. `@platter/shared` is consumed through its built `dist`, so a fresh checkout that
-skips that build produces a wall of module-resolution errors that look like a broken install. The
-Prisma client is generated code — nothing typechecks until it exists.
+Open [localhost:5173](http://localhost:5173) and create the owner account.
+Vite proxies API and WebSocket requests to the local API on `127.0.0.1:8080`.
+The [interactive API reference](http://127.0.0.1:8080/docs) uses the same
+schemas as the server.
 
-A minimal `.env` at the repository root:
+`pnpm setup:dev` builds shared types and native workers, generates the Prisma
+client and applies migrations. It creates `apps/api/.env` with a random signing
+key and keeps the database, server files and backups under `apps/api/data/dev/`.
+It does not create a login. On subsequent runs it checks the original local
+settings and preserves the key, accounts and data. Rerun setup after pulling
+schema or native changes. If port 8080 is occupied, use `PORT=8090 pnpm setup:dev`
+on the first run and use the `VITE_API_TARGET` command it prints.
 
-```bash
-JWT_SECRET=a-development-secret-of-at-least-32-characters
-DATABASE_URL=file:./data/platter.db
-DEFAULT_NODE_DRIVER=mock
-PUBLIC_HOST=127.0.0.1
-LOG_LEVEL=warn
+### Existing development settings
+
+Keep an existing `apps/api/.env` or local database. Use a separate checkout to
+try automatic setup. For manual setup use [the API example](apps/api/.env.example)
+as a reference and choose a private `JWT_SECRET`, for example with
+`openssl rand -hex 32`. The [root example](.env.example) configures Docker
+Compose. Prisma resolves relative SQLite URLs from `apps/api/prisma/`, while
+the API resolves its relative data directories from `apps/api/` under pnpm.
+
+Check the database URL and back up any existing data before migrating. With the
+API example's paths and the dependencies installed, run the following.
+
+```sh
+mkdir -p apps/api/data
+pnpm --filter @platter/shared build
+pnpm db:generate
+pnpm db:migrate
+pnpm dev
 ```
 
-`JWT_SECRET` is technically optional in development — a random one is generated per process, with
-a warning, and every restart signs you out. Setting it saves you re-logging-in after every edit.
+### The mock driver
 
-Create the first account through the UI: a fresh install reports `needsSetup` and serves first-run
-setup, and the first account created is always the `owner`. Or use the seed script, which also
-creates the local node:
+The simulated node uses the same API routes and server state machine as a Docker
+node. SQLite writes, filesystem operations and outgoing registry requests are
+real. Use test data. The node stores its driver when first created. Changing
+`DEFAULT_NODE_DRIVER` later leaves existing nodes unchanged.
 
-```bash
-SEED_EMAIL=you@example.com pnpm --filter @platter/api db:seed
+### Running the app
+
+`pnpm dev` builds Rust and starts API and web watchers. Rebuild Rust binaries
+after a native change with `pnpm build:native`. Rebuild `@platter/shared`
+after editing its source. Restart the API when changing environment settings.
+
+## Checks
+
+```sh
+pnpm verify
+pnpm build
+pnpm --filter @platter/web exec playwright install chromium
+pnpm test:e2e
 ```
 
-It is idempotent — it never overwrites an existing owner and never resets a password — and it
-prints a generated password exactly once if you did not supply `SEED_PASSWORD`.
+`pnpm verify` runs the Rust format and Clippy checks, TypeScript checks,
+ESLint, Prettier, installer tests, Rust tests and the workspace suites. Run
+the production build and browser tests separately. Playwright starts its own
+temporary SQLite database, mock node and local Modrinth fixture. It creates a
+fresh owner and cleans up its test servers. Leave ports 5199, 8791 and 8793
+available or set `E2E_WEB_PORT`, `E2E_API_PORT` and `E2E_MODRINTH_PORT`.
 
-### The repository
+| To check                    | Run                                                                    |
+| --------------------------- | ---------------------------------------------------------------------- |
+| Rust formatting and lints   | `pnpm check:native`                                                    |
+| One Rust crate              | `cargo test --locked -p platter-storage`                               |
+| Setup and installer scripts | `pnpm test:tooling`                                                    |
+| Shared contracts            | `pnpm --filter @platter/shared test`                                   |
+| API or UI                   | `pnpm --filter @platter/api test` or `pnpm --filter @platter/web test` |
+| One component               | `pnpm --filter @platter/web exec vitest run src/components/mods`       |
 
-```
-packages/shared     Domain vocabulary, the lifecycle state machine, error codes, and the zod
-                    schemas for every request and response. Imported by BOTH sides, so the wire
-                    format has one source of truth and a contract change is a type error.
-apps/api            Fastify server: auth, routes, console WebSocket, orchestration, scheduler,
-                    mods, MCP.
-  src/orchestration   OrchestrationDriver interface; Docker and Mock implementations.
-  src/services        Lifecycle, allocations, files, backups, scheduler, players, mods.
-  src/blueprints      The game catalogue. Start here.
-  src/mcp             The MCP server.
-  src/routes          The HTTP surface.
-apps/web            React 19 SPA — Shark UI components on the Ghost design system.
-docs/               Architecture, design contract, deployment, security, MCP.
-```
-
-Dependencies flow one way: `packages/shared` knows nothing about either app.
-
----
-
-## The mock driver
-
-`DEFAULT_NODE_DRIVER=mock` swaps the Docker orchestration driver for a complete in-memory
-stand-in. It implements the same `OrchestrationDriver` interface — creating, starting, stopping,
-inspecting, streaming logs, reporting usage — with simulated pulls and boots.
-
-This is the single thing that makes this codebase pleasant to work on. With it you can:
-
-- run the entire test suite with **no Docker daemon and no network**;
-- click through the whole UI, create servers, watch them "boot", read a live console;
-- work on a laptop, in a container, or in CI, identically.
-
-The whole test suite and every CI job run this way. If you find yourself needing a real daemon to
-test a change, that is worth mentioning in the PR — it usually means the change reaches past the
-driver interface, which is a design question rather than a coding one.
-
-Set it in `.env`, or per command:
-
-```bash
-DEFAULT_NODE_DRIVER=mock pnpm test
-```
-
-Note that the driver is recorded on the _node row_ when the node is first created. A database
-seeded with `mock` keeps mock nodes even if you later change the environment variable; delete the
-SQLite file, or edit the node, to switch.
-
----
-
-## Running the app
-
-```bash
-pnpm dev        # API on :8080, web on :5173, in parallel
-```
-
-The Vite dev server proxies API and WebSocket traffic to the API process, so develop against
-<http://localhost:5173> and everything — REST, console socket, MCP — works from one origin.
-
-Useful targets:
-
-```bash
-pnpm --filter @platter/api dev        # API only, tsx watch
-pnpm --filter @platter/web dev        # client only
-pnpm --filter @platter/api test       # 452 API tests
-pnpm --filter @platter/web test       # 151 client tests
-pnpm --filter @platter/shared test    # 23 contract tests
-pnpm --filter @platter/api exec vitest run src/blueprints   # one directory
-pnpm test:e2e                         # Playwright, needs a browser installed
-```
-
-The OpenAPI browser is at <http://localhost:8080/docs>, generated from the same zod schemas the
-routes validate with — there is no second, hand-written description of the API to drift out of
-date.
-
----
-
-## `pnpm verify`
-
-```bash
-pnpm verify        # typecheck && lint && format:check && test
-```
-
-**This must pass before you open a pull request.** CI runs the same four, plus the Playwright
-suite and the Docker image build.
-
-`verify` deliberately stops short of Playwright, which needs a downloaded browser. That leaves
-one gap worth knowing about: **the end-to-end specs assert interface text**, so a change to
-wording that `verify` is perfectly happy with can still turn CI red. If you have edited copy,
-run `pnpm test:e2e` too.
-
-| Command             | What it enforces                                                                                                                                                                                    |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pnpm typecheck`    | `tsc --noEmit` across all three packages. The API is ESM/NodeNext, so **relative imports need a `.js` extension** even though the source is `.ts`. This is the single most common first-PR failure. |
-| `pnpm lint`         | `eslint . --max-warnings=0`. A warning is a failure.                                                                                                                                                |
-| `pnpm test`         | Vitest in all three packages.                                                                                                                                                                       |
-| `pnpm format:check` | Prettier: single quotes, semicolons, trailing commas, 100 columns. `pnpm format` fixes it.                                                                                                          |
-| `pnpm test:e2e`     | Playwright, not part of `verify`: needs a browser. Run it after changing interface text — the specs read the screen, so they assert the words on it.                                                |
-
-If `verify` fails on a fresh checkout rather than on your change, you probably skipped
-`pnpm --filter @platter/shared build` or `prisma generate` — see [Setup](#setup).
-
-### About the tests
-
-They are real. The API suite runs against a real SQLite database and a real (mock-backed)
-orchestration driver, driving Fastify through `app.inject`. Each test file gets its own database,
-seeded from a template built once in a global setup step. Files run one at a time
-(`fileParallelism: false`) because they share process-wide singletons — the driver registry, the
-log hubs, the mDNS advertisement map — and running them concurrently turns those into
-order-dependent flakes that cost more to chase than the wall clock saves.
-
-A new feature is expected to come with tests. A bug fix is expected to come with the test that
-fails without it.
-
----
+The API uses Node's ESM resolution. Include the `.js` suffix in relative imports
+in API TypeScript. For a deployment change, check the Docker job in CI. It runs
+the installer on a disposable host and verifies that an upgrade keeps the owner
+and the same storage.
 
 ## Adding a game blueprint
 
@@ -318,7 +241,7 @@ The schema will not catch these; a reviewer will.
 
 - **Use an image the community already runs and trusts**, pinned to a tag or digest. Platter runs
   the same containers you would run by hand — it does not fork, patch or reimplement any part of a
-  game server. See [the scope boundary](docs/ARCHITECTURE.md#1-scope-boundary--what-platter-is-not).
+  game server. See [how a game starts](docs/ARCHITECTURE.md#1-how-a-game-starts).
 - **Prefer `strategy: 'command'`.** Most games only write the world on autosave or on a clean exit.
   A signal skips that. Terraria's `exit`, Minecraft's `stop` — use the game's own save-and-quit,
   and give it a `timeoutSeconds` long enough for a big world.
@@ -398,7 +321,7 @@ six months is the most valuable thing in the diff.
 - **Anything that reimplements part of a game server.** A custom jar, a fork of Paper or Fabric, a
   patched runtime, anything that makes a Platter-managed server behave differently from the same
   image run by hand. This boundary is permanent and is written down in
-  [ARCHITECTURE.md §1](docs/ARCHITECTURE.md#1-scope-boundary--what-platter-is-not).
+  [ARCHITECTURE.md §1](docs/ARCHITECTURE.md#1-how-a-game-starts).
 - **An MCP tool that installs, updates or removes a file.** An agent proposes; a human approves.
   This is enforced by the dependency graph and by a test that parses the MCP source for banned
   imports — including dynamic ones. See [SECURITY.md](docs/SECURITY.md#the-mod-supply-chain).
@@ -442,19 +365,13 @@ If a release is prepared somewhere without permission to push a tag, stage it un
 
 ## Where the contracts live
 
-Four documents, and they are all load-bearing.
+| Reference                             | Use it for                                                 |
+| ------------------------------------- | ---------------------------------------------------------- |
+| [Architecture](docs/ARCHITECTURE.md)  | Game startup, the Rust workers and the TypeScript packages |
+| [Design](docs/DESIGN.md)              | Components, interaction states, accessibility and voice    |
+| [Security](docs/SECURITY.md)          | Trust boundaries, permissions and mod approval             |
+| [MCP](docs/MCP.md)                    | Agent tools, scopes and restrictions                       |
+| [Shared package](packages/shared/src) | Lifecycle transitions, error codes and API schemas         |
 
-| Document                                       | What it decides                                                                                                                                                                                                                          |
-| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | What Platter is and — §1 — what it will never be. Also why TypeScript, how the packages depend on each other, and why the AI story is safe. Read §1 before proposing anything that touches a game's execution.                           |
-| [`docs/DESIGN.md`](docs/DESIGN.md)             | The design language: Shark UI components, colour, typography, shape and the one glass surface, spacing, iconography, motion, interaction states, the accessibility floor, and voice. **UI changes are reviewed against this.**           |
-| [`docs/SECURITY.md`](docs/SECURITY.md)         | The threat model and every security property, stated with its mechanism. If your change touches auth, permissions, the mod path or the agent surface, it has to be consistent with this file — or the file has to change in the same PR. |
-| [`docs/MCP.md`](docs/MCP.md)                   | Every tool, what it does and what it explicitly does not. Adding or changing a tool means changing this.                                                                                                                                 |
-
-Component reference for the client lives in
-[`docs/reference/shark-ui-llms.txt`](docs/reference/shark-ui-llms.txt).
-
-The deepest contract is not a document at all: it is `packages/shared`. The domain vocabulary, the
-lifecycle state machine, the error codes and the zod schemas for every request and response live
-there and are imported by both the API and the client, so a contract change is a compile error
-rather than a runtime surprise. Change it deliberately, and change both sides in the same commit.
+When a contract changes, update its tests and both callers in the same change.
+For UI work, see the [Shark UI component reference](docs/reference/shark-ui-llms.txt).

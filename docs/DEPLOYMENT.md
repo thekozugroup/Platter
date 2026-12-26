@@ -72,9 +72,10 @@ curl -fsS http://127.0.0.1:8080/api/v1/system/ready
 docker compose exec -T platter sh -c 'printf "%s\n" "$DATA_DIR" "$BACKUP_DIR"'
 ```
 
-A healthy setup returns `"ok":true`. Check the logs for a successful data mount
-check. If the panel answers but a game sees a different world, stop and verify the
-mounts before editing files, applying updates or making further backups.
+Wait for `"ok":true`. A slow Docker daemon can still be checking the data mount
+when the API begins answering requests. A failed or pending check keeps the node
+out of service until it succeeds. If a game sees a different world, stop and
+verify the mounts before editing files, updating a pack or making further backups.
 
 ## Install with Docker Compose
 
@@ -88,8 +89,7 @@ save a private `.env` next to the Compose file. Avoid overwriting an existing on
 | `JWT_SECRET`            | A new secret from `openssl rand -hex 48`. Keep it across upgrades.                                      |
 | `PLATTER_DATA_DIR`      | An existing, absolute host directory writable by container UID 1001. Use a dedicated directory.         |
 | `PLATTER_DOCKER_SOCKET` | Local Unix socket for the same daemon that runs Compose. Defaults to `/var/run/docker.sock`.            |
-| `DOCKER_GID`            | required by Compose                                                                                     | Socket group for the container, set from the host.   |
-| `PLATTER_IMAGE`         | image in use                                                                                            | Local Platter image to run for storage verification. |
+| `DOCKER_GID`            | Numeric socket group as seen inside the panel container. See the check below.                           |
 | `PLATTER_IMAGE`         | `platter:local` for a checkout build, or the exact image reference you have provisioned on this daemon. |
 
 The Compose file mounts the data directory at **the same absolute path** on both
@@ -97,6 +97,22 @@ sides. The Docker daemon resolves game bind mounts on the host. A named volume
 mounted only into the panel can leave games reading an entirely different
 directory. Rootless Docker may map container UID 1001 to a different host UID.
 Check that mapping before changing permissions on existing data.
+
+To find `DOCKER_GID` for a checkout build, set `SOCKET` to the host socket
+path for the daemon you are using. The following read-only check prints the
+group from inside the container. Copy the number to `.env`. The installer
+runs this check for you on a fresh install.
+
+```sh
+docker build -t platter:local .
+SOCKET=/var/run/docker.sock
+docker run --rm --pull never --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --user 1001:1001 --entrypoint /usr/bin/stat \
+  --mount "type=bind,source=$SOCKET,target=/var/run/docker.sock,readonly" \
+  platter:local -Lc %g /var/run/docker.sock
+```
+
+After filling in all the settings, validate the configuration and start the panel.
 
 ```sh
 chmod 600 .env
@@ -192,7 +208,7 @@ directory. An exported environment variable takes precedence.
 | --------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DOCKER_SOCKET`       | `/var/run/docker.sock` | Endpoint for the default node. Accepts a bare path, `unix:///path`, or `tcp://host:2375` — the last of which is how you point Platter at a [socket proxy](SECURITY.md#socket-proxy). Also first-boot only, for the same reason as above. |
 | `DEFAULT_NODE_DRIVER` | `docker`               | `docker` or `mock`. `mock` is a complete in-memory stand-in used by the entire test suite; it starts nothing real. Do not set it in production — you will get a panel full of servers that do not exist.                                 |
-| `DOCKER_GID`          | required by Compose    | Socket group for the container, set from the host.                                                                                                                                                                                       |
+| `DOCKER_GID`          | required by Compose    | Socket group visible to the panel. Use the [container check](#install-with-docker-compose) for rootless or remapped daemons.                                                                                                             |
 | `PLATTER_IMAGE`       | image in use           | Local Platter image to run for storage verification.                                                                                                                                                                                     |
 
 ### Optional integrations
@@ -282,10 +298,17 @@ The panel can recreate `metrics.db`. Losing it removes your chart history.
 
 ## Backing up Platter itself
 
-Server backups cover game files. They do **not** include panel accounts, permissions,
-schedules, allocations, secrets or the Modrinth version pinned in server settings.
-For disaster recovery, save the complete installation. Use a separate, access-controlled
-disk or host. The database and archived server properties contain credentials.
+**Server backups** cover the game files selected for that backup. Platter stores
+the checksum and, where available, the configured Modrinth IDs in the panel
+database. Restoring an archive does not change the server's settings. Review
+the [pack recovery steps](MODRINTH.md#recover-from-a-broken-update) before
+starting an older world. A live backup can capture a world mid-save. Stop the
+game first when you need a consistent copy.
+
+**Installation backups** also include accounts, permissions, schedules, allocations,
+secrets, pack settings and the backup catalog. Keep a complete copy on a
+separate, access-controlled disk or host. Treat both kinds of backup as private.
+The database and server properties can contain credentials.
 
 ### Take a consistent copy
 
@@ -735,9 +758,10 @@ Platter cannot talk to the Docker daemon. In order of likelihood:
 # 1. Is the socket mounted?
 docker compose exec platter ls -l /var/run/docker.sock
 
-# 2. Does the group match the host's?
-stat -c '%g' /var/run/docker.sock          # host
-docker compose exec platter id             # container — DOCKER_GID must appear in groups
+# 2. Is the socket writable for the panel user?
+docker compose exec platter stat -Lc %g /var/run/docker.sock
+docker compose exec platter id
+docker compose exec platter sh -c 'test -w /var/run/docker.sock && echo writable'
 ```
 
 A mismatch produces `EACCES` on every Docker call. Fix `DOCKER_GID` in `.env` and

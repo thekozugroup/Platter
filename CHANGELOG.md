@@ -9,7 +9,33 @@ change behaviour — the entry will say so.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- Search Modrinth for Minecraft Java modpacks, paste an exact version link,
+  review compatible releases and stage a pin while the server is stopped.
+  A pre-update backup can record the configured version for recovery.
+- Prepare files before a server's first start. Search and page large directories,
+  confirm upload replacements and extract archives into a new directory.
+- Run `pnpm setup:dev` on a fresh checkout for a private local mock installation.
+
+### Changed
+
+- Rust workers handle pack metadata, file transfers, disk usage, backups and
+  staged restores. A source build now needs Rust 1.88 or newer and Node.js
+  22.13 or newer. The Docker build includes both toolchains.
+- Fresh installations bind the panel to loopback. The installer checks Docker
+  socket access and shared storage before reporting readiness. Upgrades verify
+  the existing data directory.
+- Back up the whole installation before upgrading. The database migration adds
+  optional pack IDs to backups. Existing archives keep their previous contents.
+  A restore needs space to stage the destination tree on the same filesystem.
+
+### Fixed
+
+- Match the Java runtime to the selected pack, including Java 25 for Minecraft
+  26.1. Check the live container before a version change.
+- Report failed disk measurements as unavailable, preserve console responsiveness
+  on slow Docker connections and warn when a running game cannot confirm a save.
 
 ## [0.1.0] — 2026-09-09
 
