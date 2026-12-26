@@ -16,7 +16,8 @@ import {
   propose,
   reject,
 } from '../services/proposals.js';
-import { clientAbortSignal, withProxiedArtwork, withProxiedIcon } from './mods.js';
+import { clientAbortSignal } from '../lib/client-abort.js';
+import { withProxiedArtwork, withProxiedIcon } from './mods.js';
 
 /**
  * The review queue.

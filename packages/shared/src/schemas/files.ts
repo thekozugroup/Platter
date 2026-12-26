@@ -35,12 +35,22 @@ export type FileEntry = z.infer<typeof fileEntrySchema>;
 
 export const listFilesQuerySchema = z.object({
   path: serverPathSchema.default(''),
+  offset: z.coerce.number().int().min(0).max(1_000_000).optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+  sort: z.enum(['name', 'size', 'modified']).optional(),
+  direction: z.enum(['asc', 'desc']).optional(),
+  search: z.string().max(128).optional(),
 });
+export type ListFilesQuery = z.infer<typeof listFilesQuerySchema>;
 
 export const listFilesResponseSchema = z.object({
   path: z.string(),
   parent: z.string().nullable(),
   entries: z.array(fileEntrySchema),
+  total: z.number().int().nonnegative().optional(),
+  offset: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().optional(),
+  unavailable: z.number().int().nonnegative().optional(),
 });
 export type ListFilesResponse = z.infer<typeof listFilesResponseSchema>;
 
@@ -60,6 +70,7 @@ export const readFileResponseSchema = z.object({
 export const writeFileRequestSchema = z.object({
   path: serverPathSchema,
   content: z.string().max(LIMITS.maxFileEditBytes),
+  createOnly: z.boolean().optional(),
 });
 
 export const createDirectoryRequestSchema = z.object({

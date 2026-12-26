@@ -163,6 +163,77 @@ describe('blueprints', () => {
   });
 });
 
+describe('file manager over HTTP', () => {
+  it('paginates filtered results and makes replacement an explicit choice', async () => {
+    const user = await createTestUser('owner');
+    const headers = authHeaders(user);
+    const server = await app.inject({
+      method: 'POST',
+      url: `${BASE}/servers`,
+      headers,
+      payload: paperBody(),
+    });
+    expect(server.statusCode).toBe(201);
+    const { id } = server.json();
+    const lifecycle = await import('../../services/lifecycle.js');
+    await lifecycle.installServer(id);
+    await waitForStatus(user, id, 'running');
+    const base = `${BASE}/servers/${id}/files`;
+    const create = (path: string, content: string) =>
+      app.inject({
+        method: 'PUT',
+        url: base + '/content',
+        headers,
+        payload: { path, content, createOnly: true },
+      });
+    for (const name of ['mine10.txt', 'Mine2.txt', 'other.txt']) {
+      const first = await create(name, 'original');
+      expect(first.statusCode, first.body).toBe(200);
+    }
+    const list = await app.inject({
+      url: base + '?limit=1&offset=1&search=mine&sort=name&direction=asc',
+      headers,
+    });
+    expect(list.statusCode, list.body).toBe(200);
+    expect(list.json()).toMatchObject({
+      total: 2,
+      offset: 1,
+      limit: 1,
+      unavailable: 0,
+      entries: [{ name: 'mine10.txt', editable: true }],
+    });
+    for (const bad of [
+      'limit=0',
+      'limit=201',
+      'offset=-1',
+      'offset=1000001',
+      'sort=../name',
+      'direction=up',
+      'search=' + 'x'.repeat(129),
+    ]) {
+      const response = await app.inject({ url: base + '?' + bad, headers });
+      expect(response.statusCode).toBe(422);
+    }
+    expect((await create('Mine2.txt', '')).statusCode).toBe(409);
+
+    const upload = (createOnly: string) =>
+      app.inject({
+        method: 'POST',
+        url: base + '/upload?createOnly=' + createOnly,
+        headers: { ...headers, 'content-type': 'multipart/form-data; boundary=PlatterTest' },
+        payload:
+          '--PlatterTest\r\nContent-Disposition: form-data; name="file"; filename="Mine2.txt"\r\nContent-Type: text/plain\r\n\r\nnew content\r\n--PlatterTest--\r\n',
+      });
+    expect((await upload('true')).statusCode).toBe(409);
+    expect((await upload('maybe')).statusCode).toBe(422);
+    const read = () => app.inject({ url: base + '/download?path=Mine2.txt', headers });
+    expect((await read()).body).toBe('original');
+    const replacement = await upload('false');
+    expect(replacement.statusCode, replacement.body).toBe(201);
+    expect((await read()).body).toBe('new content');
+  });
+});
+
 describe('server lifecycle over HTTP', () => {
   it('creates, starts, commands and deletes a server', async () => {
     const user = await createTestUser('owner');

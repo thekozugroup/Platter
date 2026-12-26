@@ -1,5 +1,15 @@
 import { createWriteStream } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -233,7 +243,126 @@ describe('listing and metadata', () => {
   });
 });
 
+describe('directory pages', () => {
+  it('orders and filters across pages with canonical relative paths and metadata', async () => {
+    await mkdir(path.join(root(), 'packs'));
+    await mkdir(path.join(root(), 'packs/World'));
+    for (const [name, content] of [
+      ['mod10.txt', 'aaa'],
+      ['Mod2.txt', 'b'],
+      ['notes.txt', 'bytes'],
+    ] as const) {
+      await writeFile(path.join(root(), 'packs', name), content);
+    }
+    const head = await files.listServerFiles(SERVER_ID, 'packs', { limit: 2 });
+    expect(head).toMatchObject({
+      path: 'packs',
+      parent: '',
+      total: 4,
+      limit: 2,
+      offset: 0,
+      unavailable: 0,
+    });
+    expect(head.entries.map((row) => row.path)).toEqual(['packs/World', 'packs/Mod2.txt']);
+    expect(head.entries[1]).toMatchObject({ type: 'file', editable: true, sizeBytes: 1 });
+    expect(Date.parse(head.entries[1]!.modifiedAt)).toBeGreaterThan(0);
+    const end = await files.listServerFiles(SERVER_ID, 'packs', { limit: 2, offset: 2 });
+    expect(end.entries.map((row) => row.name)).toEqual(['mod10.txt', 'notes.txt']);
+    const result = await files.listServerFiles(SERVER_ID, 'packs', {
+      search: 'MOD',
+      sort: 'size',
+      direction: 'desc',
+      limit: 1,
+    });
+    expect(result.total).toBe(2);
+    expect(result.entries.map((row) => row.name)).toEqual(['mod10.txt']);
+    expect((await files.listServerFiles(SERVER_ID, 'packs', { offset: 99 })).entries).toEqual([]);
+  });
+
+  it('reports unsupported files without opening a hard-linked file for read, edit or download', async () => {
+    const other = path.join(workdir, 'other-server');
+    await writeFile(other, 'shared');
+    await link(other, path.join(root(), 'linked'));
+    const page = await files.listServerFiles(SERVER_ID, '', { limit: 20 });
+    expect(page).toMatchObject({ entries: [], unavailable: 1, total: 0 });
+    await expect(files.readServerFile(SERVER_ID, 'linked')).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    await expect(files.getServerFileForDownload(SERVER_ID, 'linked')).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    await expect(files.writeServerFile(SERVER_ID, 'linked', 'edit')).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    expect(await readFile(other, 'utf8')).toBe('shared');
+  });
+
+  it('does not follow a server root replaced with a symlink or list after client cancellation', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(files.listServerFiles(SERVER_ID, '', {}, controller.signal)).rejects.toMatchObject(
+      { name: 'AbortError' },
+    );
+    const moved = path.join(workdir, 'moved');
+    await rename(root(), moved);
+    await symlink(moved, root(), 'dir');
+    await expect(files.listServerFiles(SERVER_ID, '')).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    await expect(files.writeServerFile(SERVER_ID, 'world', '')).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    expect(await readdir(moved)).toEqual([]);
+  });
+});
+
 describe('mutations', () => {
+  it('publishes exactly one simultaneous exclusive creator and leaves no temporary file', async () => {
+    const outcomes = await Promise.allSettled([
+      files.writeServerFile(SERVER_ID, 'fresh.txt', 'first', true),
+      files.writeServerFile(SERVER_ID, 'fresh.txt', 'second', true),
+    ]);
+    expect(outcomes.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(outcomes.find((result) => result.status === 'rejected')).toMatchObject({
+      reason: { code: 'already_exists' },
+    });
+    expect((await files.readServerFile(SERVER_ID, 'fresh.txt')).content).toBe(
+      outcomes[0]!.status === 'fulfilled' ? 'first' : 'second',
+    );
+    expect(await readdir(root())).toEqual(['fresh.txt']);
+  });
+
+  it('does not replace a game save written during an upload or a dangling link', async () => {
+    const pathName = path.join(root(), 'save.dat');
+    const source = Readable.from(
+      (async function* () {
+        yield Buffer.from('upload');
+        await writeFile(pathName, 'game');
+        yield Buffer.from(' end');
+      })(),
+    );
+    await expect(
+      files.writeServerFileStream(SERVER_ID, 'save.dat', source, true),
+    ).rejects.toMatchObject({ code: 'already_exists' });
+    expect(await readFile(pathName, 'utf8')).toBe('game');
+    await symlink('absent', path.join(root(), 'alias'));
+    await expect(files.writeServerFile(SERVER_ID, 'alias', 'data', true)).rejects.toMatchObject({
+      code: 'already_exists',
+    });
+    expect((await readdir(root())).sort()).toEqual(['alias', 'save.dat']);
+  });
+
+  it('downloads the already checked file when a log rotates', async () => {
+    const original = path.join(root(), 'latest.log');
+    await writeFile(original, 'original');
+    const data = await files.getServerFileForDownload(SERVER_ID, 'latest.log');
+    await rename(original, path.join(root(), 'old.log'));
+    await writeFile(original, 'later');
+    const chunks = [];
+    for await (const chunk of data.stream) chunks.push(chunk as Buffer);
+    expect(Buffer.concat(chunks).toString()).toBe('original');
+  });
+
   it('creates a directory and refuses to recreate it', async () => {
     const entry = await files.createServerDirectory(SERVER_ID, 'plugins');
     expect(entry.type).toBe('directory');
@@ -272,6 +401,14 @@ describe('mutations', () => {
 });
 
 describe('compress / extract', () => {
+  it('leaves an unrelated .part file alone when creating an archive', async () => {
+    const existing = path.join(root(), 'manual.tar.gz.part');
+    await writeFile(existing, 'in progress');
+    await writeFile(path.join(root(), 'notes'), 'text');
+    await files.compressServerPaths(SERVER_ID, ['notes'], 'manual.tar.gz');
+    expect(await readFile(existing, 'utf8')).toBe('in progress');
+  });
+
   it('round-trips a folder through a .tar.gz archive', async () => {
     await mkdir(path.join(root(), 'world'), { recursive: true });
     await writeFile(path.join(root(), 'world', 'level.dat'), 'level-data');

@@ -33,14 +33,28 @@ export async function createServerArchive(input: ArchivePaths & { ignore: readon
 function workerPool(limit: number, backlog: number, message: string) {
   const waiting: (() => void)[] = [];
   let active = 0;
-  return async function run<T>(work: () => Promise<T>): Promise<T> {
+  return async function run<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     if (active < limit) active++;
     else {
       if (waiting.length >= backlog)
         throw new PlatterError('rate_limited', message, { retryable: true });
-      await new Promise<void>((resolve) => waiting.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        function resume() {
+          signal?.removeEventListener('abort', cancel);
+          resolve();
+        }
+        function cancel() {
+          const index = waiting.indexOf(resume);
+          if (index >= 0) waiting.splice(index, 1);
+          reject(new DOMException('Request cancelled', 'AbortError'));
+        }
+        waiting.push(resume);
+        signal?.addEventListener('abort', cancel, { once: true });
+      });
     }
     try {
+      signal?.throwIfAborted();
       return await work();
     } finally {
       const next = waiting.shift();
@@ -48,6 +62,61 @@ function workerPool(limit: number, backlog: number, message: string) {
       else active--;
     }
   };
+}
+
+// Interactive listings have their own budget, independent of archive and
+// background metrics jobs. A closed tab immediately gives up its queue position.
+const withDirectorySlot = workerPool(
+  2,
+  32,
+  'Too many folders are being listed. Try again shortly.',
+);
+const directoryPageSchema = z.object({
+  total: z.number().int().nonnegative().max(1_000_000),
+  unavailable: z.number().int().nonnegative().max(1_000_000),
+  entries: z
+    .array(
+      z.object({
+        name: z
+          .string()
+          .min(1)
+          .max(1024)
+          .regex(/^[^/\\]+$/)
+          .refine((name) => !name.includes('\0') && name !== '.' && name !== '..'),
+        type: z.enum(['file', 'directory', 'symlink']),
+        sizeBytes: z.number().int().nonnegative().safe(),
+        mode: z.string().regex(/^[0-7]{4}$/),
+        modifiedMs: z.number().int().min(-8.64e15).max(8.64e15),
+        editable: z.boolean(),
+      }),
+    )
+    .max(4096),
+});
+
+export function listDirectory(
+  input: {
+    root: string;
+    directory: string;
+    search: string;
+    sort: 'name' | 'size' | 'modified';
+    direction: 'asc' | 'desc';
+    offset: number;
+    limit: number;
+    maxEditBytes: number;
+    binaryExtensions: string[];
+  },
+  signal?: AbortSignal,
+) {
+  return withDirectorySlot(
+    () =>
+      runNative(
+        'platter-storage',
+        [JSON.stringify({ op: 'list', ...input })],
+        directoryPageSchema,
+        { timeoutMs: 20_000, signal, maxBuffer: input.limit > 200 ? 8 * 1024 * 1024 : undefined },
+      ),
+    signal,
+  );
 }
 
 export const withArchiveSlot = workerPool(

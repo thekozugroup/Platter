@@ -19,7 +19,8 @@ import {
 import { recordAuditFromRequest } from '../services/audit.js';
 import { changePackVersion, checkPackVersions } from '../services/modpack-versions.js';
 import { loadServerDto } from '../services/servers.js';
-import { clientAbortSignal, withProxiedIcon } from './mods.js';
+import { clientAbortSignal } from '../lib/client-abort.js';
+import { withProxiedIcon } from './mods.js';
 
 const serverParams = z.object({ serverId: z.string().min(1).max(64) });
 const config = { rateLimit: { max: 40, timeWindow: '1 minute' } };

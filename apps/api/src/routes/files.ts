@@ -1,4 +1,3 @@
-import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import fastifyMultipart from '@fastify/multipart';
 import type { FastifyPluginAsync } from 'fastify';
@@ -20,6 +19,7 @@ import {
   writeFileRequestSchema,
 } from '@platter/shared';
 import { requireServer } from '../plugins/auth.js';
+import { clientAbortSignal } from '../lib/client-abort.js';
 import { badRequest } from '../lib/errors.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
@@ -46,7 +46,10 @@ import {
 
 const copyFileRequestSchema = z.object({ from: serverPathSchema, to: serverPathSchema });
 const deleteFilesResponseSchema = z.object({ deleted: z.array(z.string()) });
-const uploadQuerySchema = z.object({ path: serverPathSchema.default('') });
+const uploadQuerySchema = z.object({
+  path: serverPathSchema.default(''),
+  createOnly: z.enum(['true', 'false']).optional(),
+});
 
 /**
  * Deliberately looser than an id's real shape (mirrors `blueprintRoutes`'s `:key` param):
@@ -93,7 +96,10 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: listFilesResponseSchema },
       },
     },
-    async (request) => listServerFiles(request.params.serverId, request.query.path),
+    async (request, reply) => {
+      const { path, ...options } = request.query;
+      return listServerFiles(request.params.serverId, path, options, clientAbortSignal(reply));
+    },
   );
 
   app.get(
@@ -128,7 +134,7 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         .header('content-type', file.mimeType ?? 'application/octet-stream')
         .header('content-length', file.sizeBytes)
         .header('content-disposition', contentDisposition(file.name));
-      return createReadStream(file.absolutePath);
+      return file.stream;
     },
   );
 
@@ -146,7 +152,12 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
     },
     async (request) => {
       const server = requireServer(request);
-      const entry = await writeServerFile(server.id, request.body.path, request.body.content);
+      const entry = await writeServerFile(
+        server.id,
+        request.body.path,
+        request.body.content,
+        request.body.createOnly,
+      );
       await recordAuditFromRequest(request, {
         action: 'file.written',
         targetType: 'server',
@@ -315,7 +326,16 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
 
       const name = sanitiseUploadName(file.filename);
       const targetPath = request.query.path === '' ? name : `${request.query.path}/${name}`;
-      const entry = await writeServerFileStream(server.id, targetPath, file.file);
+      if (!serverPathSchema.safeParse(targetPath).success) {
+        file.file.resume();
+        throw badRequest('That file path is invalid or too long.');
+      }
+      const entry = await writeServerFileStream(
+        server.id,
+        targetPath,
+        file.file,
+        request.query.createOnly === 'true',
+      );
 
       await recordAuditFromRequest(request, {
         action: 'file.uploaded',

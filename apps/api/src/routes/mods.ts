@@ -1,4 +1,5 @@
-import type { FastifyPluginAsync, FastifyReply } from 'fastify';
+import type { FastifyPluginAsync } from 'fastify';
+import { clientAbortSignal } from '../lib/client-abort.js';
 import type { RateLimitOptions } from '@fastify/rate-limit';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -104,21 +105,6 @@ const updatesResponseSchema = z.object({
     }),
   ),
 });
-
-/**
- * An AbortSignal that fires when the client hangs up.
- *
- * Checked against `writableEnded` so a normally-completed response does not abort work that
- * has already finished. Passed all the way down to `fetch`, so a closed tab stops costing
- * upstream requests instead of running the search to completion for nobody.
- */
-export function clientAbortSignal(reply: FastifyReply): AbortSignal {
-  const controller = new AbortController();
-  reply.raw.once('close', () => {
-    if (!reply.raw.writableEnded) controller.abort();
-  });
-  return controller.signal;
-}
 
 // ---------------------------------------------------------------------------------------
 // Artwork

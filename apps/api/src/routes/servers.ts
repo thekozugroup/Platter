@@ -30,7 +30,7 @@ import {
 } from '../plugins/auth.js';
 import { proxiedIconUrl } from '../mods/icon-proxy.js';
 import { recordAuditFromRequest } from '../services/audit.js';
-import { clientAbortSignal } from './mods.js';
+import { clientAbortSignal } from '../lib/client-abort.js';
 import { resolveNewPack } from '../services/modpack-versions.js';
 import { resolveModpack } from '../services/modpacks.js';
 import {

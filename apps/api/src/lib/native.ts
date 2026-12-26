@@ -26,7 +26,7 @@ export async function runNative<T>(
   worker: Worker,
   input: readonly (string | Buffer)[],
   schema: z.ZodType<T>,
-  options: { timeoutMs: number; signal?: AbortSignal },
+  options: { timeoutMs: number; signal?: AbortSignal; maxBuffer?: number },
 ): Promise<T> {
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const executable = fileURLToPath(
@@ -48,7 +48,7 @@ export async function runNative<T>(
         env: {},
         timeout: options.timeoutMs,
         killSignal: 'SIGKILL',
-        maxBuffer: 1024 * 1024,
+        maxBuffer: options.maxBuffer ?? 1024 * 1024,
         encoding: 'utf8',
         signal: options.signal,
         windowsHide: true,

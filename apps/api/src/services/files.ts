@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { constants, createReadStream } from 'node:fs';
 import {
   cp,
+  type FileHandle,
+  link,
   lstat,
   mkdir,
   open,
@@ -9,18 +11,19 @@ import {
   realpath as fsRealpath,
   rename,
   rm,
-  writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { create as tarCreate, extract as tarExtract } from 'tar';
 import type { z } from 'zod';
+import { listDirectory } from '../lib/storage.js';
 import {
   LIMITS,
   PlatterError,
   type readFileResponseSchema,
   type FileEntry,
+  type ListFilesQuery,
   type ListFilesResponse,
 } from '@platter/shared';
 import { serverDataDir } from '../lib/paths.js';
@@ -49,6 +52,7 @@ type ReadFileResponse = z.infer<typeof readFileResponseSchema>;
 // ---------------------------------------------------------------------------
 
 interface ResolvedServerPath {
+  root: string;
   /** Absolute, symlink-resolved path. Every fs call below uses this, never the raw input. */
   absolute: string;
   /** Normalised, `/`-separated path relative to the server root. `''` is the root itself. */
@@ -97,15 +101,20 @@ async function realpathDeepestExisting(
   }
 }
 
-async function resolveServerPath(serverId: string, relPath: string): Promise<ResolvedServerPath> {
+async function serverRoot(serverId: string): Promise<string> {
   const root = serverDataDir(serverId);
-  let realRoot: string;
   try {
-    realRoot = await fsRealpath(root);
+    if (!(await lstat(root)).isDirectory())
+      throw badRequest('The server data directory is invalid.');
+    return await fsRealpath(root);
   } catch (error) {
     if (isEnoent(error)) throw notFound('server data directory');
-    throw internal('Could not resolve the server data directory.', error);
+    throw translateFsError(error, 'Could not resolve the server data directory.');
   }
+}
+
+async function resolveServerPath(serverId: string, relPath: string): Promise<ResolvedServerPath> {
+  const realRoot = await serverRoot(serverId);
 
   // `serverPathSchema` does not forbid a leading slash, and `path.resolve(root, '/etc/passwd')`
   // would discard `root` entirely and hand back `/etc/passwd` verbatim — rejected outright
@@ -114,7 +123,7 @@ async function resolveServerPath(serverId: string, relPath: string): Promise<Res
   if (relPath.startsWith('/')) {
     throw badRequest('That path is outside the server directory.');
   }
-  const lexical = path.resolve(path.join(root, relPath));
+  const lexical = path.resolve(path.join(realRoot, relPath));
 
   const { real, missing } = await realpathDeepestExisting(lexical);
   const candidate = missing.length === 0 ? real : path.join(real, ...missing);
@@ -127,6 +136,7 @@ async function resolveServerPath(serverId: string, relPath: string): Promise<Res
   }
 
   return {
+    root: realRoot,
     absolute: candidate,
     relative: path.relative(realRoot, candidate).split(path.sep).join('/'),
     exists: missing.length === 0,
@@ -152,9 +162,8 @@ async function resolveLinkItself(
   relPath: string,
 ): Promise<{ absolute: string; relative: string } | null> {
   if (relPath.startsWith('/')) return null;
-  const root = serverDataDir(serverId);
+  const realRoot = await serverRoot(serverId);
   try {
-    const realRoot = await fsRealpath(root);
     const lexical = path.resolve(path.join(realRoot, relPath));
     if (lexical === realRoot) return null;
 
@@ -240,9 +249,28 @@ const BINARY_EXTENSIONS: Record<string, string> = {
 
 const MAX_SNIFF_BYTES = 512;
 
-/** Reads a small prefix rather than the whole file — a listing must stay cheap. */
+/** Recheck the opened file before using it. A game may rotate logs or
+ * replace an entry between resolving its name and opening it. */
+async function openRegular(absolutePath: string) {
+  const handle = await open(
+    absolutePath,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error: unknown) => {
+    throw translateFsError(error, 'Could not open that file.');
+  });
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1)
+      throw badRequest('Choose a regular file without hard links.');
+    return { handle, stat };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
 async function sniffIsBinary(absolutePath: string): Promise<boolean> {
-  const handle = await open(absolutePath, 'r');
+  const { handle } = await openRegular(absolutePath);
   try {
     const buffer = Buffer.alloc(MAX_SNIFF_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, MAX_SNIFF_BYTES, 0);
@@ -288,7 +316,8 @@ async function toFileEntry(absolutePath: string, relativePath: string): Promise<
   // extension already says "binary" does not need its bytes read to confirm that. Every
   // other file — including a `.txt` that turns out to be garbage — gets a real look.
   const editable =
-    type === 'file' &&
+    st.isFile() &&
+    st.nlink === 1 &&
     st.size <= LIMITS.maxFileEditBytes &&
     !knownBinary &&
     !(await sniffIsBinary(absolutePath));
@@ -319,34 +348,58 @@ function parentOf(relative: string): string | null {
   return index < 0 ? '' : relative.slice(0, index);
 }
 
-function compareEntries(a: FileEntry, b: FileEntry): number {
-  if (a.type === 'directory' && b.type !== 'directory') return -1;
-  if (a.type !== 'directory' && b.type === 'directory') return 1;
-  return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-}
-
-// ---------------------------------------------------------------------------
-// Listing and reading
-// ---------------------------------------------------------------------------
+// Legacy clients request the whole directory. Refuse an oversized result
+// explicitly so they never mistake the first page for a complete listing.
+const UNPAGED_LIMIT = 4096;
 
 export async function listServerFiles(
   serverId: string,
   relPath: string,
+  options: Omit<ListFilesQuery, 'path'> = {},
+  signal?: AbortSignal,
 ): Promise<ListFilesResponse> {
+  signal?.throwIfAborted();
   const resolved = await resolveServerPath(serverId, relPath);
   if (!resolved.exists) throw notFound('folder');
-  const stat = await lstat(resolved.absolute);
-  if (!stat.isDirectory()) throw badRequest('That path is not a folder.');
+  if (!(await lstat(resolved.absolute)).isDirectory())
+    throw badRequest('That path is not a folder.');
 
-  const names = await readdir(resolved.absolute);
-  const entries = await Promise.all(
-    names.map((name) =>
-      toFileEntry(path.join(resolved.absolute, name), posixJoin(resolved.relative, name)),
-    ),
+  const paged = Object.values(options).some((value) => value !== undefined);
+  const offset = options.offset ?? 0;
+  const limit = options.limit ?? (paged ? 100 : UNPAGED_LIMIT);
+  const page = await listDirectory(
+    {
+      root: resolved.root,
+      directory: resolved.relative,
+      sort: options.sort ?? 'name',
+      direction: options.direction ?? 'asc',
+      search: options.search ?? '',
+      offset,
+      limit,
+      maxEditBytes: LIMITS.maxFileEditBytes,
+      binaryExtensions: Object.keys(BINARY_EXTENSIONS),
+    },
+    signal,
   );
-  entries.sort(compareEntries);
-
-  return { path: resolved.relative, parent: parentOf(resolved.relative), entries };
+  if (!paged && page.total > limit) {
+    throw badRequest(
+      'This folder has more than 4,096 entries. Use limit and offset to request a page.',
+    );
+  }
+  return {
+    path: resolved.relative,
+    parent: parentOf(resolved.relative),
+    total: page.total,
+    unavailable: page.unavailable,
+    offset,
+    limit,
+    entries: page.entries.map(({ modifiedMs, ...entry }) => ({
+      ...entry,
+      path: posixJoin(resolved.relative, entry.name),
+      modifiedAt: new Date(modifiedMs).toISOString(),
+      mimeType: mimeTypeOf(entry.name, entry.type),
+    })),
+  };
 }
 
 /** Read is capped independently of the write cap: a log a human wants to *view* is
@@ -356,17 +409,19 @@ const MAX_READ_BYTES = 8 * 1024 * 1024;
 export async function readServerFile(serverId: string, relPath: string): Promise<ReadFileResponse> {
   const resolved = await resolveServerPath(serverId, relPath);
   if (!resolved.exists) throw notFound('file');
-  const stat = await lstat(resolved.absolute);
-  if (!stat.isFile()) throw badRequest('That is not a regular file.');
-
-  const handle = await open(resolved.absolute, 'r');
+  const { handle, stat } = await openRegular(resolved.absolute);
   try {
     const toRead = Math.min(stat.size, MAX_READ_BYTES);
     const buffer = Buffer.alloc(toRead);
-    if (toRead > 0) await handle.read(buffer, 0, toRead, 0);
+    let read = 0;
+    while (read < toRead) {
+      const { bytesRead } = await handle.read(buffer, read, toRead - read, read);
+      if (bytesRead === 0) break;
+      read += bytesRead;
+    }
     return {
       path: resolved.relative,
-      content: buffer.toString('utf8'),
+      content: buffer.toString('utf8', 0, read),
       sizeBytes: stat.size,
       truncated: stat.size > MAX_READ_BYTES,
       mimeType: mimeTypeOf(path.basename(resolved.absolute), 'file'),
@@ -378,7 +433,7 @@ export async function readServerFile(serverId: string, relPath: string): Promise
 
 /** For the download route: raw handle on the file plus enough metadata for the headers. */
 export interface DownloadableFile {
-  absolutePath: string;
+  stream: Readable;
   name: string;
   sizeBytes: number;
   mimeType: string | null;
@@ -390,11 +445,10 @@ export async function getServerFileForDownload(
 ): Promise<DownloadableFile> {
   const resolved = await resolveServerPath(serverId, relPath);
   if (!resolved.exists) throw notFound('file');
-  const stat = await lstat(resolved.absolute);
-  if (!stat.isFile()) throw badRequest('That is not a regular file.');
+  const { handle, stat } = await openRegular(resolved.absolute);
   const name = path.basename(resolved.absolute);
   return {
-    absolutePath: resolved.absolute,
+    stream: handle.createReadStream({ end: Math.max(stat.size - 1, 0) }),
     name,
     sizeBytes: stat.size,
     mimeType: mimeTypeOf(name, 'file'),
@@ -414,26 +468,44 @@ function fileEdit<Args extends unknown[], Result>(
 
 async function atomicWrite(
   targetAbsolute: string,
-  write: (tempPath: string) => Promise<void>,
+  write: (file: FileHandle) => Promise<void>,
+  createOnly: boolean,
 ): Promise<void> {
-  const dir = path.dirname(targetAbsolute);
-  const temp = path.join(dir, `.platter-tmp-${randomUUID()}`);
+  const temp = path.join(path.dirname(targetAbsolute), `.platter-tmp-${randomUUID()}`);
+  let owned = false;
   try {
-    await write(temp);
-    // Same directory, so this is a single filesystem rename: the old content or the new
-    // content is what's on disk at every instant, never a half-written file.
-    await rename(temp, targetAbsolute);
+    const file = await open(temp, 'wx', 0o600);
+    owned = true;
+    try {
+      await write(file);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    // link is an exclusive, same-filesystem publish even if a game creates
+    // this name while the upload is in flight. Only an explicit save replaces it.
+    if (createOnly) await link(temp, targetAbsolute);
+    else {
+      await rename(temp, targetAbsolute);
+      owned = false;
+    }
   } catch (error) {
-    await rm(temp, { force: true }).catch(() => undefined);
     throw translateFsError(error, 'Could not save that file.');
+  } finally {
+    if (owned) await rm(temp, { force: true }).catch(() => undefined);
   }
 }
 
-async function assertWritableFileTarget(resolved: ResolvedServerPath): Promise<void> {
+async function assertWritableFileTarget(
+  resolved: ResolvedServerPath,
+  createOnly: boolean,
+): Promise<void> {
   if (resolved.isRoot) throw badRequest('The server root cannot be written to as a file.');
   if (resolved.exists) {
+    if (createOnly) throw alreadyExists('file or folder');
     const stat = await lstat(resolved.absolute);
-    if (!stat.isFile()) throw conflict('That path is a folder, not a file.');
+    if (!stat.isFile() || stat.nlink !== 1)
+      throw conflict('Choose a regular file without hard links.');
   } else if (resolved.missing.length > 1) {
     throw notFound('folder');
   }
@@ -444,10 +516,11 @@ async function writeTextFile(
   serverId: string,
   relPath: string,
   content: string,
+  createOnly = false,
 ): Promise<FileEntry> {
   const resolved = await resolveServerPath(serverId, relPath);
-  await assertWritableFileTarget(resolved);
-  await atomicWrite(resolved.absolute, (temp) => writeFile(temp, content, 'utf8'));
+  await assertWritableFileTarget(resolved, createOnly);
+  await atomicWrite(resolved.absolute, (file) => file.writeFile(content, 'utf8'), createOnly);
   return buildEntry(resolved);
 }
 
@@ -460,16 +533,21 @@ export async function writeServerFileStream(
   serverId: string,
   relPath: string,
   stream: Readable & { truncated?: boolean },
+  createOnly = false,
 ): Promise<FileEntry> {
   return withDataEdit(serverId, async () => {
     const resolved = await resolveServerPath(serverId, relPath);
-    await assertWritableFileTarget(resolved);
-    await atomicWrite(resolved.absolute, async (temp) => {
-      await pipeline(stream, createWriteStream(temp));
-      if (stream.truncated) {
-        throw new PlatterError('payload_too_large', 'That file is larger than the upload limit.');
-      }
-    });
+    await assertWritableFileTarget(resolved, createOnly);
+    await atomicWrite(
+      resolved.absolute,
+      async (file) => {
+        await file.writeFile(stream);
+        if (stream.truncated) {
+          throw new PlatterError('payload_too_large', 'That file is larger than the upload limit.');
+        }
+      },
+      createOnly,
+    );
     return buildEntry(resolved);
   }).catch((error: unknown) => {
     // Multipart must consume the part even when the guard refused it before piping.
@@ -541,7 +619,7 @@ async function copyPath(serverId: string, from: string, to: string): Promise<Fil
     // resolving it. If that symlink escapes the sandbox, the escape is caught the next
     // time anything here tries to *access* it — exactly as it would be for one uploaded
     // directly — so copying does not need to special-case it.
-    await cp(src.absolute, dst.absolute, { recursive: true, errorOnExist: true });
+    await cp(src.absolute, dst.absolute, { recursive: true, force: false, errorOnExist: true });
   } catch (error) {
     throw translateFsError(error, 'Could not copy that.');
   }
@@ -611,16 +689,15 @@ async function compressPaths(
   if (dst.exists) throw alreadyExists('file or folder');
   if (dst.missing.length > 1) throw notFound('destination folder');
 
-  const temp = `${dst.absolute}.part`;
-  try {
-    const entries = sources.map((source) => source.relative);
-    const pack = tarCreate({ gzip: true, cwd: root, portable: true }, entries);
-    await pipeline(pack, createWriteStream(temp));
-    await rename(temp, dst.absolute);
-  } catch (error) {
-    await rm(temp, { force: true }).catch(() => undefined);
-    throw translateFsError(error, 'Could not create that archive.');
-  }
+  await atomicWrite(
+    dst.absolute,
+    async (file) => {
+      const entries = sources.map((source) => source.relative);
+      const pack = tarCreate({ gzip: true, cwd: root, portable: true }, entries);
+      await file.writeFile(pack);
+    },
+    true,
+  );
   return buildEntry(dst);
 }
 
