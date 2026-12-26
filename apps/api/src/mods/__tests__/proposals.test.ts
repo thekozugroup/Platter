@@ -542,6 +542,41 @@ describe('approve', () => {
     expect((await proposals.getProposal(row.id, proposal.id)).status).toBe('approved');
   });
 
+  it('keeps a queued verification cancellation retryable without hiding a lost write', async () => {
+    const { workerPool } = await import('../../lib/worker-pool.js');
+    const { UnconfirmedWrite } = await import('../../lib/file-stream.js');
+    const verification = await import('../verify.js');
+    const row = await server();
+    const proposal = await propose();
+    const queue = workerPool(1, 1, 'Busy');
+    const release = await queue.acquire();
+    const controller = new AbortController();
+    const interrupted = new AbortController();
+    const spy = vi
+      .spyOn(verification, 'verifyInstalledJars')
+      .mockImplementationOnce(async (_id, _entries, signal) => {
+        const queued = queue(async () => {}, signal);
+        controller.abort();
+        await queued;
+      })
+      .mockImplementationOnce(async () => {
+        interrupted.abort();
+        throw new UnconfirmedWrite('mods/a.jar');
+      });
+    try {
+      const review = (signal: AbortSignal) =>
+        proposals.approve(row, proposal.id, { ...REVIEWER, signal });
+      await expect(review(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+      expect((await proposals.getProposal(SERVER_ID, proposal.id)).status).toBe('pending');
+      await expect(review(interrupted.signal)).rejects.toBeInstanceOf(UnconfirmedWrite);
+      expect((await proposals.getProposal(SERVER_ID, proposal.id)).status).toBe('failed');
+      expect(serveJar).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      release();
+    }
+  });
+
   it('leaves an interrupted CDN response retryable without publishing partial bytes', async () => {
     const proposal = await propose();
     let first = true;

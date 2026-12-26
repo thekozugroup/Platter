@@ -377,6 +377,48 @@ it('does not overwrite a damaged manifest when another install is recorded', asy
 });
 
 describe('recovery across JAR and manifest writes', () => {
+  it('refuses a hashless legacy file without retaining a false recovery journal', async () => {
+    const id = 'srv_jar_legacy_hash';
+    const { jar, backupNames } = await fixture(id);
+    const record = { ...oldJar(), sha512: null, sha1: null };
+    await recordInstalledMod(id, record);
+    await expect(uninstallAndForget(id, record)).rejects.toMatchObject({
+      code: 'conflict',
+      message: expect.stringContaining(record.filename),
+    });
+    expect(await readFile(jar, 'utf8')).toBe('old');
+    expect(await readModManifest(id)).toEqual([record]);
+    expect(await backupNames()).toEqual([]);
+    await rm(jar);
+    await expect(uninstallAndForget(id, record)).resolves.toEqual(record);
+    expect(await readModManifest(id)).toEqual([]);
+  });
+
+  it('treats an unconfirmed private backup as a retryable failure before publication', async () => {
+    const id = 'srv_jar_backup_ack';
+    const { jar, backupNames } = await fixture(id);
+    const record = oldJar();
+    await recordInstalledMod(id, record);
+    const write = streams.writeNativeFile;
+    const spy = vi
+      .spyOn(streams, 'writeNativeFile')
+      .mockImplementationOnce(async (dest, ...args) => {
+        await write(dest, ...args);
+        throw new streams.UnconfirmedWrite(dest.path);
+      });
+    try {
+      await expect(uninstallAndForget(id, record)).rejects.toMatchObject({
+        code: 'service_unavailable',
+        retryable: true,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await readFile(jar, 'utf8')).toBe('old');
+    expect(await readModManifest(id)).toEqual([record]);
+    expect(await backupNames()).toEqual([]);
+  });
+
   it('preserves the old copy when the manifest was published but its acknowledgement was lost', async () => {
     const initial = request('srv_jar_lost_ack');
     const { root, jar, backupNames } = await fixture(initial.serverId);

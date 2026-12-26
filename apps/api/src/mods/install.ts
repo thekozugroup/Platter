@@ -231,13 +231,7 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
 
   if (target !== 'mods' && target !== 'plugins')
     throw new PlatterError('bad_request', 'Choose mods or plugins.');
-  if (
-    !Number.isSafeInteger(file.sizeBytes) ||
-    file.sizeBytes < 0 ||
-    (file.sha512 !== null && !/^[a-f0-9]{128}$/i.test(file.sha512)) ||
-    (file.sha1 !== null && !/^[a-f0-9]{40}$/i.test(file.sha1)) ||
-    (file.sha512 === null && file.sha1 === null)
-  ) {
+  if (!validFingerprint(file)) {
     throw new PlatterError(
       'service_unavailable',
       `${source} did not publish a valid size and checksum for ${filename}, so Platter cannot verify it.`,
@@ -348,6 +342,16 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
 }
 
 type Fingerprint = Pick<ModFile, 'sizeBytes' | 'sha512' | 'sha1'>;
+function validFingerprint({ sizeBytes, sha512, sha1 }: Fingerprint): boolean {
+  return (
+    Number.isSafeInteger(sizeBytes) &&
+    sizeBytes >= 0 &&
+    (sha512 !== null || sha1 !== null) &&
+    (sha512 === null || /^[a-f0-9]{128}$/i.test(sha512)) &&
+    (sha1 === null || /^[a-f0-9]{40}$/i.test(sha1))
+  );
+}
+
 function fingerprint({ sizeBytes, sha512, sha1 }: Fingerprint): Fingerprint {
   return { sizeBytes, sha512, sha1 };
 }
@@ -629,6 +633,10 @@ async function copyTrackedJar(
     throw error;
   }
   try {
+    // A missing old file is safe to forget. Never replace or remove an
+    // existing file whose legacy record lacks a usable checksum.
+    if (!validFingerprint(old))
+      throw new PlatterError('conflict', 'Check the size and checksums in .platter/mods.json.');
     if (source.sizeBytes > MAX_MOD_FILE_BYTES)
       throw new PlatterError('conflict', relative + ' exceeds the size of an installed JAR.');
     if (mode === 'backup') {
@@ -650,6 +658,14 @@ async function copyTrackedJar(
     }
     return true;
   } catch (error) {
+    // This worker wrote only to the new private journal. Even if its
+    // acknowledgement was lost, no live file has changed at this point.
+    if (mode === 'backup' && error instanceof UnconfirmedWrite)
+      throw new PlatterError(
+        'service_unavailable',
+        'Could not confirm the backup of ' + relative + '. The original is unchanged. Try again.',
+        { retryable: true, cause: error },
+      );
     if (error instanceof PlatterError) throw fileError(relative, error);
     throw error;
   } finally {

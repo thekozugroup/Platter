@@ -685,9 +685,14 @@ async function approveOnCurrentFiles(
     // proposal that is still pending with no explanation. A *retryable* failure — the CDN was
     // down, the node was busy — leaves it pending, because burning a proposal over a network
     // blip would force the whole review round again.
+    // The queue and Node's child process API wrap the abort reason. An
+    // explicit worker outcome still takes precedence over a disconnect.
     const retryable =
-      (error instanceof PlatterError && error.retryable) ||
-      (options.signal?.aborted && error === options.signal.reason);
+      error instanceof PlatterError
+        ? error.retryable
+        : options.signal?.aborted &&
+          (error === options.signal.reason ||
+            (error instanceof Error && error.name === 'AbortError'));
     await save({
       ...proposal,
       status: retryable ? 'pending' : 'failed',
