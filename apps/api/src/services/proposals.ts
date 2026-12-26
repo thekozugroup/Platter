@@ -613,6 +613,11 @@ async function approveOnCurrentFiles(
     options.signal,
     options.log,
   );
+  // Even if a provider now treats the old ID as a slug, a drift acknowledgement
+  // is only consent to changes within the project that was actually proposed.
+  if (plan.detail.projectId !== proposal.projectId) {
+    throw conflict('This project changed identity. Review a new proposal before installing it.');
+  }
 
   const resolution = trimResolution(plan.resolution);
   const changes = [

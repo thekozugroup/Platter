@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -72,6 +72,40 @@ function fakeFetch(
 }
 
 describe('mod download redirects', () => {
+  it('rejects a same-host redirect from an individual jar to a pack archive', async () => {
+    const seen: string[] = [];
+    const url = 'https://cdn.modrinth.com/data/AAAA/mod.jar';
+    await expect(
+      installModFile({
+        serverId: 'srv_pack_redirect',
+        target: 'mods',
+        source: 'modrinth',
+        file: modFile(url),
+        fetch: fakeFetch(() => redirectTo('/versions/1/release.mrpack?filename=mod.jar'), seen),
+      }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    expect(seen).toEqual([url]);
+  });
+
+  it('writes every streamed chunk in order before publishing the verified file', async () => {
+    const installed = await installModFile({
+      serverId: 'srv_chunks',
+      target: 'mods',
+      source: 'modrinth',
+      file: modFile('https://cdn.modrinth.com/data/AAAA/mod.jar'),
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              for (const byte of BODY) controller.enqueue(Buffer.from(byte));
+              controller.close();
+            },
+          }),
+        ),
+    });
+    expect(await readFile(installed.absolutePath, 'utf8')).toBe(BODY);
+  });
+
   it("refuses a redirect that leaves the source's own file hosts", async () => {
     const seen: string[] = [];
     const fetchImpl = fakeFetch(

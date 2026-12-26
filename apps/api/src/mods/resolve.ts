@@ -10,6 +10,7 @@ import {
   modSourceSchema,
   modVersionSchema,
   type ModDetail,
+  type ModSummary,
   type ModSource,
   type ModVersion,
   type ModVersionFilter,
@@ -86,8 +87,8 @@ const LOADERS_BY_TYPE: Record<string, readonly string[]> = {
   BANNER: ['fabric', 'paper', 'spigot', 'bukkit'],
   YOUER: ['neoforge', 'forge', 'paper', 'spigot', 'bukkit'],
 
-  // Modpack types: the pack picks the loader and Platter cannot know it from the row, so all
-  // four are offered and `modpack_managed` warns that the pack sync may remove what we add.
+  // Fallback for packs without a concrete loader. Managed Modrinth releases
+  // narrow this list to the pack's selected loader when building the context.
   AUTO_CURSEFORGE: ['forge', 'neoforge', 'fabric', 'quilt'],
   MODRINTH: ['forge', 'neoforge', 'fabric', 'quilt'],
   FTBA: ['forge', 'neoforge'],
@@ -99,9 +100,17 @@ const MODPACK_TYPES = new Set(['AUTO_CURSEFORGE', 'MODRINTH', 'FTBA']);
  * The loaders a server type will load, or an empty list for the types that load neither mods
  * nor plugins (vanilla, the limbo servers, an operator-supplied jar).
  */
-export function acceptedLoaders(serverType: string): readonly string[] {
+export function acceptedLoaders(serverType: string, modrinthLoader?: string): readonly string[] {
   const info = minecraftServerType(serverType);
   if (!info || info.modTarget === null) return [];
+  if (info.type === 'MODRINTH' && modrinthLoader?.trim()) {
+    const loader = modrinthLoader.trim().toLowerCase();
+    if (!LOADERS_BY_TYPE.MODRINTH?.includes(loader)) {
+      throw new PlatterError('invalid_state', 'Select a supported loader for this Modrinth pack.');
+    }
+    // In particular, Quilt accepts both Quilt and Fabric, but not the reverse.
+    return LOADERS_BY_TYPE[loader.toUpperCase()] ?? [];
+  }
   return LOADERS_BY_TYPE[info.type] ?? [];
 }
 
@@ -297,10 +306,60 @@ export const registryLookup: ModLookup = {
 // Version selection
 // ---------------------------------------------------------------------------
 
+/** Individual-mod approval is never an alternate installation path for a pack. */
+export function isServerModProject(project: ModSummary): boolean {
+  return (
+    (project.projectType === 'mod' || project.projectType === 'plugin') &&
+    project.serverSide !== 'unsupported'
+  );
+}
+
+/** A version lookup can be global, even when its caller passed a specific project ID. */
+export function versionBelongsTo(
+  version: ModVersion,
+  project: Pick<ModDetail, 'source' | 'projectId'>,
+  pin: string | null = null,
+): boolean {
+  return (
+    version.source === project.source &&
+    version.projectId === project.projectId &&
+    version.versionId.length > 0 &&
+    (pin === null || version.versionId === pin)
+  );
+}
+
+/** Both supported CDNs put the artifact name in the path. Ignore query parameters. */
+export function hasJarPath(url: URL): boolean {
+  try {
+    return decodeURIComponent(url.pathname).toLowerCase().endsWith('.jar');
+  } catch {
+    return false;
+  }
+}
+
+function isJar(version: ModVersion): boolean {
+  if (!version.file.filename.trim().toLowerCase().endsWith('.jar')) return false;
+  // A missing download URL has its own explanation, e.g. distribution disabled.
+  if (!version.file.url) return true;
+  try {
+    return hasJarPath(new URL(version.file.url));
+  } catch {
+    return false;
+  }
+}
+
 interface SelectionConstraints {
   gameVersion: string | null;
   accepted: ReadonlySet<string>;
   serverType: string;
+}
+
+function constraintsFor(context: ModServerContext): SelectionConstraints {
+  return {
+    gameVersion: context.gameVersion,
+    accepted: new Set(context.loaders.map((loader) => loader.toLowerCase())),
+    serverType: context.serverType,
+  };
 }
 
 interface CandidateVerdict {
@@ -308,15 +367,17 @@ interface CandidateVerdict {
   failedGameVersion: boolean;
   failedLoader: boolean;
   failedDownload: boolean;
+  failedArtifact: boolean;
 }
 
 function judge(version: ModVersion, constraints: SelectionConstraints): CandidateVerdict {
-  // An empty loader list means the provider did not tag one, not that nothing loads it.
+  // Bukkit plugins can lack loader tags. For a Modrinth pack require a positive match.
   const loaders = version.loaders.map((loader) => loader.toLowerCase());
   const failedLoader =
-    loaders.length > 0 &&
-    (!loaders.some((loader) => constraints.accepted.has(loader)) ||
-      installTargetFor(constraints.serverType, version.loaders) === null);
+    loaders.length === 0
+      ? constraints.serverType === 'MODRINTH'
+      : !loaders.some((loader) => constraints.accepted.has(loader)) ||
+        installTargetFor(constraints.serverType, version.loaders) === null;
 
   const failedGameVersion =
     constraints.gameVersion !== null &&
@@ -324,12 +385,14 @@ function judge(version: ModVersion, constraints: SelectionConstraints): Candidat
     !version.gameVersions.includes(constraints.gameVersion);
 
   const failedDownload = version.file.url.length === 0;
+  const failedArtifact = !isJar(version);
 
   return {
-    ok: !failedLoader && !failedGameVersion && !failedDownload,
+    ok: !failedLoader && !failedGameVersion && !failedDownload && !failedArtifact,
     failedGameVersion,
     failedLoader,
     failedDownload,
+    failedArtifact,
   };
 }
 
@@ -337,8 +400,7 @@ function newestFirst(a: ModVersion, b: ModVersion): number {
   const left = a.publishedAt === null ? 0 : Date.parse(a.publishedAt);
   const right = b.publishedAt === null ? 0 : Date.parse(b.publishedAt);
   if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return right - left;
-  // Falls back to the version id, which is monotonic on both providers, so the order is total
-  // even when a provider omits or malforms the publish date.
+  // The ID is only a deterministic tie-breaker. Modrinth IDs are not chronological.
   return b.versionId.localeCompare(a.versionId);
 }
 
@@ -377,6 +439,7 @@ function explainFailure(
   let gameVersionFailures = 0;
   let loaderFailures = 0;
   let downloadFailures = 0;
+  let artifactFailures = 0;
   const seenGameVersions: string[] = [];
   const seenLoaders: string[] = [];
 
@@ -385,12 +448,19 @@ function explainFailure(
     if (verdict.failedGameVersion) gameVersionFailures += 1;
     if (verdict.failedLoader) loaderFailures += 1;
     if (verdict.failedDownload) downloadFailures += 1;
+    if (verdict.failedArtifact) artifactFailures += 1;
     seenGameVersions.push(...candidate.gameVersions);
     seenLoaders.push(...candidate.loaders.map((loader) => loader.toLowerCase()));
   }
 
   // Distribution refusals lead when they are the whole story: the fix is not "pick another
   // version", it is "download it yourself", and burying that in a list of counts hides it.
+  if (artifactFailures === candidates.length) {
+    return {
+      kind: 'no_compatible_version',
+      message: `${title} has no installable .jar files. Choose a server mod or plugin.`,
+    };
+  }
   if (downloadFailures === candidates.length) {
     return {
       kind: 'no_download',
@@ -419,6 +489,7 @@ function explainFailure(
   if (downloadFailures > 0) {
     parts.push(`${downloadFailures} cannot be downloaded by third-party tools`);
   }
+  if (artifactFailures > 0) parts.push(`${artifactFailures} are not .jar files`);
 
   return {
     kind:
@@ -446,14 +517,19 @@ export interface VersionSelection {
 function selectVersion(
   candidates: readonly ModVersion[],
   constraints: SelectionConstraints,
+  compatible?: ModVersion[],
 ): VersionSelection {
-  const compatible = candidates
-    .filter((candidate) => judge(candidate, constraints).ok)
-    .sort(newestFirst);
-  const stable = compatible.find((candidate) => candidate.channel === 'release');
-  if (stable) return { version: stable, prerelease: false };
-  const fallback = compatible[0];
-  return fallback ? { version: fallback, prerelease: true } : { version: null, prerelease: false };
+  let best: ModVersion | null = null;
+  for (const candidate of candidates) {
+    if (!judge(candidate, constraints).ok) continue;
+    compatible?.push(candidate);
+    if (best && (candidate.channel === 'release') !== (best.channel === 'release')) {
+      if (candidate.channel === 'release') best = candidate;
+    } else if (!best || newestFirst(candidate, best) < 0) {
+      best = candidate;
+    }
+  }
+  return { version: best, prerelease: best !== null && best.channel !== 'release' };
 }
 
 /**
@@ -466,11 +542,14 @@ export function chooseCompatibleVersion(
   context: ModServerContext,
   versions: readonly ModVersion[],
 ): VersionSelection {
-  return selectVersion(versions, {
-    gameVersion: context.gameVersion,
-    accepted: new Set(context.loaders.map((loader) => loader.toLowerCase())),
-    serverType: context.serverType,
-  });
+  return selectVersion(versions, constraintsFor(context));
+}
+
+/** One compatibility pass for the version picker and the install target it previews. */
+export function compatibleVersionList(context: ModServerContext, versions: readonly ModVersion[]) {
+  const compatible: ModVersion[] = [];
+  const { version } = selectVersion(versions, constraintsFor(context), compatible);
+  return { compatible: compatible.sort(newestFirst), best: version };
 }
 
 /** Why nothing in `versions` fits, phrased for a human. */
@@ -480,16 +559,7 @@ export function explainIncompatibility(
   versions: readonly ModVersion[],
   projectUrl: string,
 ): string {
-  return explainFailure(
-    title,
-    versions,
-    {
-      gameVersion: context.gameVersion,
-      accepted: new Set(context.loaders.map((loader) => loader.toLowerCase())),
-      serverType: context.serverType,
-    },
-    projectUrl,
-  ).message;
+  return explainFailure(title, versions, constraintsFor(context), projectUrl).message;
 }
 
 // ---------------------------------------------------------------------------
@@ -545,12 +615,7 @@ export async function resolveModInstall(request: ResolveRequest): Promise<Resolu
   const { context, root, signal } = request;
   const lookup = request.lookup ?? registryLookup;
 
-  const accepted = new Set(context.loaders.map((loader) => loader.toLowerCase()));
-  const constraints: SelectionConstraints = {
-    gameVersion: context.gameVersion,
-    accepted,
-    serverType: context.serverType,
-  };
+  const constraints = constraintsFor(context);
 
   const problems: ResolutionProblem[] = [];
   const planned = new Map<string, PlannedInstall>();
@@ -584,8 +649,8 @@ export async function resolveModInstall(request: ResolveRequest): Promise<Resolu
 
   const queue: WalkTask[] = [
     {
-      source: root.version.source,
-      projectId: root.version.projectId,
+      source: root.detail.source,
+      projectId: root.detail.projectId,
       pinnedVersionId: root.version.versionId,
       requiredBy: [],
       path: [],
@@ -607,7 +672,10 @@ export async function resolveModInstall(request: ResolveRequest): Promise<Resolu
     // Already on the current path: a cycle. Reported once and not followed — dependency
     // cycles are legal in practice (two mods that require each other) and both ends still
     // get installed, but the walk must not chase them.
-    if (task.path.includes(key)) {
+    if (
+      task.path.includes(key) &&
+      (task.pinnedVersionId === null || task.pinnedVersionId === pins.get(key)?.versionId)
+    ) {
       problems.push(
         problem(
           'dependency_cycle',
@@ -659,9 +727,30 @@ export async function resolveModInstall(request: ResolveRequest): Promise<Resolu
     let candidates: ModVersion[];
     try {
       detail ??= await lookup.getProject(task.source, task.projectId, signal);
+      if (
+        detail.source !== task.source ||
+        detail.projectId !== task.projectId ||
+        !isServerModProject(detail)
+      ) {
+        problems.push(
+          problem(
+            'lookup_failed',
+            'error',
+            task.projectId,
+            `The registry did not return the requested server mod or plugin (${task.projectId}).`,
+            task.source,
+            task.projectId,
+          ),
+        );
+        continue;
+      }
       details.set(key, detail);
 
-      if (task.pinnedVersionId !== null) {
+      if (task.path.length === 0) {
+        // The root was fetched by the caller for this review. Asking twice can
+        // put one version on the approval screen and another one in the plan.
+        candidates = [root.version];
+      } else if (task.pinnedVersionId !== null) {
         candidates = [
           await lookup.getVersion(task.source, task.pinnedVersionId, task.projectId, signal),
         ];
@@ -693,6 +782,19 @@ export async function resolveModInstall(request: ResolveRequest): Promise<Resolu
       continue;
     }
 
+    if (candidates.some((version) => !versionBelongsTo(version, task, task.pinnedVersionId))) {
+      problems.push(
+        problem(
+          'lookup_failed',
+          'error',
+          detail.title,
+          `The registry returned a version that does not match the requested project or version of ${detail.title}.`,
+          task.source,
+          task.projectId,
+        ),
+      );
+      continue;
+    }
     const selection = selectVersion(candidates, constraints);
     if (!selection.version) {
       const explanation = explainFailure(detail.title, candidates, constraints, detail.url);
@@ -762,7 +864,20 @@ export async function resolveModInstall(request: ResolveRequest): Promise<Resolu
         continue;
       }
       // `optional` is a suggestion for a human and `embedded` is already inside the jar.
-      if (dependency.kind !== 'required' || dependency.projectId === null) continue;
+      if (dependency.kind !== 'required') continue;
+      if (!dependency.projectId || dependency.source !== task.source) {
+        problems.push(
+          problem(
+            'lookup_failed',
+            'error',
+            detail.title,
+            `A required dependency of ${detail.title} has no verifiable project on ${task.source}.`,
+            task.source,
+            task.projectId,
+          ),
+        );
+        continue;
+      }
 
       queue.push({
         source: dependency.source,
@@ -779,7 +894,8 @@ export async function resolveModInstall(request: ResolveRequest): Promise<Resolu
   for (const mod of context.installed) {
     if (planned.has(modKey(mod.source, mod.projectId))) continue;
     const loaders = mod.loaders.map((loader) => loader.toLowerCase());
-    const loaderMismatch = loaders.length > 0 && !loaders.some((loader) => accepted.has(loader));
+    const loaderMismatch =
+      loaders.length > 0 && !loaders.some((loader) => constraints.accepted.has(loader));
     const versionMismatch =
       context.gameVersion !== null &&
       mod.gameVersions.length > 0 &&

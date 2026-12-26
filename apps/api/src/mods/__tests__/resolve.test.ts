@@ -423,6 +423,87 @@ describe('install target', () => {
 // ---------------------------------------------------------------------------
 
 describe('resolveModInstall', () => {
+  it('uses the reviewed root once and refuses an unrelated root version', async () => {
+    const project = detail({ projectId: 'root', title: 'Chosen mod' });
+    const selected = version({ projectId: 'root', versionId: 'v1' });
+    const lookup = lookupFor([], []);
+    const resolve = (candidate: ModVersion) =>
+      resolveModInstall({
+        context: context(),
+        root: { detail: project, version: candidate },
+        lookup,
+      });
+    expect((await resolve(selected)).installable).toBe(true);
+    for (const mismatch of [{ projectId: 'other' }, { source: 'curseforge' as const }]) {
+      const result = await resolve({ ...selected, ...mismatch });
+      expect(result.installable).toBe(false);
+      expect(result.install).toHaveLength(0);
+    }
+    expect(lookup.calls).toEqual([]);
+  });
+
+  it('requires matching project, source, type and pinned release on every dependency edge', async () => {
+    const dependency = detail({ projectId: 'dep', title: 'Expected library' });
+    const expected = version({ projectId: 'dep', versionId: 'dep-1' });
+    const root = {
+      detail: detail({ projectId: 'root', title: 'Chosen mod' }),
+      version: version({
+        projectId: 'root',
+        versionId: 'v1',
+        requires: [{ projectId: 'dep', versionId: 'dep-1' }],
+      }),
+    };
+    const base = lookupFor([dependency], [expected]);
+    for (const override of [
+      { getProject: async () => ({ ...dependency, projectId: 'substitute' }) },
+      { getProject: async () => ({ ...dependency, projectType: 'modpack' as const }) },
+      { getProject: async () => ({ ...dependency, serverSide: 'unsupported' as const }) },
+      { getVersion: async () => ({ ...expected, source: 'curseforge' as const }) },
+      { getVersion: async () => ({ ...expected, projectId: 'substitute' }) },
+      { getVersion: async () => ({ ...expected, versionId: 'dep-2' }) },
+    ]) {
+      const result = await resolveModInstall({
+        context: context(),
+        root,
+        lookup: { ...base, ...override },
+      });
+      expect(result.installable).toBe(false);
+      expect(result.install.map((entry) => entry.projectId)).toEqual(['root']);
+      expect(result.problems).toContainEqual(
+        expect.objectContaining({ kind: 'lookup_failed', severity: 'error' }),
+      );
+    }
+    // Provider filters are suggestions. The unpinned dependency lookup must
+    // check every candidate itself even if the list has only one entry.
+    root.version.dependencies[0]!.versionId = null;
+    const result = await resolveModInstall({
+      context: context(),
+      root,
+      lookup: {
+        ...base,
+        listVersions: async () => [{ ...expected, projectId: 'other' }],
+      },
+    });
+    expect(result.installable).toBe(false);
+    expect(result.install.map((entry) => entry.projectId)).toEqual(['root']);
+  });
+
+  it('blocks conflicting pins even on a circular dependency', async () => {
+    const a = version({ projectId: 'a', versionId: 'a1', requires: [{ projectId: 'b' }] });
+    const b = version({
+      projectId: 'b',
+      versionId: 'b1',
+      requires: [{ projectId: 'a', versionId: 'a2' }],
+    });
+    const result = await resolveModInstall({
+      context: context(),
+      root: { detail: detail({ projectId: 'a', title: 'A' }), version: a },
+      lookup: lookupFor([detail({ projectId: 'b', title: 'B' })], [b]),
+    });
+    expect(result.installable).toBe(false);
+    expect(result.problems).toContainEqual(expect.objectContaining({ kind: 'version_conflict' }));
+  });
+
   it('follows a transitive chain and names who pulled each mod in', async () => {
     const lookup = lookupFor(
       [
@@ -899,6 +980,27 @@ describe('installModFile', () => {
         fetch: serveBytes,
       }),
     ).rejects.toMatchObject({ code: 'bad_request' });
+  });
+
+  it('excludes archives at selection and at download, even if renamed in metadata', async () => {
+    for (const file of [
+      fileFor({ filename: 'not-a-mod.mrpack' }),
+      fileFor({ filename: 'not-a-mod.zip' }),
+      fileFor({ url: 'https://cdn.modrinth.com/data/project/pack%2Emrpack?name=mod.jar' }),
+    ]) {
+      const candidate = { ...version({ projectId: 'mod', versionId: 'v1' }), file };
+      expect(chooseCompatibleVersion(context(), [candidate]).version).toBeNull();
+      await expect(
+        installModFile({
+          serverId: SERVER_ID,
+          target: 'mods',
+          source: 'modrinth',
+          file,
+          fetch: serveBytes,
+        }),
+      ).rejects.toMatchObject({ code: 'bad_request' });
+    }
+    expect(serveBytes).not.toHaveBeenCalled();
   });
 
   it('refuses a file larger than the download limit before fetching it', async () => {

@@ -44,10 +44,17 @@ vi.mock('../modrinth.js', () => ({
 
 const { prisma } = await import('../../db.js');
 const { resetModProviders } = await import('../registry.js');
-const { readModManifest } = await import('../install.js');
+const { readModManifest, recordInstalledMod } = await import('../install.js');
 const proposals = await import('../../services/proposals.js');
 const { withRestoreGuard } = await import('../../lib/restore-guard.js');
-const { applyResolution, removeInstalledMod } = await import('../../services/mods.js');
+const {
+  applyResolution,
+  buildModContext,
+  checkModUpdates,
+  getServerMod,
+  listServerModVersions,
+  removeInstalledMod,
+} = await import('../../services/mods.js');
 
 const NODE_ID = 'nod_test';
 const OWNER_ID = 'usr_test';
@@ -234,6 +241,79 @@ function propose(rationale = 'Adds the admin commands the operator asked for.') 
 }
 
 describe('propose', () => {
+  it.each([
+    ['fabric', ['fabric']],
+    ['quilt', ['quilt', 'fabric']],
+    ['forge', ['forge']],
+    ['neoforge', ['neoforge']],
+  ] as const)(
+    'uses the real %s pack loader for individual mods and preserves the pack warning',
+    async (loader, expected) => {
+      const row = await prisma.server.update({
+        where: { id: SERVER_ID },
+        data: {
+          variables: JSON.stringify({
+            TYPE: 'MODRINTH',
+            VERSION: '1.21.4',
+            MODRINTH_MODPACK: 'Pack2026',
+            MODRINTH_VERSION: 'First123',
+            MODRINTH_LOADER: loader,
+          }),
+        },
+      });
+      graph.versions.clear();
+      for (const candidate of ['fabric', 'forge', 'neoforge', 'quilt']) {
+        graph.versions.set(candidate, version('carpet', candidate, { loaders: [candidate] }));
+      }
+      graph.versions.set('untagged', version('carpet', 'untagged', { loaders: [] }));
+      expect(await buildModContext(row)).toMatchObject({
+        serverType: 'MODRINTH',
+        loaders: expected,
+      });
+      const compatible = await listServerModVersions(row, 'modrinth', 'carpet');
+      expect(compatible.map((entry) => entry.versionId).sort()).toEqual([...expected].sort());
+      const proposal = await propose();
+      expect(proposal.snapshot.resolution.installable).toBe(true);
+      expect(proposal.snapshot.resolution.problems).toContainEqual(
+        expect.objectContaining({ kind: 'modpack_managed', severity: 'warning' }),
+      );
+      expect(expected).toContain(proposal.versionId);
+    },
+  );
+
+  it('refuses client-only and pack projects through the individual mod path', async () => {
+    for (const overrides of [{ projectType: 'modpack' }, { serverSide: 'unsupported' }]) {
+      graph.projects.set('carpet', detail('carpet', 'Carpet', overrides));
+      resetModProviders();
+      await expect(propose()).rejects.toMatchObject({ code: 'conflict' });
+      await expect(getServerMod(await server(), 'modrinth', 'carpet')).rejects.toMatchObject({
+        code: 'conflict',
+      });
+    }
+    expect(await proposals.listProposals(SERVER_ID)).toHaveLength(0);
+    expect(serveJar).not.toHaveBeenCalled();
+  });
+
+  it('cannot pair the selected project with a different project or version ID', async () => {
+    const row = await server();
+    for (const ref of ['fapi-1', 'impostor']) {
+      graph.versions.set('impostor', version('carpet', 'unexpected'));
+      await expect(
+        proposals.propose({
+          server: row,
+          source: 'modrinth',
+          projectRef: 'carpet',
+          versionRef: ref,
+          rationale: 'A pinned mod',
+          proposedById: null,
+          proposedByName: 'Assistant',
+        }),
+      ).rejects.toMatchObject({ code: 'conflict' });
+    }
+    expect(await proposals.listProposals(SERVER_ID)).toHaveLength(0);
+    expect(serveJar).not.toHaveBeenCalled();
+  });
+
   it('snapshots the full detail and version the reviewer will be shown', async () => {
     const proposal = await propose();
 
@@ -307,6 +387,53 @@ describe('propose', () => {
 });
 
 describe('approve', () => {
+  it('refuses a substitute project even when its slug matches the old ID', async () => {
+    const proposal = await propose();
+    graph.projects.set('carpet', detail('other', 'Substitute', { slug: 'carpet' }));
+    graph.versions.set('carpet-1', version('other', 'carpet-1'));
+    await expect(proposals.approve(await server(), proposal.id, REVIEWER)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    expect(serveJar).not.toHaveBeenCalled();
+    expect(await readModManifest(SERVER_ID)).toHaveLength(0);
+  });
+
+  it('never offers a downgrade or another loader as an update to a mod on a pack', async () => {
+    const row = await prisma.server.update({
+      where: { id: SERVER_ID },
+      data: {
+        variables: JSON.stringify({
+          TYPE: 'MODRINTH',
+          VERSION: '1.21.4',
+          MODRINTH_MODPACK: 'Pack2026',
+          MODRINTH_VERSION: 'First123',
+          MODRINTH_LOADER: 'fabric',
+        }),
+      },
+    });
+    const proposal = await propose();
+    await proposals.approve(row, proposal.id, REVIEWER);
+    graph.versions.clear();
+    graph.versions.set(
+      'older',
+      version('carpet', 'older', { publishedAt: '2025-01-01T00:00:00Z' }),
+    );
+    graph.versions.set(
+      'wrong',
+      version('carpet', 'wrong', { publishedAt: '2026-04-01T00:00:00Z', loaders: ['forge'] }),
+    );
+    expect(await checkModUpdates(row)).toEqual([]);
+    graph.versions.set('new', version('carpet', 'new', { publishedAt: '2026-03-01T00:00:00Z' }));
+    expect(await checkModUpdates(row)).toMatchObject([{ latest: { versionId: 'new' } }]);
+    // Older manifests do not always record the publication date. An exact
+    // registry match can establish it, while an unrelated build cannot.
+    const installed = (await readModManifest(SERVER_ID)).find((mod) => mod.projectId === 'carpet')!;
+    await recordInstalledMod(SERVER_ID, { ...installed, publishedAt: null });
+    expect(await checkModUpdates(row)).toEqual([]);
+    graph.versions.set('carpet-1', version('carpet', 'carpet-1'));
+    expect(await checkModUpdates(row)).toMatchObject([{ latest: { versionId: 'new' } }]);
+  });
+
   it('excludes restores from approval through manifest commit, allowing retry after the restore', async () => {
     const proposal = await propose();
     const row = await server();

@@ -4,7 +4,12 @@ import path from 'node:path';
 import { PlatterError } from '@platter/shared';
 import { internal } from '../lib/errors.js';
 import { serverDataDir } from '../lib/paths.js';
-import { installedModSchema, type InstalledMod, type ModInstallTarget } from './resolve.js';
+import {
+  hasJarPath,
+  installedModSchema,
+  type InstalledMod,
+  type ModInstallTarget,
+} from './resolve.js';
 import type { ModFile, ModSource } from './registry.js';
 
 /**
@@ -127,6 +132,12 @@ function assertAllowedUrl(source: ModSource, rawUrl: string): URL {
       { retryable: false },
     );
   }
+  if (!hasJarPath(url)) {
+    throw new PlatterError(
+      'bad_request',
+      'Choose a .jar download for an individual mod or plugin.',
+    );
+  }
   return url;
 }
 
@@ -161,6 +172,7 @@ async function fetchAllowedUrl(
 
     const location = response.headers.get('location');
     if (location === null) return response;
+    await response.body?.cancel().catch(() => undefined);
     // Relative locations are resolved against the hop that sent them, then re-validated
     // like any other URL — a relative redirect can still change host via `//evil.example`.
     let next: URL;
@@ -261,6 +273,7 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
   }
 
   if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => undefined);
     throw new PlatterError(
       'service_unavailable',
       `Downloading ${filename} failed (${response.status}).`,
@@ -270,6 +283,7 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
 
   const declared = Number(response.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > MAX_MOD_FILE_BYTES) {
+    await response.body.cancel().catch(() => undefined);
     throw new PlatterError('payload_too_large', `${filename} is too large to install.`);
   }
 
@@ -278,7 +292,10 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
   let bytes = 0;
 
   const reader = response.body.getReader();
-  const handle = await open(stagingPath, 'wx');
+  const handle = await open(stagingPath, 'wx').catch(async (error: unknown) => {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  });
   try {
     for (;;) {
       const chunk = await reader.read();
@@ -286,7 +303,6 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
       const value = chunk.value;
       bytes += value.byteLength;
       if (bytes > MAX_MOD_FILE_BYTES) {
-        await reader.cancel().catch(() => undefined);
         throw new PlatterError(
           'payload_too_large',
           `${filename} exceeded the ${Math.round(MAX_MOD_FILE_BYTES / 1024 / 1024)} MB download limit.`,
@@ -296,7 +312,9 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
       sha1.update(value);
       // Awaited per chunk, which is what applies backpressure: without it a fast CDN buffers
       // the whole file in memory while the disk catches up.
-      await handle.write(value);
+      // FileHandle.write can report a short write. writeFile continues from
+      // this handle's current offset until all the hashed bytes are on disk.
+      await handle.writeFile(value);
     }
 
     const digest512 = sha512.digest('hex');
@@ -327,6 +345,7 @@ export async function installModFile(request: InstallFileRequest): Promise<Downl
   } catch (error) {
     // `close` is idempotent enough for this: a second close throws, which must not mask the
     // real error, and the staging file is removed either way.
+    await reader.cancel().catch(() => undefined);
     await handle.close().catch(() => undefined);
     await rm(stagingPath, { force: true }).catch(() => undefined);
     throw error;

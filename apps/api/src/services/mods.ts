@@ -2,8 +2,9 @@ import type { Server as ServerRecord } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import { PlatterError, type Blueprint } from '@platter/shared';
 import { minecraftModTarget, parseMinecraftVersion } from '../blueprints/index.js';
-import { internal, notFound } from '../lib/errors.js';
+import { conflict, internal, notFound } from '../lib/errors.js';
 import { withDataEdit } from '../lib/restore-guard.js';
+import { parseServerVariables } from '../lib/server-variables.js';
 import {
   forgetInstalledMod,
   installModFile,
@@ -24,10 +25,13 @@ import {
   acceptedLoaders,
   assertServerAcceptsMods,
   chooseCompatibleVersion,
+  compatibleVersionList,
   explainIncompatibility,
   installTargetFor,
+  isServerModProject,
   modKey,
   resolveModInstall,
+  versionBelongsTo,
   type InstalledMod,
   type ModServerContext,
   type Resolution,
@@ -48,23 +52,6 @@ import { getBlueprint } from './blueprints.js';
 // ---------------------------------------------------------------------------
 // Context
 // ---------------------------------------------------------------------------
-
-function parseVariables(server: ServerRecord, log?: FastifyBaseLogger): Record<string, string> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(server.variables);
-  } catch {
-    log?.error({ serverId: server.id }, 'server variables column is not valid JSON');
-    return {};
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
-
-  const values: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    if (typeof value === 'string') values[key] = value;
-  }
-  return values;
-}
 
 /** Stored value, falling back to the blueprint's own default — the same precedence a boot uses. */
 function variableValue(
@@ -110,7 +97,7 @@ export async function buildModContext(
   log?: FastifyBaseLogger,
 ): Promise<ModServerContext> {
   const blueprint = requireModCapableBlueprint(server);
-  const values = parseVariables(server, log);
+  const values = parseServerVariables(server.variables, server.id, log);
 
   const serverType = variableValue(blueprint, values, 'TYPE').trim().toUpperCase();
   assertServerAcceptsMods(serverType);
@@ -128,7 +115,7 @@ export async function buildModContext(
     blueprintKey: server.blueprintKey,
     serverType,
     gameVersion,
-    loaders: acceptedLoaders(serverType),
+    loaders: acceptedLoaders(serverType, values['MODRINTH_LOADER']),
     target,
     installed: await readModManifest(server.id),
   };
@@ -172,7 +159,30 @@ export async function searchServerMods(
     limit: options.limit,
     offset: options.offset,
   };
-  return searchAllSources(query, options.sources, options.signal);
+  const results = await searchAllSources(query, options.sources, options.signal);
+  return { ...results, hits: results.hits.filter(isServerModProject) };
+}
+
+/** A slug is legal for an initial lookup. All version lookups use the actual project ID. */
+async function serverModProject(
+  source: ModSource,
+  ref: string,
+  signal?: AbortSignal,
+): Promise<ModDetail> {
+  const detail = await getModProvider(source).getProject(ref, signal);
+  if (
+    detail.source !== source ||
+    !detail.projectId ||
+    (detail.projectId !== ref && detail.slug.toLowerCase() !== ref.toLowerCase())
+  ) {
+    throw conflict('The registry returned a different project. Check the project ID or slug.');
+  }
+  if (!isServerModProject(detail)) {
+    throw conflict(
+      'Choose an individual server mod or plugin. Install modpacks through the server type picker.',
+    );
+  }
+  return detail;
 }
 
 export interface ServerModDetail {
@@ -197,19 +207,15 @@ export async function getServerMod(
   const context = await buildModContext(server, log);
   const provider = getModProvider(source);
 
-  const mod = await provider.getProject(ref, signal);
-  const versions = await provider.listVersions(
+  const mod = await serverModProject(source, ref, signal);
+  const listed = await provider.listVersions(
     mod.projectId,
     { gameVersion: context.gameVersion, loaders: context.loaders },
     signal,
   );
+  const versions = listed.filter((version) => versionBelongsTo(version, mod));
 
-  const compatible = versions.filter(
-    (version) => chooseCompatibleVersion(context, [version]).version !== null,
-  );
-  // The target is read from the version Platter would actually pick, not from whichever the
-  // provider happened to list first.
-  const best = chooseCompatibleVersion(context, compatible).version;
+  const { compatible, best } = compatibleVersionList(context, versions);
 
   return {
     mod,
@@ -231,12 +237,7 @@ export async function listServerModVersions(
   signal?: AbortSignal,
   log?: FastifyBaseLogger,
 ): Promise<ModVersion[]> {
-  const context = await buildModContext(server, log);
-  return getModProvider(source).listVersions(
-    ref,
-    { gameVersion: context.gameVersion, loaders: context.loaders },
-    signal,
-  );
+  return (await getServerMod(server, source, ref, signal, log)).compatibleVersions;
 }
 
 export function listInstalledMods(server: ServerRecord): Promise<InstalledMod[]> {
@@ -299,8 +300,21 @@ export async function checkModUpdates(
         { gameVersion: context.gameVersion, loaders: context.loaders },
         signal,
       );
-      const choice = chooseCompatibleVersion(context, versions);
-      if (!choice.version || choice.version.versionId === mod.versionId) return null;
+      // Older manifests may lack a publication date. Recover it only from an
+      // exact match. Without a baseline no release can be called newer.
+      const baseline =
+        mod.publishedAt ??
+        versions.find((candidate) => versionBelongsTo(candidate, mod, mod.versionId))?.publishedAt;
+      const published = Date.parse(baseline ?? '');
+      if (!Number.isFinite(published)) return null;
+      const newer = versions.filter(
+        (candidate) =>
+          versionBelongsTo(candidate, mod) &&
+          candidate.versionId !== mod.versionId &&
+          Date.parse(candidate.publishedAt ?? '') > published,
+      );
+      const choice = chooseCompatibleVersion(context, newer);
+      if (!choice.version) return null;
       return {
         installed: mod,
         latest: choice.version,
@@ -346,17 +360,23 @@ export async function planModInstall(
 ): Promise<ModPlan> {
   const context = await buildModContext(server, log);
   const provider = getModProvider(source);
-  const detail = await provider.getProject(projectRef, signal);
+  const detail = await serverModProject(source, projectRef, signal);
 
   let version: ModVersion;
   if (versionRef !== null) {
     version = await provider.getVersion(versionRef, detail.projectId, signal);
+    if (!versionBelongsTo(version, detail, versionRef)) {
+      throw conflict(
+        'The requested version does not belong to this project or match its version ID.',
+      );
+    }
   } else {
-    const versions = await provider.listVersions(
+    const listed = await provider.listVersions(
       detail.projectId,
       { gameVersion: context.gameVersion, loaders: context.loaders },
       signal,
     );
+    const versions = listed.filter((candidate) => versionBelongsTo(candidate, detail));
     const choice = chooseCompatibleVersion(context, versions);
     if (!choice.version) {
       throw new PlatterError(
@@ -402,7 +422,10 @@ export async function applyResolution(
   resolution: Resolution,
   options: ApplyOptions,
 ): Promise<InstalledMod[]> {
-  if (!resolution.installable) {
+  if (
+    !resolution.installable ||
+    resolution.install.some((entry) => !versionBelongsTo(entry.version, entry))
+  ) {
     throw new PlatterError('conflict', 'That plan has unresolved problems and was not installed.');
   }
   // Keep the jars, manifest updates and superseded-file cleanup on the same tree.
