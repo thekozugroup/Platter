@@ -13,7 +13,7 @@ import {
   pinModpackRequestSchema,
   serverSchema,
 } from '@platter/shared';
-import { forbidden } from '../lib/errors.js';
+import { conflict, forbidden } from '../lib/errors.js';
 import { inspectModpack, searchModpacks } from '../mods/modpack-catalog.js';
 import {
   assertServerPermission,
@@ -99,11 +99,18 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      const { project, current, update } = await checkPackVersions(
+      const { project, versions, current, update } = await checkPackVersions(
         requireServer(request),
         request.log,
         clientAbortSignal(reply),
       );
+      // A known release belongs to its own compatible set. Empty choices
+      // mean that the saved runtime and the published release disagree.
+      if (current && versions.length === 0) {
+        throw conflict(
+          'The pinned release does not match this Minecraft version or loader. Review the pack in Mods.',
+        );
+      }
       const label = (release: ModpackVersion | null) =>
         release && { id: release.id, versionNumber: release.versionNumber };
       return {

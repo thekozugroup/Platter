@@ -49,7 +49,7 @@ function version(id: string, number: string, month: number) {
         filename: 'Sky Isles.mrpack',
         primary: true,
         size: 501,
-        url: `https://cdn.modrinth.com/data/Pack1234/versions/${id}/example.mrpack`,
+        url: `https://cdn.modrinth.com/data/Pack1234/versions/${id}/Sky%20Isles.mrpack`,
       },
     ],
   };
@@ -287,6 +287,35 @@ describe('Modrinth update summaries', () => {
     });
     expect((await pin(id)).statusCode).toBe(200);
     expect((await summary(id)).json()).toMatchObject({ current: { id: next.id }, update: null });
+  });
+
+  it('does not report a stale runtime as current in the server list', async () => {
+    const { id } = await configured();
+    for (const drift of [{ loaders: ['quilt'] }, { game_versions: ['1.21.2'] }]) {
+      rows = [{ ...old, ...drift }, next];
+      const response = await summary(id);
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json().error.message).toMatch(/Minecraft version or loader/);
+      expect((await check(id)).json()).toMatchObject({
+        current: { id: old.id },
+        versions: [],
+        update: null,
+      });
+      expect((await pin(id)).statusCode).toBe(400);
+    }
+    rows = [next];
+    expect((await summary(id)).json()).toMatchObject({ current: null, update: null });
+  });
+
+  it('rejects mismatched primary paths during creation and staging', async () => {
+    const { id } = await configured();
+    const invalid = version(next.id, next.version_number, 2);
+    invalid.files[0]!.url = invalid.files[0]!.url.replace(next.id, old.id);
+    rows = [old, invalid];
+    expect((await check(id)).json()).toMatchObject({ versions: [{ id: old.id }], update: null });
+    expect((await pin(id)).statusCode).toBe(503);
+    expect((await create({ MODRINTH_VERSION: next.id })).statusCode).toBe(503);
+    expect((await check(id)).json().current.id).toBe(old.id);
   });
 
   it('requires view access to the specific server before making an upstream request', async () => {

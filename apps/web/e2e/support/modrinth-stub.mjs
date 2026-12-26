@@ -92,6 +92,7 @@ function packBuild(id, number, day, loader, channel = 'release', games = ['26.1.
     version_number: number,
     date_published: `2026-05-${day}T10:30:00Z`,
     version_type: channel,
+    status: 'listed',
     game_versions: games,
     loaders: [loader],
     files: [

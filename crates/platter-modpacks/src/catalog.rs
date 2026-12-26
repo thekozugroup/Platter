@@ -90,6 +90,74 @@ pub(crate) fn valid_cdn(url: &str) -> bool {
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+// Decode a single path component. A '+' in a path is literal. Reject
+// malformed escapes, alternate separators, dot segments and control bytes.
+fn segment(encoded: &str) -> Option<String> {
+    let mut bytes = encoded.bytes();
+    let mut out = Vec::with_capacity(encoded.len());
+    while let Some(next) = bytes.next() {
+        if next == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+        } else {
+            out.push(next);
+        }
+    }
+    let value = String::from_utf8(out).ok()?;
+    (text(&value, 1024) && !value.contains(['/', '\\']) && !matches!(value.as_str(), "." | ".."))
+        .then_some(value)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum ReleaseLocation {
+    Id,
+    LegacyNumber,
+}
+
+// A CDN origin alone is insufficient. The release, file and URL must
+// agree. Older uploads can have an extra slash after the host or use a
+// release number and a percent-encoded name in both metadata fields.
+pub(crate) fn release_location(
+    url: &str,
+    filename: &str,
+    project: &str,
+    id: &str,
+    number: &str,
+    suffix: &str,
+) -> Option<ReleaseLocation> {
+    if !valid_cdn(url) || url.contains('?') {
+        return None;
+    }
+    let tail = url.strip_prefix("https://cdn.modrinth.com/")?;
+    let path = tail.strip_prefix('/').unwrap_or(tail);
+    let mut parts = path.split('/');
+    if parts.next() != Some("data")
+        || parts.next() != Some(project)
+        || parts.next() != Some("versions")
+    {
+        return None;
+    }
+    let version = segment(parts.next()?)?;
+    let raw = parts.next()?;
+    let name = segment(raw)?;
+    if parts.next().is_some()
+        || (filename != name && filename != raw)
+        || name.starts_with('.')
+        || !name.to_ascii_lowercase().ends_with(suffix)
+        || !filename.to_ascii_lowercase().ends_with(suffix)
+    {
+        return None;
+    }
+    if version == id {
+        Some(ReleaseLocation::Id)
+    } else if !valid_id(&version) && version == number {
+        Some(ReleaseLocation::LegacyNumber)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn text(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
@@ -307,7 +375,7 @@ pub enum Channel {
 struct Release {
     id: String,
     project_id: String,
-    status: Option<String>,
+    status: String,
     environment: Option<String>,
     #[serde(default)]
     name: String,
@@ -332,6 +400,8 @@ pub struct Version {
     size: u64,
     #[serde(skip)]
     pub archive: Option<Archive>,
+    #[serde(skip)]
+    location: Option<ReleaseLocation>,
 }
 
 impl Release {
@@ -341,7 +411,7 @@ impl Release {
             None => !project.requires_environment,
         };
         if !supports_server
-            || !matches!(self.status.as_deref(), None | Some("listed"))
+            || self.status != "listed"
             || !valid_id(&self.id)
             || !text(&self.version_number, 256)
         {
@@ -374,6 +444,14 @@ impl Release {
             return None;
         }
         Some(Version {
+            location: release_location(
+                &file.url,
+                &file.filename,
+                &project.id,
+                &self.id,
+                &self.version_number,
+                ".mrpack",
+            ),
             id: self.id,
             name: if text(&self.name, 512) {
                 self.name
@@ -393,6 +471,7 @@ impl Release {
 
 pub struct Versions {
     pub eligible: Vec<Version>,
+    pub mismatched_files: HashSet<String>,
     // A number can also exist on an incompatible or unlisted version.
     // Keep the collision even though that build is never offered.
     pub numbers: HashMap<String, Option<String>>,
@@ -436,6 +515,22 @@ pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Versions> {
             versions.push(version);
         }
     }
+    // A legacy URL such as /versions/1.0/file.mrpack can bind to only
+    // one build, including releases omitted from the visible selector.
+    let mut mismatched_files = HashSet::new();
+    versions.retain(|v| {
+        let valid = match v.location {
+            Some(ReleaseLocation::Id) => true,
+            Some(ReleaseLocation::LegacyNumber) => {
+                numbers.get(&v.version_number).is_some_and(Option::is_some)
+            }
+            None => false,
+        };
+        if !valid {
+            mismatched_files.insert(v.id.clone());
+        }
+        valid
+    });
     versions.sort_unstable_by(|a, b| {
         b.date_published
             .cmp(&a.date_published)
@@ -443,6 +538,7 @@ pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Versions> {
     });
     Ok(Versions {
         eligible: versions,
+        mismatched_files,
         numbers,
     })
 }

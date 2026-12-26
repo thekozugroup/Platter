@@ -2,7 +2,7 @@
 //! The API supplies the HTTP response unchanged. Inspect every identity
 //! before ranking or capping, then decode one candidate at a time.
 use crate::catalog::{
-    Channel, List, MAX_SAFE_INTEGER, environment, text, valid_cdn, valid_digest, valid_id,
+    Channel, List, MAX_SAFE_INTEGER, environment, release_location, text, valid_digest, valid_id,
 };
 use crate::{Error, Request, Result, success_limited};
 use chrono::{DateTime, Utc};
@@ -83,60 +83,19 @@ struct File {
     hashes: Hashes,
 }
 
-// Decode a single path component. A '+' in a path is literal. Reject
-// malformed escapes, alternate separators, dot segments and control bytes.
-fn segment(encoded: &str) -> Option<String> {
-    let mut bytes = encoded.bytes();
-    let mut out = Vec::with_capacity(encoded.len());
-    while let Some(next) = bytes.next() {
-        if next == b'%' {
-            let hi = char::from(bytes.next()?).to_digit(16)?;
-            let lo = char::from(bytes.next()?).to_digit(16)?;
-            out.push((hi * 16 + lo) as u8);
-        } else {
-            out.push(next);
-        }
-    }
-    let value = String::from_utf8(out).ok()?;
-    (text(&value, 1024) && !value.contains(['/', '\\']) && !matches!(value.as_str(), "." | ".."))
-        .then_some(value)
-}
-
 impl File {
     fn valid(&self, id: &Identity, number: &str) -> bool {
-        if !valid_cdn(&self.url) || self.url.contains('?') {
-            return false;
-        }
-        let Some(tail) = self.url.strip_prefix("https://cdn.modrinth.com/") else {
-            return false;
-        };
-        // Older Modrinth uploads can use a release number, a doubled slash
-        // after the host or a percent-encoded filename in both fields.
-        let path = tail.strip_prefix('/').unwrap_or(tail);
-        let mut parts = path.split('/');
-        if parts.next() != Some("data")
-            || parts.next() != Some(id.project_id.as_str())
-            || parts.next() != Some("versions")
-        {
-            return false;
-        }
-        let Some(version) = parts.next().and_then(segment) else {
-            return false;
-        };
-        let Some(raw) = parts.next() else {
-            return false;
-        };
-        let Some(name) = segment(raw) else {
-            return false;
-        };
         let hashes = &self.hashes;
-        parts.next().is_none()
-            && (version == id.id || (!valid_id(&version) && version == number))
-            && (self.filename == name || self.filename == raw)
-            && !name.starts_with('.')
+        release_location(
+            &self.url,
+            &self.filename,
+            &id.project_id,
+            &id.id,
+            number,
+            ".jar",
+        )
+        .is_some()
             && self.filename.trim() == self.filename
-            && name.to_ascii_lowercase().ends_with(".jar")
-            && self.filename.to_ascii_lowercase().ends_with(".jar")
             && self.filename.len() <= 255
             && self.filename.encode_utf16().count() <= 200
             && (1..=256 * 1024 * 1024).contains(&self.size)

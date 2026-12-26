@@ -44,7 +44,7 @@ fn version(id: &str, number: &str, date: &str) -> Value {
         "version_type":"release", "date_published":date, "status":"listed",
         "loaders":["fabric"], "game_versions":["1.21.1"],
         "files":[{"filename":"Sky Isles.mrpack", "primary":true, "size":501,
-            "url":"https://cdn.modrinth.com/data/Pack1234/versions/example.mrpack"}]
+            "url":format!("https://cdn.modrinth.com/data/Pack1234/versions/{id}/Sky%20Isles.mrpack")}]
     })
 }
 
@@ -187,6 +187,55 @@ fn reject_hidden_broken_or_non_pack_files_and_control_characters() {
         .unwrap()
         .push(secondary);
     fails(&r, "not_found");
+}
+
+#[test]
+fn require_explicit_listing_and_a_matching_primary_archive() {
+    let mut pin = request("pin");
+    pin["versionId"] = json!("Newer123");
+    pin["versions"][1].as_object_mut().unwrap().remove("status");
+    fails(&pin, "not_found");
+    pin["versions"][1]["status"] = Value::Null;
+    fails(&pin, "not_found");
+    pin["versions"][1]["status"] = json!("listed");
+    for tail in [
+        "Other123/versions/Newer123/Sky%20Isles.mrpack",
+        "Pack1234/versions/Other123/Sky%20Isles.mrpack",
+        "Pack1234/versions/Newer123/Sky%20Isles.jar",
+        "Pack1234/versions/Newer123/Other.mrpack",
+        "Pack1234/versions/Newer123/%2FSky%20Isles.mrpack",
+        "Pack1234/versions/Newer123/../Sky%20Isles.mrpack",
+        "Pack1234/versions/Newer123/Sky%20Isles.mrpack?ignored",
+    ] {
+        pin["versions"][1]["files"][0]["url"] =
+            json!(format!("https://cdn.modrinth.com/data/{tail}"));
+        fails(&pin, "service_unavailable");
+        let mut detail = pin.clone();
+        detail["op"] = json!("detail");
+        detail["versionId"] = Value::Null;
+        detail["currentVersion"] = json!("Older123");
+        let result = data(&detail);
+        assert_eq!(result["versions"].as_array().unwrap().len(), 1);
+        assert!(result["update"].is_null());
+    }
+}
+
+#[test]
+fn preserves_unambiguous_legacy_number_and_encoded_names() {
+    let mut pin = request("pin");
+    pin["versionId"] = json!("Newer123");
+    let file = &mut pin["versions"][1]["files"][0];
+    file["filename"] = json!("Sky%20Isles+2.mrpack");
+    file["url"] =
+        json!("https://cdn.modrinth.com//data/Pack1234/versions/1.1/Sky%20Isles+2.mrpack");
+    assert_eq!(data(&pin)["version"]["id"], "Newer123");
+    pin["versions"][0]["version_number"] = json!("1.1");
+    pin["versions"][0]["status"] = json!("unlisted");
+    fails(&pin, "service_unavailable");
+    pin["versions"][1]["version_number"] = json!("Other123");
+    pin["versions"][1]["files"][0]["url"] =
+        json!("https://cdn.modrinth.com/data/Pack1234/versions/Other123/Sky%20Isles+2.mrpack");
+    fails(&pin, "service_unavailable");
 }
 
 #[test]

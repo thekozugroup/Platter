@@ -75,6 +75,12 @@ fn lookup<'a>(versions: &'a Versions, reference: &str) -> Result<&'a Version> {
             .as_deref()
             .ok_or(AMBIGUOUS)?
     };
+    if versions.mismatched_files.contains(id) {
+        return Err(Error::new(
+            "service_unavailable",
+            "The published archive does not match this Modrinth release. Check the release on Modrinth.",
+        ));
+    }
     versions
         .eligible
         .iter()
