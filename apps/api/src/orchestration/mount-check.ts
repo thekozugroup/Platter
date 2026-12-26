@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import { config } from '../config.js';
 
+import { launchRoot } from '../lib/storage.js';
 import { withTimeout } from '../lib/async.js';
 
 // A named volume can make the panel and game read different worlds at the same
 // path. Ask this daemon to find a fresh random file inside the server root.
 export type MountCheck =
-  | { ok: true; skipped: false }
+  | { ok: true; skipped: false; identity: string }
   | { ok: true; skipped: true; reason: string }
   | { ok: false; skipped: false; reason: string; remedy: string };
 
@@ -19,6 +20,25 @@ export type MountCheck =
 const CREATE_MS = 240_000;
 const PROBE_MS = 15_000;
 const LIMIT_MESSAGE = 'Docker did not finish checking the server directory in time.';
+
+const probeDir = path.join(config.serversDir, '.platter-mount-probe');
+
+// Checking cached proof needs just two metadata reads. Changed timestamps
+// are normal when games or checks add files. Never follow a replacement link.
+export async function sameMount(identity: string): Promise<boolean> {
+  try {
+    const parent = await lstat(config.serversDir, { bigint: true });
+    if (!parent.isDirectory()) return false;
+    const probe = await lstat(probeDir, { bigint: true });
+    return (
+      probe.isDirectory() &&
+      parent.dev === probe.dev &&
+      identity === [parent.dev, parent.ino, probe.ino].join(':')
+    );
+  } catch {
+    return false;
+  }
+}
 
 export async function verifyDataMount(
   docker: {
@@ -32,10 +52,10 @@ export async function verifyDataMount(
   log?: FastifyBaseLogger,
 ): Promise<MountCheck> {
   const token = randomUUID();
-  const dir = path.join(config.serversDir, '.platter-mount-probe');
+  const dir = probeDir;
   const file = path.join(dir, token);
 
-  await mkdir(dir, { recursive: true });
+  const identity = await launchRoot(dir, true);
   await writeFile(file, token, { flag: 'wx' });
 
   try {
@@ -71,7 +91,7 @@ export async function verifyDataMount(
     try {
       await withTimeout(container.start(), PROBE_MS, LIMIT_MESSAGE);
       const { StatusCode } = await withTimeout(container.wait(), PROBE_MS, LIMIT_MESSAGE);
-      if (StatusCode === 0) return { ok: true, skipped: false };
+      if (StatusCode === 0) return { ok: true, skipped: false, identity };
 
       return {
         ok: false,
@@ -101,6 +121,6 @@ export async function verifyDataMount(
       reason: error instanceof Error ? error.message : String(error),
     };
   } finally {
-    await rm(file, { force: true }).catch(() => undefined);
+    if (await sameMount(identity)) await rm(file, { force: true }).catch(() => undefined);
   }
 }

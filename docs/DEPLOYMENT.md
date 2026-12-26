@@ -1270,6 +1270,23 @@ create, start, wait and remove operations. A remote daemon also needs access to
 the same files at the same absolute paths. Resolve differences before attempting a
 new backup, restore or start.
 
+### Game storage is missing or changed during setup
+
+Leave the server stopped. Check where `DATA_DIR/servers/<server-id>`
+lives on the host and on the selected node. Check any separate storage
+mount, permissions and the path in `docker inspect` for an existing
+container. Platter can use a mount at `servers/`. Keep the game directory
+and its contents on that filesystem. Links in the path can prevent startup.
+
+A first install can create a game directory. Starting or reinstalling
+an existing game requires the directory to be present. **Do not create
+an empty folder to dismiss the error.** The game may generate a new
+world there. If a disk went offline, remount it and confirm the expected
+files are present. If files are lost, keep a copy of anything that remains
+and [check a backup](#check-a-server-backup) before restoring. Empty folders
+and complete replacement directories that already existed before a start
+can pass the check. Verify the contents before resuming schedules.
+
 ### `/ready` returns 503 with `"The database is not reachable."`
 
 The database directory is not writable, or `DATABASE_URL` points somewhere that does not exist. `db.ts`

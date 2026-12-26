@@ -139,6 +139,10 @@
 //! Log data.warning for an admin on recovery or when a committed restore
 //! could not confirm the exchange was durable or clean up the old world.
 //!
+//! launchRoot checks a server or private mount-probe directory by descriptor.
+//! Only first installation and the probe may request initialization. The
+//! opaque identity is for one operation, never a persistent server identifier.
+//!
 //! stdout: {"ok":true,"data":{"bytes":123,"entries":2}} or
 //! {"ok":false,"code":"conflict","message":"..."}. No paths or file contents
 //! are included in errors. The caller must wait for process exit before releasing
@@ -160,6 +164,12 @@ enum Request {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serde(rename = "factorioSave")]
     FactorioSave(storage::factorio::Options),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serde(rename = "launchRoot")]
+    LaunchRoot {
+        root: PathBuf,
+        initialize: bool,
+    },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Roster {
         root: PathBuf,
@@ -302,6 +312,10 @@ enum Output {
     List(storage::list::Page),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     FactorioSave(storage::factorio::Plan),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    LaunchRoot {
+        identity: String,
+    },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Roster(storage::roster::Roster),
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -196,8 +196,56 @@ fn caller_connected() -> Result<()> {
     Ok(())
 }
 
+// An installed game's root must already exist. An empty directory is valid,
+// including after a restore. Track only its identity, not timestamps or the
+// number of entries, which can change while a running game is saving files.
+fn launch_root(root: &Path, initialize: bool) -> Result<String> {
+    use std::ffi::CString;
+    use std::os::fd::AsFd;
+    let parent = root.parent().ok_or(Error::REQUEST)?;
+    let name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(Error::REQUEST)?;
+    if parent.file_name().is_none_or(|s| s != "servers")
+        || !(storage_id(name, "srv_") || name == ".platter-mount-probe")
+        || root.as_os_str() != parent.join(name).as_os_str()
+    {
+        return Err(Error::REQUEST);
+    }
+    // The data directory itself belongs to deployment. Never manufacture
+    // it here if its backing filesystem has disappeared.
+    let ensure = |dir: &File, name: &str| -> Result<()> {
+        if initialize {
+            match fs::mkdirat(dir, name, Mode::from_raw_mode(0o777)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    };
+    if initialize {
+        let data = browser::server(parent.parent().ok_or(Error::REQUEST)?)?;
+        ensure(&data, "servers")?;
+    }
+    // A servers mount is supported. A separate filesystem below it is not.
+    let servers = browser::server(parent)?;
+    ensure(&servers, name)?;
+    let child = CString::new(name).map_err(|_| Error::REQUEST)?;
+    let dir = teardown::checked_open(servers.as_fd(), &child, DIRECTORY)?;
+    let a = fs::fstat(servers)?;
+    let b = fs::fstat(dir)?;
+    if a.st_dev != b.st_dev {
+        return Err(UNSAFE);
+    }
+    Ok(format!("{}:{}:{}", a.st_dev, a.st_ino, b.st_ino))
+}
+
 pub fn run(request: Request) -> Result<Output> {
     match request {
+        Request::LaunchRoot { root, initialize } => {
+            return launch_root(&root, initialize).map(|identity| Output::LaunchRoot { identity });
+        }
         Request::Inventory(options) => return inventory::read(options).map(Output::Inventory),
         Request::List(options) => return list::read(options).map(Output::List),
         Request::FactorioSave(options) => return factorio::plan(options).map(Output::FactorioSave),

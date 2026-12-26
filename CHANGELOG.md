@@ -125,6 +125,9 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Starting or reinstalling an existing server stops if its game folder
+  is missing. [Check the data mount](docs/DEPLOYMENT.md#game-storage-is-missing-or-changed-during-setup)
+  before trying again. Docker will no longer create an empty bind source.
 - Signing out invalidates that browser’s access tokens, open consoles and
   pending downloads. Password changes sign out every device. Modrinth file
   checks and version changes now verify the current sign-in after a transfer.

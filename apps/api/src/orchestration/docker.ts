@@ -16,7 +16,7 @@ import { withTimeout } from '../lib/async.js';
 import { DRIVER_LABELS, containerNameFor } from './driver.js';
 import { hostname } from 'node:os';
 import type { FastifyBaseLogger } from 'fastify';
-import { verifyDataMount, type MountCheck } from './mount-check.js';
+import { sameMount, verifyDataMount, type MountCheck } from './mount-check.js';
 import type {
   ContainerSpec,
   ContainerState,
@@ -255,11 +255,22 @@ export class DockerDriver implements OrchestrationDriver {
       }, release);
     }
     try {
-      return await withTimeout(
-        this.mountProof,
+      const proof = this.mountProof;
+      const result = await withTimeout(
+        proof,
         3000,
         'Docker is still checking shared server storage.',
       );
+      if (result.ok && !result.skipped && !(await sameMount(result.identity))) {
+        if (this.mountProof === proof) this.mountProof = undefined;
+        return {
+          ok: false,
+          skipped: false,
+          reason: 'Server storage changed since Docker checked the data mount.',
+          remedy: 'Check the data mount and retry to verify the shared directory.',
+        };
+      }
+      return result;
     } catch (error) {
       return {
         ok: true,
@@ -833,7 +844,11 @@ export class DockerDriver implements OrchestrationDriver {
       ExposedPorts: exposed,
       // Preserve image WORKDIR: some entrypoints invoke relative launchers.
       HostConfig: {
-        Binds: [`${spec.dataHostPath}:${spec.dataPath}`],
+        // A short-form bind would create a missing source on the daemon's
+        // host, potentially booting a new world after a storage outage.
+        Mounts: [
+          { Type: 'bind', Source: spec.dataHostPath, Target: spec.dataPath, ReadOnly: false },
+        ],
         PortBindings: bindings,
         Memory: memory,
         // Docker's `MemorySwap` is memory *plus* swap, not swap on its own: passing the

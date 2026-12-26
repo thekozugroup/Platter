@@ -50,6 +50,24 @@ const withDirectorySlot = workerPool(
   32,
   'Too many folders are being listed. Try again shortly.',
 );
+// A boot-local identity, never persisted across restores or sent to the client.
+export function launchRoot(root: string, initialize = false) {
+  return withDirectorySlot(async () => {
+    const result = await runNative(
+      'platter-storage',
+      [JSON.stringify({ op: 'launchRoot', root, initialize })],
+      z.strictObject({
+        identity: z
+          .string()
+          .max(72)
+          .regex(/^-?\d+:\d+:\d+$/),
+      }),
+      { timeoutMs: 10_000 },
+    );
+    return result.identity;
+  });
+}
+
 /** Only send save selection settings. Never send the server environment or RCON password. */
 export function planFactorioSave(
   root: string,

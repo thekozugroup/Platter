@@ -1,4 +1,4 @@
-import { link, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
@@ -230,6 +230,129 @@ afterAll(async () => {
 });
 
 // ---------------------------------------------------------------------------
+
+describe('launch storage', () => {
+  async function installed(live = false) {
+    const bp = makeBlueprint({ key: 'no-config', files: [] });
+    catalogue.set(bp.key, bp);
+    const id = await seed({ blueprintKey: bp.key, autoStart: live });
+    const driver = await driverFor();
+    const pull = vi.spyOn(driver, 'pullImage').mockResolvedValue(undefined);
+    await lifecycle.installServer(id);
+    const root = lifecycle.serverDataDir(id);
+    const replace = vi.spyOn(driver, 'recreate');
+    return { id, driver, root, replace, pull };
+  }
+
+  it.each(['missing', 'leaf link', 'parent link', 'missing parent', 'file'])(
+    'protects a template-free installed game against storage loss (%s)',
+    async (kind) => {
+      const { id, driver, root, replace } = await installed();
+      const previous = path.join(dataDir, 'unavailable-' + kind);
+      const entry = kind.includes('parent') ? path.dirname(root) : root;
+      await rename(entry, previous);
+      if (kind.includes('link')) await symlink(previous, entry);
+      if (kind === 'file') await writeFile(entry, 'preserve');
+      const probe = vi.spyOn(driver, 'assertDataMount');
+      await expect(lifecycle.startServer(id)).rejects.toMatchObject({
+        code: 'invalid_state',
+        message: expect.stringMatching(/storage/i),
+      });
+      expect(probe).not.toHaveBeenCalled();
+      expect(replace).not.toHaveBeenCalled();
+      expect(await statusOf(id)).toBe('offline');
+      if (kind.startsWith('missing'))
+        await expect(stat(entry)).rejects.toMatchObject({ code: 'ENOENT' });
+      if (kind === 'file') expect(await readFile(entry, 'utf8')).toBe('preserve');
+      if (kind.includes('link')) await rm(entry);
+    },
+  );
+
+  it('accepts an existing empty game, including after a restore that replaces the directory', async () => {
+    const { id, root, replace } = await installed();
+    await rename(root, root + '-before-restore');
+    await mkdir(root);
+    await lifecycle.startServer(id);
+    expect(await statusOf(id)).toBe('running');
+    expect(replace).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['restartServer', 'reinstallServer'] as const)(
+    'protects the live game on missing storage before %s',
+    async (method) => {
+      const { id, driver, root, replace } = await installed(true);
+      await rename(root, root + '-unavailable');
+      const stop = vi.spyOn(driver, 'stop');
+      await expect(lifecycle[method](id)).rejects.toMatchObject({ code: 'invalid_state' });
+      expect(stop).not.toHaveBeenCalled();
+      expect(replace).not.toHaveBeenCalled();
+      expect((await driver.inspect(id)).running).toBe(true);
+    },
+  );
+
+  it('rechecks after a slow install pull and refuses retry until the previous game returns', async () => {
+    const { id, pull, root, replace } = await installed();
+    await writeFile(path.join(root, 'world'), 'original');
+    pull.mockImplementationOnce(async () => {
+      await rename(root, root + '-missing');
+    });
+    await expect(lifecycle.reinstallServer(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(await statusOf(id)).toBe('install_failed');
+    await expect(lifecycle.startServer(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(replace).not.toHaveBeenCalled();
+    await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' });
+    await rename(root + '-missing', root);
+    await lifecycle.startServer(id);
+    expect(await readFile(path.join(root, 'world'), 'utf8')).toBe('original');
+    expect(await statusOf(id)).toBe('running');
+  });
+
+  it('keeps a confirmed stop offline if storage is swapped mid-restart', async () => {
+    const { id, driver, root, replace } = await installed(true);
+    const stop = driver.stop.bind(driver);
+    vi.spyOn(driver, 'stop').mockImplementationOnce(async (...args) => {
+      await stop(...args);
+      await rename(root, root + '-held');
+      await mkdir(root);
+    });
+    await expect(lifecycle.restartServer(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(replace).not.toHaveBeenCalled();
+    expect(await statusOf(id)).toBe('offline');
+    expect((await driver.inspect(id)).running).toBe(false);
+  });
+
+  it('does not write templates into a replacement folder after a mount check', async () => {
+    const id = await seed();
+    const driver = await driverFor();
+    vi.spyOn(driver, 'pullImage').mockResolvedValue(undefined);
+    await lifecycle.installServer(id);
+    const root = lifecycle.serverDataDir(id);
+    const replace = vi.spyOn(driver, 'recreate');
+    vi.spyOn(driver, 'assertDataMount').mockImplementationOnce(async () => {
+      await rename(root, root + '-held');
+      await mkdir(root);
+    });
+    await expect(lifecycle.startServer(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    await expect(stat(path.join(root, 'server.properties'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it('does not launch a replacement that appears during container creation', async () => {
+    const { id, root, driver, replace } = await installed();
+    const prepared = await driver.inspect(id);
+    const launch = vi.spyOn(driver, 'start');
+    replace.mockImplementationOnce(async () => {
+      await rename(root, root + '-held');
+      await mkdir(root);
+      return prepared.id ?? 'new-container';
+    });
+    await expect(lifecycle.startServer(id)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(launch).not.toHaveBeenCalled();
+    expect(await statusOf(id)).toBe('offline');
+  });
+});
 
 describe('installServer', () => {
   it('passes the panel identity to PUID images and never asks them to run as root', async () => {

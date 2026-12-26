@@ -1,7 +1,6 @@
-import { mkdir } from 'node:fs/promises';
 import { writeNativeFile } from '../lib/file-stream.js';
 import { withSnapshotGuard } from '../lib/restore-guard.js';
-import { planFactorioSave, removeServerStorage } from '../lib/storage.js';
+import { launchRoot, planFactorioSave, removeServerStorage } from '../lib/storage.js';
 import type { Allocation, Node as NodeRow, Prisma, Server as ServerRow } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import {
@@ -660,9 +659,34 @@ export async function installServer(serverId: string): Promise<void> {
   });
 }
 
+// A missing installed world is not a first boot. Hold only a short-lived
+// identity across pulls, stops and container creation. A restore may replace
+// the directory between launches, and a legitimate game may have no files yet.
+async function launchStorage(
+  serverId: string,
+  expected?: string,
+  initialize = false,
+): Promise<string> {
+  let actual: string;
+  try {
+    actual = await launchRoot(serverDataDir(serverId), initialize);
+  } catch (error) {
+    if (error instanceof PlatterError && error.code === 'service_unavailable') throw error;
+    throw invalidState(
+      'Game storage is missing or inaccessible. Check the data mount and directory permissions, or restore a backup before starting.',
+    );
+  }
+  if (expected !== undefined && expected !== actual)
+    throw invalidState(
+      'Game storage changed during setup. Check the data mount and game files before starting again.',
+    );
+  return actual;
+}
+
 // Do not take down a working server to discover that an upgrade needs
 // operator intervention. Check again at replacement time under the same lock.
-async function checkBeforeRebuild(server: ServerRow): Promise<void> {
+async function checkBeforeRebuild(server: ServerRow): Promise<string> {
+  const identity = await launchStorage(server.id);
   const driver = await getDriver(server.nodeId);
   await driver.assertDataMount(server.id);
   if (server.blueprintKey === 'counter-strike-2' && config.cs2ImageId && driver.kind === 'docker') {
@@ -682,6 +706,7 @@ async function checkBeforeRebuild(server: ServerRow): Promise<void> {
       await withLaunchFiles(server.id, blueprint, env, async () => undefined);
     }
   }
+  return launchStorage(server.id, identity);
 }
 
 /**
@@ -709,8 +734,9 @@ export async function reinstallServer(
     const who = await actorLabel(actorId);
     getLogHub(serverId).system(withActor(`Reinstalling ${server.name}…`, who));
 
+    let identity: string | undefined;
     if (WAS_ACTIVE.includes(server.status)) {
-      await checkBeforeRebuild(server);
+      identity = await checkBeforeRebuild(server);
       if (cancelledOperations.has(serverId)) return;
       cancelRunWatcher(serverId);
       await setStatus(serverId, 'stopping', {
@@ -722,11 +748,12 @@ export async function reinstallServer(
     }
 
     clearCrashRecord(serverId);
-    await runInstall(serverId, { force: true });
+    await runInstall(serverId, { force: true, identity });
   });
 }
 
 interface InstallOptions {
+  identity?: string;
   /** Re-render the blueprint's files over the operator's edits. Reinstall, not first boot. */
   force: boolean;
   /** Boot afterwards regardless of `autoStart` — a human asked for this install by name. */
@@ -750,6 +777,7 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     throw invalidState(`The install of ${server.name} was stopped.`);
   };
 
+  let identity: string;
   cancelledInstalls.delete(serverId);
   if (cancelledOperations.has(serverId)) return;
   try {
@@ -759,6 +787,11 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     });
 
     // A failed storage check must leave a retryable install_failed status.
+    identity = await launchStorage(
+      serverId,
+      options.identity,
+      server.installedAt === null && !options.identity,
+    );
     await driver.assertDataMount(serverId);
     assertNotCancelled();
 
@@ -779,8 +812,6 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     });
     assertNotCancelled();
 
-    const dataDir = serverDataDir(serverId);
-    await mkdir(dataDir, { recursive: true });
     // An image pull may have taken minutes. Recheck before writing config.
     await requireStopped(driver, serverId, 'before');
     assertNotCancelled();
@@ -789,7 +820,9 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
     const env = buildEnv(server, blueprint, allocations);
     const containerId = await withLaunchFiles(serverId, blueprint, env, async () => {
       assertNotCancelled();
+      await launchStorage(serverId, identity);
       await writeBlueprintFiles(serverId, blueprint, env, { force: options.force });
+      if (blueprint.files.length) await launchStorage(serverId, identity);
       assertNotCancelled();
 
       // recreate, not create: a container left behind by an interrupted install is replaced
@@ -798,6 +831,7 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
       return driver.recreate(buildSpec(loaded, blueprint, allocations, env));
     });
 
+    await launchStorage(serverId, identity);
     await setStatus(serverId, 'offline', {
       containerId,
       installedAt: new Date(),
@@ -817,7 +851,7 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
   // The same check the restart makes: a kill during the install has already put the server
   // where the operator asked for it, and auto-start would immediately contradict them.
   if ((server.autoStart || options.startWhenDone === true) && !cancelledOperations.has(serverId)) {
-    await startInternal(serverId, `Starting ${server.name}…`);
+    await startInternal(serverId, `Starting ${server.name}…`, identity);
   }
 }
 
@@ -869,7 +903,7 @@ export async function startServer(serverId: string, actorId: string | null = nul
  * limit or a changed variable take effect on the next boot rather than the next reinstall,
  * and it means a container someone removed by hand simply comes back.
  */
-async function startInternal(serverId: string, message: string): Promise<void> {
+async function startInternal(serverId: string, message: string, expected?: string): Promise<void> {
   if (cancelledOperations.has(serverId)) return;
   const loaded = await loadServer(serverId);
   const { server, driver } = loaded;
@@ -878,11 +912,10 @@ async function startInternal(serverId: string, message: string): Promise<void> {
     throw invalidState(`${server.name} has not finished installing yet.`);
   }
 
+  const identity = await launchStorage(serverId, expected);
   await driver.assertDataMount(serverId);
   await requireStopped(driver, serverId, 'before');
   const blueprint = await loadBlueprint(server);
-  const dataDir = serverDataDir(serverId);
-  await mkdir(dataDir, { recursive: true });
 
   // Re-bound here, not only at provision time: a blueprint that has since marked a port
   // loopback-only must take effect on the next boot of servers that already exist.
@@ -890,7 +923,9 @@ async function startInternal(serverId: string, message: string): Promise<void> {
   const allocations = bound.map((row) => toServerAllocation(row, blueprint));
   const env = buildEnv(server, blueprint, allocations);
   await withLaunchFiles(serverId, blueprint, env, async () => {
+    await launchStorage(serverId, identity);
     await writeBlueprintFiles(serverId, blueprint, env);
+    if (blueprint.files.length) await launchStorage(serverId, identity);
 
     if (blueprint.key === 'rust' && env['RUST_RCON_WEB'] === '0') {
       getLogHub(serverId).system(
@@ -907,6 +942,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
     }
 
     const containerId = await driver.recreate(buildSpec(loaded, blueprint, allocations, env));
+    await launchStorage(serverId, identity);
     const startedAt = new Date();
     await setStatus(serverId, 'starting', {
       containerId,
@@ -1261,7 +1297,7 @@ export async function restartServer(
     if (cancelledOperations.has(serverId)) return;
     const server = await requireServerRow(serverId);
     assertAllowed(server, 'restart');
-    await checkBeforeRebuild(server);
+    const identity = await checkBeforeRebuild(server);
 
     const who = await actorLabel(actorId);
     if (cancelledOperations.has(serverId)) return;
@@ -1281,7 +1317,14 @@ export async function restartServer(
     // Kept at `restarting` while the exit code is recorded: a client that saw `offline`
     // here would flash a stopped server in the middle of a restart it asked for.
     await setStatus(serverId, 'restarting', { exitCode, startedAt: null });
-    await startInternal(serverId, `Starting ${server.name}…`);
+    try {
+      await startInternal(serverId, `Starting ${server.name}…`, identity);
+    } catch (error) {
+      // Stop was confirmed. A failed preflight must not strand the row
+      // in restarting, or overwrite a kill that already changed it.
+      await setStatus(serverId, 'offline', { expectedStatus: 'restarting', startedAt: null });
+      throw error;
+    }
   });
 }
 

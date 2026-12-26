@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import * as timers from '../../lib/async.js';
@@ -31,7 +31,10 @@ vi.mock('dockerode', () => ({
     getImage = () => ({ inspect: async () => ({}) });
   },
 }));
-vi.mock('../../lib/storage.js', () => ({ measureDiskUsage: vi.fn() }));
+vi.mock(import('../../lib/storage.js'), async (original) => ({
+  ...(await original()),
+  measureDiskUsage: vi.fn(),
+}));
 const local = '/tmp/docker-test.sock';
 const tcp = 'tcp://test-docker-proxy:2375';
 const id = 'srv_local';
@@ -220,6 +223,40 @@ describe('storage on the selected daemon', () => {
       expect(engine.create).toHaveBeenCalledTimes(2);
     },
   );
+  it('invalidates a cached proof after the servers directory is replaced', async () => {
+    const d = driver();
+    await d.assertDataMount(id);
+    const servers = path.dirname(root);
+    await rename(servers, servers + '-original');
+    await mkdir(servers);
+    try {
+      await expect(d.assertDataMount(id)).rejects.toThrow(/storage changed/);
+      expect(await readdir(servers)).toEqual([]);
+      await d.assertDataMount(id);
+      expect(engine.create).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(servers, { recursive: true });
+      await rename(servers + '-original', servers);
+    }
+  });
+
+  it('refuses a linked probe before publishing a marker', async () => {
+    const servers = path.dirname(root);
+    await mkdir(servers, { recursive: true });
+    const dir = path.join(servers, '.platter-mount-probe');
+    const outside = path.join(servers, 'outside');
+    await mkdir(outside);
+    await rm(dir, { recursive: true, force: true });
+    await symlink(outside, dir);
+    try {
+      await expect(driver().assertDataMount(id)).rejects.toMatchObject({ code: 'invalid_state' });
+      expect(engine.create).not.toHaveBeenCalled();
+      expect(await readdir(outside)).toEqual([]);
+    } finally {
+      await rm(dir);
+    }
+  });
+
   it('refuses skipped and failed probes, retries them, and checks the actual game binding', async () => {
     const d = driver(tcp);
     engine.create.mockRejectedValueOnce(new Error('daemon offline'));
@@ -354,8 +391,9 @@ describe('image working directory and server data bind', () => {
     expect(options).not.toHaveProperty('WorkingDir');
     expect(options).toMatchObject({
       Labels: { [DRIVER_LABELS.dataPath]: '/game' },
-      HostConfig: { Binds: [root + ':/game'] },
+      HostConfig: { Mounts: [{ Type: 'bind', Source: root, Target: '/game', ReadOnly: false }] },
     });
+    expect(options.HostConfig).not.toHaveProperty('Binds');
     expect(JSON.stringify(options.Labels)).not.toContain('private');
     engine.inspect.mockResolvedValue(labelled());
     await d.start(id);
