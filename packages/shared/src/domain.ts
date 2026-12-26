@@ -280,10 +280,27 @@ export const LIMITS = {
 /** Default grace period before a stop escalates to SIGKILL. */
 export const DEFAULT_STOP_TIMEOUT_SECONDS = 30;
 
+/**
+ * The first choice follows Mojang's published javaVersion.majorVersion for the
+ * Minecraft release. Keep later runtimes available for newer mods. Older Forge
+ * and its mods rely on JVM internals that changed after Java 8 and 16.
+ * Snapshots and moving aliases retain the panel's existing runtime choices.
+ */
+export function modpackJavaVersions(version: string): readonly [string, ...string[]] {
+  const release = /^(\d+)\.(\d+)(?:\.(\d+))?(?:-(?:pre|rc)\d+)?$/.exec(version.trim());
+  if (!release) return ['21', '25'];
+  const major = Number(release[1]);
+  const minor = Number(release[2]);
+  if (major > 26 || (major === 26 && minor >= 1)) return ['25'];
+  if (major === 1) {
+    if (minor < 17) return ['8'];
+    if (minor === 17) return ['16'];
+    if (minor < 20 || (minor === 20 && Number(release[3] ?? 0) < 5)) return ['17', '21', '25'];
+  }
+  return ['21', '25'];
+}
+
 /** Minecraft Java switched the minimum runtime to Java 25 with the 26.1 line. */
 export function requiresJava25(version: string): boolean {
-  const release = /^(\d+)\.(\d+)(?:\.\d+)?(?:-(?:pre|rc)\d+)?$/.exec(version.trim());
-  if (!release) return false;
-  const major = Number(release[1]);
-  return major > 26 || (major === 26 && Number(release[2]) >= 1);
+  return modpackJavaVersions(version)[0] === '25';
 }

@@ -528,6 +528,86 @@ describe('Modrinth pack lifecycle', () => {
     expect((await driver.inspect(id)).running).toBe(true);
   });
 
+  it.each([
+    ['1.12.2', 'forge', '8', '21'],
+    ['1.17.1', 'fabric', '16', '8'],
+    ['1.20.4', 'neoforge', '17', '16'],
+    ['1.20.5', 'quilt', '21', '17'],
+    ['26.1', 'fabric', '25', '21'],
+  ])(
+    'selects the right image for %s %s and blocks incompatible settings',
+    async (gameVersion, loader, java, incompatible) => {
+      const verified = { ...pin, gameVersion, loader };
+      const created = await createServer(request, owner, app.log, verified);
+      expect(created.variables['JAVA_VERSION']).toBe(java);
+      const server = await row(created.id);
+      await expect(
+        updateServer(server, { variables: { JAVA_VERSION: incompatible } }, [], app.log),
+      ).rejects.toMatchObject({ code: 'validation_failed' });
+      const driver = await driverFor();
+      const recreate = vi.spyOn(driver, 'recreate');
+      await lifecycle.startServer(server.id);
+      expect(recreate.mock.lastCall?.[0]).toMatchObject({
+        image: `itzg/minecraft-server:2026.8.0-java${java}`,
+        env: { VERSION: gameVersion, MODRINTH_LOADER: loader, JAVA_VERSION: java },
+      });
+    },
+  );
+
+  it('repairs old Forge settings without a repin and keeps non-pack defaults', async () => {
+    const forge = { ...pin, gameVersion: '1.12.2', loader: 'forge' };
+    const created = await createServer(
+      { ...request, variables: { ...request.variables, JAVA_VERSION: '21' } },
+      owner,
+      app.log,
+      forge,
+    );
+    expect(created.variables['JAVA_VERSION']).toBe('8');
+    const stored = await row(created.id);
+    const legacy = await prisma.server.update({
+      where: { id: created.id },
+      data: { variables: JSON.stringify({ ...JSON.parse(stored.variables), JAVA_VERSION: '21' }) },
+    });
+    const repaired = await updateServer(legacy, { variables: { JAVA_VERSION: '8' } }, [], app.log);
+    expect(repaired.variables).toMatchObject({
+      JAVA_VERSION: '8',
+      MODRINTH_VERSION: forge.versionId,
+    });
+    const paper = await createServer(
+      { ...request, variables: { TYPE: 'PAPER', EULA: 'true', VERSION: forge.gameVersion } },
+      owner,
+      app.log,
+    );
+    expect(paper.variables['JAVA_VERSION']).toBe('21');
+  });
+
+  it('preserves an opted-in newer Java across pack changes and accepts corrections', async () => {
+    const verified = { ...pin, gameVersion: '1.20.1' };
+    const created = await createServer(
+      { ...request, variables: { ...request.variables, JAVA_VERSION: '21' } },
+      owner,
+      app.log,
+      verified,
+    );
+    expect(created.variables['JAVA_VERSION']).toBe('21');
+    const server = await row(created.id);
+    await updateServer(server, { variables: { JAVA_VERSION: '25' } }, [], app.log);
+    const changed = { ...verified, versionId: next.versionId };
+    await stageModrinthPack(await row(server.id), changed, app.log);
+    const staged = await row(server.id);
+    expect(JSON.parse(staged.variables)).toMatchObject({
+      JAVA_VERSION: '25',
+      MODRINTH_VERSION: changed.versionId,
+    });
+    const corrected = await updateServer(
+      staged,
+      { variables: { JAVA_VERSION: '17' } },
+      [],
+      app.log,
+    );
+    expect(corrected.variables['JAVA_VERSION']).toBe('17');
+  });
+
   it.each(['21', undefined])(
     'repairs Java %s on a legacy 26.1 pack without repinning',
     async (java) => {

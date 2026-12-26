@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { requiresJava25 } from '../domain.js';
+import { modpackJavaVersions, requiresJava25 } from '../domain.js';
 import {
   modpackProjectRefSchema,
   parseModrinthReference,
@@ -50,6 +50,25 @@ describe('Modrinth modpack contracts', () => {
 });
 
 describe('Minecraft runtime selection', () => {
+  it.each([
+    ['1.12.2', ['8']],
+    ['1.16.5', ['8']],
+    ['1.17', ['16']],
+    ['1.17.1', ['16']],
+    ['1.18', ['17', '21', '25']],
+    ['1.20', ['17', '21', '25']],
+    ['1.20.4', ['17', '21', '25']],
+    ['1.20.5-pre1', ['21', '25']],
+    ['1.20.5', ['21', '25']],
+    ['1.21.11', ['21', '25']],
+    ['26.1', ['25']],
+    ['26.2-rc1', ['25']],
+    ['LATEST', ['21', '25']],
+    ['25w05a', ['21', '25']],
+  ] as const)('offers the matching runtime first for %s', (version, choices) => {
+    expect(modpackJavaVersions(version)).toEqual(choices);
+  });
+
   it('selects Java 25 for the 26.1 release line and later', () => {
     for (const version of ['26.1', '26.1.1', '26.1-rc1', '26.2-pre2', '27.1']) {
       expect(requiresJava25(version)).toBe(true);

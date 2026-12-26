@@ -680,12 +680,14 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
   // Pinned to a dated image release, never `latest`: the game version is chosen per server by
   // VERSION, so tracking the image's moving tag would only ever import someone else's breakage.
   image: 'itzg/minecraft-server:2026.8.0-java21',
-  // Java 21 stays the default because it is what almost every pack and plugin targets.
-  // Java 25 exists because some do not: WorldEdit's whole 7.4 line is compiled for it, and
-  // on a Java 21 server it loads to the point of being listed and then fails.
+  // Keep the old default for existing installations. Verified Modrinth pins
+  // select a runtime for their exact Minecraft release before provisioning.
   imageChoices: {
     variable: 'JAVA_VERSION',
     images: {
+      '8': 'itzg/minecraft-server:2026.8.0-java8',
+      '16': 'itzg/minecraft-server:2026.8.0-java16',
+      '17': 'itzg/minecraft-server:2026.8.0-java17',
       '21': 'itzg/minecraft-server:2026.8.0-java21',
       '25': 'itzg/minecraft-server:2026.8.0-java25',
     },
@@ -1101,12 +1103,15 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
       key: 'JAVA_VERSION',
       label: 'Java version',
       description:
-        'The Java the server runs on. Some mods and plugins are built for a newer Java and ' +
-        'will not load on an older one — the server starts fine and the mod is simply absent.',
+        'Match the runtime to your Minecraft release and mods. Some mods need a newer Java. ' +
+        'Older Forge builds can fail on newer runtimes. Java 16 no longer receives security updates.',
       type: 'enum',
       default: '21',
       options: [
-        { value: '21', label: 'Java 21 — what almost everything targets' },
+        { value: '8', label: 'Java 8 — legacy packs through Minecraft 1.16.5' },
+        { value: '16', label: 'Java 16 — Minecraft 1.17 only, end of support' },
+        { value: '17', label: 'Java 17 — Minecraft 1.18 to 1.20.4' },
+        { value: '21', label: 'Java 21 — Minecraft 1.20.5 to 1.21.x' },
         { value: '25', label: 'Java 25 — required for Minecraft 26.1+ and some newer plugins' },
       ],
       advanced: true,

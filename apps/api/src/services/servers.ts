@@ -6,9 +6,9 @@ import {
   SERVER_STATUSES,
   formatAddress,
   formatMegabytes,
+  modpackJavaVersions,
   modpackProjectIdSchema,
   modpackVersionIdSchema,
-  requiresJava25,
   roleAtLeast,
   type Blueprint,
   type BlueprintVariable,
@@ -727,13 +727,16 @@ function pinnedVariables(
   ) {
     throw badRequest('Choose a specific Modrinth release, loader and Minecraft version.');
   }
+  // Preserve a compatible runtime chosen for the pack's mods across upgrades.
+  const choices = modpackJavaVersions(pin.gameVersion);
+  const selected = values['JAVA_VERSION'];
   return {
     ...values,
     MODRINTH_MODPACK: pin.projectId,
     MODRINTH_VERSION: pin.versionId,
     MODRINTH_LOADER: pin.loader,
     VERSION: pin.gameVersion,
-    ...(requiresJava25(pin.gameVersion) && { JAVA_VERSION: '25' }),
+    JAVA_VERSION: selected && choices.includes(selected) ? selected : choices[0],
   };
 }
 
@@ -1014,10 +1017,15 @@ export async function updateServer(
       ) {
         throw forbidden('Use the Modrinth pack controls to change the server pack or version.');
       }
-      if (pack && requiresJava25(values['VERSION'] ?? '') && values['JAVA_VERSION'] !== '25') {
-        throw validationFailed({
-          'variables.JAVA_VERSION': ['This Modrinth pack requires Java 25.'],
-        });
+      if (pack) {
+        const choices = modpackJavaVersions(values['VERSION'] ?? '');
+        if (!choices.includes(values['JAVA_VERSION'] ?? '')) {
+          throw validationFailed({
+            'variables.JAVA_VERSION': [
+              `Choose Java ${choices.join(' or ')} for this Modrinth pack.`,
+            ],
+          });
+        }
       }
     }
     data.variables = JSON.stringify(values);
