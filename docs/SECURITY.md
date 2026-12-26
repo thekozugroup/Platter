@@ -318,6 +318,11 @@ ai.use
 resource usage, connection details, installed mods and non-secret settings.
 Grant `players.read` separately to share player history. On Minecraft Java
 this also exposes the allowlist, operator status, IP bans and ban reasons.
+Server responses also hide saved allowlists, ban lists and operator or
+admin IDs unless the reader has `players.read` or `server.update`. Someone
+who can edit settings needs to see the lists to maintain them. This also
+applies to API keys and MCP server resources.
+
 Moderation commands need `console.write`. Console output, files and
 backups can also reveal private information independently of `players.read`.
 
@@ -362,8 +367,9 @@ the database, so an under-scoped credential learns nothing about which servers e
 surfaces — REST and MCP — parse scopes through the same `lib/scopes.ts`, because a scope system
 only one surface consults is not a scope system.
 
-The profile starts new keys with `server.view`. Review existing keys there
-and replace any with broader access than their integration needs. The API
+**Account → API keys** starts with `server.view` and a 90-day lifetime.
+Set an expiry appropriate for the integration and rotate the key before
+that date. Replace existing keys with broader access than needed. The API
 treats an empty `scopes: []` as unrestricted within the account's access.
 The panel distinguishes that case from malformed or entirely unknown stored
 scopes, which grant no access. A key with only `server.view` cannot retrieve

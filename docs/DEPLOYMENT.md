@@ -830,6 +830,16 @@ access](SECURITY.md#the-docker-socket-is-root) before changing a proxy.
 **Leave the RCON port private** even if a command fails. Check its effect in
 the game before repeating it after a lost reply.
 
+After an interrupted connection to Docker, Platter retries cleanup of its
+own unstarted helpers after five minutes, then 15 and 60 minutes later.
+The retry queue lives in memory. If the panel logs a cleanup warning or
+restarts during a Docker outage, list candidates on that game host with
+`docker ps -a --no-trunc --filter label=sh.platter.rcon-relay`. Check each
+full container ID with `docker inspect`. Confirm it is an old Platter RCON
+helper, still in `created` state with no start time. Only then remove that
+helper by its full ID with `docker rm`. Leave running containers and
+anything you cannot identify alone.
+
 ### Satisfactory ports
 
 For Satisfactory, players need **two port numbers and three bindings**.
@@ -1229,8 +1239,15 @@ A mismatch produces `EACCES` on every Docker call. Fix `DOCKER_GID` in `.env` an
 `docker compose up -d` to recreate the container — `group_add` is applied at creation, so
 restarting is not enough.
 
-If you changed `DOCKER_SOCKET` after first boot, note that it is only read when the default node
-is created. Update the node's endpoint through the API or admin UI instead.
+`DOCKER_SOCKET` sets the default node's endpoint at first boot. A node
+with servers assigned keeps its driver and endpoint, even when every game
+is stopped. To reconnect the same engine after moving its socket, update
+`PLATTER_DOCKER_SOCKET` and `DOCKER_GID` in the Compose environment, keep
+the mount target at `/var/run/docker.sock` and recreate the panel. For a
+different engine, add a new node and verify its storage before placing any
+servers there. Changing **Public host** updates connection details. On a
+remote node with a wildcard RCON binding, the panel may use that address
+for administration too. Verify that it reaches the right host privately.
 
 ### A reachable node cannot verify shared storage
 

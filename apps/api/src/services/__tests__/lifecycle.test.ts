@@ -2101,7 +2101,7 @@ describe('Bedrock access settings', () => {
       data: { variables: JSON.stringify(legacy) },
     });
     const edit = (server: typeof before, variables: Record<string, string>) =>
-      updateServer(server, { variables }, [], app.log);
+      updateServer(server, { variables }, ['server.update'], app.log);
     const renamed = await edit(before, { SERVER_NAME: 'New name' });
     expect(renamed.variables).toMatchObject(legacy);
     const current = await prisma.server.findUniqueOrThrow({ where });
