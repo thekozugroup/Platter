@@ -26,6 +26,14 @@ export interface TestUser extends AuthenticatedUser {
   accessToken: string;
 }
 
+/** Async fault injection awaits these queries. Mocks can return an ordinary
+ * Promise without emulating Prisma's lazy, transaction-specific wrapper. */
+export type ScheduleQueries = {
+  [K in 'findMany' | 'updateMany']: (
+    ...args: Parameters<(typeof prisma.schedule)[K]>
+  ) => Promise<Awaited<ReturnType<(typeof prisma.schedule)[K]>>>;
+};
+
 /**
  * Order matters: children before parents, because SQLite enforces the foreign keys Prisma
  * declared and `deleteMany` does not cascade for us.

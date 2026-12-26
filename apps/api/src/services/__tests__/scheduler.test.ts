@@ -5,6 +5,7 @@ import { Deferred, withTimeout } from '../../lib/async.js';
 import { serverBackupDir } from '../../lib/paths.js';
 import * as storage from '../../lib/storage.js';
 import * as backups from '../backups.js';
+import type { ScheduleQueries } from '../../test/helpers.js';
 import { testPaths } from '../../test/setup.js';
 import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
 import type * as Blueprints from '../blueprints.js';
@@ -30,6 +31,7 @@ vi.mock('../blueprints.js', async (importOriginal) => {
 });
 
 const { prisma } = await import('../../db.js');
+const scheduleQueries: ScheduleQueries = prisma.schedule;
 const { getDriver, resetDrivers } = await import('../../orchestration/registry.js');
 const { resetLogHubs } = await import('../../orchestration/log-buffer.js');
 const lifecycle = await import('../lifecycle.js');
@@ -338,15 +340,12 @@ describe('a run that outlives its own next occurrence', () => {
     // in a tight loop for as long as the run took (a 90-minute backup, hourly).
     const driver = await getDriver(NODE_ID);
     const realStart = driver.start.bind(driver);
-    let release: (() => void) | null = null;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const gate = new Deferred<void>();
     let gated = false;
     driver.start = async (id: string): Promise<void> => {
       if (!gated) {
         gated = true;
-        await gate;
+        await gate.promise;
       }
       await realStart(id);
     };
@@ -383,7 +382,7 @@ describe('a run that outlives its own next occurrence', () => {
       expect(scans).toBeLessThan(15);
     } finally {
       delegate.findMany = realFindMany;
-      release?.();
+      gate.resolve(undefined);
       driver.start = realStart;
     }
 
@@ -502,7 +501,7 @@ describe('scheduled backup completion and retention', () => {
     );
     const update = prisma.schedule.updateMany.bind(prisma.schedule);
     let writes = 0;
-    vi.spyOn(prisma.schedule, 'updateMany').mockImplementation(async (args) => {
+    vi.spyOn(scheduleQueries, 'updateMany').mockImplementation(async (args) => {
       if (args.data.lastRunStatus === 'success' && ++writes < 3) throw new Error('Busy');
       return update(args);
     });
@@ -523,7 +522,7 @@ describe('scheduled backup completion and retention', () => {
     await scheduler.startScheduler({ intervalMs: 30 });
     const update = prisma.schedule.updateMany.bind(prisma.schedule);
     let writes = 0;
-    vi.spyOn(prisma.schedule, 'updateMany').mockImplementation(async (args) => {
+    vi.spyOn(scheduleQueries, 'updateMany').mockImplementation(async (args) => {
       const result = await update(args);
       if (args.data.lastRunStatus === 'success' && ++writes === 1) {
         await prisma.schedule.update({
@@ -547,7 +546,7 @@ describe('scheduled backup completion and retention', () => {
   it('recovers the exact committed archive after a lost result write without replaying it', async () => {
     const schedule = await storageReady();
     const update = prisma.schedule.updateMany.bind(prisma.schedule);
-    const failure = vi.spyOn(prisma.schedule, 'updateMany').mockImplementation(async (args) => {
+    const failure = vi.spyOn(scheduleQueries, 'updateMany').mockImplementation(async (args) => {
       if (args.data.lastRunStatus === 'success') throw new Error('Interrupted result write');
       return update(args);
     });
@@ -669,7 +668,7 @@ describe('scheduled backup completion and retention', () => {
       data: { lastRunAt: new Date(), lastRunStatus: 'running:abc' },
     });
     const update = prisma.schedule.updateMany.bind(prisma.schedule);
-    vi.spyOn(prisma.schedule, 'updateMany').mockImplementationOnce(async (args) => {
+    vi.spyOn(scheduleQueries, 'updateMany').mockImplementationOnce(async (args) => {
       await prisma.schedule.update({ where: { id: row.id }, data: { lastRunStatus: 'success' } });
       return update(args);
     });
@@ -746,8 +745,7 @@ describe('scheduled backup completion and retention', () => {
       if (row.status === 'completed')
         await writeFile(path.join(serverBackupDir(SERVER_ID), row.id + '.tar.gz'), 'archive');
     await scheduler.runScheduleNow(schedule.id);
-    await waitForLastRun(schedule.id);
-    await waitFor(async () => (await archive()).status === 'completed');
+    await scheduler.drainScheduleRuns();
     await backups.drainBackupJobs();
     expect((await runStatus(schedule.id)).lastRunStatus).toBe('success');
     expect((await archive()).status).toBe('completed');
@@ -777,7 +775,7 @@ describe('scheduled backup completion and retention', () => {
       })),
     });
     await scheduler.runScheduleNow(schedule.id);
-    await waitForLastRun(schedule.id);
+    await scheduler.drainScheduleRuns();
     await backups.drainBackupJobs();
     expect((await runStatus(schedule.id)).lastRunStatus).toBe('success');
     expect(
@@ -818,7 +816,7 @@ describe('scheduler ownership and drain', () => {
     await lifecycle.installServer(SERVER_ID);
     await scheduler.startScheduler({ intervalMs: 40 });
     const update = prisma.schedule.updateMany.bind(prisma.schedule);
-    vi.spyOn(prisma.schedule, 'updateMany').mockImplementationOnce(async (args) => {
+    vi.spyOn(scheduleQueries, 'updateMany').mockImplementationOnce(async (args) => {
       await prisma.schedule.update({
         where: { id: 'sch_changed' },
         data: { action: 'command', payload: 'say hi', onlyWhenOnline: true },

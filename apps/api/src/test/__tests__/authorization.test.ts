@@ -16,6 +16,7 @@ import {
   ensureTestNode,
   resetDatabase,
   type TestUser,
+  type ScheduleQueries,
 } from '../helpers.js';
 
 /**
@@ -28,6 +29,7 @@ import {
  * were never the problem — the gap was between the credential and the route.
  */
 
+const scheduleQueries: ScheduleQueries = prisma.schedule;
 let app: FastifyInstance;
 let nodeId: string;
 
@@ -1044,7 +1046,7 @@ describe('manual scheduler dispatch', () => {
     const { add, run, read, list } = await fixture();
     const id = await add('backup');
     const update = prisma.schedule.updateMany.bind(prisma.schedule);
-    const attempts = vi.spyOn(prisma.schedule, 'updateMany').mockImplementation(async (args) => {
+    const attempts = vi.spyOn(scheduleQueries, 'updateMany').mockImplementation(async (args) => {
       if (args.data.lastRunStatus === 'success') throw new Error('Unavailable');
       return update(args);
     });
@@ -1143,7 +1145,7 @@ describe('manual scheduler dispatch', () => {
       data: { lastRunStatus: 'running:old', lastRunAt: new Date() },
     });
     const find = prisma.schedule.findMany.bind(prisma.schedule);
-    const reads = vi.spyOn(prisma.schedule, 'findMany').mockImplementationOnce(async (args) => {
+    const reads = vi.spyOn(scheduleQueries, 'findMany').mockImplementationOnce(async (args) => {
       const stale = await find(args);
       await prisma.schedule.update({ where: { id }, data: { lastRunStatus: 'success' } });
       return stale;
