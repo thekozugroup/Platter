@@ -9,7 +9,7 @@ import {
   okSchema,
   restoreBackupRequestSchema,
 } from '@platter/shared';
-import { requireServer } from '../plugins/auth.js';
+import { effectiveServerPermissions, requireServer } from '../plugins/auth.js';
 import { notFound } from '../lib/errors.js';
 import {
   createBackup,
@@ -143,7 +143,13 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
     },
     async (request) => {
       await loadOwnedBackup(request.params.serverId, request.params.id);
-      return toBackupWire(await setBackupLocked(request.params.id, request.body.locked));
+      // A collaborator may have deletion/locking access without read access.
+      const permissions =
+        request.auth &&
+        (await effectiveServerPermissions(request.auth, requireServer(request), request.log));
+      const backup = toBackupWire(await setBackupLocked(request.params.id, request.body.locked));
+      if (!permissions?.has('backups.read')) backup.configuredModpack = null;
+      return backup;
     },
   );
 

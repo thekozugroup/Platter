@@ -4,12 +4,20 @@ import { link, lstat, mkdir, open, unlink, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Backup as BackupRow, Server } from '@prisma/client';
-import { BACKUP_STATUSES, PlatterError, type Backup, type BackupStatus } from '@platter/shared';
+import {
+  BACKUP_STATUSES,
+  PlatterError,
+  backupModpackSchema,
+  modpackVersionSchema,
+  type Backup,
+  type BackupStatus,
+} from '@platter/shared';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
 import { Deferred } from '../lib/async.js';
 import { conflict, internal, invalidState, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
+import { parseServerVariables } from '../lib/server-variables.js';
 import { createServerArchive, withArchiveSlot, restoreServerFiles } from '../lib/storage.js';
 import type { ContainerState, OrchestrationDriver } from '../orchestration/driver.js';
 import { getDriver } from '../orchestration/registry.js';
@@ -336,6 +344,27 @@ async function publishArchive(
   return result;
 }
 
+/** Copy only the two public IDs from a canonical pin. Legacy servers may
+ * contain URLs with credentials, slugs or release labels. Never persist
+ * their raw variables or contact an external registry during a backup. */
+function configuredModpack(server: Pick<Server, 'blueprintKey' | 'variables' | 'id'>) {
+  if (server.blueprintKey !== 'minecraft-java') return null;
+  const vars = parseServerVariables(server.variables, server.id);
+  if (
+    vars['TYPE'] !== 'MODRINTH' ||
+    !modpackVersionSchema.shape.loaders.element.safeParse(vars['MODRINTH_LOADER']).success ||
+    !/^\d+\.\d+(?:\.\d+)?(?:-(?:pre|rc)\d+)?$/.test(vars['VERSION'] ?? '')
+  )
+    return null;
+  return publicPin(vars['MODRINTH_MODPACK'], vars['MODRINTH_VERSION']);
+}
+
+function publicPin(project: string | null | undefined, version: string | null | undefined) {
+  if (!project || !version || version.toUpperCase() === 'SNAPSHOT') return null;
+  const pin = backupModpackSchema.safeParse({ project, version });
+  return pin.success ? pin.data : null;
+}
+
 async function takeSnapshot(
   row: BackupRow,
   ignore: readonly string[],
@@ -360,7 +389,17 @@ async function takeSnapshot(
   await check();
   checkShutdown();
   const commands = saveCommands(server);
-  await prisma.backup.update({ where: { id: row.id }, data: { status: 'running' } });
+  // The server was reread under the same lock as version staging. The pin
+  // when queued may differ, and the configured build may not have run yet.
+  const pin = configuredModpack(server);
+  await prisma.backup.update({
+    where: { id: row.id },
+    data: {
+      status: 'running',
+      modrinthProjectId: pin?.project ?? null,
+      modrinthVersionId: pin?.version ?? null,
+    },
+  });
   let result;
   let failure: unknown;
   let warning: string | null = null;
@@ -527,6 +566,7 @@ export function toBackupWire(row: BackupRow): Backup {
     status: toBackupStatus(row.status),
     sizeBytes: row.sizeBytes === null ? null : Number(row.sizeBytes),
     checksum: row.checksum,
+    configuredModpack: publicPin(row.modrinthProjectId, row.modrinthVersionId),
     automatic: row.automatic,
     locked: row.locked,
     error: row.error,

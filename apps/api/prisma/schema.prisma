@@ -231,6 +231,9 @@ model Backup {
   sizeBytes   BigInt?
   /// Hex SHA-256 of the archive, verified before any restore.
   checksum    String?
+  /// Configured Modrinth IDs at snapshot time. The installed files can differ.
+  modrinthProjectId String?
+  modrinthVersionId String?
   automatic   Boolean   @default(false)
   /// Locked backups are exempt from rotation and refuse deletion until unlocked.
   locked      Boolean   @default(false)

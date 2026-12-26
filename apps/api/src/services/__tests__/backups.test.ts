@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Fastify from 'fastify';
 import { isMockDriver, MockDriver } from '../../orchestration/mock.js';
 import { measureDiskUsage, invalidateDiskUsage } from '../../lib/storage.js';
 import { withDataEdit } from '../../lib/restore-guard.js';
@@ -203,6 +204,93 @@ describe('creating a backup', () => {
 });
 
 // =======================================================================================
+
+describe('configured Modrinth pack at snapshot time', () => {
+  const app = Fastify({ logger: false });
+  afterAll(() => app.close());
+  const variables = {
+    TYPE: 'MODRINTH',
+    VERSION: '1.21.1',
+    MODRINTH_LOADER: 'fabric',
+    MODRINTH_MODPACK: 'Pack1234',
+    MODRINTH_VERSION: 'Older123',
+    EULA: 'true',
+    RCON_PASSWORD: 'fixture-private-value',
+  };
+  const server = () => prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } });
+
+  it('captures the pin after waiting for an archive slot and never repins during restore', async () => {
+    const { stageModrinthPack } = await import('../servers.js');
+    await seedServer();
+    const before = await prisma.server.update({
+      where: { id: SERVER_ID },
+      data: { blueprintKey: 'minecraft-java', variables: JSON.stringify(variables) },
+    });
+    const release = gate();
+    const busy = [1, 2].map(() => storage.withArchiveSlot(() => release.promise));
+    const pin = {
+      projectId: variables.MODRINTH_MODPACK,
+      versionId: 'Newer123',
+      gameVersion: variables.VERSION,
+      loader: variables.MODRINTH_LOADER,
+    };
+    const row = await backups.createBackup(SERVER_ID, { automatic: true });
+    try {
+      expect(backups.toBackupWire(row).configuredModpack).toBeNull();
+      await stageModrinthPack(before, pin, app.log);
+    } finally {
+      release.open();
+      await Promise.all(busy);
+    }
+    expect(await settle(row.id)).toBe('completed');
+    const saved = await backups.getBackup(row.id);
+    expect(backups.toBackupWire(saved).configuredModpack).toEqual({
+      project: pin.projectId,
+      version: pin.versionId,
+    });
+    expect(Object.values(saved).join(' ')).not.toContain(variables.RCON_PASSWORD);
+    await stageModrinthPack(
+      await server(),
+      { ...pin, versionId: variables.MODRINTH_VERSION },
+      app.log,
+    );
+    const current = await server();
+    await backups.restoreBackup(row.id, { truncate: true });
+    expect((await server()).variables).toBe(current.variables);
+    expect((await backups.getBackup(row.id)).modrinthVersionId).toBe(pin.versionId);
+  });
+
+  it('omits legacy, ambiguous, private and unrelated values without failing a backup', async () => {
+    await seedServer();
+    for (const [blueprintKey, raw] of [
+      [BLUEPRINT.key, JSON.stringify(variables)],
+      ['minecraft-java', 'broken-json'],
+      ...[
+        { TYPE: 'PAPER' },
+        { VERSION: 'LATEST' },
+        { MODRINTH_LOADER: '' },
+        { MODRINTH_MODPACK: 'legacy-slug' },
+        { MODRINTH_MODPACK: 'https://modrinth.com/modpack/Pack1234?key=private' },
+        { MODRINTH_MODPACK: 'https://modrinth.com/modpack/Pack1234/version/Other123' },
+        { MODRINTH_VERSION: '1.0.0' },
+        { MODRINTH_VERSION: 'SNAPSHOT' },
+        { MODRINTH_VERSION: 'Older123?key=private' },
+        { MODRINTH_VERSION: null },
+      ].map((patch) => ['minecraft-java', JSON.stringify({ ...variables, ...patch })]),
+    ]) {
+      await prisma.server.update({
+        where: { id: SERVER_ID },
+        data: { blueprintKey, variables: raw },
+      });
+      const { id } = await backups.createBackup(SERVER_ID);
+      expect(await settle(id)).toBe('completed');
+      const saved = await backups.getBackup(id);
+      expect(saved.modrinthProjectId).toBeNull();
+      expect(saved.modrinthVersionId).toBeNull();
+      expect(backups.toBackupWire(saved).configuredModpack).toBeNull();
+    }
+  });
+});
 
 describe('deleting a server', () => {
   /**

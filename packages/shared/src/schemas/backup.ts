@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { BACKUP_STATUSES, SCHEDULE_ACTIONS } from '../domain.js';
 import { idSchema, isoDateSchema } from './common.js';
+import { modpackProjectIdSchema, modpackVersionIdSchema } from './modpack.js';
+
+export const backupModpackSchema = z.object({
+  project: modpackProjectIdSchema,
+  version: modpackVersionIdSchema,
+});
 
 export const backupSchema = z.object({
   id: idSchema,
@@ -10,6 +16,8 @@ export const backupSchema = z.object({
   sizeBytes: z.number().int().nullable(),
   /** SHA-256 of the archive, verified before any restore. */
   checksum: z.string().nullable(),
+  /** Configured when the snapshot started. Restoring files does not change this server setting. */
+  configuredModpack: backupModpackSchema.nullable().optional(),
   /** True for backups created by a schedule rather than by hand. */
   automatic: z.boolean(),
   /** Locked backups are exempt from rotation and cannot be deleted until unlocked. */
