@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SERVER_PERMISSIONS, type Server } from '@platter/shared';
 import { queryKeys } from '@/lib/query.js';
 import { useCreateServer, useServers } from '../use-servers.js';
-import { useRenameServer } from '../use-server.js';
+import { useUpdateServer } from '../use-server.js';
 
 /**
  * The data layer's load-bearing behaviour: a plain list fetch, a mutation that populates
@@ -138,9 +138,10 @@ describe('useCreateServer', () => {
   });
 });
 
-describe('useRenameServer', () => {
+describe('useUpdateServer', () => {
   it('applies the new name immediately and rolls back if the API rejects it', async () => {
-    const original = makeServer({ name: 'Old Name' });
+    const expectedSettingsRevision = 'A'.repeat(43);
+    const original = makeServer({ name: 'Old Name', settingsRevision: expectedSettingsRevision });
     let resolveFetch: ((response: Response) => void) | undefined;
 
     mockFetch((url, init) => {
@@ -154,11 +155,11 @@ describe('useRenameServer', () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(queryKeys.servers.detail('srv_1'), original);
 
-    const { result } = renderHook(() => useRenameServer('srv_1'), {
+    const { result } = renderHook(() => useUpdateServer('srv_1'), {
       wrapper: wrapperFor(queryClient),
     });
 
-    result.current.mutate('New Name');
+    result.current.mutate({ name: 'New Name', expectedSettingsRevision });
 
     // Optimistic: the cache reflects the new name before the API has answered at all.
     await waitFor(() =>
@@ -176,5 +177,41 @@ describe('useRenameServer', () => {
     expect(queryClient.getQueryData<Server>(queryKeys.servers.detail('srv_1'))?.name).toBe(
       'Old Name',
     );
+  });
+  it.each([200, 409])('does not restore a previous grant after a late %i reply', async (status) => {
+    const expectedSettingsRevision = 'A'.repeat(43);
+    const id = 'srv_1';
+    const key = queryKeys.servers.detail(id);
+    const original = makeServer({
+      id,
+      settingsRevision: expectedSettingsRevision,
+      variables: { OPS: 'Private' },
+    });
+    let release: ((response: Response) => void) | undefined;
+    mockFetch(
+      () =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(key, original);
+    const { result } = renderHook(() => useUpdateServer(id), { wrapper: wrapperFor(client) });
+    result.current.mutate({ expectedSettingsRevision, name: 'Renamed' });
+    await waitFor(() => expect(release).toBeDefined());
+    const restricted = makeServer({
+      id,
+      permissions: ['server.view'],
+      variables: { OPS: '[redacted]' },
+      redactedVariables: ['OPS'],
+    });
+    client.setQueryData(key, restricted);
+    release?.(
+      status === 200
+        ? json({ ...original, name: 'Renamed' })
+        : json({ error: { code: 'conflict', message: 'Changed' } }, status),
+    );
+    await waitFor(() => expect(result.current.status).toBe(status === 200 ? 'success' : 'error'));
+    expect(client.getQueryData(key)).toEqual(restricted);
   });
 });

@@ -59,9 +59,6 @@ import {
   useNodeCapacity,
   useReinstallServer,
   useRemoveSubuser,
-  useRenameServer,
-  useSetAutoRestart,
-  useSetAutoStart,
   useSubusers,
   useUpdateServer,
   useUpdateSubuserPermissions,
@@ -114,6 +111,7 @@ function DisabledHint({ children, id }: { children: React.ReactNode; id: string 
 export function SettingsPage() {
   const { server, blueprint } = useServerScope();
   const { user, isAdmin } = useAuth();
+  const revision = server.settingsRevision;
   const canEdit = server.permissions.includes('server.update');
   const canManageAccess = isAdmin || user?.id === server.ownerId;
 
@@ -139,13 +137,30 @@ export function SettingsPage() {
         all. `VariableFields` already sorts its own advanced fields, which is the right
         granularity; the card belongs in both modes.
       */}
-      {canEdit ? (
+      {canEdit && !revision ? (
+        <Alert variant="warning">
+          <AlertTitle>Refresh to edit settings</AlertTitle>
+          <AlertDescription>
+            Editing requires a current settings revision. If this continues, check that the panel
+            API is up to date.
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {canEdit && revision ? (
         <>
-          <IdentityCard />
-          <StartupCard />
-          <LimitsCard />
+          <IdentityCard key={`identity-${server.id}`} revision={revision} />
+          <StartupCard key={`startup-${server.id}`} revision={revision} />
+          <LimitsCard key={`limits-${server.id}`} revision={revision} />
           {blueprint && blueprint.variables.some((variable) => !variable.hidden) ? (
-            <VariablesCard />
+            <VariablesCard
+              key={JSON.stringify([
+                server.id,
+                blueprint.variables
+                  .filter((v) => v.type !== 'password' && server.redactedVariables.includes(v.key))
+                  .map((v) => v.key),
+              ])}
+              revision={revision}
+            />
           ) : null}
         </>
       ) : (
@@ -221,29 +236,62 @@ function ReadOnlySettings() {
   );
 }
 
-function IdentityCard() {
-  const { server } = useServerScope();
-  const rename = useRenameServer(server.id);
-  const update = useUpdateServer(server.id);
+// Keep only the edited fields. A refetch must not erase an unsaved draft,
+// reapply masked values, or silently move an edit to a newer revision.
+function useSettingsDraft<T extends object>(current: T, revision: string) {
+  const heading = useRef<HTMLDivElement>(null);
+  const [draft, setDraft] = useState<{ changes: Partial<T>; revision: string } | null>(null);
+  return {
+    heading,
+    value: { ...current, ...draft?.changes },
+    loadCurrent() {
+      setDraft(null);
+      heading.current?.focus();
+    },
+    expectedSettingsRevision: draft?.revision ?? revision,
+    stale: draft !== null && draft.revision !== revision,
+    discard: () => setDraft(null),
+    change(next: T) {
+      const changes: Partial<T> = {};
+      for (const key of Object.keys(next) as (keyof T)[]) {
+        if (next[key] !== current[key]) changes[key] = next[key];
+      }
+      setDraft(
+        Object.keys(changes).length ? { changes, revision: draft?.revision ?? revision } : null,
+      );
+    },
+  };
+}
 
-  const [name, setName] = useState(server.name);
-  const [description, setDescription] = useState(server.description);
+function StaleDraft({ discard }: { discard: () => void }) {
+  return (
+    <Alert variant="warning" role="alert">
+      <AlertTitle className="font-sans">Settings changed while you were editing</AlertTitle>
+      <AlertDescription>
+        Your draft is still here. Load the saved settings before editing again.
+      </AlertDescription>
+      <Button
+        className={cn(ACTION, 'mt-2 justify-self-start')}
+        variant="outline"
+        onClick={discard}
+        type="button"
+      >
+        Discard draft and reload
+      </Button>
+    </Alert>
+  );
+}
+
+function IdentityCard({ revision }: { revision: string }) {
+  const { server } = useServerScope();
+  const update = useUpdateServer(server.id);
+  const edit = useSettingsDraft({ name: server.name, description: server.description }, revision);
+  const { name, description } = edit.value;
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const nameRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    setName(server.name);
-    setDescription(server.description);
-  }, [server.name, server.description]);
-
   const dirty = name !== server.name || description !== server.description;
-  const pending = rename.isPending || update.isPending;
-
-  /*
-   * A rejected submit must leave the keyboard where it was. Without this the browser's
-   * focus falls to `<body>` the moment the button disables — the optimistic rename briefly
-   * makes the form clean — and the next Tab restarts at "Skip to content".
-   */
+  const pending = update.isPending;
   const rejectName = (problem: string) => {
     setFieldErrors({ name: problem });
     nameRef.current?.focus();
@@ -252,7 +300,15 @@ function IdentityCard() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className={SECTION_TITLE}>Name and description</CardTitle>
+        <CardTitle
+          ref={edit.heading}
+          role="heading"
+          aria-level={2}
+          tabIndex={-1}
+          className={SECTION_TITLE}
+        >
+          Name and description
+        </CardTitle>
       </CardHeader>
       <CardContent>
         <form
@@ -260,6 +316,7 @@ function IdentityCard() {
           noValidate
           onSubmit={(event) => {
             event.preventDefault();
+            if (!dirty || pending || edit.stale) return;
             setFieldErrors({});
 
             const onError = (cause: unknown) => {
@@ -282,19 +339,21 @@ function IdentityCard() {
                 rejectName(problem);
                 return;
               }
-              rename.mutate(name.trim(), { onError });
             }
-            if (description !== server.description) {
-              update.mutate(
-                { description: description.trim() },
-                {
-                  onSuccess: () => toast.create({ title: 'Saved', type: 'success' }),
-                  onError,
+            update.mutate(
+              {
+                expectedSettingsRevision: edit.expectedSettingsRevision,
+                ...(name !== server.name && { name: name.trim() }),
+                ...(description !== server.description && { description: description.trim() }),
+              },
+              {
+                onSuccess: () => {
+                  edit.discard();
+                  toast.create({ title: 'Saved', type: 'success' });
                 },
-              );
-            } else if (name !== server.name) {
-              toast.create({ title: 'Saved', type: 'success' });
-            }
+                onError,
+              },
+            );
           }}
         >
           <FieldGroup>
@@ -304,7 +363,8 @@ function IdentityCard() {
                 className={FIELD}
                 maxLength={LIMITS.serverNameMax}
                 name="name"
-                onChange={(event) => setName(event.target.value)}
+                disabled={pending}
+                onChange={(event) => edit.change({ name: event.target.value, description })}
                 ref={nameRef}
                 value={name}
               />
@@ -317,18 +377,27 @@ function IdentityCard() {
                 className="min-h-24"
                 maxLength={500}
                 name="description"
-                onChange={(event) => setDescription(event.target.value)}
+                disabled={pending}
+                onChange={(event) => edit.change({ description: event.target.value, name })}
                 value={description}
               />
               <FieldHelper>Optional. Shown on the dashboard card.</FieldHelper>
               <FieldError>{fieldErrors.description}</FieldError>
             </Field>
 
+            {edit.stale ? (
+              <StaleDraft
+                discard={() => {
+                  edit.loadCurrent();
+                  setFieldErrors({});
+                }}
+              />
+            ) : null}
             <div className="flex flex-wrap items-center gap-3">
               <Button
                 {...(dirty ? {} : { 'aria-describedby': 'identity-save-hint' })}
                 className={ACTION}
-                disabled={!dirty}
+                disabled={!dirty || edit.stale}
                 isLoading={pending}
                 size="lg"
                 type="submit"
@@ -348,10 +417,9 @@ function IdentityCard() {
 
 // =======================================================================================
 
-function StartupCard() {
+function StartupCard({ revision }: { revision: string }) {
   const { server } = useServerScope();
-  const setAutoStart = useSetAutoStart(server.id);
-  const setAutoRestart = useSetAutoRestart(server.id);
+  const update = useUpdateServer(server.id);
 
   const onError = (label: string) => (cause: unknown) =>
     toast.create({ title: label, description: errorMessage(cause), type: 'error' });
@@ -367,11 +435,15 @@ function StartupCard() {
             <FieldLabel className="flex-1">Start with Platter</FieldLabel>
             <Switch
               checked={server.autoStart}
+              disabled={update.isPending}
               className="hit-target"
               onCheckedChange={({ checked }) =>
-                setAutoStart.mutate(checked === true, {
-                  onError: onError('Could not change auto-start'),
-                })
+                update.mutate(
+                  { autoStart: checked === true, expectedSettingsRevision: revision },
+                  {
+                    onError: onError('Could not change auto-start'),
+                  },
+                )
               }
             />
           </Field>
@@ -380,11 +452,15 @@ function StartupCard() {
             <FieldLabel className="flex-1">Restart after a crash</FieldLabel>
             <Switch
               checked={server.autoRestart}
+              disabled={update.isPending}
               className="hit-target"
               onCheckedChange={({ checked }) =>
-                setAutoRestart.mutate(checked === true, {
-                  onError: onError('Could not change auto-restart'),
-                })
+                update.mutate(
+                  { autoRestart: checked === true, expectedSettingsRevision: revision },
+                  {
+                    onError: onError('Could not change auto-restart'),
+                  },
+                )
               }
             />
           </Field>
@@ -396,7 +472,7 @@ function StartupCard() {
 
 // =======================================================================================
 
-function LimitsCard() {
+function LimitsCard({ revision }: { revision: string }) {
   const { server, blueprint } = useServerScope();
   const { isAdmin } = useAuth();
   const update = useUpdateServer(server.id);
@@ -428,19 +504,15 @@ function LimitsCard() {
     };
   }, [capacityQuery.data, node.data, server.limits.memoryMb, server.limits.diskMb]);
 
-  const [value, setValue] = useState<ResourceValue>({
-    memoryMb: server.limits.memoryMb,
-    diskMb: server.limits.diskMb,
-    cpuCores: server.limits.cpuCores,
-  });
-
-  useEffect(() => {
-    setValue({
+  const edit = useSettingsDraft<ResourceValue>(
+    {
       memoryMb: server.limits.memoryMb,
       diskMb: server.limits.diskMb,
       cpuCores: server.limits.cpuCores,
-    });
-  }, [server.limits.memoryMb, server.limits.diskMb, server.limits.cpuCores]);
+    },
+    revision,
+  );
+  const value = edit.value;
 
   const heapError =
     server.blueprintKey === 'minecraft-java'
@@ -461,7 +533,15 @@ function LimitsCard() {
     return (
       <Card>
         <CardHeader>
-          <CardTitle className={SECTION_TITLE}>Resource limits</CardTitle>
+          <CardTitle
+            ref={edit.heading}
+            role="heading"
+            aria-level={2}
+            tabIndex={-1}
+            className={SECTION_TITLE}
+          >
+            Resource limits
+          </CardTitle>
         </CardHeader>
         <CardContent>
           <Skeleton className="h-48 rounded-md" />
@@ -476,7 +556,15 @@ function LimitsCard() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className={SECTION_TITLE}>Resource limits</CardTitle>
+        <CardTitle
+          ref={edit.heading}
+          role="heading"
+          aria-level={2}
+          tabIndex={-1}
+          className={SECTION_TITLE}
+        >
+          Resource limits
+        </CardTitle>
         <CardDescription>
           {formatMegabytes(server.limits.memoryMb)} of memory,{' '}
           {formatMegabytes(server.limits.diskMb)} of disk and {cpuPhrase(server.limits.cpuCores)}.
@@ -500,10 +588,13 @@ function LimitsCard() {
               ? minecraftHeapWarning(server.variables.MEMORY, value.memoryMb)
               : undefined
           }
-          onChange={setValue}
+          onChange={(next) => {
+            if (!update.isPending) edit.change(next);
+          }}
           value={value}
         />
 
+        {edit.stale ? <StaleDraft discard={edit.loadCurrent} /> : null}
         {capacityQuery.isError ? (
           <p className="text-caption text-label-tertiary">
             Could not read the node’s free space, so these ranges are the blueprint’s rather than
@@ -515,18 +606,20 @@ function LimitsCard() {
           <Button
             {...(dirty && !heapError ? {} : { 'aria-describedby': 'limits-save-hint' })}
             className={ACTION}
-            disabled={!dirty || Boolean(heapError)}
+            disabled={!dirty || edit.stale || Boolean(heapError)}
             isLoading={update.isPending}
             onClick={() =>
               update.mutate(
-                { limits },
+                { limits, expectedSettingsRevision: edit.expectedSettingsRevision },
                 {
-                  onSuccess: () =>
+                  onSuccess: () => {
+                    edit.discard();
                     toast.create({
                       title: 'Limits saved',
                       description: 'Restart the server for them to apply.',
                       type: 'success',
-                    }),
+                    });
+                  },
                   onError: (cause: unknown) =>
                     toast.create({
                       title: 'Could not save the limits',
@@ -557,7 +650,7 @@ function LimitsCard() {
 
 // =======================================================================================
 
-function VariablesCard() {
+function VariablesCard({ revision }: { revision: string }) {
   const { server, blueprint } = useServerScope();
   const update = useUpdateServer(server.id);
 
@@ -601,7 +694,8 @@ function VariablesCard() {
       );
   }, [blueprint, server.blueprintKey, server.redactedVariables, managedPack, runtime]);
 
-  const [draft, setValues] = useState<VariableValues>(() => ({ ...server.variables }));
+  const edit = useSettingsDraft<VariableValues>(server.variables, revision);
+  const draft = edit.value;
   const values = runtime
     ? {
         ...draft,
@@ -609,8 +703,6 @@ function VariablesCard() {
       }
     : draft;
   const [apiErrors, setApiErrors] = useState<Record<string, string>>({});
-
-  useEffect(() => setValues({ ...server.variables }), [server.variables]);
 
   const localErrors = variableErrors(variables, values);
   const heapWarning =
@@ -639,7 +731,15 @@ function VariablesCard() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle className={SECTION_TITLE}>{blueprint.name} settings</CardTitle>
+        <CardTitle
+          ref={edit.heading}
+          role="heading"
+          aria-level={2}
+          tabIndex={-1}
+          className={SECTION_TITLE}
+        >
+          {blueprint.name} settings
+        </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-6">
         <Alert variant="warning">
@@ -670,7 +770,8 @@ function VariablesCard() {
         <VariableFields
           errors={errors}
           onChange={(key, next) => {
-            setValues((previous) => ({ ...previous, [key]: next }));
+            if (update.isPending) return;
+            edit.change({ ...draft, [key]: next });
             setApiErrors((previous) => {
               if (!(key in previous)) return previous;
               const { [key]: _removed, ...rest } = previous;
@@ -681,15 +782,24 @@ function VariablesCard() {
           variables={heapGuidance(variables, heapWarning)}
         />
 
+        {edit.stale ? (
+          <StaleDraft
+            discard={() => {
+              edit.loadCurrent();
+              setApiErrors({});
+            }}
+          />
+        ) : null}
         <div className="flex flex-wrap items-center gap-3">
           <Button
             {...(dirty && valid ? {} : { 'aria-describedby': 'variables-save-hint' })}
             className={ACTION}
-            disabled={!dirty || !valid}
+            disabled={!dirty || !valid || edit.stale}
             isLoading={update.isPending}
             onClick={() =>
               update.mutate(
                 {
+                  expectedSettingsRevision: edit.expectedSettingsRevision,
                   variables: {
                     ...Object.fromEntries(changes.map(({ key }) => [key, values[key] ?? ''])),
                     ...(repairJava && { JAVA_VERSION: values.JAVA_VERSION ?? '' }),
@@ -697,6 +807,7 @@ function VariablesCard() {
                 },
                 {
                   onSuccess: () => {
+                    edit.discard();
                     setApiErrors({});
                     toast.create({
                       title: 'Settings saved',

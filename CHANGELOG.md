@@ -128,6 +128,9 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Editing [server settings](docs/DEPLOYMENT.md#save-server-settings) in
+  two tabs now stops a stale save and keeps your draft. Changing one
+  resource limit preserves the others, including large disk allocations.
 - Starting or reinstalling an existing server stops if its game folder
   is missing. [Check the data mount](docs/DEPLOYMENT.md#game-storage-is-missing-or-changed-during-setup)
   before trying again. Docker will no longer create an empty bind source.

@@ -222,6 +222,55 @@ export class PlatterApi {
     if (!response.ok()) throw new Error('Grant change failed with status ' + response.status());
   }
 
+  /** An offline fixture with a real masked password and a player list. */
+  async createValheim(): Promise<string> {
+    const response = await this.http.post('/api/v1/servers', {
+      headers: this.headers,
+      data: {
+        name: 'Fjord ' + Date.now().toString(36),
+        blueprintKey: 'valheim',
+        limits: { memoryMb: 4096, cpuCores: 2, diskMb: 10240 },
+        variables: {
+          SERVER_NAME: 'North shore',
+          SERVER_PASS: randomUUID(),
+          ADMINLIST_IDS: '00000000000000042',
+        },
+        autoStart: false,
+        autoRestart: false,
+        startOnCreate: false,
+      },
+    });
+    expect(response.status()).toBe(201);
+    return ((await response.json()) as Server).id;
+  }
+
+  async inviteEditor(serverId: string, email: string) {
+    const response = await this.http.post('/api/v1/servers/' + serverId + '/subusers', {
+      headers: this.headers,
+      data: { email, permissions: ['server.view', 'server.update'] },
+    });
+    expect(response.status()).toBe(201);
+    return ((await response.json()) as { id: string }).id;
+  }
+
+  async changeGameSettings(serverId: string, variables: Record<string, string>) {
+    const response = await this.http.patch('/api/v1/servers/' + serverId, {
+      headers: this.headers,
+      data: { variables },
+    });
+    expect(response.status()).toBe(200);
+    return (await response.json()) as Server;
+  }
+
+  async setPower(serverId: string, action: 'start' | 'stop') {
+    const response = await this.http.post('/api/v1/servers/' + serverId + '/power', {
+      headers: this.headers,
+      data: { action },
+    });
+    expect(response.status()).toBe(200);
+    return (await response.json()) as Server;
+  }
+
   async createFactory(): Promise<string> {
     const response = await this.http.post('/api/v1/servers', {
       headers: this.headers,

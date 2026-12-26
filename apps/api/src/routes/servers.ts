@@ -273,7 +273,9 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
         targetName: updated.name,
         // The changed keys, not the values: a variable can hold an RCON password, and the
         // audit log is readable by every admin.
-        metadata: { fields: Object.keys(request.body) },
+        metadata: {
+          fields: Object.keys(request.body).filter((key) => key !== 'expectedSettingsRevision'),
+        },
       });
       return updated;
     },

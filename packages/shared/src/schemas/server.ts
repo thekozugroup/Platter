@@ -36,6 +36,8 @@ export const serverAllocationSchema = z.object({
 });
 export type ServerAllocation = z.infer<typeof serverAllocationSchema>;
 
+const settingsRevisionSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+
 export const serverSchema = z.object({
   id: idSchema,
   name: serverNameSchema,
@@ -67,6 +69,8 @@ export const serverSchema = z.object({
    * by its quick actions.
    */
   permissions: z.array(z.enum(SERVER_PERMISSIONS)),
+  /** Opaque editing precondition, only for callers with server.update. */
+  settingsRevision: settingsRevisionSchema.optional(),
   variables: z.record(z.string(), z.string()),
   /** Keys whose value came back as `[redacted]`. Password-typed variables are never sent. */
   redactedVariables: z.array(z.string()),
@@ -141,6 +145,8 @@ export type CreateServerRequest = z.infer<typeof createServerRequestSchema>;
 
 export const updateServerRequestSchema = z
   .object({
+    /** Pass the revision observed when the edit began. Optional for legacy clients. */
+    expectedSettingsRevision: settingsRevisionSchema.optional(),
     name: serverNameSchema.optional(),
     description: z.string().max(500).optional(),
     /**
@@ -152,7 +158,10 @@ export const updateServerRequestSchema = z
     autoStart: z.boolean().optional(),
     autoRestart: z.boolean().optional(),
   })
-  .refine((body) => Object.keys(body).length > 0, 'Nothing to update');
+  .refine(
+    (body) => Object.keys(body).some((key) => key !== 'expectedSettingsRevision'),
+    'Nothing to update',
+  );
 export type UpdateServerRequest = z.infer<typeof updateServerRequestSchema>;
 
 export const powerRequestSchema = z.object({

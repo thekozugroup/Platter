@@ -568,6 +568,11 @@ Back up the complete installation first. Keep the previous image or the exact so
 revision and its matching database. The container applies checked-in SQLite
 migrations at startup. Pointing older code at a migrated database is unsafe.
 
+Deploy the API and dashboard together. If they run separately, deploy the
+API first. After an upgrade or rollback, reload any open tabs. An old
+dashboard can still save without [checking for concurrent edits](#save-server-settings).
+A new dashboard served by an older API shows settings as read-only.
+
 For an installer-managed checkout build, update the source and rerun the original
 installer from the same checkout, with the same `--dir` if you specified one.
 
@@ -936,6 +941,25 @@ status query for supported query ports. Other UDP ports return `null`.
 ---
 
 ## Game container settings
+
+### Save server settings
+
+Save one section at a time. Platter checks whether the saved configuration
+changed since you started editing. That includes hidden passwords, pack
+pins and resource limits. Starting and stopping the game leaves the revision
+alone. If you see **Settings changed while you were editing**, keep a note
+of the changes you want, choose **Discard draft and reload** and check the
+saved values before editing again. Reloading the browser clears drafts.
+
+For scripts, read `GET /api/v1/servers/:serverId` with `server.update` access.
+Send its `settingsRevision` as `expectedSettingsRevision` in the JSON body of
+`PATCH /api/v1/servers/:serverId` with only the fields you want to change.
+For example, use `limits.memoryMb` alone to keep the current disk and CPU
+limits. Omit saved passwords instead of copying masked values into a request.
+On a revision conflict (HTTP 409), read the saved settings again and decide
+which edits still apply. Rotating `JWT_SECRET` also invalidates old revisions.
+Requests without a revision remain supported for older clients and can
+overwrite another person's changes.
 
 ### Minecraft Bedrock worlds and add-ons
 

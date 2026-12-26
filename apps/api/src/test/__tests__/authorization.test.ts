@@ -603,6 +603,124 @@ describe('settings writes after the authorization snapshot', () => {
   });
 });
 
+describe('server settings revisions', () => {
+  async function editor() {
+    const owner = await createTestUser();
+    const id = await createServer(owner);
+    const url = `${BASE}/servers/${id}`;
+    const headers = authHeaders(owner);
+    const read = async () => (await app.inject({ method: 'GET', url, headers })).json();
+    const patch = async (payload: object) => app.inject({ method: 'PATCH', url, headers, payload });
+    return { id, url, read, patch };
+  }
+
+  it.each([
+    [{ name: 'Saved' }, { name: 'Stale' }],
+    [{ limits: { cpuCores: 3 } }, { limits: { cpuCores: 2 } }],
+    [{ variables: { OPS: 'New' } }, { variables: { OPS: 'Old' } }],
+    [{ variables: { RCON_PASSWORD: 'replacement' } }, { variables: { RCON_PASSWORD: '' } }],
+  ])('refuses a conflicting stale editor after a completed save (%#)', async (first, second) => {
+    const { read, patch, id } = await editor();
+    const { settingsRevision: expectedSettingsRevision } = await read();
+    const saved = await patch({ ...first, expectedSettingsRevision });
+    expect(saved.statusCode).toBe(200);
+    const stale = await patch({ ...second, expectedSettingsRevision });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('conflict');
+    expect(await read()).toMatchObject({ settingsRevision: saved.json().settingsRevision });
+    expect(saved.json().settingsRevision).not.toBe(expectedSettingsRevision);
+    const events = await prisma.auditLog.findMany({
+      where: { targetId: id, action: 'server.updated' },
+    });
+    expect(events.map((e) => JSON.parse(e.metadata))).toEqual([{ fields: Object.keys(first) }]);
+    for (const secret of ['SUPERSECRET-RCON', 'replacement', expectedSettingsRevision]) {
+      expect(stale.body).not.toContain(secret);
+      expect(saved.body).not.toContain(secret);
+      expect(JSON.stringify(events)).not.toContain(secret);
+    }
+  });
+
+  it('tracks exact settings and pack changes, ignores runtime churn and supports older clients', async () => {
+    const { id, read, patch } = await editor();
+    const expectedSettingsRevision = (await read()).settingsRevision;
+    expect(expectedSettingsRevision).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+    await prisma.server.update({
+      where: { id },
+      data: { status: 'running', startedAt: new Date(), containerId: 'test-runtime' },
+    });
+    expect((await read()).settingsRevision).toBe(expectedSettingsRevision);
+    expect((await patch({ expectedSettingsRevision })).statusCode).toBe(422);
+    expect((await patch({ expectedSettingsRevision: 'bad', autoStart: true })).statusCode).toBe(
+      422,
+    );
+    expect((await patch({ expectedSettingsRevision, autoRestart: false })).statusCode).toBe(200);
+    const updated = await read();
+    expect(updated.settingsRevision).not.toBe(expectedSettingsRevision);
+    const oldClient = await patch({ description: 'Legacy' });
+    expect(oldClient.statusCode).toBe(200);
+    expect(oldClient.json().settingsRevision).not.toBe(updated.settingsRevision);
+    const row = await prisma.server.findUniqueOrThrow({ where: { id } });
+    await prisma.server.update({
+      where: { id },
+      data: {
+        variables: JSON.stringify({
+          ...JSON.parse(row.variables),
+          MODRINTH_LOADER: 'fabric',
+          MODRINTH_VERSION: 'Changed1',
+        }),
+      },
+    });
+    expect(
+      (
+        await patch({
+          expectedSettingsRevision: oldClient.json().settingsRevision,
+          autoStart: true,
+        })
+      ).statusCode,
+    ).toBe(409);
+  });
+
+  it('requires a live grant and never uses a restored grant to resurrect a changed secret', async () => {
+    const { id, url, patch, read } = await editor();
+    const member = await createTestUser('member');
+    const headers = authHeaders(member);
+    const grant = await prisma.serverSubuser.create({
+      data: {
+        id: newId('sub'),
+        serverId: id,
+        userId: member.id,
+        permissions: '["server.view","server.update"]',
+      },
+    });
+    const setGrant = (permissions: string) =>
+      prisma.serverSubuser.update({ where: { id: grant.id }, data: { permissions } });
+    const observed = (await app.inject({ method: 'GET', url, headers })).json();
+    const attempt = () =>
+      app.inject({
+        method: 'PATCH',
+        url,
+        headers,
+        payload: {
+          expectedSettingsRevision: observed.settingsRevision,
+          variables: { RCON_PASSWORD: 'stale' },
+        },
+      });
+    await setGrant('["server.view"]');
+    expect((await attempt()).statusCode).toBe(403);
+    expect((await app.inject({ method: 'GET', url, headers })).json()).not.toHaveProperty(
+      'settingsRevision',
+    );
+    expect((await patch({ variables: { RCON_PASSWORD: 'changed while away' } })).statusCode).toBe(
+      200,
+    );
+    await setGrant('["server.view","server.update"]');
+    expect((await read()).variables.RCON_PASSWORD).toBe(observed.variables.RCON_PASSWORD);
+    expect((await attempt()).statusCode).toBe(409);
+    const row = await prisma.server.findUniqueOrThrow({ where: { id } });
+    expect(JSON.parse(row.variables).RCON_PASSWORD).toBe('changed while away');
+  });
+});
+
 describe('admin port binding', () => {
   it('keeps RCON on loopback and the game port on every interface', async () => {
     const owner = await createTestUser('owner');

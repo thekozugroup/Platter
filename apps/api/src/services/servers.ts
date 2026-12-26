@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { lstat, mkdir } from 'node:fs/promises';
 import type { Allocation, Node as NodeRow, Prisma } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
@@ -46,6 +47,7 @@ import {
   notFound,
   validationFailed,
 } from '../lib/errors.js';
+import { constantTimeEqual } from '../lib/password.js';
 import { newId } from '../lib/ids.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import { withDataEdit } from '../lib/restore-guard.js';
@@ -306,6 +308,29 @@ export interface ServerWithAllocations extends ServerRecord {
   allocations: Allocation[];
 }
 
+// Bind edits to saved settings, including masked passwords and pack pins.
+// A plain hash would allow guesses of hidden values. Domain-separate this
+// opaque precondition from session tokens. It conveys no authority.
+function settingsRevision(row: ServerRecord): string {
+  return createHmac('sha256', config.jwtSecret)
+    .update('platter:server-settings:v1\0')
+    .update(
+      JSON.stringify([
+        row.id,
+        row.nodeId,
+        row.ownerId,
+        row.blueprintKey,
+        row.name,
+        row.description,
+        row.autoStart,
+        row.autoRestart,
+        toLimits(row),
+        row.variables,
+      ]),
+    )
+    .digest('base64url');
+}
+
 export function toServerDto(
   row: ServerWithAllocations,
   blueprint: Blueprint | null,
@@ -332,6 +357,7 @@ export function toServerDto(
     allocations: toAllocations(row.allocations, blueprint),
     connectString,
     permissions: granted,
+    ...(granted.includes('server.update') && { settingsRevision: settingsRevision(row) }),
     variables,
     redactedVariables: redacted,
     autoStart: row.autoStart,
@@ -1236,6 +1262,8 @@ function assertEditCurrent(seen: ServerRecord, row: ServerRecord, input: UpdateS
   const heap = row.blueprintKey === 'minecraft-java' && (input.variables || input.limits);
   const labels = ['name', 'description', 'autoStart', 'autoRestart'] as const;
   if (
+    (input.expectedSettingsRevision !== undefined &&
+      !constantTimeEqual(input.expectedSettingsRevision, settingsRevision(row))) ||
     seen.blueprintKey !== row.blueprintKey ||
     (input.limits && seen.nodeId !== row.nodeId) ||
     ((input.variables || heap) && seen.variables !== row.variables) ||

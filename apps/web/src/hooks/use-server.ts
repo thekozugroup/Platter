@@ -75,92 +75,53 @@ export function useServerStats(
   });
 }
 
-interface RenameContext {
-  previous: Server | undefined;
-}
+type SettingsPatch = UpdateServerRequest & { expectedSettingsRevision: string };
+type OptimisticEdit = { previous: Server; optimistic: Server | undefined } | undefined;
 
-/** Optimistic: a name is pure metadata, and a failed rename rolls back instantly. */
-export function useRenameServer(
-  serverId: string,
-): UseMutationResult<Server, Error, string, RenameContext> {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (name: string) => api.patch<Server>(`/servers/${serverId}`, { name }),
-    onMutate: async (name) => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.servers.detail(serverId) });
-      const previous = queryClient.getQueryData<Server>(queryKeys.servers.detail(serverId));
-      if (previous) {
-        queryClient.setQueryData<Server>(queryKeys.servers.detail(serverId), { ...previous, name });
-      }
-      return { previous };
-    },
-    onError: (_error, _name, context) => {
-      if (context?.previous)
-        queryClient.setQueryData(queryKeys.servers.detail(serverId), context.previous);
-    },
-    onSuccess: (server) => queryClient.setQueryData(queryKeys.servers.detail(serverId), server),
-    onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
-      // The list view shows the name too.
-      void queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
-    },
-  });
-}
-
-interface BooleanFlagContext {
-  previous: Server | undefined;
-}
-
-function useServerBooleanFlag(
-  serverId: string,
-  field: 'autoStart' | 'autoRestart',
-): UseMutationResult<Server, Error, boolean, BooleanFlagContext> {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (value: boolean) => api.patch<Server>(`/servers/${serverId}`, { [field]: value }),
-    onMutate: async (value) => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.servers.detail(serverId) });
-      const previous = queryClient.getQueryData<Server>(queryKeys.servers.detail(serverId));
-      if (previous) {
-        queryClient.setQueryData<Server>(queryKeys.servers.detail(serverId), {
-          ...previous,
-          [field]: value,
-        });
-      }
-      return { previous };
-    },
-    onError: (_error, _value, context) => {
-      if (context?.previous)
-        queryClient.setQueryData(queryKeys.servers.detail(serverId), context.previous);
-    },
-    onSuccess: (server) => queryClient.setQueryData(queryKeys.servers.detail(serverId), server),
-    onSettled: () =>
-      void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) }),
-  });
-}
-
-/** Optimistic: toggling autostart is a pure DB flag with no way to half-fail. */
-export function useSetAutoStart(serverId: string) {
-  return useServerBooleanFlag(serverId, 'autoStart');
-}
-
-/** Optimistic, for the same reason as `useSetAutoStart`. */
-export function useSetAutoRestart(serverId: string) {
-  return useServerBooleanFlag(serverId, 'autoRestart');
-}
-
-/** Everything else that can change (description, limits, variables) — not optimistic,
- *  because a limits change can fail with `insufficient_resources` and there is nothing
- *  honest to show in the meantime. */
+/** Name and startup switches update optimistically. Other settings only
+ * appear in the cache once the API has checked permissions and limits. */
 export function useUpdateServer(
   serverId: string,
-): UseMutationResult<Server, Error, UpdateServerRequest> {
+): UseMutationResult<Server, Error, SettingsPatch, OptimisticEdit> {
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (body: UpdateServerRequest) => api.patch<Server>(`/servers/${serverId}`, body),
-    onSuccess: (server) => queryClient.setQueryData(queryKeys.servers.detail(serverId), server),
-    onSettled: () =>
-      void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) }),
+  const queryKey = queryKeys.servers.detail(serverId);
+  return useMutation<Server, Error, SettingsPatch, OptimisticEdit>({
+    mutationFn: (body) => {
+      if (!body.expectedSettingsRevision) throw new Error('Refresh before saving server settings.');
+      return api.patch<Server>(`/servers/${serverId}`, body);
+    },
+    onMutate: async ({ expectedSettingsRevision, name, autoStart, autoRestart }) => {
+      if (name === undefined && autoStart === undefined && autoRestart === undefined) return;
+      await queryClient.cancelQueries({ queryKey });
+      const previous = queryClient.getQueryData<Server>(queryKey);
+      if (!previous || previous.settingsRevision !== expectedSettingsRevision) return;
+      const optimistic = queryClient.setQueryData<Server>(queryKey, {
+        ...previous,
+        ...(name !== undefined && { name }),
+        ...(autoStart !== undefined && { autoStart }),
+        ...(autoRestart !== undefined && { autoRestart }),
+      });
+      return { previous, optimistic };
+    },
+    onError: (_error, _body, context) => {
+      // A later refresh might have removed access or changed the server.
+      if (context?.optimistic && queryClient.getQueryData(queryKey) === context.optimistic) {
+        queryClient.setQueryData(queryKey, context.previous);
+      }
+    },
+    onSuccess: (server, body) => {
+      if (
+        queryClient.getQueryData<Server>(queryKey)?.settingsRevision ===
+        body.expectedSettingsRevision
+      ) {
+        queryClient.setQueryData(queryKey, server);
+      }
+    },
+    onSettled: (_server, _error, body) => {
+      void queryClient.invalidateQueries({ queryKey });
+      if (body.name !== undefined)
+        void queryClient.invalidateQueries({ queryKey: queryKeys.servers.lists });
+    },
   });
 }
 
