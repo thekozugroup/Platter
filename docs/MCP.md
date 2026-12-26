@@ -70,17 +70,17 @@ curl -s -X POST http://localhost:8080/api/v1/auth/keys \
 An empty `scopes` array means **unrestricted**: the key can do everything its owner can. That is
 almost never what you want for an agent. Grant exactly what the tools you intend to allow require:
 
-| If you want the agent to…                                          | Grant                         |
-| ------------------------------------------------------------------ | ----------------------------- |
-| See servers, blueprints, status, metrics, mods, addresses | `server.view` |
-| Read player history and Minecraft Java access flags | `players.read` |
-| Read and search logs, and diagnose crashes                         | `console.read`                |
-| Run console commands, kick, ban, whitelist                         | `console.write`               |
-| Start servers                                                      | `power.start`                 |
-| Stop, kill, or restart servers                                     | `power.stop`, `power.restart` |
-| Create servers                                                     | `server.create`               |
-| Delete servers                                                     | `server.delete`               |
-| Propose mods                                                       | `ai.use`                      |
+| If you want the agent to…                                 | Grant                         |
+| --------------------------------------------------------- | ----------------------------- |
+| See servers, blueprints, status, metrics, mods, addresses | `server.view`                 |
+| Read player history and Minecraft Java access flags       | `players.read`                |
+| Read and search logs, and diagnose crashes                | `console.read`                |
+| Run console commands, kick, ban, whitelist                | `console.write`               |
+| Start servers                                             | `power.start`                 |
+| Stop, kill, or restart servers                            | `power.stop`, `power.restart` |
+| Create servers                                            | `server.create`               |
+| Delete servers                                            | `server.delete`               |
+| Propose mods                                              | `ai.use`                      |
 
 A read-only diagnostic agent wants `server.view` + `console.read`. An agent that also suggests
 mods wants `ai.use` too — and note that `ai.use` grants _proposing_ only. Approving requires
@@ -467,7 +467,7 @@ important argument: it is the first thing the reviewer reads.
 
 | Tool                   | Arguments                                         | Scope           |
 | ---------------------- | ------------------------------------------------- | --------------- |
-| **`list_players`**     | `serverId*`                                       | `players.read`   |
+| **`list_players`**     | `serverId*`                                       | `players.read`  |
 | **`kick_player`**      | `serverId*`, `player*`, `reason`                  | `console.write` |
 | **`ban_player`**       | `serverId*`, `player*`, `reason`, `confirm`=false | `console.write` |
 | **`whitelist_player`** | `serverId*`, `player*`, `action`=`add`            | `console.write` |

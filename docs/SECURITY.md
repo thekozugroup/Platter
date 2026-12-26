@@ -229,6 +229,14 @@ Deleting an account, suspending it, or changing `JWT_SECRET` invalidates access 
 Access tokens are not individually revocable within their 15-minute window; suspension is checked
 against the database on every request, so a suspended account is refused even with a valid token.
 
+An open WebSocket console also expires with its access token. The browser
+can refresh and try again. Changes to a collaborator's access close that
+user’s console for the affected server on this panel. Account suspension,
+deletion and role changes invalidate the user’s open consoles. Platter also
+checks the database before dispatching each queued command and during the
+five-second status poll. Closing a socket discards commands still in its
+queue. It cannot recall a command already delivered to the game.
+
 ### Two-factor
 
 TOTP, SHA-1 / 6 digits / 30 seconds — not configurable, because every authenticator app assumes
@@ -504,6 +512,15 @@ ignores any paths inside it and reports only whether the release ID matches,
 differs, is missing or is unavailable. That record can be stale or edited.
 Read [Check the mods on disk](MODRINTH.md#check-the-mods-on-disk) before
 deciding whether to change anything.
+
+Platter keeps one startup record per server for the configured Modrinth
+pin. The record contains timestamps, a container identifier and fingerprints
+of the pin, Java and memory settings, and an observed loader version when
+available. It does not store console content. A running loader comparison
+requires `console.read` and the same Docker container and start time.
+Game logs are untrusted. A mod can imitate a loader message. Use the
+[comparison](MODRINTH.md#check-the-mods-on-disk) to investigate a mismatch,
+never as proof that a release is safe to run.
 
 ### The human approval gate
 

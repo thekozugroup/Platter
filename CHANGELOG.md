@@ -50,6 +50,9 @@ change behaviour — the entry will say so.
   stopping the game. The installer can omit some mods intentionally.
   A separate [installer record check](docs/MODRINTH.md#check-the-mods-on-disk)
   can flag a different release even when every required JAR matches.
+  Review the last start attempt, observed readiness and changes to Java or
+  memory settings. With console access, check the running loader against
+  the release when a matching startup log is available.
 - Use **Check storage** in Backups to find missing or unfinished files,
   archives without records and size mismatches. It works with the game online.
 - Choose **Verify archive** in Backups to check a copy without stopping
@@ -102,6 +105,11 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Require a deliberate **Create server** action. Previously, clicking Next
+  on a valid form could also create and start a server.
+- Recheck open console permissions and discard queued commands when the
+  viewer loses access. Expired console sessions now reconnect with a fresh
+  token when the browser can obtain one.
 - Check [Factorio saves](docs/DEPLOYMENT.md#factorio-saves) before
   startup. An uploaded world takes precedence over automatic generation.
   Move interrupted `.tmp.zip` files aside before restarting.
