@@ -271,7 +271,9 @@ export class MockDriver implements OrchestrationDriver {
     await Promise.resolve();
     const existing = this.containers.get(spec.serverId);
     if (existing) {
-      if (existing.running) this.finish(existing, 137, false);
+      if (existing.running || existing.restarting) {
+        throw new PlatterError('invalid_state', 'Stop the container before replacing it.');
+      }
       for (const watcher of existing.watchers) watcher(null);
       existing.watchers.clear();
       this.containers.delete(spec.serverId);

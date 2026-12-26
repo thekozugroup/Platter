@@ -397,7 +397,16 @@ export class DockerDriver implements OrchestrationDriver {
     // volume can hide the only copy of a world from the host data directory.
     await this.withContainer(spec.serverId, 'replace', async (container) => {
       gameBind(await container.inspect(), spec.dataHostPath);
-      await container.remove({ force: true, v: false });
+      // A process started outside Platter can race any earlier state check.
+      // Let the daemon arbitrate, with no retry that could kill a live game.
+      try {
+        await container.remove({ force: false, v: false });
+      } catch (error) {
+        if (statusOf(error) === 409) {
+          throw invalidState('The container is busy. Wait for it to stop before replacing it.');
+        }
+        throw error;
+      }
     });
     this.idCache.delete(spec.serverId);
     return this.create(spec);

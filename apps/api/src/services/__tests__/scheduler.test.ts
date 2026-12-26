@@ -409,6 +409,21 @@ describe('runScheduleNow', () => {
     expect(updated?.lastRunError).toMatch(/offline/i);
   });
 
+  it('records an unconfirmed stop as failed, not skipped, without replay', async () => {
+    await seedServer();
+    await lifecycle.installServer(SERVER_ID);
+    await lifecycle.startServer(SERVER_ID);
+    const driver = await getDriver(NODE_ID);
+    const stop = vi.spyOn(driver, 'stop').mockResolvedValueOnce(undefined);
+    const row = await seedSchedule({ action: 'stop' });
+    await scheduler.runScheduleNow(row.id);
+    await waitForLastRun(row.id);
+    const current = await prisma.schedule.findUniqueOrThrow({ where: { id: row.id } });
+    expect(current.lastRunStatus).toBe('failed');
+    expect(current.lastRunError).toMatch(/not confirmed a stop/i);
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
   it('does not move nextRunAt for a manual run', async () => {
     await seedServer({ status: 'offline' });
     const originalNext = new Date(Date.now() + 3_600_000);

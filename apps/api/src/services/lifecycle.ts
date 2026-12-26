@@ -255,11 +255,7 @@ export async function withStoppedServer<T>(
     }
     // The database can lag the daemon, including after an out-of-band start.
     const state = await driver.inspect(serverId);
-    if (
-      state.running ||
-      state.restarting ||
-      !['absent', 'created', 'exited'].includes(state.state)
-    ) {
+    if (!stopped(state)) {
       throw invalidState(`The server container must be stopped before changing its ${setting}.`);
     }
     const result = await stage(server);
@@ -668,7 +664,12 @@ export async function reinstallServer(
     if (cancelledOperations.has(serverId)) return;
     const server = await requireServerRow(serverId);
     const status = statusOf(server);
-    if (status === 'suspended' || status === 'deleting' || status === 'provisioning') {
+    if (
+      status === 'suspended' ||
+      status === 'deleting' ||
+      status === 'provisioning' ||
+      status === 'stopping'
+    ) {
       throw invalidState(`${server.name} is ${STATUS_WORDS[status]}, so it cannot be reinstalled.`);
     }
 
@@ -707,6 +708,8 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
   }
 
   const blueprint = await loadBlueprint(server);
+  // A stale offline row is not permission to rewrite a running game's files.
+  if (options.force) await requireStopped(driver, serverId, 'before');
   const hub = getLogHub(serverId);
 
   const assertNotCancelled = (): void => {
@@ -742,6 +745,9 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
 
     const dataDir = serverDataDir(serverId);
     await mkdir(dataDir, { recursive: true });
+    // An image pull may have taken minutes. Recheck before writing config.
+    await requireStopped(driver, serverId, 'before');
+    assertNotCancelled();
     const bound = await reconcileBindAddresses(loaded.node, blueprint.ports, loaded.allocations);
     const allocations = bound.map((row) => toServerAllocation(row, blueprint));
     const env = buildEnv(server, blueprint, allocations);
@@ -834,6 +840,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
   }
 
   await driver.assertDataMount(serverId);
+  await requireStopped(driver, serverId, 'before');
   const blueprint = await loadBlueprint(server);
   const dataDir = serverDataDir(serverId);
   await mkdir(dataDir, { recursive: true });
@@ -876,7 +883,10 @@ async function startInternal(serverId: string, message: string): Promise<void> {
         report('warn', { err: error, serverId }, 'could not stop a container a kill superseded');
       }
     }
-    const state = await driver.inspect(serverId);
+    // A kill may have seen an absent container before this start completed.
+    // Keep this row supervised until the second kill is confirmed too.
+    await setStatus(serverId, 'stopping');
+    const state = await requireStopped(driver, serverId, 'after');
     await setStatus(serverId, 'offline', {
       exitCode: state.exitCode,
       startedAt: null,
@@ -1153,7 +1163,7 @@ export async function killServer(serverId: string, actorId: string | null = null
     if (!(error instanceof PlatterError && error.code === 'not_found')) throw error;
   }
 
-  const state = await driver.inspect(serverId);
+  const state = await requireStopped(driver, serverId, 'after');
   await setStatus(serverId, wasInstalling ? 'install_failed' : 'offline', {
     exitCode: state.exitCode,
     startedAt: null,
@@ -1218,6 +1228,38 @@ export async function performPowerAction(
   }
 }
 
+function stopped(state: ContainerState): boolean {
+  return (
+    !state.running && !state.restarting && ['absent', 'created', 'exited'].includes(state.state)
+  );
+}
+
+async function requireStopped(
+  driver: OrchestrationDriver,
+  serverId: string,
+  phase: 'before' | 'after',
+): Promise<ContainerState> {
+  const state = await driver.inspect(serverId).catch((error: unknown) => {
+    if (phase === 'before') throw error;
+    report('warn', { err: error, serverId }, 'could not confirm a container exit');
+    return null;
+  });
+  if (state && stopped(state)) return state;
+
+  const message =
+    'The runtime has not confirmed a stop. Check the container and wait for it to exit before trying again.';
+  getLogHub(serverId).system(message);
+  // A stop already requested may still complete. Report a failed action,
+  // distinct from an ineligible action the scheduler can skip.
+  if (phase === 'after') {
+    // Do not let a later panel boot interpret a failed restart as a request
+    // to bring the game back up after a delayed stop finally completes.
+    await setStatus(serverId, 'stopping', { expectedStatus: 'restarting' });
+    throw new PlatterError('driver_error', message, { retryable: false });
+  }
+  throw invalidState(message);
+}
+
 interface ExitResult {
   exited: boolean;
   exitCode: number | null;
@@ -1232,7 +1274,7 @@ async function waitForExit(
   for (;;) {
     const state = await driver.inspect(serverId);
     if (!state.exists) return { exited: true, exitCode: null };
-    if (!state.running) return { exited: true, exitCode: state.exitCode };
+    if (stopped(state)) return { exited: true, exitCode: state.exitCode };
     const remaining = deadline - Date.now();
     if (remaining <= 0) return { exited: false, exitCode: null };
     await sleep(Math.min(EXIT_POLL_INTERVAL_MS, remaining));
@@ -1250,14 +1292,14 @@ async function stopInternal(serverId: string, options: StopOptions): Promise<num
 
   const state = await driver.inspect(serverId);
   if (!state.exists) return null;
-  if (!state.running) return state.exitCode;
+  if (stopped(state)) return state.exitCode;
 
   const command =
     blueprint !== null && blueprint.stop.strategy === 'command' && blueprint.features.console
       ? blueprint.stop.command
       : null;
 
-  if (command !== null && options.force !== true) {
+  if (command !== null && options.force !== true && state.running && !state.restarting) {
     // Games that only save on their own `stop` command lose the last minutes of a world to
     // a signal, so the console gets the first, time-boxed chance. The signal is still the
     // backstop below, and the runtime escalates it to SIGKILL on its own timer.
@@ -1275,8 +1317,7 @@ async function stopInternal(serverId: string, options: StopOptions): Promise<num
   }
 
   await driver.stop(serverId, { signal, timeoutSeconds });
-  const after = await driver.inspect(serverId);
-  return after.exitCode;
+  return (await requireStopped(driver, serverId, 'after')).exitCode;
 }
 
 // ---------------------------------------------------------------------------
@@ -1482,6 +1523,9 @@ async function reconcileServer(
   }
 
   let derived = deriveStatus(state, statusOf(server));
+  // A panel restart can land while the game is still saving. Its eventual
+  // exit is deliberate and must never trigger automatic crash recovery.
+  if (server.status === 'stopping' && !stopped(state)) derived = 'stopping';
   // A failed first install can leave no container at all. Calling it offline
   // would send Start down the normal boot path, which requires installedAt.
   if (server.status === 'install_failed' && !state.running && !state.restarting)
@@ -1491,6 +1535,7 @@ async function reconcileServer(
   const waitingForPack =
     derived === 'starting' && state.running && isModrinth(server) && !state.minecraftResponding;
   const waitingForFactory =
+    derived !== 'stopping' &&
     server.blueprintKey === 'satisfactory' &&
     state.running &&
     !state.restarting &&
@@ -1696,6 +1741,7 @@ async function checkLiveness(server: ServerRow, now: number): Promise<void> {
     }
 
     if (expected) {
+      if (!stopped(state)) return;
       await setStatus(fresh.id, 'offline', { exitCode: state.exitCode, startedAt: null });
       return;
     }

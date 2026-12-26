@@ -311,11 +311,20 @@ describe('image working directory and server data bind', () => {
     };
   }
 
+  it('leaves an out-of-band start intact when Docker refuses to remove the container', async () => {
+    const d = driver();
+    engine.inspect.mockResolvedValueOnce({ ...container(root), State: { Running: false } });
+    engine.remove.mockRejectedValueOnce(Object.assign(new Error('running'), { statusCode: 409 }));
+    await expect(d.recreate(spec)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(engine.remove).toHaveBeenCalledExactlyOnceWith({ force: false, v: false });
+    expect(engine.create).not.toHaveBeenCalled();
+  });
+
   it('replaces an old stopped container without overriding the image working directory', async () => {
     const d = driver();
     engine.inspect.mockResolvedValueOnce({ ...container(root), State: { Running: false } });
     await d.recreate(spec);
-    expect(engine.remove).toHaveBeenCalledWith({ force: true, v: false });
+    expect(engine.remove).toHaveBeenCalledWith({ force: false, v: false });
     const options = engine.create.mock.calls[0]![0];
     expect(options).not.toHaveProperty('WorkingDir');
     expect(options).toMatchObject({

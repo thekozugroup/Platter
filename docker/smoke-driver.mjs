@@ -55,7 +55,7 @@ const spec = {
   dataPath: '/data',
   ports: [],
   interactive: true,
-  labels: { 'sh.platter.smoke': fixture },
+  labels: { 'sh.platter.smoke': fixture, 'platter.blueprint.key': 'satisfactory' },
   limits: { memoryMb: 128, swapMb: 0, cpuCores: 0.5, ioWeight: 500, pidsLimit: 64 },
 };
 
@@ -71,12 +71,24 @@ async function expectLog(stream, content) {
   assert.fail();
 }
 
+async function expectHealth(expected) {
+  const deadline = Date.now() + 15_000;
+  do {
+    const state = await driver.inspect(serverId);
+    assert(state.running);
+    if (state.satisfactoryHealth === expected) return;
+    await sleep(200);
+  } while (Date.now() < deadline);
+  assert.fail('The synthetic health check did not change state');
+}
+
 async function start(id, message) {
   await driver.start(serverId);
   await expectLog('stdout', message);
   const state = await driver.inspect(serverId);
   assert.equal(state.id, id);
   assert(state.running);
+  assert.equal(state.satisfactoryHealth, 'pending');
   await driver.assertDataMount(serverId);
 }
 
@@ -110,10 +122,21 @@ try {
 
   process.stdout.write('Checking console input, both log streams and graceful restart\n');
   await start(first, 'first seed');
+  // Only the daemon can arbitrate a start racing a replacement. A refused
+  // replace must leave this very process available and able to save.
+  await assert.rejects(driver.recreate(spec), { code: 'invalid_state' });
+  assert.equal((await driver.inspect(serverId)).id, first);
+  process.stdout.write('Checking readiness against a changing Docker health probe\n');
   for (const line of ['A', 'B']) {
     await driver.writeStdin(serverId, line);
     await expectLog('stderr', 'saved ' + line);
+    await expectHealth(line === 'A' ? 'ready' : 'pending');
   }
+  // Docker continues reporting healthy for several failures. Platter
+  // already saw the new nonzero result and stopped reporting readiness.
+  const health = (await docker.getContainer(first).inspect()).State.Health;
+  assert.equal(health.Status, 'healthy');
+  assert.equal(health.Log.at(-1).ExitCode, 1);
   await stop('seedAB!');
 
   // Use the installed binaries, mounted storage and runtime UID. The

@@ -139,11 +139,16 @@ NODE
 
 install_panel fresh 'migration(s) have been applied'
 
-# Derive only the fixture's entrypoint from an unstarted, unconfigured
-# container. No build context, registry, panel environment or game image.
+# Reuse only the local panel image. Match the pinned Satisfactory image's
+# probe command, with a tiny marker test in place of game or network access.
 echo 'Checking a disposable console process through the real Docker driver'
-seed=$(docker create --pull=never --network none --no-healthcheck --entrypoint node \
+mkdir -m 755 "$work/steam"
+printf '%s\n' '[[ $(< /data/world) == seedA ]]' >"$work/steam/healthcheck.sh"
+chmod 644 "$work/steam/healthcheck.sh"
+seed=$(docker create --pull=never --network none --entrypoint node \
+  --health-cmd 'bash /home/steam/healthcheck.sh' --health-interval 1s --health-retries 40 \
   --label "sh.platter.smoke=$fixture" platter:ci --version)
+docker cp "$work/steam" "$seed:/home/"
 docker commit --pause=false "$seed" "$fixture_image" >/dev/null
 docker rm -v "$seed" >/dev/null
 timeout -k 5s 100s docker exec -i -w /app/apps/api "$cid" node --input-type=module - "$fixture" \

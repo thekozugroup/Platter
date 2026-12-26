@@ -525,3 +525,27 @@ it.each(['stop', 'kill'])(
     expect(await status()).toBe('offline');
   },
 );
+
+it('keeps a pending stop ahead of Satisfactory health across a panel restart', async () => {
+  const { id, driver, status } = await factory();
+  await startServer(id);
+  vi.spyOn(driver, 'stop').mockResolvedValueOnce(undefined);
+  const kill = vi.spyOn(driver, 'kill');
+  await expect(stopServer(id)).rejects.toMatchObject({ code: 'driver_error', retryable: false });
+  resetLifecycleState();
+  resetLogHubs();
+  const state = await driver.inspect(id);
+  const inspect = vi.spyOn(driver, 'inspect').mockResolvedValue({
+    ...state,
+    satisfactoryHealth: 'pending',
+  });
+  await reconcile();
+  expect(await status()).toBe('stopping');
+  inspect.mockResolvedValue({ ...state, satisfactoryHealth: 'ready' });
+  await superviseOnce();
+  expect(await status()).toBe('stopping');
+  expect(kill).not.toHaveBeenCalled();
+  inspect.mockRestore();
+  await killServer(id);
+  expect(await status()).toBe('offline');
+});

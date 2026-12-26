@@ -317,6 +317,18 @@ describe('installServer', () => {
     expect((await driver.inspect(SERVER_ID)).exists).toBe(true);
   });
 
+  it('keeps a first install retryable if the pre-write runtime inspection fails', async () => {
+    await seed();
+    const driver = await driverFor();
+    driver.failNext('inspect');
+    await expect(lifecycle.installServer(SERVER_ID)).rejects.toMatchObject({
+      code: 'driver_error',
+    });
+    expect(await statusOf()).toBe('install_failed');
+    await lifecycle.startServer(SERVER_ID);
+    expect(await statusOf()).toBe('running');
+  });
+
   it('records a failed install instead of throwing it away', async () => {
     await seed();
     const driver = await driverFor();
@@ -372,6 +384,93 @@ describe('power actions', () => {
     expect(row?.lastExitCode).toBe(0);
     expect(row?.startedAt).toBeNull();
     expect((await driver.inspect(SERVER_ID)).running).toBe(false);
+  });
+
+  it.each(['stop', 'restart', 'reinstall', 'kill'] as const)(
+    'keeps a live container out of offline and replacement after an unconfirmed %s',
+    async (action) => {
+      await lifecycle.startServer(SERVER_ID);
+      const driver = await driverFor();
+      const stop = vi.spyOn(driver, 'stop');
+      const kill = vi.spyOn(driver, 'kill');
+      if (action === 'kill') kill.mockResolvedValueOnce(undefined);
+      else stop.mockResolvedValueOnce(undefined);
+      const replace = vi.spyOn(driver, 'recreate');
+      const pull = vi.spyOn(driver, 'pullImage');
+      const failure = await caught(
+        action === 'reinstall'
+          ? lifecycle.reinstallServer(SERVER_ID)
+          : lifecycle.performPowerAction(SERVER_ID, action),
+      );
+      expect(failure).toMatchObject({ code: 'driver_error', retryable: false });
+      expect(failure.message).toMatch(/stop/i);
+      await lifecycle.superviseOnce();
+      expect(await statusOf()).toBe('stopping');
+      expect((await driver.inspect(SERVER_ID)).running).toBe(true);
+      await lifecycle.reconcile();
+      expect(await statusOf()).toBe('stopping');
+      await expect(lifecycle.reinstallServer(SERVER_ID)).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      expect(kill).toHaveBeenCalledTimes(action === 'kill' ? 1 : 0);
+      expect(replace).not.toHaveBeenCalled();
+      expect(pull).not.toHaveBeenCalled();
+      await driver.stop(SERVER_ID, { signal: 'SIGTERM', timeoutSeconds: 2 });
+      await lifecycle.superviseOnce();
+      expect(await statusOf()).toBe('offline');
+    },
+  );
+
+  it('does not rewrite files or replace a container started outside the panel', async () => {
+    const driver = await driverFor();
+    await driver.start(SERVER_ID);
+    const replace = vi.spyOn(driver, 'recreate');
+    const pull = vi.spyOn(driver, 'pullImage');
+    await expect(lifecycle.reinstallServer(SERVER_ID)).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    await expect(lifecycle.startServer(SERVER_ID)).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(replace).not.toHaveBeenCalled();
+    expect(pull).not.toHaveBeenCalled();
+    expect((await driver.inspect(SERVER_ID)).running).toBe(true);
+  });
+
+  it('does not replay a restart after losing contact while checking its stop', async () => {
+    await lifecycle.startServer(SERVER_ID);
+    const driver = await driverFor();
+    const stop = driver.stop.bind(driver);
+    vi.spyOn(driver, 'stop').mockImplementationOnce(async (...args) => {
+      await stop(...args);
+      driver.failNext('inspect');
+    });
+    const recreate = vi.spyOn(driver, 'recreate');
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { autoStart: true } });
+    await expect(lifecycle.restartServer(SERVER_ID)).rejects.toMatchObject({
+      code: 'driver_error',
+      retryable: false,
+    });
+    expect(await statusOf()).toBe('stopping');
+    expect((await lifecycle.reconcile()).started).toBe(0);
+    await lifecycle.superviseOnce();
+    expect(recreate).not.toHaveBeenCalled();
+    expect(await statusOf()).toBe('offline');
+  });
+
+  it('does not treat a restarting runtime as stopped between attempts', async () => {
+    await lifecycle.startServer(SERVER_ID);
+    const driver = await driverFor();
+    const current = await driver.inspect(SERVER_ID);
+    vi.spyOn(driver, 'inspect').mockResolvedValue({
+      ...current,
+      state: 'restarting',
+      restarting: true,
+      running: false,
+    });
+    const stop = vi.spyOn(driver, 'stop');
+    await expect(lifecycle.stopServer(SERVER_ID)).rejects.toMatchObject({ code: 'driver_error' });
+    expect(stop).toHaveBeenCalledTimes(1);
+    await lifecycle.superviseOnce();
+    expect(await statusOf()).toBe('stopping');
   });
 
   it('rejects an action the shared table does not allow, naming the status', async () => {

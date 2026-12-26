@@ -152,7 +152,7 @@ export interface OrchestrationDriver {
   /** Create the container. Fails with `conflict` if one already exists for this server. */
   create(spec: ContainerSpec): Promise<string>;
 
-  /** Create-or-replace: used when limits, ports or the image change. Preserves the volume. */
+  /** Create or replace a stopped container. Preserve its volume and refuse to kill a live game. */
   recreate(spec: ContainerSpec): Promise<string>;
 
   start(serverId: string): Promise<void>;
