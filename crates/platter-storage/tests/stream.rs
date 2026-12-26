@@ -509,6 +509,54 @@ fn conditional(f: &Files, path: &str, original: &[u8]) -> Value {
 }
 
 #[test]
+fn concurrent_editors_get_one_save_and_definite_conflicts_without_retained_files() {
+    let f = Files::new();
+    let path = f.root.join("edit.txt");
+    fs::write(&path, "old").unwrap();
+    let edit = conditional(&f, "edit.txt", b"old");
+    let mut workers: Vec<_> = (0..8).map(|_| f.start_upload(edit.clone())).collect();
+    for (index, worker) in workers.iter_mut().enumerate() {
+        let mut input = worker.stdin.take().unwrap();
+        input.write_all(&frame(&[b'0' + index as u8])).unwrap();
+        input.write_all(&[0; 4]).unwrap();
+    }
+    let mut winner = None;
+    for (index, worker) in workers.into_iter().enumerate() {
+        let output = worker.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if result["ok"] == true {
+            assert!(winner.replace(index).is_none());
+        } else {
+            assert_eq!(result["code"], "conflict", "{result}");
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("new{}", winner.unwrap())
+    );
+    f.clean();
+}
+
+#[test]
+fn competing_lock_is_bounded_and_does_not_block_independent_creates() {
+    use rustix::fs::{FlockOperation, flock};
+    let f = Files::new();
+    let path = f.root.join("edit.txt");
+    fs::write(&path, "old").unwrap();
+    let dir = File::open(&f.root).unwrap();
+    flock(&dir, FlockOperation::LockExclusive).unwrap();
+    let edit = conditional(&f, "edit.txt", b"old");
+    let refused = write(edit.clone(), b"blocked");
+    assert_eq!(refused["code"], "conflict");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+    assert_eq!(write(f.write("new.txt"), b"ok")["ok"], true);
+    drop(dir);
+    assert_eq!(write(edit, b"ready")["ok"], true);
+    f.clean();
+}
+
+#[test]
 fn text_revisions_cover_every_chunk_and_reject_a_late_edit() {
     let f = Files::new();
     fs::create_dir(f.root.join("config")).unwrap();

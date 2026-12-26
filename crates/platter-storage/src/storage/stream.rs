@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const PREVIEW: u64 = 8 * 1024 * 1024;
 const UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
@@ -289,6 +289,35 @@ fn verify_revision(root: &File, path: &Path, old: &Stat, expected: &str) -> Resu
     Ok(())
 }
 
+// Two independent workers can both pass the final stat before either
+// exchanges the file. Serialize just that publication window on the opened
+// directory. A game need not cooperate, so keep the displaced-inode check.
+// Never wait indefinitely on a directory that another process can lock.
+fn lock_publication(dir: &File) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match fs::flock(dir, fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(Errno::AGAIN | Errno::INTR) => {
+                if Instant::now() >= deadline {
+                    return Err(Error::new(
+                        "conflict",
+                        "Another process is updating this folder. Check the file before saving again.",
+                    ));
+                }
+                caller_connected()?;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => {
+                return Err(Error::new(
+                    "conflict",
+                    "The volume could not lock this folder for a safe replacement. Check filesystem locking support.",
+                ));
+            }
+        }
+    }
+}
+
 pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
     if !(1..=UPLOAD).contains(&opts.max_bytes) {
         return Err(Error::REQUEST);
@@ -375,6 +404,10 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
     if let Some(before) = &original {
         same_folder(before, &dir)?;
     }
+    // An absent target already uses an atomic, no-replace publication.
+    if previous.is_some() {
+        lock_publication(&dir)?;
+    }
     caller_connected()?;
     match (previous, existing(&dir, name, &opts)?) {
         (None, None) => {
@@ -409,6 +442,11 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
             }
         }
         _ => return Err(CHANGED),
+    }
+    // Errors above close the descriptor and release the lock automatically.
+    // Let independent saves in this directory progress during the fsync.
+    if previous.is_some() {
+        let _ = fs::flock(&dir, fs::FlockOperation::Unlock);
     }
     if dir.sync_all().is_err() {
         if previous.is_some() {
