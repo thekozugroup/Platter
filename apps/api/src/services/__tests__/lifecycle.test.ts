@@ -412,6 +412,107 @@ describe('Modrinth pack lifecycle', () => {
 
   afterAll(() => app.close());
 
+  it('keeps waiting for a slow pack past five minutes and accepts a late ready line', async () => {
+    const { id } = await create();
+    await lifecycle.installServer(id);
+    expect(
+      getLogHub(id)
+        .backlog()
+        .map((line) => line.content),
+    ).toContainEqual(expect.stringContaining('The pack installs when the server starts.'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await lifecycle.startServer(id);
+      vi.advanceTimersByTime(300_000);
+      await lifecycle.withServerLock(id, async () => {});
+      expect(await statusOf(id)).toBe('starting');
+      expect(
+        getLogHub(id)
+          .backlog()
+          .map((line) => line.content),
+      ).toContainEqual(expect.stringContaining('Still waiting for Minecraft'));
+    } finally {
+      vi.useRealTimers();
+    }
+    (await driverFor()).advance(5000);
+    await waitForStatus('running', id);
+  });
+
+  it.each(['logs', 'health', 'healthy at reboot', 'replayed log'])(
+    'resumes a pack boot on panel restart via %s',
+    async (signal) => {
+      const { id } = await create();
+      await lifecycle.startServer(id);
+      const driver = await driverFor();
+      const state = await driver.inspect(id);
+      lifecycle.resetLifecycleState();
+      resetLogHubs();
+      if (signal === 'replayed log') {
+        await prisma.server.update({ where: { id }, data: { containerId: null } });
+        driver.advance(5000);
+      }
+      let responding = signal === 'healthy at reboot';
+      vi.spyOn(driver, 'inspect').mockImplementation(async () => ({
+        ...state,
+        minecraftResponding: responding,
+      }));
+      await lifecycle.reconcile();
+      if (!responding && signal !== 'replayed log') {
+        await lifecycle.superviseOnce();
+        expect(await statusOf(id)).toBe('starting');
+        if (signal === 'logs') driver.advance(5000);
+        else {
+          responding = true;
+          await lifecycle.superviseOnce();
+        }
+      }
+      await waitForStatus('running', id);
+      expect((await row(id)).containerId).toBe(state.id);
+      const hub = getLogHub(id);
+      const messages = () =>
+        hub
+          .backlog()
+          .filter((line) => line.stream === 'system' && line.content.includes(' is ready.'));
+      const before = messages().length;
+      expect(before).toBe(signal === 'healthy at reboot' ? 0 : 1);
+      hub.append({ stream: 'stdout', content: 'Done (3.0s)! For help' });
+      await lifecycle.withServerLock(id, async () => {});
+      expect(messages()).toHaveLength(before);
+    },
+  );
+
+  it('can stop a pending pack without a later signal promoting it', async () => {
+    const { id } = await create();
+    await lifecycle.startServer(id);
+    lifecycle.resetLifecycleState();
+    resetLogHubs();
+    await lifecycle.reconcile();
+    const hub = getLogHub(id);
+    expect(await statusOf(id)).toBe('starting');
+    await lifecycle.stopServer(id);
+    hub.append({ stream: 'stdout', content: 'Done (1.2s)! For help' });
+    await lifecycle.withServerLock(id, async () => {});
+    expect(await statusOf(id)).toBe('offline');
+    expect(hub.backlog().some((line) => line.content.includes(' is ready.'))).toBe(false);
+  });
+
+  it('reinstalls a running pack without discarding the configured pin or the world', async () => {
+    const { id } = await create();
+    const driver = await driverFor();
+    await lifecycle.startServer(id);
+    driver.advance(5000);
+    await waitForStatus('running', id);
+    const before = await row(id);
+    const world = path.join(lifecycle.serverDataDir(id), 'world.dat');
+    await writeFile(world, 'world data');
+    await lifecycle.reinstallServer(id);
+    const after = await row(id);
+    expect(after.containerId).not.toBe(before.containerId);
+    expect(after.variables).toBe(before.variables);
+    expect(await readFile(world, 'utf8')).toBe('world data');
+    expect(driver.stdinWrites).toContainEqual({ serverId: id, line: 'stop' });
+  });
+
   it('requires a verified pin on create and cannot activate pack fields under another type', async () => {
     await expect(createServer(request, owner, app.log)).rejects.toMatchObject({
       code: 'forbidden',
@@ -833,6 +934,57 @@ describe('boot signals', () => {
     const driver = await driverFor();
     driver.advance(5000);
     await waitForStatus('running');
+  });
+
+  it('retains the ordinary timeout fallback for other games', async () => {
+    await seed({ blueprintKey: WATCHED.key });
+    await lifecycle.installServer(SERVER_ID);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await lifecycle.startServer(SERVER_ID);
+      vi.advanceTimersByTime(300_000);
+      await lifecycle.withServerLock(SERVER_ID, async () => {});
+      expect(await statusOf()).toBe('running');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('drops a late ready event from the previous run after a queued stop and start', async () => {
+    await seed({ blueprintKey: WATCHED.key });
+    await lifecycle.installServer(SERVER_ID);
+    await lifecycle.startServer(SERVER_ID);
+    const stop = lifecycle.stopServer(SERVER_ID);
+    const start = lifecycle.startServer(SERVER_ID);
+    getLogHub(SERVER_ID).append({ stream: 'stdout', content: 'Done (1s)!' });
+    await Promise.all([stop, start]);
+    await lifecycle.withServerLock(SERVER_ID, async () => {});
+    expect(await statusOf()).toBe('starting');
+    (await driverFor()).advance(5000);
+    await waitForStatus('running');
+  });
+
+  it('runs a single crash supervisor with a minimum interval and clears it on shutdown', async () => {
+    await seed({ autoRestart: false });
+    await lifecycle.installServer(SERVER_ID);
+    await lifecycle.startServer(SERVER_ID);
+    const driver = await driverFor();
+    driver.crash(SERVER_ID, { message: 'Stopped without logging' });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      lifecycle.startCrashSupervisor({ intervalMs: 1 });
+      lifecycle.startCrashSupervisor({ intervalMs: 1 });
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(999);
+      expect(await statusOf()).toBe('running');
+      vi.advanceTimersByTime(1);
+      await waitForStatus('crashed');
+      lifecycle.stopCrashSupervisor();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      lifecycle.stopCrashSupervisor();
+      vi.useRealTimers();
+    }
   });
 });
 

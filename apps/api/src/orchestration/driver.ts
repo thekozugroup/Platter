@@ -56,6 +56,8 @@ export interface ContainerState {
   exists: boolean;
   id: string | null;
   running: boolean;
+  /** The current Docker health probe received a Minecraft server list response. */
+  minecraftResponding?: boolean;
   /** Docker's own status word: `created`, `running`, `exited`, `paused`, … */
   state: string;
   exitCode: number | null;

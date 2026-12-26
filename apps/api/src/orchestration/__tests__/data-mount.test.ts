@@ -70,6 +70,39 @@ function expireCallers(ms: number) {
   return timeout;
 }
 
+describe('Minecraft readiness', () => {
+  const ping = "localhost:25565 : version=1.21.1 online=0 max=20 motd='private'";
+  it.each([
+    ['healthy', 0, ping, true],
+    ['healthy', 0, 'Healthcheck disabled', false],
+    ['healthy', 0, 'Java process suspended by Autopause function', false],
+    ['healthy', 1, ping, false],
+    ['starting', 0, ping, false],
+    ['unhealthy', 0, ping, false],
+  ] as const)(
+    'requires the latest successful ping (%s, %d, %s)',
+    async (status, exit, output, expected) => {
+      engine.inspect.mockResolvedValue({
+        Id: 'ctr',
+        State: {
+          Running: true,
+          Status: 'running',
+          Health: {
+            Status: status,
+            Log: [
+              { ExitCode: 0, Output: ping },
+              { ExitCode: exit, Output: output },
+            ],
+          },
+        },
+      });
+      const state = await driver().inspect(id);
+      expect(Boolean(state.minecraftResponding)).toBe(expected);
+      expect(JSON.stringify(state)).not.toContain('private');
+    },
+  );
+});
+
 describe('console deadlines', () => {
   it('does not send a stale pause after a timed out attach resolves', async () => {
     const timeout = expireCallers(5000);

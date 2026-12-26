@@ -590,10 +590,21 @@ export class DockerDriver implements OrchestrationDriver {
     }
 
     const zeroTime = '0001-01-01T00:00:00Z';
+    // itzg's mc-health also exits 0 when disabled or auto-paused. Docker can
+    // keep a healthy status after one failed ping. Only trust the latest
+    // successful mc-monitor response, and keep its raw output inside the driver.
+    const health = info.State.Health;
+    const probe = health?.Log?.at(-1);
+    const minecraftResponding =
+      info.State.Status === 'running' &&
+      health?.Status === 'healthy' &&
+      probe?.ExitCode === 0 &&
+      /:\d+ : (?:version=.* )?online=\d+ max=\d+ motd=/.test(probe.Output);
     return {
       exists: true,
       id: info.Id,
       running: info.State.Running,
+      ...(minecraftResponding ? { minecraftResponding: true } : {}),
       state: info.State.Status,
       // Docker keeps the last exit code forever; it is only meaningful once stopped.
       exitCode: info.State.Running ? null : info.State.ExitCode,

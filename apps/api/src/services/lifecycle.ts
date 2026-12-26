@@ -60,9 +60,8 @@ export { serverDataDir };
 const DEFAULT_PIDS_LIMIT = 512;
 
 /**
- * How long a boot may go without printing the blueprint's ready line before we call it
- * running anyway. A game that is up but silent is still up, and leaving it `starting`
- * forever would disable every action the UI offers.
+ * Fallback for games whose logs may omit the ready line. For Modrinth this
+ * is a reminder only, as the image may still be downloading the pack.
  */
 const BOOT_TIMEOUT_MS = 5 * 60_000;
 
@@ -115,8 +114,8 @@ let logger: FastifyBaseLogger | null = null;
 /** In-flight operations, keyed by server. Also the "is this server busy" answer. */
 const operations = new Map<string, Promise<void>>();
 
-/** Cancels the run watcher armed by the last start. */
-const runWatchers = new Map<string, () => void>();
+/** The watcher for the current boot, shared by the log stream and health checks. */
+const runWatchers = new Map<string, { cleanup: () => void; ready: () => Promise<void> }>();
 
 interface CrashRecord {
   /** Crash times inside the rolling window, oldest first. */
@@ -324,6 +323,13 @@ async function loadBlueprintOrNull(server: ServerRow): Promise<Blueprint | null>
 // The container spec
 // ---------------------------------------------------------------------------
 
+function isModrinth(server: ServerRow): boolean {
+  return (
+    server.blueprintKey === 'minecraft-java' &&
+    parseVariables(server)['TYPE']?.trim().toUpperCase() === 'MODRINTH'
+  );
+}
+
 function parseVariables(server: ServerRow): Record<string, string> {
   let parsed: unknown;
   try {
@@ -515,6 +521,8 @@ function buildSpec(
 // ---------------------------------------------------------------------------
 
 export interface StatusUpdate {
+  /** Guard a delayed boot signal against a concurrent kill outside the lock. */
+  expectedStatus?: ServerStatus;
   /** Recorded alongside the status; null clears it after a container is removed. */
   containerId?: string | null;
   exitCode?: number | null;
@@ -546,7 +554,10 @@ export async function setStatus(
 
   // updateMany rather than update: the supervisor can be mid-write when a delete lands,
   // and a P2025 thrown out of a timer callback is not a useful way to learn that.
-  const written = await prisma.server.updateMany({ where: { id: serverId }, data });
+  const written = await prisma.server.updateMany({
+    where: { id: serverId, status: update.expectedStatus },
+    data,
+  });
   if (written.count === 0) return;
 
   const hub = getLogHub(serverId);
@@ -714,7 +725,9 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
       installedAt: new Date(),
       exitCode: null,
       startedAt: null,
-      message: `${blueprint.name} is installed.`,
+      message: isModrinth(server)
+        ? `${blueprint.name} container prepared. The pack installs when the server starts.`
+        : `${blueprint.name} is installed.`,
     });
   } catch (error) {
     await setStatus(serverId, 'install_failed', { message: `Install failed: ${messageOf(error)}` });
@@ -840,7 +853,7 @@ async function startInternal(serverId: string, message: string): Promise<void> {
     return;
   }
 
-  await armRunWatcher(serverId, blueprint, driver);
+  await armRunWatcher(serverId, blueprint, driver, isModrinth(server));
 }
 
 /**
@@ -866,6 +879,7 @@ async function armRunWatcher(
   serverId: string,
   blueprint: Blueprint,
   driver: OrchestrationDriver,
+  waitForPack: boolean,
 ): Promise<void> {
   cancelRunWatcher(serverId);
 
@@ -892,16 +906,21 @@ async function armRunWatcher(
 
   const finishBoot = async (reason: 'ready' | 'timeout'): Promise<void> => {
     if (booted) return;
+    // Callers hold the server lock. Keep the next successful probe available
+    // for a retry if this write fails.
+    await promote(serverId, reason);
     booted = true;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
-    await promote(serverId, reason);
   };
 
   const finishBootDetached = (reason: 'ready' | 'timeout'): void => {
-    void finishBoot(reason).catch((error: unknown) => {
+    void withServerLock(serverId, async () => {
+      if (runWatchers.get(serverId)?.cleanup !== cleanup) return;
+      await finishBoot(reason);
+    }).catch((error: unknown) => {
       report('warn', { err: error, serverId }, 'could not promote a server to running');
     });
   };
@@ -914,9 +933,9 @@ async function armRunWatcher(
       });
     }
   });
-  runWatchers.set(serverId, cleanup);
+  runWatchers.set(serverId, { cleanup, ready: () => finishBoot('ready') });
 
-  if (blueprint.signals.ready.length === 0) {
+  if (!waitForPack && blueprint.signals.ready.length === 0) {
     // Nothing to wait for. A blueprint with no ready pattern cannot tell us when the game
     // finished booting, and being slightly early beats being `starting` forever. Awaited so
     // `startServer` resolves with the status the caller is about to read.
@@ -926,6 +945,14 @@ async function armRunWatcher(
   }
 
   timer = setTimeout(() => {
+    if (waitForPack) {
+      // Retain the subscriber and its ready pattern. A successful Minecraft
+      // ping observed by the normal supervisor can also complete this boot.
+      hub.system(
+        'Still waiting for Minecraft. Large packs can take several minutes. Check the console for download or startup errors.',
+      );
+      return;
+    }
     finishBootDetached('timeout');
   }, BOOT_TIMEOUT_MS);
   // A boot that nobody is waiting for must not hold the process open at shutdown.
@@ -935,8 +962,7 @@ async function armRunWatcher(
 }
 
 function cancelRunWatcher(serverId: string): void {
-  const cancel = runWatchers.get(serverId);
-  if (cancel) cancel();
+  runWatchers.get(serverId)?.cleanup();
 }
 
 /**
@@ -954,7 +980,7 @@ async function onCrashSignal(serverId: string, line: LogLine, watcher: () => voi
     const server = await prisma.server.findUnique({ where: { id: serverId } });
     // A restart may have replaced the container while this signal waited
     // for the lock. Only the watcher for the current run can report a crash.
-    if (runWatchers.get(serverId) !== watcher) return;
+    if (runWatchers.get(serverId)?.cleanup !== watcher) return;
     if (!server || server.suspended) return;
     if (server.status !== 'starting' && server.status !== 'running') return;
 
@@ -984,6 +1010,7 @@ async function promote(serverId: string, reason: 'ready' | 'timeout'): Promise<v
   if (!row || row.status !== 'starting') return;
 
   await setStatus(serverId, 'running', {
+    expectedStatus: 'starting',
     message:
       reason === 'ready'
         ? `${row.name} is ready.`
@@ -1412,9 +1439,11 @@ async function reconcileServer(
   // would send Start down the normal boot path, which requires installedAt.
   if (server.status === 'install_failed' && !state.running && !state.restarting)
     derived = 'install_failed';
-  // `starting` means "waiting for a ready line", and the watcher that was waiting died
-  // with the previous process. A container that is still up has had its chance to boot.
-  if (derived === 'starting' && state.running) derived = 'running';
+  // A panel restart can happen during a long pack download. Resume watching
+  // the container instead of mistaking the installer for the game.
+  const waitingForPack =
+    derived === 'starting' && state.running && isModrinth(server) && !state.minecraftResponding;
+  if (derived === 'starting' && state.running && !waitingForPack) derived = 'running';
 
   const statusChanged = derived !== server.status;
   if (statusChanged || containerId !== server.containerId) {
@@ -1427,6 +1456,13 @@ async function reconcileServer(
         ? { message: `Reconciled after a restart: ${server.name} is ${STATUS_WORDS[derived]}.` }
         : {}),
     });
+  }
+
+  // Attach only after persisting a changed container ID. Its log tail may
+  // already contain the ready line and immediately promote the server.
+  if (waitingForPack) {
+    const blueprint = await loadBlueprintOrNull(server);
+    if (blueprint) await armRunWatcher(server.id, blueprint, driver, true);
   }
 
   if (server.autoStart && derived === 'offline' && WAS_ACTIVE.includes(server.status)) {
@@ -1547,6 +1583,17 @@ async function checkLiveness(server: ServerRow, now: number): Promise<void> {
 
     const driver = await getDriver(fresh.nodeId);
     const state = await driver.inspect(fresh.id);
+    if (
+      fresh.status === 'starting' &&
+      state.running &&
+      !state.restarting &&
+      state.minecraftResponding &&
+      isModrinth(fresh)
+    ) {
+      const watcher = runWatchers.get(fresh.id);
+      if (watcher) await watcher.ready();
+      else await promote(fresh.id, 'ready');
+    }
     if (state.running || state.restarting) return;
 
     // A stop or a restart already asked for this exit; it is not a crash.
@@ -1655,7 +1702,7 @@ export function stopCrashSupervisor(): void {
 /** Drops every timer, watcher and counter this module owns. Shutdown, and tests. */
 export function resetLifecycleState(): void {
   stopCrashSupervisor();
-  for (const cancel of [...runWatchers.values()]) cancel();
+  for (const watcher of [...runWatchers.values()]) watcher.cleanup();
   runWatchers.clear();
   crashRecords.clear();
   cancelledInstalls.clear();
