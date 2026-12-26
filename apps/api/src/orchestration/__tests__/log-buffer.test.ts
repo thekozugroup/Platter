@@ -151,6 +151,79 @@ describe('a hub attached without history', () => {
     expect(hub.backlog()).toEqual(visible);
   });
 
+  it('keeps distinct output and repeated rows at the live millisecond boundary', async () => {
+    const hub = new LogHub('srv_burst');
+    const rows = [
+      line(2, 'Tick'),
+      line(2, 'Before live'),
+      { ...line(2, 'Tick'), stream: 'stderr' as const },
+      line(2, 'Tick'),
+      line(2, 'Running'),
+    ];
+    const driver = new FakeDriver({ history: rows });
+    const events: string[] = [];
+    const off = hub.subscribe((event) => {
+      if (event.type === 'line') events.push(event.line.content);
+    });
+    const readers = [hub.hydrate(driver.asDriver()), hub.hydrate(driver.asDriver())];
+    hub.append(rows[3]!);
+    hub.append(rows[4]!);
+    hub.append(line(3, 'After replay'));
+    await Promise.all(readers);
+    expect(driver.calls).toHaveLength(1);
+    expect(hub.backlog().map(({ stream, content }) => [stream, content])).toEqual(
+      [...rows, line(3, 'After replay')].map(({ stream, content }) => [stream, content]),
+    );
+    expect(events).toEqual(['Tick', 'Running', 'After replay']);
+    off();
+  });
+
+  it('permits retry with only system notices and resumes at the last game row', async () => {
+    const hub = new LogHub('srv_notices');
+    const notice = (time: number, content: string) =>
+      hub.append({ ...line(time, content), stream: 'system' });
+    notice(0, 'Starting');
+    const broken = new FakeDriver();
+    broken.streamLogs = () => {
+      throw new Error('unavailable');
+    };
+    await hub.hydrate(broken.asDriver());
+    expect(hub.hasHistory).toBe(false);
+    notice(2, 'Still waiting');
+    const driver = new FakeDriver({ history: [line(1, 'Loading'), line(3, 'Ready')] });
+    const read = hub.hydrate(driver.asDriver());
+    notice(4, 'Panel updated');
+    await read;
+    expect(hub.backlog().map((row) => row.content)).toEqual([
+      'Starting',
+      'Loading',
+      'Still waiting',
+      'Ready',
+      'Panel updated',
+    ]);
+    expect(hub.backlog().map((row) => row.seq)).toEqual([1, 2, 3, 4, 5]);
+    notice(5, 'Console reopened');
+    hub.attach({ driver: driver.asDriver() });
+    expect(driver.calls.at(-1)?.since?.getTime()).toBe(line(3, '').timestamp.getTime());
+    hub.detach();
+  });
+
+  it('keeps existing notices and live output when a long replay fills the ring', async () => {
+    const hub = new LogHub('srv_filled');
+    const history = Array.from({ length: 540 }, (_, i) => line(i + 1, String(i + 1)));
+    const driver = new FakeDriver({ history });
+    hub.append({ ...line(0, 'Starting'), stream: 'system' });
+    const read = hub.hydrate(driver.asDriver());
+    hub.append(line(540, '540'));
+    hub.append(line(541, 'New'));
+    await read;
+    const rows = hub.backlog();
+    expect(rows).toHaveLength(LIMITS.consoleScrollback);
+    expect(rows[0]?.content).toBe('Starting');
+    expect(rows[1]?.content).toBe('43');
+    expect(rows.slice(-3).map((row) => row.content)).toEqual(['539', '540', 'New']);
+  });
+
   it('wraps the history ring when the driver returns more than the requested tail', async () => {
     const hub = new LogHub('srv_many');
     const last = 'a'.repeat(LIMITS.maxConsoleLineLength - 2);

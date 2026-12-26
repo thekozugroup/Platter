@@ -28,6 +28,26 @@ function boundedContent(content: string): string {
   return text.slice(0, end) + '…';
 }
 
+// Docker timestamps have nanosecond precision. At the millisecond shared
+// by history and the live stream, discount only copies already in the ring.
+function overlapAt(rows: readonly LogLine[], cursor: string) {
+  const copies = new Map<string, number>();
+  for (const row of rows) {
+    if (row.stream === 'system' || row.timestamp !== cursor) continue;
+    const key = row.stream + '\0' + row.content;
+    copies.set(key, (copies.get(key) ?? 0) + 1);
+  }
+  return (stream: LogStream, content: string): boolean => {
+    if (!copies.size) return false;
+    const key = stream + '\0' + content;
+    const count = copies.get(key);
+    if (!count) return false;
+    if (count === 1) copies.delete(key);
+    else copies.set(key, count - 1);
+    return true;
+  };
+}
+
 /**
  * How long to wait before reopening a stream that ended by itself, and how many times.
  *
@@ -159,7 +179,7 @@ export class LogHub {
     };
 
     this.ring[(seq - 1) % CAPACITY] = line;
-    if (input.timestamp) this.lastAt = input.timestamp;
+    if (input.timestamp && input.stream !== 'system') this.lastAt = input.timestamp;
     const wrapped = input.wrapped || input.content.length > MAX_LINE;
     this.emit({ type: 'line', line, ...(wrapped && { wrapped: true }) });
     if (!wrapped) this.matchSignals(line);
@@ -250,21 +270,42 @@ export class LogHub {
     } catch {
       // A running live stream may still have a useful backlog. Allow a retry
       // when we have no history at all.
-      this.hydrated = this.stored > 0;
+      this.hydrated = this.lastAt !== null;
       return;
     }
-    this.hydrated = !signal.aborted || this.stored > 0 || total > 0;
+    this.hydrated = !signal.aborted || this.lastAt !== null || total > 0;
     if (!total) return;
 
     // Re-read after the await. The player tracker can append new live output
     // while Docker is still delivering the historical response.
     const existing = this.backlog();
     if (existing.length === CAPACITY) return;
-    const first = existing[0]?.timestamp;
-    const cut = total % tail;
-    const ordered = history.slice(cut).concat(history.slice(0, cut));
-    const earlier = first ? ordered.filter((line) => line.timestamp < first) : ordered;
-    if (earlier.length) this.rewrite([...earlier, ...existing]);
+    const first = existing.find((row) => row.stream !== 'system')?.timestamp;
+    const seen = first ? overlapAt(existing, first) : undefined;
+    // Traverse newest first. Live rows overlap the end of the replay, so
+    // for repeated messages we must keep the earliest copies in place.
+    const earlier: LogLine[] = [];
+    for (let i = 0; i < history.length && earlier.length < CAPACITY - existing.length; i++) {
+      const row = history[(total - 1 - i) % tail]!;
+      if (first && row.timestamp > first) continue;
+      if (row.timestamp === first && seen?.(row.stream, row.content)) continue;
+      earlier.push(row);
+    }
+    if (!earlier.length) return;
+
+    // Panel notices can precede, follow or interrupt the older game output.
+    // Merge around them without reordering or re-emitting any live event.
+    const merged: LogLine[] = [];
+    for (const row of existing) {
+      while (
+        earlier.length &&
+        (row.stream !== 'system' || earlier.at(-1)!.timestamp < row.timestamp)
+      ) {
+        merged.push(earlier.pop()!);
+      }
+      merged.push(row);
+    }
+    this.rewrite(merged.concat(earlier.reverse()));
   }
 
   /**
@@ -284,7 +325,7 @@ export class LogHub {
       this.stored = Math.min(this.stored + 1, CAPACITY);
       this.ring[(seq - 1) % CAPACITY] = { ...line, seq };
     }
-    const newest = kept[kept.length - 1];
+    const newest = kept.findLast((row) => row.stream !== 'system');
     if (newest) this.lastAt = new Date(newest.timestamp);
   }
 
@@ -380,15 +421,7 @@ export class LogHub {
     // Docker accepts a whole-second cursor. Skip earlier rows, then
     // discount exactly the copies already seen in the last millisecond.
     // A different message in that millisecond must still reach the game.
-    const overlap = new Map<string, number>();
-    if (since) {
-      const cursor = since.toISOString();
-      for (const row of this.backlog()) {
-        if (row.timestamp !== cursor) continue;
-        const key = row.stream + '\0' + row.content;
-        overlap.set(key, (overlap.get(key) ?? 0) + 1);
-      }
-    }
+    const seen = since ? overlapAt(this.backlog(), since.toISOString()) : undefined;
     let latest = since;
     try {
       const options = since ? { since, signal } : { tail, signal };
@@ -396,12 +429,7 @@ export class LogHub {
         if (signal.aborted) break;
         if (since && line.timestamp <= since) {
           if (line.timestamp < since) continue;
-          const key = line.stream + '\0' + boundedContent(line.content);
-          const seen = overlap.get(key) ?? 0;
-          if (seen > 0) {
-            overlap.set(key, seen - 1);
-            continue;
-          }
+          if (seen?.(line.stream, boundedContent(line.content))) continue;
         }
         latest = line.timestamp;
         this.append(line);
