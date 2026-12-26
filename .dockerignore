@@ -28,9 +28,12 @@
 **/*.db-wal
 **/*.sqlite*
 
-.env
-.env.*
+**/.env
+**/.env.*
 !.env.example
+**/.playwright
+**/blob-report
+/platter/
 
 **/*.log
 .DS_Store
