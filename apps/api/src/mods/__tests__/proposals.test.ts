@@ -46,6 +46,8 @@ const { prisma } = await import('../../db.js');
 const { resetModProviders } = await import('../registry.js');
 const { readModManifest } = await import('../install.js');
 const proposals = await import('../../services/proposals.js');
+const { withRestoreGuard } = await import('../../lib/restore-guard.js');
+const { applyResolution, removeInstalledMod } = await import('../../services/mods.js');
 
 const NODE_ID = 'nod_test';
 const OWNER_ID = 'usr_test';
@@ -305,6 +307,33 @@ describe('propose', () => {
 });
 
 describe('approve', () => {
+  it('excludes restores from approval through manifest commit, allowing retry after the restore', async () => {
+    const proposal = await propose();
+    const row = await server();
+    const busy = { code: 'invalid_state', retryable: true };
+    await withRestoreGuard(SERVER_ID, async () => {
+      await expect(proposals.approve(row, proposal.id, REVIEWER)).rejects.toMatchObject(busy);
+      await expect(
+        applyResolution(row, proposal.snapshot.resolution, {
+          actorId: OWNER_ID,
+          actorName: 'Ada',
+          proposalId: proposal.id,
+        }),
+      ).rejects.toMatchObject(busy);
+      await expect(removeInstalledMod(row, 'modrinth', 'carpet')).rejects.toMatchObject(busy);
+    });
+    expect(serveJar).not.toHaveBeenCalled();
+    expect((await proposals.getProposal(SERVER_ID, proposal.id)).status).toBe('pending');
+
+    const approval = proposals.approve(row, proposal.id, REVIEWER);
+    // The very first await in approval precedes dependency resolution and downloads.
+    await expect(withRestoreGuard(SERVER_ID, async () => undefined)).rejects.toMatchObject(busy);
+    await expect(approval).resolves.toMatchObject({ status: 'installed' });
+    await expect(
+      withRestoreGuard(SERVER_ID, () => readModManifest(SERVER_ID)),
+    ).resolves.toHaveLength(2);
+  });
+
   it('installs when nothing has changed, and records what landed', async () => {
     const proposal = await propose();
     const outcome = await proposals.approve(await server(), proposal.id, REVIEWER);

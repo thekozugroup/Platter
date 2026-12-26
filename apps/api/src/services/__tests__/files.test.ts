@@ -2,7 +2,7 @@ import { createWriteStream } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { create as tarCreate } from 'tar';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -22,6 +22,8 @@ process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
 
 const { serverDataDir } = await import('../lifecycle.js');
 const files = await import('../files.js');
+const { withDataEdit, withRestoreGuard } = await import('../../lib/restore-guard.js');
+const { parseProperties, writeServerProperties } = await import('../../minecraft/properties.js');
 
 const SERVER_ID = 'srv_test';
 
@@ -36,6 +38,61 @@ beforeEach(async () => {
 
 afterAll(async () => {
   await rm(workdir, { recursive: true, force: true });
+});
+
+describe('restore exclusion', () => {
+  const busy = { code: 'invalid_state', retryable: true };
+
+  it('refuses every file mutation while restoring, even before paths are resolved', async () => {
+    await withRestoreGuard(SERVER_ID, async () => {
+      const attempts = [
+        files.writeServerFile(SERVER_ID, 'config', 'text'),
+        files.writeServerFileStream(SERVER_ID, 'upload', Readable.from(['bytes'])),
+        files.createServerDirectory(SERVER_ID, 'world'),
+        files.renameServerPath(SERVER_ID, 'old', 'new'),
+        files.copyServerPath(SERVER_ID, 'old', 'copy'),
+        files.deleteServerPaths(SERVER_ID, ['old']),
+        files.compressServerPaths(SERVER_ID, ['old']),
+        files.extractServerArchive(SERVER_ID, 'archive.tar.gz', ''),
+        writeServerProperties(SERVER_ID, parseProperties('pvp=true')),
+        withRestoreGuard(SERVER_ID, async () => undefined),
+      ];
+      await Promise.all(attempts.map((attempt) => expect(attempt).rejects.toMatchObject(busy)));
+      expect(await readdir(root())).toEqual([]);
+      await expect(withDataEdit('srv_other', async () => 'ok')).resolves.toBe('ok');
+    });
+    await files.createServerDirectory(SERVER_ID, 'world');
+    expect(await readdir(root())).toEqual(['world']);
+  });
+
+  it('tracks concurrent uploads until the last finishes without blocking other servers', async () => {
+    const first = new PassThrough();
+    const second = new PassThrough();
+    const a = files.writeServerFileStream(SERVER_ID, 'a', first);
+    const b = files.writeServerFileStream(SERVER_ID, 'b', second);
+    const restore = (id = SERVER_ID) => withRestoreGuard(id, async () => 'done');
+    await expect(restore()).rejects.toMatchObject(busy);
+    await expect(restore('srv_other')).resolves.toBe('done');
+    first.end('a');
+    await a;
+    await expect(restore()).rejects.toMatchObject(busy);
+    second.end('b');
+    await b;
+    await expect(restore()).resolves.toBe('done');
+  });
+
+  it('releases edit and restore claims on failure', async () => {
+    await expect(files.writeServerFile(SERVER_ID, 'missing/config', 'text')).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    await expect(
+      withRestoreGuard(SERVER_ID, async () => {
+        throw new Error('bad archive');
+      }),
+    ).rejects.toThrow('bad archive');
+    await files.writeServerFile(SERVER_ID, 'config', 'valid');
+    expect(await readdir(root())).toEqual(['config']);
+  });
 });
 
 describe('path safety', () => {

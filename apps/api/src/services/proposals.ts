@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { PlatterError } from '@platter/shared';
 import { prisma } from '../db.js';
 import { conflict, notFound } from '../lib/errors.js';
+import { withDataEdit } from '../lib/restore-guard.js';
 import {
   invalidateModCaches,
   modDetailSchema,
@@ -583,6 +584,16 @@ export type ApprovalOutcome =
  * and returns what changed. Nothing is installed on a "changed" or "blocked" outcome.
  */
 export async function approve(
+  server: ServerRecord,
+  id: string,
+  options: ApproveOptions,
+): Promise<ApprovalOutcome> {
+  // A restore between resolving dependencies and writing the jars would make the
+  // reviewed plan stale. Keep the same tree through the final manifest update.
+  return withDataEdit(server.id, () => approveOnCurrentFiles(server, id, options));
+}
+
+async function approveOnCurrentFiles(
   server: ServerRecord,
   id: string,
   options: ApproveOptions,

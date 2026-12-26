@@ -15,6 +15,7 @@ import { getLogHub } from '../orchestration/log-buffer.js';
 import { recordAudit } from './audit.js';
 import { serverDataDir } from '../lib/paths.js';
 import { getBlueprint } from './blueprints.js';
+import { withRestoreGuard } from '../lib/restore-guard.js';
 import { sendCommand, stopServerHeldLock, withServerLock } from './lifecycle.js';
 
 /**
@@ -567,45 +568,47 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
    * crash supervisor's auto-restart or a second operator could boot the game onto a
    * directory that had just been emptied and was being repopulated one file at a time.
    */
-  return withServerLock(row.serverId, async () => {
-    const server = await prisma.server.findUnique({ where: { id: row.serverId } });
-    if (!server) throw notFound('server');
+  return withServerLock(row.serverId, () =>
+    withRestoreGuard(row.serverId, async () => {
+      const server = await prisma.server.findUnique({ where: { id: row.serverId } });
+      if (!server) throw notFound('server');
 
-    if (server.suspended) {
-      throw invalidState(
-        `${server.name} is suspended, so this backup cannot be restored right now.`,
+      if (server.suspended) {
+        throw invalidState(
+          `${server.name} is suspended, so this backup cannot be restored right now.`,
+        );
+      }
+
+      let stoppedServer = false;
+      if (RESTORE_STOPS.includes(server.status)) {
+        getLogHub(row.serverId).system(`Stopping ${server.name} to restore backup "${row.name}"…`);
+        // The held-lock form: `stopServer` would queue behind the lock we are holding.
+        await stopServerHeldLock(row.serverId, options.actorId ?? null);
+        stoppedServer = true;
+      } else if (!RESTORE_READY.includes(server.status)) {
+        throw invalidState(`${server.name} is busy, so this backup cannot be restored right now.`);
+      }
+
+      const dataDir = serverDataDir(row.serverId);
+      await mkdir(dataDir, { recursive: true });
+      if (options.truncate) await emptyDirectory(dataDir);
+
+      try {
+        await pipeline(
+          createReadStream(backupArchivePath(row.serverId, row.id)),
+          tarExtract({ cwd: dataDir, strict: true }),
+        );
+      } catch (error) {
+        throw internal('Could not extract that backup onto the server.', error);
+      }
+
+      getLogHub(row.serverId).system(
+        `Restored from backup "${row.name}"${options.truncate ? ' (existing files were removed first)' : ''}.`,
       );
-    }
 
-    let stoppedServer = false;
-    if (RESTORE_STOPS.includes(server.status)) {
-      getLogHub(row.serverId).system(`Stopping ${server.name} to restore backup "${row.name}"…`);
-      // The held-lock form: `stopServer` would queue behind the lock we are holding.
-      await stopServerHeldLock(row.serverId, options.actorId ?? null);
-      stoppedServer = true;
-    } else if (!RESTORE_READY.includes(server.status)) {
-      throw invalidState(`${server.name} is busy, so this backup cannot be restored right now.`);
-    }
-
-    const dataDir = serverDataDir(row.serverId);
-    await mkdir(dataDir, { recursive: true });
-    if (options.truncate) await emptyDirectory(dataDir);
-
-    try {
-      await pipeline(
-        createReadStream(backupArchivePath(row.serverId, row.id)),
-        tarExtract({ cwd: dataDir, strict: true }),
-      );
-    } catch (error) {
-      throw internal('Could not extract that backup onto the server.', error);
-    }
-
-    getLogHub(row.serverId).system(
-      `Restored from backup "${row.name}"${options.truncate ? ' (existing files were removed first)' : ''}.`,
-    );
-
-    return { stoppedServer };
-  });
+      return { stoppedServer };
+    }),
+  );
 }
 
 export async function restoreBackup(

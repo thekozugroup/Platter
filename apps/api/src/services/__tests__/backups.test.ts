@@ -1,6 +1,7 @@
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { withDataEdit } from '../../lib/restore-guard.js';
 import { testPaths } from '../../test/setup.js';
 import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
 import type * as Blueprints from '../blueprints.js';
@@ -307,6 +308,20 @@ describe('deleting a server', () => {
 // =======================================================================================
 
 describe('restoring a backup', () => {
+  it('keeps a busy backup available for retry when a file edit overlaps the restore', async () => {
+    await seedServer();
+    const row = await backups.createBackup(SERVER_ID);
+    expect(await settle(row.id)).toBe('completed');
+    await expect(
+      withDataEdit(SERVER_ID, () => backups.restoreBackup(row.id, { truncate: true })),
+    ).rejects.toMatchObject({
+      code: 'invalid_state',
+      retryable: true,
+    });
+    expect((await backups.getBackup(row.id)).status).toBe('completed');
+    await expect(backups.restoreBackup(row.id)).resolves.toMatchObject({ stoppedServer: false });
+  });
+
   it('puts the archived files back', async () => {
     await seedServer();
     const row = await backups.createBackup(SERVER_ID);

@@ -1,6 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { serverDataDir } from '../lib/paths.js';
+import { withDataEdit } from '../lib/restore-guard.js';
 
 /**
  * `server.properties`, read and written without disturbing anything Platter did not change.
@@ -655,5 +656,7 @@ export async function readServerProperties(serverId: string): Promise<Properties
 }
 
 export async function writeServerProperties(serverId: string, file: PropertiesFile): Promise<void> {
-  await writeFile(serverPropertiesPath(serverId), file.toString(), 'utf8');
+  await withDataEdit(serverId, () =>
+    writeFile(serverPropertiesPath(serverId), file.toString(), 'utf8'),
+  );
 }

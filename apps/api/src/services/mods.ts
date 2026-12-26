@@ -3,6 +3,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import { PlatterError, type Blueprint } from '@platter/shared';
 import { minecraftModTarget, parseMinecraftVersion } from '../blueprints/index.js';
 import { internal, notFound } from '../lib/errors.js';
+import { withDataEdit } from '../lib/restore-guard.js';
 import {
   forgetInstalledMod,
   installModFile,
@@ -404,7 +405,15 @@ export async function applyResolution(
   if (!resolution.installable) {
     throw new PlatterError('conflict', 'That plan has unresolved problems and was not installed.');
   }
+  // Keep the jars, manifest updates and superseded-file cleanup on the same tree.
+  return withDataEdit(server.id, () => installResolution(server, resolution, options));
+}
 
+async function installResolution(
+  server: ServerRecord,
+  resolution: Resolution,
+  options: ApplyOptions,
+): Promise<InstalledMod[]> {
   const previous = new Map(
     (await readModManifest(server.id)).map(
       (mod) => [modKey(mod.source, mod.projectId), mod] as const,
@@ -465,14 +474,16 @@ export async function removeInstalledMod(
   source: ModSource,
   ref: string,
 ): Promise<InstalledMod> {
-  const manifest = await readModManifest(server.id);
-  const match = manifest.find(
-    (mod) => mod.source === source && (mod.projectId === ref || mod.slug === ref),
-  );
-  if (!match) throw notFound('installed mod');
+  return withDataEdit(server.id, async () => {
+    const manifest = await readModManifest(server.id);
+    const match = manifest.find(
+      (mod) => mod.source === source && (mod.projectId === ref || mod.slug === ref),
+    );
+    if (!match) throw notFound('installed mod');
 
-  const removed = await forgetInstalledMod(server.id, source, match.projectId);
-  if (!removed) throw notFound('installed mod');
-  await removeModFile(server.id, removed.target, removed.filename);
-  return removed;
+    const removed = await forgetInstalledMod(server.id, source, match.projectId);
+    if (!removed) throw notFound('installed mod');
+    await removeModFile(server.id, removed.target, removed.filename);
+    return removed;
+  });
 }

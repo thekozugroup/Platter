@@ -24,6 +24,7 @@ import {
   type ListFilesResponse,
 } from '@platter/shared';
 import { serverDataDir } from '../lib/paths.js';
+import { withDataEdit } from '../lib/restore-guard.js';
 import { alreadyExists, badRequest, conflict, internal, notFound } from '../lib/errors.js';
 
 // Not exported by `packages/shared` alongside its schema (unlike `ListFilesResponse`) — the
@@ -404,6 +405,13 @@ export async function getServerFileForDownload(
 // Writing — atomic so a crash mid-save never truncates a config file
 // ---------------------------------------------------------------------------
 
+/** Claim before resolving even the first path, which may point into a different tree after a restore. */
+function fileEdit<Args extends unknown[], Result>(
+  edit: (serverId: string, ...args: Args) => Promise<Result>,
+): (serverId: string, ...args: Args) => Promise<Result> {
+  return (serverId, ...args) => withDataEdit(serverId, () => edit(serverId, ...args));
+}
+
 async function atomicWrite(
   targetAbsolute: string,
   write: (tempPath: string) => Promise<void>,
@@ -431,7 +439,8 @@ async function assertWritableFileTarget(resolved: ResolvedServerPath): Promise<v
   }
 }
 
-export async function writeServerFile(
+export const writeServerFile = fileEdit(writeTextFile);
+async function writeTextFile(
   serverId: string,
   relPath: string,
   content: string,
@@ -452,23 +461,29 @@ export async function writeServerFileStream(
   relPath: string,
   stream: Readable & { truncated?: boolean },
 ): Promise<FileEntry> {
-  const resolved = await resolveServerPath(serverId, relPath);
-  await assertWritableFileTarget(resolved);
-
-  await atomicWrite(resolved.absolute, async (temp) => {
-    await pipeline(stream, createWriteStream(temp));
-    if (stream.truncated) {
-      throw new PlatterError('payload_too_large', 'That file is larger than the upload limit.');
-    }
+  return withDataEdit(serverId, async () => {
+    const resolved = await resolveServerPath(serverId, relPath);
+    await assertWritableFileTarget(resolved);
+    await atomicWrite(resolved.absolute, async (temp) => {
+      await pipeline(stream, createWriteStream(temp));
+      if (stream.truncated) {
+        throw new PlatterError('payload_too_large', 'That file is larger than the upload limit.');
+      }
+    });
+    return buildEntry(resolved);
+  }).catch((error: unknown) => {
+    // Multipart must consume the part even when the guard refused it before piping.
+    if (!stream.destroyed) stream.resume();
+    throw error;
   });
-  return buildEntry(resolved);
 }
 
 // ---------------------------------------------------------------------------
 // Directories, rename, copy, delete
 // ---------------------------------------------------------------------------
 
-export async function createServerDirectory(serverId: string, relPath: string): Promise<FileEntry> {
+export const createServerDirectory = fileEdit(createDirectory);
+async function createDirectory(serverId: string, relPath: string): Promise<FileEntry> {
   const resolved = await resolveServerPath(serverId, relPath);
   // The root always exists, so this also catches an attempt to "create" it.
   if (resolved.exists) throw alreadyExists('file or folder');
@@ -482,11 +497,8 @@ export async function createServerDirectory(serverId: string, relPath: string): 
   return buildEntry(resolved);
 }
 
-export async function renameServerPath(
-  serverId: string,
-  from: string,
-  to: string,
-): Promise<FileEntry> {
+export const renameServerPath = fileEdit(renamePath);
+async function renamePath(serverId: string, from: string, to: string): Promise<FileEntry> {
   // Same rule as delete: renaming a shortcut moves the shortcut, not what it points at.
   const link = await resolveLinkItself(serverId, from);
   const source = link ?? (await resolveSourceForRename(serverId, from));
@@ -514,11 +526,8 @@ async function resolveSourceForRename(
   return src;
 }
 
-export async function copyServerPath(
-  serverId: string,
-  from: string,
-  to: string,
-): Promise<FileEntry> {
+export const copyServerPath = fileEdit(copyPath);
+async function copyPath(serverId: string, from: string, to: string): Promise<FileEntry> {
   const src = await resolveServerPath(serverId, from);
   if (!src.exists) throw notFound('file or folder');
 
@@ -539,7 +548,8 @@ export async function copyServerPath(
   return buildEntry(dst);
 }
 
-export async function deleteServerPaths(
+export const deleteServerPaths = fileEdit(deletePaths);
+async function deletePaths(
   serverId: string,
   relPaths: readonly string[],
 ): Promise<{ deleted: string[] }> {
@@ -581,7 +591,8 @@ function defaultArchiveName(firstRelative: string): string {
   return posixJoin(dir, `archive-${stamp}.tar.gz`);
 }
 
-export async function compressServerPaths(
+export const compressServerPaths = fileEdit(compressPaths);
+async function compressPaths(
   serverId: string,
   relPaths: readonly string[],
   destination?: string,
@@ -638,7 +649,8 @@ function tooLargeError(maxTotalBytes: number): PlatterError {
   );
 }
 
-export async function extractServerArchive(
+export const extractServerArchive = fileEdit(extractArchive);
+async function extractArchive(
   serverId: string,
   relPath: string,
   destinationRelPath: string,
