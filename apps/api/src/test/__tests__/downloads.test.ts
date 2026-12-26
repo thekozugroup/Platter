@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
@@ -119,6 +120,56 @@ it.each([file, backup])(
     expect((await consume(ticket)).statusCode).toBe(204);
   },
 );
+
+it('refuses same-length damage before handing a small backup to the browser', async () => {
+  const archive = join(serverBackupDir(serverId), id + '.tar.gz');
+  const checksum = createHash('sha256').update(bytes).digest('hex');
+  await prisma.backup.update({ where: { id }, data: { checksum } });
+  try {
+    expect((await consume(await grant(backup, {}))).rawPayload).toEqual(bytes);
+    await writeFile(archive, Buffer.alloc(bytes.length));
+    const direct = await app.inject({ url: backup, headers });
+    expect(direct.statusCode).toBe(409);
+    expect(direct.headers['content-disposition']).toBeUndefined();
+    const ticket = await grant(backup, {});
+    expect((await consume(ticket)).statusCode).toBe(204);
+    expect((await status(ticket)).json()).toEqual({ state: 'failed' });
+  } finally {
+    await writeFile(archive, bytes);
+    await prisma.backup.update({ where: { id }, data: { checksum: null } });
+  }
+});
+
+it('interrupts a large damaged archive before HTTP clients can receive the promised length', async () => {
+  // Injection buffers the entire reply. Exercise actual HTTP framing and
+  // cancellation on loopback, with a synthetic file and the native worker.
+  const base = await app.listen({ host: '127.0.0.1', port: 0 });
+  const data = Buffer.alloc(2 * 1024 * 1024, 0x32);
+  const archive = join(serverBackupDir(serverId), id + '.tar.gz');
+  const checksum = createHash('sha256').update(data).digest('hex');
+  const url = base + backup;
+  await prisma.backup.update({ where: { id }, data: { checksum, sizeBytes: BigInt(data.length) } });
+  try {
+    await writeFile(archive, data);
+    const interrupted = await fetch(url, { headers });
+    await interrupted.body!.cancel();
+    const good = await fetch(url, { headers });
+    expect(good.headers.get('content-length')).toBe(String(data.length));
+    expect(Buffer.from(await good.arrayBuffer()).equals(data)).toBe(true);
+    data[data.length - 1] = 0;
+    await writeFile(archive, data);
+    const damaged = await fetch(url, { headers });
+    expect(damaged.status).toBe(200);
+    expect(damaged.headers.get('content-length')).toBe(String(data.length));
+    await expect(damaged.arrayBuffer()).rejects.toThrow();
+  } finally {
+    await writeFile(archive, bytes);
+    await prisma.backup.update({
+      where: { id },
+      data: { checksum: null, sizeBytes: BigInt(bytes.length) },
+    });
+  }
+});
 
 it('requires JWT, keeps API keys on GET, and refuses a cross-site form even with a live proof', async () => {
   const key = generateApiKey();

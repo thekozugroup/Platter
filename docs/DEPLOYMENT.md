@@ -524,6 +524,14 @@ archive structure and the server's current disk limit. Free space, conflicts
 during a merge and the game's ability to load the world still need separate
 checks. Test a restore on an isolated copy before relying on it.
 
+**Downloading a copy**. If the backup has a recorded SHA-256, Platter
+checks the bytes during transfer. A damaged archive can fail before
+the download starts or partway through. Check the browser’s download
+list, discard any partial copy and use **Verify archive** before retrying.
+For an older archive with no checksum, keep the original until you have
+checked your copy independently. A malformed recorded checksum blocks
+the download.
+
 For an API check, send an empty object to
 `POST /api/v1/servers/:serverId/backups/:id/verify` with `backups.read`
 on that server. The response includes `verifiedAt`, `entries` and expanded
@@ -695,7 +703,10 @@ Check these settings before moving players to the new address.
 A successful handoff starts the browser's download manager. Use it to check
 progress or cancel a transfer. If the panel cannot confirm a handoff, check
 the downloads list before retrying. An authenticated API client can still
-use the existing file and backup GET routes.
+use the existing file and backup GET routes. Require the full declared
+`Content-Length` before accepting the copy. For a large backup, a failed
+checksum check can cut a stream short after HTTP 200. Preserve the
+original length through every proxy.
 
 ### nginx
 

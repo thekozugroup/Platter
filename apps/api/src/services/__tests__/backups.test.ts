@@ -463,6 +463,32 @@ describe('read-only backup checks', () => {
     await expect(backups.verifyBackup(SERVER_ID, id)).rejects.toMatchObject({ code: 'conflict' });
   });
 
+  it('checks a download against its recorded digest without losing the original or changing history', async () => {
+    const { id, file } = await archived();
+    const row = await backups.getBackup(id);
+    const damaged = await readFile(file);
+    damaged[damaged.length - 1] = damaged[damaged.length - 1]! ^ 1;
+    await writeFile(file, damaged);
+    await expect(backups.getBackupDownload(SERVER_ID, id)).rejects.toMatchObject({
+      code: 'conflict',
+      message: expect.stringMatching(/checksum/),
+    });
+    expect(await backups.getBackup(id)).toEqual(row);
+    expect(await readFile(file)).toEqual(damaged);
+    await prisma.backup.update({ where: { id }, data: { sizeBytes: 2n ** 53n } });
+    await expect(backups.getBackupDownload(SERVER_ID, id)).rejects.toMatchObject({
+      code: 'conflict',
+      message: expect.stringMatching(/size/),
+    });
+    await prisma.backup.update({
+      where: { id },
+      data: { checksum: 'invalid', sizeBytes: row.sizeBytes },
+    });
+    await expect(backups.getBackupDownload(SERVER_ID, id)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+  });
+
   it('streams the opened archive through a rename and refuses changed length before sending headers', async () => {
     const { id, file } = await archived();
     const original = await readFile(file);

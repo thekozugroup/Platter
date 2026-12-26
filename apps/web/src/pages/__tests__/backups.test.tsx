@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Backup } from '@platter/shared';
 import { api, ApiError } from '@/lib/api-client';
 import { createQueryClient, queryKeys } from '@/lib/query';
+import { toast } from '@/components/ui/toast';
+import * as downloads from '@/lib/download';
 import { BackupsPage } from '@/pages/server/BackupsPage';
 
 const scope = vi.hoisted(() => ({
@@ -436,6 +438,31 @@ describe('Archive verification', () => {
     expect(screen.queryByText(/entries/)).toBeNull();
   });
 
+  it.each([
+    [ready, false, 'info', /If the download stops early.*Verify archive/],
+    [ready, true, 'error', /could not start.*Verify archive/i],
+    [archive(), false, 'info', /no checksum/],
+  ] as const)(
+    'explains the browser handoff and a possible interruption %#',
+    async (row, fail, type, description) => {
+      const transfer = vi.spyOn(downloads, 'startDownload');
+      if (fail) transfer.mockRejectedValue(new Error('Could not start the download.'));
+      else transfer.mockResolvedValue();
+      const { user } = setup([read], [row]);
+      const trigger = await actions();
+      await user.click(trigger);
+      const menu = await activeMenu(trigger);
+      vi.mocked(toast.create).mockClear();
+      await user.click(menu.getByRole('menuitem', { name: 'Download the archive' }));
+      await waitFor(() =>
+        expect(toast.create).toHaveBeenCalledWith(
+          expect.objectContaining({ type, description: expect.stringMatching(description) }),
+        ),
+      );
+      expect(transfer).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('explains legacy backups and never offers verification without a usable checksum', async () => {
     const { user, post } = setup(
       [read],
@@ -451,7 +478,9 @@ describe('Archive verification', () => {
       const trigger = await actions(id);
       await user.click(trigger);
       const menu = await activeMenu(trigger);
-      expect(menu.getByRole('menuitem', { name: /Download/ })).toBeVisible();
+      const download = menu.getByRole('menuitem', { name: /Download/ });
+      expect(download).toBeVisible();
+      if (id === 'bad') expect(download).toHaveAttribute('data-disabled');
       expect(menu.queryByRole('menuitem', { name: 'Verify archive' })).toBeNull();
       await dismiss(user, trigger);
     }

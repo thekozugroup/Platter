@@ -105,7 +105,10 @@ change behaviour — the entry will say so.
   size. Restores also check the archive against the server's disk limit
   before stopping a running game.
 - Download worlds and backups through the browser's download manager. The
-  panel no longer buffers the entire file in JavaScript.
+  panel no longer buffers the entire file in JavaScript. For backups with
+  a saved checksum, Platter checks the bytes in transit. Discard any
+  partial download and [verify the archive](docs/DEPLOYMENT.md#check-a-server-backup)
+  before retrying.
 - Check individual mods in batches. Platter reports unavailable releases
   and lets you continue past the first 60 installed mods.
 - Prepare files before a server's first start. Search and page large directories,

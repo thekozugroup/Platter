@@ -371,10 +371,22 @@ function ServerBackups() {
                   onDelete={() => setDeleteId(backup.id)}
                   onDownload={() =>
                     download.mutate(backup.id, {
+                      // Handoff confirms only that the browser can begin.
+                      // A damaged archive can still end the transfer early.
+                      onSuccess: () =>
+                        toast.create({
+                          title: 'Check your browser’s downloads for progress',
+                          description: canVerify(backup)
+                            ? 'If the download stops early, choose Verify archive before retrying.'
+                            : 'This backup has no checksum. Keep the original until you check your copy.',
+                          type: 'info',
+                        }),
                       onError: (cause: unknown) =>
                         toast.create({
                           title: 'Could not download the backup',
-                          description: errorMessage(cause),
+                          description: canVerify(backup)
+                            ? errorMessage(cause) + ' Use Verify archive to check the backup.'
+                            : errorMessage(cause),
                           type: 'error',
                         }),
                     })
@@ -525,6 +537,8 @@ function BackupRow({
   const trigger = useRef<HTMLButtonElement>(null);
   const check = verification.result(backup);
   const checking = check === 'pending';
+  const invalidChecksum =
+    backup.status === 'completed' && backup.checksum !== null && !canVerify(backup);
   // A completed check can remove Cancel while it still owns keyboard focus.
   const cancelRef = useCallback((button: HTMLButtonElement | null) => {
     if (button)
@@ -685,7 +699,9 @@ function BackupRow({
           </>
         ) : backup.status === 'completed' ? (
           <p className="text-caption text-label-secondary">
-            Verification unavailable. This archive has no usable checksum.
+            {invalidChecksum
+              ? 'Verification unavailable. The recorded checksum is invalid, so downloads are blocked.'
+              : 'Verification unavailable. This archive has no usable checksum.'}
           </p>
         ) : null}
 
@@ -781,7 +797,7 @@ function BackupRow({
           </MenuTrigger>
           <MenuContent className="w-60 max-w-[calc(100vw-2rem)] [&_[role=menuitem]]:min-h-11 [&_[role=menuitem]]:whitespace-normal">
             <MenuItem
-              disabled={backup.status !== 'completed' || downloadPending}
+              disabled={backup.status !== 'completed' || invalidChecksum || downloadPending}
               onClick={onDownload}
               value="download"
             >

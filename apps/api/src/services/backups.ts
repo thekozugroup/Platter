@@ -628,11 +628,19 @@ export async function getBackupDownload(serverId: string, id: string, signal?: A
 
   // Publish the length and bytes of one open descriptor. Rotation or a
   // rename between the HTTP headers and body cannot select a new archive.
+  // Only legacy records with no stored digest use the ordinary download.
+  // A malformed record must never silently disable the integrity check.
+  if (row.checksum !== null && !/^[a-f0-9]{64}$/i.test(row.checksum))
+    throw conflict('The recorded backup checksum is invalid. Check the backup record.');
+  const sizeBytes = row.sizeBytes === null ? null : Number(row.sizeBytes);
+  if (sizeBytes !== null && (sizeBytes < 0 || !Number.isSafeInteger(sizeBytes)))
+    throw conflict('The recorded backup size is invalid. Check the backup record.');
   const download = await readNativeFile(
     serverBackupDir(serverId),
     `${row.id}.tar.gz`,
     null,
     signal,
+    row.checksum === null ? 'download' : { checksum: row.checksum, sizeBytes },
   );
   if (row.sizeBytes !== null && BigInt(download.sizeBytes) !== row.sizeBytes) {
     download.stream.destroy();

@@ -735,6 +735,15 @@ directory on a supported local filesystem. For rotation and deletion, it
 opens each directory without following links and removes only a regular,
 single-link archive inside the opened backup directory.
 
+For downloads with a stored SHA-256, the worker checks the bytes from
+the same open file it streams. It holds back the last 64 KiB until the
+digest matches. Smaller archives fit in this buffer and can fail before
+the response starts. For larger archives the browser may receive part of
+the file. A short transfer is a failed download. An archive with no
+stored digest can still be downloaded without this check. Run
+[Verify archive](DEPLOYMENT.md#check-a-server-backup) for a full check
+of the archive structure and contents.
+
 A checksum detects damage. An attacker who can replace the archive and the database can replace
 the recorded checksum too. Maintain an independent, access-controlled copy.
 If an interruption leaves a `.platter-restore-*` directory, inspect both trees

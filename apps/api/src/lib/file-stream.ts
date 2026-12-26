@@ -138,7 +138,11 @@ export async function readNativeFile(
   path: string,
   maxBytes: number | null,
   signal?: AbortSignal,
-  purpose: 'download' | 'internal' | 'editor' = 'download',
+  purpose:
+    | 'download'
+    | 'internal'
+    | 'editor'
+    | { checksum: string; sizeBytes: number | null } = 'download',
 ) {
   const release = await (purpose === 'internal' ? internalReads : reads).acquire(signal);
   let job: Job;
@@ -152,9 +156,11 @@ export async function readNativeFile(
   const { child, done, stop, progress } = job;
   try {
     const editor = purpose === 'editor';
-    child.stdin.end(
-      JSON.stringify({ op: editor ? 'editor' : 'read', root, path, maxBytes }) + '\n',
-    );
+    const request =
+      typeof purpose === 'object'
+        ? { op: 'readbackup', root, path, checksum: purpose.checksum, sizeBytes: purpose.sizeBytes }
+        : { op: editor ? 'editor' : 'read', root, path, maxBytes };
+    child.stdin.end(JSON.stringify(request) + '\n');
     const chunks: AsyncIterableIterator<Buffer> = child.stdout[Symbol.asyncIterator]();
     const { data, rest } = await header(chunks, readSchema);
     const expected = Math.min(maxBytes ?? data.sizeBytes, data.sizeBytes);
