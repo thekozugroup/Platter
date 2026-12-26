@@ -94,7 +94,22 @@ jobs:
           mkdir "$volume" "$PLATTER_TEST_MOUNT_ROOT/srv_local"
           hdiutil create -quiet -size 32m -fs HFS+ -volname PlatterProbe "$image"
           hdiutil attach -nobrowse -mountpoint "$volume" "$image"
-          trap 'hdiutil detach "$volume"' EXIT
+          # A macOS background process may briefly hold this freshly mounted
+          # volume. Retry only EBUSY, never force-eject or mask a failed test.
+          detach_probe_volume() {
+            local delay result
+            for delay in 1 2 4 8; do
+              if hdiutil detach "$volume"; then
+                return 0
+              else
+                result=$?
+              fi
+              if (( result != 16 )); then return "$result"; fi
+              sleep "$delay"
+            done
+            hdiutil detach "$volume"
+          }
+          trap detach_probe_volume EXIT
           cargo +1.88.0 test --locked -p platter-storage --test packjars -- --ignored --exact refuse_mounted_server
 
   e2e:
