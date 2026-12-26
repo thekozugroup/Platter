@@ -71,6 +71,13 @@ const errorHandlerPlugin: FastifyPluginAsync = async (app) => {
   app.setErrorHandler((error: FastifyError, request, reply) => {
     const requestId = request.id;
 
+    // Search and registry calls are cancelled as soon as the client moves
+    // on. Only suppress aborts on a closed connection, never a live timeout.
+    if (error.name === 'AbortError' && (request.raw.aborted || reply.raw.destroyed)) {
+      reply.hijack();
+      return;
+    }
+
     // Schema validation on the way in: the client sent something we can describe precisely.
     if (hasZodFastifySchemaValidationErrors(error)) {
       const details: Record<string, string[]> = {};

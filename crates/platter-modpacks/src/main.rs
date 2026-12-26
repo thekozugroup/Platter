@@ -1,5 +1,13 @@
 //! One JSON request per process. The parent owns HTTP, authorization and server
 //! mutations. This process never downloads a pack or handles server credentials.
+//!
+//! The envelope contains either a search response or project and versions
+//! from the Modrinth v2 API. Detail accepts an optional requestedVersion
+//! (a link's exact ID or unique number). Its match is always first in the
+//! returned list of at most 200 eligible versions. currentVersion identifies
+//! the installed line independently and never selects a substitute on error.
+//! Pin requires an exact ID. Only legacy creation may opt into release numbers
+//! or leave the selection blank to resolve a stable release.
 mod catalog;
 mod selection;
 
@@ -34,6 +42,7 @@ struct Request<'a> {
     game_version: Option<String>,
     loader: Option<String>,
     current_version: Option<String>,
+    requested_version: Option<String>,
     version_id: Option<String>,
     #[serde(default)]
     legacy: bool,
@@ -65,7 +74,7 @@ impl Error {
 type Result<T> = std::result::Result<T, Error>;
 
 fn upstream<T: DeserializeOwned>(data: Option<&RawValue>) -> Result<T> {
-    let raw = data.ok_or(Error::INVALID)?.get();
+    let raw = data.ok_or(Error::UPSTREAM)?.get();
     if !raw.starts_with('{') {
         return Err(Error::UPSTREAM);
     }
@@ -97,10 +106,36 @@ fn run(input: impl Read) -> Result<Vec<u8>> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(Error::INVALID);
     }
-    let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::INVALID)?;
+    // The parent appends unparsed upstream JSON to trusted controls. A
+    // broken JSON frame signals a registry failure. Duplicate or unknown
+    // control keys are invalid requests, even when their values agree.
+    let request: Request = serde_json::from_slice(&bytes).map_err(|error| {
+        if error.is_data() {
+            Error::INVALID
+        } else {
+            Error::UPSTREAM
+        }
+    })?;
+    if (request.requested_version.is_some() && !matches!(request.op, Operation::Detail))
+        || ((request.legacy || request.version_id.is_some())
+            && !matches!(request.op, Operation::Pin))
+    {
+        return Err(Error::INVALID);
+    }
     match request.op {
-        Operation::Search => success(catalog::search(request.response.ok_or(Error::INVALID)?)?),
-        Operation::Detail | Operation::Pin => selection::resolve(request),
+        Operation::Search => {
+            if request.project.is_some() || request.versions.is_some() {
+                return Err(Error::UPSTREAM);
+            }
+            success(catalog::search(request.response.ok_or(Error::UPSTREAM)?)?)
+        }
+        Operation::Detail | Operation::Pin => {
+            if request.response.is_some() || request.project.is_none() || request.versions.is_none()
+            {
+                return Err(Error::UPSTREAM);
+            }
+            selection::resolve(request)
+        }
     }
 }
 

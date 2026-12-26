@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -295,8 +295,8 @@ pub struct Version {
     pub version_number: String,
     pub version_type: Channel,
     pub date_published: DateTime<Utc>,
-    pub game_versions: Vec<String>,
-    pub loaders: Vec<String>,
+    pub game_versions: [String; 1],
+    pub loaders: [String; 1],
     size: u64,
 }
 
@@ -326,11 +326,17 @@ impl Release {
         {
             return None;
         }
-        let mut game_versions = self.game_versions.0;
+        // With a version ID, mc-image-helper installs the one target in
+        // modrinth.index.json. It does not choose between targets based on
+        // VERSION or MODRINTH_LOADER. Check uniqueness before validation:
+        // a second unknown target is still a second target.
+        let mut games = self.game_versions.0;
         let mut loaders = self.loaders.0;
-        game_versions.retain(|g| valid_game(g));
-        loaders.retain(|l| valid_loader(l));
-        if game_versions.is_empty() || loaders.is_empty() {
+        games.dedup();
+        loaders.dedup();
+        let game_versions: [String; 1] = games.try_into().ok()?;
+        let loaders: [String; 1] = loaders.try_into().ok()?;
+        if !valid_game(&game_versions[0]) || !valid_loader(&loaders[0]) {
             return None;
         }
         Some(Version {
@@ -350,22 +356,48 @@ impl Release {
     }
 }
 
-pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Vec<Version>> {
+pub struct Versions {
+    pub eligible: Vec<Version>,
+    // A number can also exist on an incompatible or unlisted version.
+    // Keep the collision even though that build is never offered.
+    pub numbers: HashMap<String, Option<String>>,
+}
+
+pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Versions> {
     let rows: List<&RawValue, 4096> =
-        serde_json::from_str(raw.ok_or(Error::INVALID)?.get()).map_err(|_| Error::UPSTREAM)?;
+        serde_json::from_str(raw.ok_or(Error::UPSTREAM)?.get()).map_err(|_| Error::UPSTREAM)?;
     let mut versions = Vec::new();
     let mut seen = HashSet::new();
+    let mut numbers = HashMap::new();
     for row in rows.0 {
-        let Ok(release) = upstream::<Release>(Some(row)) else {
-            continue;
+        // Even malformed releases can make a number ambiguous. If we cannot
+        // establish the row's identity at all, fail closed on the response.
+        #[derive(Deserialize)]
+        struct Identity {
+            id: String,
+            project_id: String,
+            version_number: String,
+        }
+        let release = upstream::<Release>(Some(row)).ok();
+        let identity = match &release {
+            Some(item) => Identity {
+                id: item.id.clone(),
+                project_id: item.project_id.clone(),
+                version_number: item.version_number.clone(),
+            },
+            None => upstream::<Identity>(Some(row))?,
         };
-        if release.project_id != project.id || !seen.insert(release.id.clone()) {
+        if identity.project_id != project.id || !seen.insert(identity.id.clone()) {
             return Err(Error::new(
                 "conflict",
                 "Modrinth returned inconsistent version metadata.",
             ));
         }
-        if let Some(version) = release.version(project) {
+        numbers
+            .entry(identity.version_number)
+            .and_modify(|id| *id = None)
+            .or_insert(Some(identity.id));
+        if let Some(version) = release.and_then(|r| r.version(project)) {
             versions.push(version);
         }
     }
@@ -374,5 +406,8 @@ pub fn versions(raw: Option<&RawValue>, project: &Pack) -> Result<Vec<Version>> 
             .cmp(&a.date_published)
             .then(a.id.cmp(&b.id))
     });
-    Ok(versions)
+    Ok(Versions {
+        eligible: versions,
+        numbers,
+    })
 }

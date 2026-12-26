@@ -1,0 +1,87 @@
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { PlatterError } from '@platter/shared';
+import { z } from 'zod';
+
+type Worker = 'platter-modpacks' | 'platter-storage';
+const workerFailure = z.object({
+  ok: z.literal(false),
+  code: z.enum([
+    'bad_request',
+    'not_found',
+    'conflict',
+    'service_unavailable',
+    'insufficient_resources',
+    'internal_error',
+  ]),
+  message: z.string().min(1).max(512),
+});
+
+/**
+ * One job per process keeps untrusted registry responses out of the JS heap.
+ * The executable path and arguments never come from a request. Workers receive
+ * neither the server environment (which includes JWT_SECRET) nor a shell.
+ */
+export async function runNative<T>(
+  worker: Worker,
+  input: readonly (string | Buffer)[],
+  schema: z.ZodType<T>,
+  options: { timeoutMs: number; signal?: AbortSignal },
+): Promise<T> {
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const executable = fileURLToPath(
+    new URL(`../../../../target/release/${worker}${suffix}`, import.meta.url),
+  );
+  const unavailable = (cause?: unknown) =>
+    new PlatterError(
+      'service_unavailable',
+      'Platter could not run the native worker. Check the installation and try again.',
+      { retryable: false, cause },
+    );
+  const output = await new Promise<string>((resolve, reject) => {
+    options.signal?.throwIfAborted();
+    let inputError: Error | undefined;
+    const child = execFile(
+      executable,
+      [],
+      {
+        env: {},
+        timeout: options.timeoutMs,
+        killSignal: 'SIGKILL',
+        maxBuffer: 1024 * 1024,
+        encoding: 'utf8',
+        signal: options.signal,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error || inputError) reject(unavailable(error ?? inputError));
+        else resolve(stdout);
+      },
+    );
+    // A failed spawn or a worker that exits early can close stdin during a
+    // write. execFile reports the exit separately, outside this stream.
+    // Record rather than settle here. A restore must hold the lifecycle lock
+    // until the child exits, even if it closed stdin before the write landed.
+    child.stdin?.on('error', (error) => {
+      inputError = error;
+    });
+    for (const part of input) child.stdin?.write(part);
+    child.stdin?.end();
+  });
+
+  let result: unknown;
+  try {
+    result = JSON.parse(output);
+  } catch {
+    throw unavailable();
+  }
+  const envelope = z
+    .discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: schema }), workerFailure])
+    .safeParse(result);
+  if (!envelope.success) throw unavailable();
+  if (!envelope.data.ok) {
+    const { code, message } = envelope.data;
+    throw new PlatterError(code, message);
+  }
+  return envelope.data.data;
+}

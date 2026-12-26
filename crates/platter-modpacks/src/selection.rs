@@ -1,6 +1,6 @@
 //! Resolve immutable pins and recommend only newer stable releases in the
 //! current server's Minecraft and loader line.
-use crate::catalog::{self, Channel, Pack, Version};
+use crate::catalog::{self, Channel, Pack, Version, Versions};
 use crate::{Error, Operation, Request, Result, success};
 use serde::Serialize;
 
@@ -46,8 +46,8 @@ impl<'a> Filter<'a> {
                 return Err(INCOMPATIBLE);
             }
             Ok(Self {
-                game: Some(selected(self.game, &version.game_versions)?),
-                loader: Some(selected(self.loader, &version.loaders)?),
+                game: Some(&version.game_versions[0]),
+                loader: Some(&version.loaders[0]),
             })
         } else if self.game.is_some() && self.loader.is_some() {
             Ok(self)
@@ -57,29 +57,29 @@ impl<'a> Filter<'a> {
     }
 
     fn matches(&self, version: &Version) -> bool {
-        self.game
-            .is_none_or(|g| version.game_versions.iter().any(|v| v == g))
-            && self
-                .loader
-                .is_none_or(|l| version.loaders.iter().any(|v| v == l))
+        self.game.is_none_or(|g| version.game_versions[0] == g)
+            && self.loader.is_none_or(|l| version.loaders[0] == l)
     }
 }
 
-// Never guess when a label has been reused by multiple publishers' builds.
-// An exact ID always wins, even when another release uses that ID as a label.
-fn lookup<'a>(versions: &'a [Version], reference: &str, allow_number: bool) -> Result<&'a Version> {
-    if let Some(version) = versions.iter().find(|v| v.id == reference) {
-        return Ok(version);
-    }
-    if !allow_number {
-        return Err(NOT_FOUND);
-    }
-    let mut matching = versions.iter().filter(|v| v.version_number == reference);
-    let found = matching.next().ok_or(NOT_FOUND)?;
-    if matching.next().is_some() {
-        return Err(AMBIGUOUS);
-    }
-    Ok(found)
+// mc-image-helper interprets every eight-character base62 reference as an
+// ID. A vanished ID must never silently select a version with the same label.
+fn lookup<'a>(versions: &'a Versions, reference: &str) -> Result<&'a Version> {
+    let id = if catalog::valid_id(reference) {
+        reference
+    } else {
+        versions
+            .numbers
+            .get(reference)
+            .ok_or(NOT_FOUND)?
+            .as_deref()
+            .ok_or(AMBIGUOUS)?
+    };
+    versions
+        .eligible
+        .iter()
+        .find(|v| v.id == id)
+        .ok_or(NOT_FOUND)
 }
 
 #[derive(Serialize)]
@@ -95,10 +95,13 @@ fn detail(
     versions: &[Version],
     filter: Option<&Filter>,
     current: Option<&Version>,
+    requested: Option<&Version>,
 ) -> Result<Vec<u8>> {
-    let compatible = versions
-        .iter()
-        .filter(|v| filter.is_some_and(|f| f.matches(v)));
+    let matches = |v: &Version| filter.is_some_and(|f| f.matches(v));
+    if requested.is_some_and(|v| !matches(v)) {
+        return Err(INCOMPATIBLE);
+    }
+    let compatible = versions.iter().filter(|v| matches(v));
     let update = current.and_then(|installed| {
         compatible.clone().find(|candidate| {
             candidate.version_type == Channel::Release
@@ -107,7 +110,11 @@ fn detail(
     });
     success(Detail {
         project,
-        versions: compatible.take(200).collect(),
+        versions: requested
+            .into_iter()
+            .chain(compatible.filter(|v| requested.is_none_or(|r| r.id != v.id)))
+            .take(200)
+            .collect(),
         current,
         update,
     })
@@ -131,23 +138,11 @@ struct Pin<'a> {
     variables: Variables<'a>,
 }
 
-fn selected<'a>(requested: Option<&'a str>, available: &'a [String]) -> Result<&'a str> {
-    match (requested, available) {
-        (Some(value), _) => Ok(value),
-        (None, [value]) => Ok(value),
-        _ => Err(AMBIGUOUS),
-    }
-}
-
-fn pin(
-    project: &Pack,
-    versions: &[Version],
-    filter: &Filter,
-    request: &Request,
-) -> Result<Vec<u8>> {
+fn pin(project: &Pack, versions: &Versions, filter: &Filter, request: &Request) -> Result<Vec<u8>> {
     let reference = request.version_id.as_deref().unwrap_or_default();
     let version = if request.legacy && reference.is_empty() {
         versions
+            .eligible
             .iter()
             .find(|v| v.version_type == Channel::Release && filter.matches(v))
             .ok_or(NOT_FOUND)?
@@ -155,7 +150,7 @@ fn pin(
         if !request.legacy && !catalog::valid_id(reference) {
             return Err(Error::INVALID);
         }
-        lookup(versions, reference, request.legacy)?
+        lookup(versions, reference)?
     };
     if !filter.matches(version) {
         return Err(INCOMPATIBLE);
@@ -170,8 +165,8 @@ fn pin(
             server_type: "MODRINTH",
             modrinth_modpack: &project.id,
             modrinth_version: &version.id,
-            modrinth_loader: selected(filter.loader, &version.loaders)?,
-            version: selected(filter.game, &version.game_versions)?,
+            modrinth_loader: &version.loaders[0],
+            version: &version.game_versions[0],
         },
     })
 }
@@ -186,7 +181,7 @@ pub fn resolve(request: Request) -> Result<Vec<u8>> {
     // The current pin can predate the first 200 versions by years. Resolve
     // against the complete list before trimming choices for the interface.
     let reference = request.current_version.as_deref().filter(|s| !s.is_empty());
-    let current = reference.and_then(|r| lookup(&versions, r, true).ok());
+    let current = reference.and_then(|r| lookup(&versions, r).ok());
     let constraints = if reference.is_some() {
         filter.locked(current)
     } else {
@@ -194,7 +189,20 @@ pub fn resolve(request: Request) -> Result<Vec<u8>> {
     };
     match request.op {
         Operation::Pin => pin(&project, &versions, &constraints?, &request),
-        Operation::Detail => detail(&project, &versions, constraints.as_ref().ok(), current),
+        Operation::Detail => {
+            let requested = request
+                .requested_version
+                .as_deref()
+                .map(|r| lookup(&versions, r))
+                .transpose()?;
+            detail(
+                &project,
+                &versions.eligible,
+                constraints.as_ref().ok(),
+                current,
+                requested,
+            )
+        }
         Operation::Search => Err(Error::INVALID),
     }
 }

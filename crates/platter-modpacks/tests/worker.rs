@@ -109,7 +109,9 @@ fn modern_environments_require_server_support_on_the_individual_build() {
 fn reject_wrong_project_wrong_type_and_duplicate_version_ids() {
     for op in ["detail", "pin"] {
         let mut r = request(op);
-        r["versionId"] = json!("Newer123");
+        if op == "pin" {
+            r["versionId"] = json!("Newer123");
+        }
         r["projectRef"] = json!("wrong-project");
         fails(&r, "conflict");
         r["projectRef"] = json!("Pack1234");
@@ -264,10 +266,9 @@ fn legacy_create_prefers_ids_and_only_resolves_unique_numbers_or_latest_stable()
     r["versions"][0]["version_number"] = json!("Newer123");
     r["versionId"] = json!("Newer123");
     assert_eq!(data(&r)["version"]["id"], "Newer123");
-    r["versions"][1]["game_versions"] = json!(["1.21", "1.21.1"]);
-    fails(&r, "bad_request");
-    r["gameVersion"] = json!("1.21");
-    assert_eq!(data(&r)["variables"]["VERSION"], "1.21");
+    r["versionId"] = json!("Missing1");
+    r["versions"][0]["version_number"] = json!("Missing1");
+    fails(&r, "not_found");
 }
 
 #[test]
@@ -285,6 +286,16 @@ fn old_pin_is_resolved_before_the_200_version_display_limit() {
     assert_eq!(result["versions"].as_array().unwrap().len(), 200);
     assert_eq!(result["current"]["id"], "Older123");
     assert_eq!(result["update"]["id"], "v0000000");
+    for reference in ["Older123", "1.0"] {
+        r["requestedVersion"] = json!(reference);
+        let linked = data(&r);
+        assert_eq!(linked["versions"].as_array().unwrap().len(), 200);
+        assert_eq!(linked["versions"][0]["id"], "Older123");
+        assert_eq!(linked["versions"][1]["id"], "v0000000");
+        assert_eq!(linked["update"]["id"], "v0000000");
+    }
+    r["requestedVersion"] = json!("2.0");
+    fails(&r, "bad_request");
 }
 
 #[test]
@@ -309,12 +320,7 @@ fn duplicate_controls_are_rejected_even_when_both_values_are_valid() {
 
 #[test]
 fn malformed_control_fields_fail_without_echoing_input() {
-    for text in [
-        r#"{"op":"pin","unknown":"private"}"#,
-        r#"{"op":"pin"}{}"#,
-        r#"{"op":"search""#,
-        "null",
-    ] {
+    for text in [r#"{"op":"pin","unknown":"private"}"#, "null"] {
         let response = raw(text.as_bytes());
         assert_eq!(response["code"], "bad_request");
         assert!(!response.to_string().contains("private"));
@@ -328,4 +334,82 @@ fn oversized_payloads_and_excessive_arrays_are_rejected() {
     fails(&r, "service_unavailable");
     let bytes = vec![b' '; 12 * 1024 * 1024 + 1];
     assert_eq!(raw(&bytes)["code"], "service_unavailable");
+}
+
+#[test]
+fn linked_release_never_falls_back_to_another_or_ambiguous_build() {
+    let mut r = request("detail");
+    r["requestedVersion"] = json!("Older123");
+    let result = data(&r);
+    assert_eq!(result["versions"].as_array().unwrap().len(), 2);
+    assert_eq!(result["versions"][0]["id"], "Older123");
+    assert!(result["current"].is_null());
+    r["loader"] = json!("quilt");
+    fails(&r, "bad_request");
+    r["loader"] = Value::Null;
+    r["requestedVersion"] = json!("Missing1");
+    r["versions"][0]["version_number"] = json!("Missing1");
+    fails(&r, "not_found");
+    r["requestedVersion"] = json!("unknown");
+    fails(&r, "not_found");
+    r["requestedVersion"] = json!("1.1");
+    r["versions"][0]["version_number"] = json!("1.1");
+    r["versions"][0]["status"] = json!("unlisted");
+    fails(&r, "bad_request");
+    r["versions"][0]["date_published"] = json!("not-a-date");
+    fails(&r, "bad_request");
+    r["requestedVersion"] = json!("Newer123");
+    r["versions"][1]["project_id"] = json!("Other123");
+    fails(&r, "conflict");
+}
+
+#[test]
+fn ambiguous_targets_are_never_invented_even_with_a_matching_filter() {
+    for (key, values) in [
+        ("loaders", json!(["fabric", "forge"])),
+        ("loaders", json!(["fabric", "future_loader"])),
+        ("game_versions", json!(["1.21.1", "1.21"])),
+        ("game_versions", json!(["1.21.1", "invalid"])),
+    ] {
+        let mut r = request("detail");
+        r["versions"][1][key] = values;
+        r["loader"] = json!("fabric");
+        r["gameVersion"] = json!("1.21.1");
+        r["currentVersion"] = json!("Older123");
+        let result = data(&r);
+        assert!(result["update"].is_null());
+        assert_eq!(result["versions"].as_array().unwrap().len(), 1);
+        r["op"] = json!("pin");
+        r["versionId"] = json!("Newer123");
+        fails(&r, "not_found");
+    }
+    let mut r = request("pin");
+    r["versionId"] = json!("Newer123");
+    r["versions"][1]["game_versions"] = json!(["1.21.1", "1.21.1"]);
+    r["versions"][1]["loaders"] = json!(["fabric", "fabric"]);
+    assert_eq!(data(&r)["version"]["loaders"], json!(["fabric"]));
+}
+
+#[test]
+fn malformed_registry_frames_are_upstream_failures() {
+    for text in [
+        r#"{"op":"pin"}{}"#,
+        r#"{"op":"search","response": [}"#,
+        r#"{"op":"search","response":null}"#,
+        r#"{"op":"search","response":[]}"#,
+        r#"{"op":"detail","projectRef":"sky-isles","project":[],"versions":[]}"#,
+    ] {
+        assert_eq!(raw(text.as_bytes())["code"], "service_unavailable");
+    }
+    let mut r = request("detail");
+    r["versionId"] = json!("Newer123");
+    fails(&r, "bad_request");
+    r["versionId"] = Value::Null;
+    r["response"] = json!({});
+    fails(&r, "service_unavailable");
+    let mut r = request("detail");
+    r["versions"] = json!({});
+    fails(&r, "service_unavailable");
+    r["versions"] = json!([{"invalid":"row"}]);
+    fails(&r, "service_unavailable");
 }

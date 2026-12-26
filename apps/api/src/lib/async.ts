@@ -46,6 +46,7 @@ export async function retry<T>(
     try {
       return await fn(attempt);
     } catch (error) {
+      options.signal?.throwIfAborted();
       lastError = error;
       if (attempt === attempts || !shouldRetry(error, attempt)) throw error;
 
