@@ -56,6 +56,11 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Recover from outdated server-list links and keep filter controls in view
+  with enlarged text. Keyboard file menus stay open when focus scrolls the
+  selected row into view.
+- Mark stale monitoring samples and offer a one-time reading without console
+  access. Show the recorded highs and lows alongside the weighted average.
 - Include fresh readings in longer monitoring windows. Keep sample counts
   when averaging and retry buffered readings if the metrics database fails
   to open. Process large backlogs in smaller transactions.

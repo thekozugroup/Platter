@@ -374,7 +374,7 @@
   --pl-container-max-wide: 1600px;
   --pl-container-gutter: 24px;
   --pl-container-gutter-lg: 48px;
-  --pl-nav-clearance: 88px;
+  --pl-nav-clearance: calc(3.5rem + 2 * var(--pl-space-md));
   --pl-sidebar-width: 260px;
   --pl-sidebar-width-collapsed: 68px;
   --pl-header-height: 64px;

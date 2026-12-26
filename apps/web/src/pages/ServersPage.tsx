@@ -1,12 +1,12 @@
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { SegmentGroupLabel } from '@ark-ui/react/segment-group';
+import { useQuery } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import {
   SERVER_STATUSES,
   formatMegabytes,
   type BlueprintSummary,
   type Paginated,
-  type ServerStatus,
   type ServerSummary,
 } from '@platter/shared';
 import { Grid3x3 } from 'pixelarticons/react/Grid3x3.js';
@@ -28,6 +28,7 @@ import {
   ServerCardSkeleton,
   blueprintSubtitle,
   cardSurface,
+  serverGrid,
 } from '@/components/servers/server-card';
 import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -44,20 +45,12 @@ import {
   SegmentGroupItem,
   SegmentGroupItemText,
 } from '@/components/ui/segment-group';
+import { Button } from '@/components/ui/button';
 import { api } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
 import { cn } from '@/lib/utils';
 
-/**
- * Every server on the installation, in a grid or a list.
- *
- * The filters live in the URL rather than in component state, so a filtered view is a link
- * someone can send to a colleague and the browser's back button undoes a filter change the way
- * people expect. The view choice is the one thing that does not belong in the URL — it is a
- * preference about this person's screen, not about what they are looking at — so it persists to
- * local storage instead.
- */
-
+// Filtered views are shareable URLs. The choice of grid or list is local.
 const VIEW_STORAGE_KEY = 'platter.servers.view';
 const PER_PAGE = 24;
 const SEARCH_DEBOUNCE_MS = 300;
@@ -81,15 +74,6 @@ function readStoredView(): ViewMode {
     // Private browsing can throw on storage. A default view is a fine answer.
     return 'grid';
   }
-}
-
-function useDebounced<T>(value: T, delayMs: number): T {
-  const [settled, setSettled] = useState(value);
-  useEffect(() => {
-    const timer = setTimeout(() => setSettled(value), delayMs);
-    return () => clearTimeout(timer);
-  }, [value, delayMs]);
-  return settled;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -116,7 +100,7 @@ function ServerRow({
   blueprint: BlueprintSummary | undefined;
 }) {
   return (
-    <li className={cn(cardSurface, 'p-4')}>
+    <li className={cn(cardSurface, 'min-w-0 p-4 px-[min(1rem,7%)]')}>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
         <ServerMark
           blueprint={blueprint}
@@ -130,20 +114,22 @@ function ServerRow({
         <div className="min-w-0 flex-1 basis-48">
           <h3 className="font-sans text-body font-semibold tracking-title text-label">
             <Link
-              className="rounded-xs underline-offset-4 hover:underline"
+              className="rounded-xs wrap-anywhere underline-offset-4 hover:underline"
               to={`/servers/${server.id}`}
             >
               {server.name}
             </Link>
           </h3>
-          <p className="mt-0.5 truncate text-footnote text-label-secondary">{subtitle}</p>
+          <p className="mt-0.5 line-clamp-2 wrap-anywhere text-footnote text-label-secondary">
+            {subtitle}
+          </p>
         </div>
 
         <div className="flex min-w-0 basis-56 flex-col gap-0.5">
-          <code className="truncate font-mono text-caption text-label-secondary">
+          <code className="wrap-anywhere font-mono text-caption text-label-secondary">
             {connectAddress(server) ?? 'Address assigned during install'}
           </code>
-          <span className="tabular font-mono text-caption text-label-secondary">
+          <span className="tabular wrap-anywhere font-mono text-caption text-label-secondary">
             {formatMegabytes(server.memoryMb)}
             {server.playersOnline !== null && server.playersMax !== null
               ? ` · ${server.playersOnline}/${server.playersMax} online`
@@ -151,7 +137,10 @@ function ServerRow({
           </span>
         </div>
 
-        <StatusPill status={server.status} />
+        <StatusPill
+          className="h-auto min-h-6 max-w-full py-0.5 whitespace-normal wrap-anywhere"
+          status={server.status}
+        />
 
         <PowerControls dense server={server} showKill={false} />
       </div>
@@ -166,13 +155,22 @@ export function ServersPage() {
   const blueprints = useBlueprintIndex();
 
   const urlSearch = searchParams.get('q') ?? '';
-  const statusFilter = searchParams.get('status') ?? '';
-  const sortChoice = searchParams.get('sort') ?? DEFAULT_SORT;
-  const page = Math.max(1, Number(searchParams.get('page') ?? '1') || 1);
+  const statusFilter = SERVER_STATUSES.find((value) => value === searchParams.get('status')) ?? '';
+  const sortChoice =
+    SORT_CHOICES.find(({ value }) => value === searchParams.get('sort'))?.value ?? DEFAULT_SORT;
+  const requested = Number(searchParams.get('page'));
+  const page =
+    requested >= 1 && Number.isSafeInteger(requested * PER_PAGE) && Number.isInteger(requested)
+      ? requested
+      : 1;
 
   const [view, setView] = useState<ViewMode>(readStoredView);
-  const [searchDraft, setSearchDraft] = useState(urlSearch);
-  const debouncedSearch = useDebounced(searchDraft, SEARCH_DEBOUNCE_MS);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [search, setSearch] = useState({ source: urlSearch, value: urlSearch });
+  // Reconcile navigation during render so no timer can write an abandoned
+  // draft into a new URL. The input stays mounted and keeps keyboard focus.
+  if (search.source !== urlSearch) setSearch({ source: urlSearch, value: urlSearch });
+  const editing = search.value !== urlSearch;
 
   /** Writes a filter into the URL, always resetting to page one — page 7 of a new filter is
    *  almost never a page that exists. */
@@ -194,12 +192,11 @@ export function ServersPage() {
     [setSearchParams],
   );
 
-  // The typed value reaches the URL only once typing pauses, so every keystroke is neither a
-  // history entry nor a request.
   useEffect(() => {
-    if (debouncedSearch === urlSearch) return;
-    updateParams({ q: debouncedSearch });
-  }, [debouncedSearch, urlSearch, updateParams]);
+    if (!editing) return;
+    const timer = setTimeout(() => updateParams({ q: search.value }), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [editing, search.value, updateParams]);
 
   const [sortField = 'name', sortOrder = 'asc'] = sortChoice.split(':');
 
@@ -217,17 +214,26 @@ export function ServersPage() {
 
   const servers = useQuery({
     queryKey: queryKeys.servers.list(params),
-    queryFn: () => api.get<Paginated<ServerSummary>>('/servers', { query: params }),
+    queryFn: ({ signal }) =>
+      api.get<Paginated<ServerSummary>>('/servers', { query: params, signal }),
     // Matches the sidebar's cadence: fast enough that a status change surfaces, slow enough
     // that a screen left open on a second monitor is not a poll storm.
     refetchInterval: 10_000,
-    placeholderData: keepPreviousData,
   });
 
   const filtered = urlSearch !== '' || statusFilter !== '';
   const rows = servers.data?.data ?? [];
   const total = servers.data?.meta.total ?? 0;
-  const totalPages = servers.data?.meta.totalPages ?? 1;
+  const totalPages = Math.max(1, servers.data?.meta.totalPages ?? 1);
+  // A server may disappear between polls, or a saved page may no longer
+  // exist. Wait for fresh metadata before moving a visitor to the last page.
+  const outOfRange = servers.isSuccess && page > totalPages;
+  const busy = editing || servers.isPending || outOfRange;
+  const ready = servers.isSuccess && !busy;
+  useEffect(() => {
+    if (outOfRange && !servers.isFetching && !editing)
+      updateParams({ page: totalPages > 1 ? String(totalPages) : '' });
+  }, [editing, outOfRange, servers.isFetching, totalPages, updateParams]);
 
   function chooseView(next: ViewMode) {
     setView(next);
@@ -239,24 +245,28 @@ export function ServersPage() {
   }
 
   function clearFilters() {
-    setSearchDraft('');
+    setSearch({ source: urlSearch, value: '' });
     updateParams({ q: '', status: '' });
+    searchInput.current?.focus();
   }
 
   return (
     <>
       <PageHeader
+        className="@container/servers"
         actions={
-          <PageAction to="/servers/new">
+          <PageAction
+            className="@max-[10rem]/servers:px-2 @max-[10rem]/servers:[&_svg]:hidden"
+            to="/servers/new"
+          >
             <Plus aria-hidden />
             New server
           </PageAction>
         }
-        description="Everything running on this installation, with the address players connect to."
         title="Servers"
       >
-        <div className="flex flex-wrap items-end gap-3">
-          <Field className="min-w-56 max-w-xs flex-1">
+        <div className="@container/filters flex flex-wrap items-end gap-3">
+          <Field className="min-w-[min(14rem,100%)] max-w-xs flex-1">
             <FieldLabel>Search</FieldLabel>
             <div className="relative">
               <Search
@@ -266,16 +276,18 @@ export function ServersPage() {
               <Input
                 autoComplete="off"
                 className="h-11 ps-9"
+                maxLength={120}
                 name="server-search"
-                onChange={(event) => setSearchDraft(event.target.value)}
+                onChange={(event) => setSearch({ source: urlSearch, value: event.target.value })}
+                ref={searchInput}
                 placeholder="Name or address"
                 type="search"
-                value={searchDraft}
+                value={search.value}
               />
             </div>
           </Field>
 
-          <Field className="w-auto">
+          <Field className="w-auto max-w-full">
             <FieldLabel>Status</FieldLabel>
             {/*
               `NativeSelect` styles its wrapper, not the `<select>`, and its largest size stops
@@ -283,7 +295,7 @@ export function ServersPage() {
               editing a Shark component, and 44px is not negotiable.
             */}
             <NativeSelect
-              className="w-44 [&>select]:h-11"
+              className="w-44 max-w-full [&>select]:h-11"
               onChange={(event) => updateParams({ status: event.target.value })}
               size="lg"
               value={statusFilter}
@@ -297,10 +309,10 @@ export function ServersPage() {
             </NativeSelect>
           </Field>
 
-          <Field className="w-auto">
+          <Field className="w-auto max-w-full">
             <FieldLabel>Sort</FieldLabel>
             <NativeSelect
-              className="w-44 [&>select]:h-11"
+              className="w-44 max-w-full [&>select]:h-11"
               onChange={(event) => updateParams({ sort: event.target.value })}
               size="lg"
               value={sortChoice}
@@ -313,24 +325,33 @@ export function ServersPage() {
             </NativeSelect>
           </Field>
 
+          {filtered || editing ? (
+            <Button
+              className="h-11 rounded-button px-4 text-subhead font-medium"
+              onClick={clearFilters}
+              variant="ghost"
+            >
+              Clear filters
+            </Button>
+          ) : null}
           <SegmentGroup
-            aria-label="View"
-            className="ms-auto rounded-md"
+            className="ms-auto max-w-full rounded-md"
             onValueChange={({ value: next }) => chooseView(next === 'list' ? 'list' : 'grid')}
             value={view}
           >
+            <SegmentGroupLabel className="sr-only">View</SegmentGroupLabel>
             <SegmentGroupItem
-              className="flex h-11 items-center gap-2 rounded-md px-4 text-subhead"
+              className="flex h-11 items-center gap-2 rounded-md px-4 text-subhead @max-[14rem]/filters:px-1"
               value="grid"
             >
-              <Grid3x3 aria-hidden className="relative z-1 size-4" />
+              <Grid3x3 aria-hidden className="relative z-1 size-4 @max-[14rem]/filters:hidden" />
               <SegmentGroupItemText>Grid</SegmentGroupItemText>
             </SegmentGroupItem>
             <SegmentGroupItem
-              className="flex h-11 items-center gap-2 rounded-md px-4 text-subhead"
+              className="flex h-11 items-center gap-2 rounded-md px-4 text-subhead @max-[14rem]/filters:px-1"
               value="list"
             >
-              <ListBox aria-hidden className="relative z-1 size-4" />
+              <ListBox aria-hidden className="relative z-1 size-4 @max-[14rem]/filters:hidden" />
               <SegmentGroupItemText>List</SegmentGroupItemText>
             </SegmentGroupItem>
           </SegmentGroup>
@@ -338,17 +359,8 @@ export function ServersPage() {
       </PageHeader>
 
       <PageBody>
-        {/*
-          The skeleton has to be the shape of what replaces it. This always drew the
-          two-column card grid, so choosing list view and reloading showed a grid that
-          became a list — the layout shifting under somebody who had already told it which
-          layout they wanted.
-        */}
-        {servers.isPending ? (
-          <div
-            aria-busy="true"
-            className={view === 'grid' ? 'grid gap-4 md:grid-cols-2' : 'flex flex-col gap-3'}
-          >
+        {busy ? (
+          <div aria-busy="true" className={view === 'grid' ? serverGrid : 'flex flex-col gap-3'}>
             {[0, 1, 2, 3].map((index) =>
               view === 'grid' ? (
                 <ServerCardSkeleton key={index} />
@@ -362,7 +374,7 @@ export function ServersPage() {
           </div>
         ) : null}
 
-        {servers.isError ? (
+        {!busy && servers.isError ? (
           <ErrorState
             error={servers.error}
             isRetrying={servers.isFetching}
@@ -371,44 +383,41 @@ export function ServersPage() {
           />
         ) : null}
 
-        {servers.isSuccess && rows.length === 0 && filtered ? (
+        {ready && rows.length === 0 && filtered ? (
           <EmptyState
             action={{ label: 'Clear the filters', onClick: clearFilters }}
-            description={
-              <>
-                No server matches{urlSearch ? ` “${urlSearch}”` : ''}
-                {statusFilter
-                  ? ` with status ${SERVER_STATUS_LABELS[statusFilter as ServerStatus]}`
-                  : ''}
-                . Adjust or clear the filters.
-              </>
-            }
+            className="px-0"
+            size="sm"
+            description="Try another name, address or status."
             title="No matching servers"
           />
         ) : null}
 
-        {servers.isSuccess && rows.length === 0 && !filtered ? (
+        {ready && rows.length === 0 && !filtered ? (
           <EmptyState
             action={{ label: 'Create your first server', to: '/servers/new' }}
-            description="Each server runs one game in its own container, with its own files, backups and console."
+            className="px-0"
+            description="Each server has its own files, backups and console."
             icon={<Server />}
             secondaryAction={{ label: 'Back to the dashboard', to: '/' }}
             title="No servers yet"
           />
         ) : null}
 
-        {servers.isSuccess && rows.length > 0 ? (
+        {ready && rows.length > 0 ? (
           <div className="flex flex-col gap-6">
-            <p aria-live="polite" className="text-caption text-label-secondary" role="status">
-              {`${total} server${total === 1 ? '' : 's'}`}
-              {filtered ? ' matching your filters' : ''}
-              {totalPages > 1 ? ` · page ${page} of ${totalPages}` : ''}
-            </p>
+            <h2 className="font-sans text-caption font-normal text-label-secondary">
+              <span aria-live="polite" role="status">
+                {`${total} server${total === 1 ? '' : 's'}`}
+                {filtered ? ' matching your filters' : ''}
+                {totalPages > 1 ? ` · page ${page} of ${totalPages}` : ''}
+              </span>
+            </h2>
 
-            {!servers.isPlaceholderData ? <PackChecks servers={rows} /> : null}
+            <PackChecks servers={rows} />
 
             {view === 'grid' ? (
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className={serverGrid}>
                 {rows.map((server) => (
                   <ServerCard
                     blueprint={blueprints.get(server.blueprintKey)}
@@ -438,7 +447,9 @@ export function ServersPage() {
                 // Shark's pagination buttons are 32px. Reaching them through their data-slots
                 // is what brings every one of them to the 44px minimum.
                 className={cn(
-                  'pt-2',
+                  '@container/pages flex-wrap pt-2',
+                  '@max-[36rem]/pages:[&_[data-slot=pagination-item]]:hidden',
+                  '@max-[36rem]/pages:[&_[data-slot=pagination-ellipsis]]:hidden',
                   '[&_[data-slot=pagination-item]]:size-11',
                   '[&_[data-slot=pagination-previous]]:h-11 [&_[data-slot=pagination-previous]]:px-4',
                   '[&_[data-slot=pagination-next]]:h-11 [&_[data-slot=pagination-next]]:px-4',

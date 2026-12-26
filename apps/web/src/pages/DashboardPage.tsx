@@ -21,7 +21,12 @@ import { StatTile } from '@/components/monitoring/stat-tile';
 import { useSidebarServers } from '@/components/layout/sidebar';
 import { useBlueprintIndex } from '@/components/servers/blueprint-picker';
 import { PowerControls } from '@/components/servers/power-controls';
-import { ServerCard, ServerCardSkeleton, cardSurface } from '@/components/servers/server-card';
+import {
+  ServerCard,
+  ServerCardSkeleton,
+  cardSurface,
+  serverGrid,
+} from '@/components/servers/server-card';
 import { ServerMark } from '@/components/servers/server-mark';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
@@ -439,7 +444,7 @@ export function DashboardPage() {
             </div>
 
             {servers.isPending ? (
-              <div aria-busy="true" className="grid gap-4 md:grid-cols-2">
+              <div aria-busy="true" className={serverGrid}>
                 <ServerCardSkeleton />
                 <ServerCardSkeleton />
                 <span aria-live="polite" className="sr-only" role="status">
@@ -458,7 +463,7 @@ export function DashboardPage() {
             ) : null}
 
             {servers.isSuccess && summary.total > 0 ? (
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className={serverGrid}>
                 {rows.slice(0, 6).map((server: ServerSummary) => (
                   <ServerCard
                     blueprint={blueprints.get(server.blueprintKey)}

@@ -244,6 +244,14 @@
     @apply antialiased;
   }
 
+  /* Let keyboard focus and scrollIntoView clear both fixed phone bars. */
+  @media (width < 48rem) {
+    html:has([data-slot='bottom-navigation-list']) {
+      scroll-padding-block: min(4.25rem, 104px)
+        calc(var(--pl-nav-clearance) + env(safe-area-inset-bottom, 0px));
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     html {
       scroll-behavior: auto;

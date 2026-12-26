@@ -26,6 +26,44 @@ test.describe('on a phone', () => {
     await exerciseModpack(page, platter, true);
   });
 
+  test('the server list fits a small phone at double text size', async ({ page, platter }) => {
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+    await signIn(page);
+    const code = Date.now().toString(36);
+    const name = 'Valley ' + code + 'v'.repeat(32);
+    const id = await platter.createPaperServer(name);
+    try {
+      await page.setViewportSize({ width: 320, height: 780 });
+      await page.goto('/servers?q=' + code);
+      await page.addStyleTag({ content: 'html { font-size: 200% }' });
+
+      const main = page.getByRole('main');
+      const title = main.getByRole('heading', { name, exact: true });
+      const fits = () =>
+        page.evaluate(
+          () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        );
+      await expect(title).toBeVisible();
+      await expect.poll(() => title.evaluate((el) => el.clientWidth)).toBeGreaterThan(80);
+      await expect.poll(fits).toBe(true);
+
+      const view = main.getByRole('radiogroup', { name: 'View' });
+      await view.getByText('List', { exact: true }).tap();
+      await expect(view.getByRole('radio', { name: 'List' })).toBeChecked();
+      await expect.poll(fits).toBe(true);
+      await view.getByText('Grid', { exact: true }).tap();
+      await expect(view.getByRole('radio', { name: 'Grid' })).toBeChecked();
+
+      await main.getByRole('searchbox').fill('missing-' + code + 'z'.repeat(70));
+      await expect(main.getByRole('heading', { name: 'No matching servers' })).toBeVisible();
+      await expect.poll(fits).toBe(true);
+      await main.getByRole('button', { name: 'Clear the filters' }).tap();
+      await expect(title).toBeVisible();
+    } finally {
+      await platter.deleteServer(id);
+    }
+  });
+
   test('the sidebar becomes a sheet, the bottom bar appears, and both navigate', async ({
     page,
   }) => {

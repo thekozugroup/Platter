@@ -20,7 +20,7 @@ export function AppHeader() {
   const palette = useCommandPalette();
 
   return (
-    <header className="sticky top-0 z-20 flex h-16 shrink-0 items-center gap-2 border-b border-separator bg-bg px-4 md:hidden">
+    <header className="@container/header sticky top-0 z-20 flex h-16 max-h-[96px] shrink-0 items-center gap-2 border-b border-separator bg-bg px-4 md:hidden">
       <Button
         aria-expanded={openMobile}
         aria-label="Open navigation"
@@ -33,11 +33,11 @@ export function AppHeader() {
       </Button>
 
       <Link
-        className="flex items-center gap-2 rounded-xs font-heading text-headline font-medium tracking-title text-label"
+        className="flex min-w-0 items-center gap-2 rounded-xs font-heading text-headline font-medium tracking-title text-label"
         to="/"
       >
         <PlatterMark className="size-5" />
-        Platter
+        <span className="@max-[12rem]/header:sr-only">Platter</span>
       </Link>
 
       <Button

@@ -36,7 +36,10 @@ export function StateActionButton({
   variant = 'primary',
   className,
 }: StateActionButtonProps) {
-  const shared = cn('h-11 rounded-button px-5 text-subhead font-medium', className);
+  const shared = cn(
+    'h-auto min-h-11 max-w-full rounded-button px-5 py-2 text-center text-subhead font-medium whitespace-normal wrap-anywhere',
+    className,
+  );
   const disabled = Boolean(action.disabledReason);
   const reasonId = disabled ? `state-action-${action.label.replace(/\W+/g, '-')}` : undefined;
 
@@ -54,7 +57,7 @@ export function StateActionButton({
   }
 
   return (
-    <div className="flex flex-col items-center gap-2">
+    <div className="flex min-w-0 max-w-full flex-col items-center gap-2">
       <Button
         {...(reasonId ? { 'aria-describedby': reasonId } : {})}
         className={shared}
@@ -103,7 +106,7 @@ export function EmptyState({
   return (
     <section
       className={cn(
-        'flex flex-col items-center justify-center text-center',
+        'flex min-w-0 flex-col items-center justify-center text-center',
         size === 'md' ? 'gap-4 px-6 py-16 sm:py-24' : 'gap-3 px-4 py-10',
         className,
       )}
@@ -126,7 +129,7 @@ export function EmptyState({
       */}
       <h2
         className={cn(
-          'text-label',
+          'max-w-full wrap-anywhere text-label',
           size === 'md' ? 'text-title-2' : 'font-sans text-title-3 font-semibold',
         )}
       >
@@ -135,7 +138,7 @@ export function EmptyState({
 
       <p
         className={cn(
-          'max-w-prose text-balance text-label-secondary',
+          'w-full min-w-0 max-w-prose text-balance wrap-anywhere text-label-secondary',
           size === 'md' ? 'text-body' : 'text-subhead',
         )}
       >
@@ -145,7 +148,7 @@ export function EmptyState({
       {children}
 
       {action || secondaryAction ? (
-        <div className="mt-2 flex flex-wrap items-start justify-center gap-3">
+        <div className="mt-2 flex max-w-full flex-wrap items-start justify-center gap-3">
           {action ? <StateActionButton action={action} /> : null}
           {secondaryAction ? (
             <StateActionButton action={secondaryAction} variant="secondary" />

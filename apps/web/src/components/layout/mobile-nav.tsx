@@ -67,7 +67,7 @@ export function MobileNav() {
         onValueChange={({ value }) => void navigate(value)}
         value={active}
       >
-        <BottomNavigationList className="mx-4 mb-[calc(var(--pl-space-md)+env(safe-area-inset-bottom,0px))] w-auto rounded-full border border-frost-border bg-frost px-2 pb-0 shadow-nav backdrop-blur-nav backdrop-saturate-[var(--pl-frost-saturate)]">
+        <BottomNavigationList className="@container/nav mx-[min(1rem,4vw)] mb-[calc(var(--pl-space-md)+env(safe-area-inset-bottom,0px))] w-auto rounded-full border border-frost-border bg-frost px-2 pb-0 shadow-nav backdrop-blur-nav backdrop-saturate-[var(--pl-frost-saturate)]">
           {MOBILE_NAV.map((item) => {
             const Icon = item.icon;
             return (
@@ -79,7 +79,9 @@ export function MobileNav() {
                 <BottomNavigationItemIcon>
                   <Icon aria-hidden />
                 </BottomNavigationItemIcon>
-                <BottomNavigationItemLabel>{item.label}</BottomNavigationItemLabel>
+                <BottomNavigationItemLabel className="@max-[17rem]/nav:sr-only">
+                  {item.label}
+                </BottomNavigationItemLabel>
               </BottomNavigationItem>
             );
           })}

@@ -55,6 +55,13 @@ export function blueprintSubtitle(
   return edition === null ? blueprint.game : `${blueprint.game} · ${edition}`;
 }
 
+// Size columns from the available space and the user's preferred text size.
+export const serverGrid = 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,24rem),1fr))] gap-4';
+const cardHeading = 'flex flex-wrap items-start gap-3 p-4 px-[min(1rem,7%)]';
+const cardDetails =
+  'flex flex-wrap items-center justify-between gap-3 border-t border-separator px-[min(1rem,7%)] py-3';
+const identity = 'min-w-0 flex-1 basis-32';
+
 /**
  * The card surface, shared with the list rows so a grid and a list of the same servers do not
  * drift into two different materials.
@@ -82,7 +89,7 @@ export function ServerCard({ server, blueprint, className }: ServerCardProps) {
   return (
     <Link
       className={cn(
-        'group block transition-[translate,opacity] duration-150 ease-standard',
+        'group @container/server min-w-0 block transition-[translate,opacity] duration-150 ease-standard',
         cardSurface,
         // Tailwind v4 gates `hover:` behind `@media (hover: hover)`, so touch devices never
         // get a lift that sticks after the tap.
@@ -93,8 +100,9 @@ export function ServerCard({ server, blueprint, className }: ServerCardProps) {
       )}
       to={`/servers/${server.id}`}
     >
-      <div className="flex items-start gap-3 p-4">
+      <div className={cardHeading}>
         <ServerMark
+          className="@max-[15rem]/server:hidden"
           blueprint={blueprint}
           blueprintKey={server.blueprintKey}
           serverId={server.id}
@@ -103,30 +111,36 @@ export function ServerCard({ server, blueprint, className }: ServerCardProps) {
           size="md"
         />
 
-        <div className="min-w-0 flex-1">
+        <div className={identity}>
           {/* font-sans on purpose: h3 inherits the pixel display face, which is unreadable here. */}
           <h3
-            className="truncate font-sans text-body font-semibold tracking-title text-label"
+            className="line-clamp-2 wrap-anywhere font-sans text-body font-semibold tracking-title text-label"
             title={server.name}
           >
             {server.name}
           </h3>
-          <p className="mt-0.5 truncate text-footnote text-label-secondary" title={subtitle}>
+          <p
+            className="mt-0.5 line-clamp-2 wrap-anywhere text-footnote text-label-secondary"
+            title={subtitle}
+          >
             {subtitle}
           </p>
         </div>
 
-        <StatusPill className="mt-0.5" status={server.status} />
+        <StatusPill
+          className="mt-0.5 h-auto min-h-6 max-w-full py-0.5 whitespace-normal wrap-anywhere"
+          status={server.status}
+        />
       </div>
 
-      <div className="flex items-center justify-between gap-3 border-t border-separator px-4 py-3">
+      <div className={cardDetails}>
         <code
-          className="min-w-0 flex-1 truncate font-mono text-caption text-label-secondary"
+          className="min-w-0 flex-1 basis-36 line-clamp-3 wrap-anywhere font-mono text-caption text-label-secondary"
           title={address ?? undefined}
         >
           {address ?? 'Address assigned during install'}
         </code>
-        <span className="tabular shrink-0 font-mono text-caption text-label-secondary">
+        <span className="tabular min-w-0 wrap-anywhere font-mono text-caption text-label-secondary">
           {detail}
         </span>
       </div>
@@ -140,17 +154,17 @@ export function ServerCard({ server, blueprint, className }: ServerCardProps) {
  */
 export function ServerCardSkeleton({ className }: { className?: string }) {
   return (
-    <div aria-hidden className={cn(cardSurface, className)}>
-      <div className="flex items-start gap-3 p-4">
-        <div className="skeleton size-11 rounded-sm" />
-        <div className="flex min-w-0 flex-1 flex-col gap-2 pt-1">
+    <div aria-hidden className={cn(cardSurface, '@container/server min-w-0', className)}>
+      <div className={cardHeading}>
+        <div className="skeleton size-11 rounded-sm @max-[15rem]/server:hidden" />
+        <div className={cn(identity, 'flex flex-col gap-2 pt-1')}>
           <div className="skeleton h-4 w-40 max-w-full rounded-xs" />
           <div className="skeleton h-3 w-28 max-w-full rounded-xs" />
         </div>
         <div className="skeleton h-6 w-20 rounded-pill" />
       </div>
-      <div className="flex items-center justify-between gap-3 border-t border-separator px-4 py-3">
-        <div className="skeleton h-3 w-44 max-w-full rounded-xs" />
+      <div className={cardDetails}>
+        <div className="skeleton h-3 min-w-0 flex-1 basis-36 max-w-full rounded-xs" />
         <div className="skeleton h-3 w-16 rounded-xs" />
       </div>
     </div>
