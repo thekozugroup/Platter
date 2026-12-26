@@ -1,31 +1,12 @@
 #!/bin/sh
+# Platter installer. Read docs/DEPLOYMENT.md before granting Docker access.
 #
-# Platter installer.
+#   sh ./install.sh --build --yes                  # build the checkout locally
+#   sh ./install.sh --image registry/platter:tag   # use an existing image
 #
-#   curl -fsSL https://raw.githubusercontent.com/thekozugroup/Platter/main/install.sh | sh
-#
-# You are about to pipe a script off the internet into a shell, so this one is written to be
-# read first. It is POSIX sh, it has no dependencies beyond Docker and curl-or-wget, and every
-# line below does one of five things:
-#
-#   1. Checks that this machine can actually run Platter, and says how to fix it when it cannot.
-#   2. Generates a JWT signing secret and works out two values people usually get wrong —
-#      the GID that owns the Docker socket, and this host's address on the network.
-#   3. Writes `.env` and `docker-compose.yml` into a directory you choose.
-#   4. Runs `docker compose up -d` and waits for the health endpoint to answer.
-#   5. Prints the URL.
-#
-# It never runs as root by itself, never installs a package, never writes outside the target
-# directory, and never touches an existing `.env`. Running it a second time upgrades the
-# install in place: your secret, your data volume and your settings are left alone.
-#
-# The one thing worth pausing on is that the compose file mounts `/var/run/docker.sock`.
-# Platter manages game servers as sibling containers, so it needs the daemon — and anything
-# that can write to that socket can start a container that mounts the host filesystem. That is
-# equivalent to root on this machine. It is the same trade every self-hosted Docker panel
-# makes, and it is why you should read `docs/DEPLOYMENT.md` before putting one on the internet.
-#
-# MIT © The Kozu Group
+# Uses Docker Compose v2 and curl or wget. Preserves existing settings and
+# data ownership. Only the new data directory may need a one-time ownership
+# change inside the daemon's user namespace. No packages or sudo required.
 
 set -eu
 
@@ -37,13 +18,10 @@ PLATTER_DIR="${PLATTER_DIR:-./platter}"
 PLATTER_PORT="${PLATTER_PORT:-8080}"
 PLATTER_IMAGE="${PLATTER_IMAGE:-ghcr.io/thekozugroup/platter:latest}"
 PLATTER_PUBLIC_HOST="${PLATTER_PUBLIC_HOST:-}"
-# Which host interface the web interface is published on. 0.0.0.0 keeps the default that
-# every self-hosted panel has — reachable from the LAN, which is the point. It is settable
-# because "reachable" and "reachable from the whole internet" are not the same wish, and a
-# host with a public interface makes them differ sharply: first-run setup is unauthenticated
-# by construction, so whoever reaches a fresh instance first owns it.
-PLATTER_BIND="${PLATTER_BIND:-0.0.0.0}"
-
+PLATTER_BIND="${PLATTER_BIND:-127.0.0.1}"
+PLATTER_DOCKER_SOCKET="${PLATTER_DOCKER_SOCKET:-}"
+BUILD=no
+LOCAL_IMAGE=platter:local
 # Where Platter keeps everything: its database, every server's files, and backups. This is a
 # host directory mounted into the container at THE SAME absolute path, which is what lets
 # Platter and the Docker daemon mean the same thing by the same path. A named volume cannot:
@@ -146,21 +124,22 @@ Platter installer — self-hosted control panel for game servers.
 
 USAGE
   install.sh [options]
-  curl -fsSL https://raw.githubusercontent.com/thekozugroup/Platter/main/install.sh | sh
+  sh ./install.sh --build --yes
 
 WHAT IT DOES
   Writes .env and docker-compose.yml into a directory (default ./platter), starts one
-  container and one volume, and waits for the panel to answer. Running it again upgrades
-  that install in place and never rewrites .env.
+  container with a host data directory, and waits for the panel to answer. Running it again upgrades
+  that install in place while keeping existing .env values.
 
 OPTIONS
   -d, --dir PATH         Install directory              (default: ./platter)
   -p, --port PORT        Port for the web interface     (default: 8080)
+      --build            Build platter:local from this checkout and skip registry pulls
   -i, --image REF        Container image to run         (default: ghcr.io/thekozugroup/platter:latest)
   -D, --data-dir PATH    Where servers, backups and the database live
                          (default: <install dir>/data)
   -b, --bind ADDRESS     Interface to publish the web interface on
-                         (default: 0.0.0.0, all interfaces)
+                         (IPv4, default: 127.0.0.1 for local setup)
   -H, --public-host HOST Address players use to reach game servers
                          (default: this host's address on its default route)
   -y, --yes              Take every default; never prompt
@@ -169,7 +148,9 @@ OPTIONS
 ENVIRONMENT
   PLATTER_DIR, PLATTER_PORT, PLATTER_IMAGE, PLATTER_PUBLIC_HOST, PLATTER_BIND,
   PLATTER_DATA_DIR
-      Same as the flags above. Flags win.
+      Same as the flags above. Existing .env settings win on upgrades.
+  PLATTER_DOCKER_SOCKET
+      Local Docker socket path. Defaults to the current Unix socket endpoint.
   NO_COLOR
       Set to disable colour.
 
@@ -179,10 +160,11 @@ AFTER INSTALLING
 
   Manage it with docker compose from the install directory:
       docker compose logs -f      docker compose restart
-      docker compose pull         docker compose down
+      docker compose down
+  Repeat the original install command to upgrade.
 
 REQUIREMENTS
-  Docker with a reachable daemon, the compose plugin, and curl or wget.
+  Local Docker with Compose v2, and curl or wget. --build requires BuildKit.
 
   The compose file mounts /var/run/docker.sock. That is equivalent to root on this host.
   Read docs/DEPLOYMENT.md before exposing an instance to the internet.
@@ -207,7 +189,12 @@ while [ $# -gt 0 ]; do
     PLATTER_PORT=$2
     shift 2
     ;;
+  --build)
+    BUILD=yes
+    shift
+    ;;
   -i | --image)
+    IMAGE_FLAG=yes
     [ $# -ge 2 ] || die "--image needs a reference." "Example: --image ghcr.io/thekozugroup/platter:0.1.0"
     PLATTER_IMAGE=$2
     shift 2
@@ -237,13 +224,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$PLATTER_PORT" in
-'' | *[!0-9]*) die "Port must be a number, got '$PLATTER_PORT'." "Example: --port 8080" ;;
-esac
-if [ "$PLATTER_PORT" -lt 1 ] || [ "$PLATTER_PORT" -gt 65535 ]; then
-  die "Port must be between 1 and 65535, got '$PLATTER_PORT'."
-fi
-
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
@@ -253,9 +233,9 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # One HTTP probe, whichever client this machine has. Used only against 127.0.0.1.
 http_ok() {
   if have curl; then
-    curl -fsS -m 5 "$1" >/dev/null 2>&1
+    curl --noproxy '*' -fsS -m 5 "$1" >/dev/null 2>&1
   elif have wget; then
-    wget -q -T 5 -O /dev/null "$1" >/dev/null 2>&1
+    wget --no-proxy -q -T 5 -O /dev/null "$1" >/dev/null 2>&1
   else
     return 1
   fi
@@ -288,14 +268,8 @@ preflight() {
   fi
   info "daemon            reachable"
 
-  # Compose v2 is the plugin; v1 is the standalone binary, EOL but still on plenty of hosts.
   if docker compose version >/dev/null 2>&1; then
-    compose() { docker compose "$@"; }
     info "compose           $(docker compose version --short 2>/dev/null || echo v2)"
-  elif have docker-compose; then
-    compose() { docker-compose "$@"; }
-    warn "using the standalone docker-compose; the v2 plugin is recommended"
-    info "compose           $(docker-compose version --short 2>/dev/null || echo v1)"
   else
     die "Docker Compose is not available." \
       "Install the compose plugin:" \
@@ -315,7 +289,7 @@ preflight() {
 # The port is only a problem if something *else* holds it. On an upgrade Platter holds it
 # itself, and failing there would make the second run of an idempotent script an error.
 port_held_by_platter() {
-  docker ps --filter "name=^${CONTAINER_NAME}\$" --format '{{.Ports}}' 2>/dev/null |
+  docker ps --filter "name=^/${CONTAINER_NAME}\$" --format '{{.Ports}}' 2>/dev/null |
     grep -q ":$1->" 2>/dev/null
 }
 
@@ -335,7 +309,7 @@ port_in_use() {
     fuser "$1"/tcp >/dev/null 2>&1
   elif have curl; then
     _rc=0
-    curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$1" 2>/dev/null || _rc=$?
+    curl --noproxy '*' -s -o /dev/null --max-time 2 "http://127.0.0.1:$1" 2>/dev/null || _rc=$?
     [ "$_rc" -ne 7 ]
   else
     # Nothing to probe with. Do not fail an install over a check that could not be made —
@@ -408,7 +382,11 @@ generate_secret() {
 # Debian and Ubuntu, 998 on Arch, 0 on some Docker Desktop setups, and whatever the sysadmin
 # chose everywhere else, so it is read rather than assumed.
 detect_docker_gid() {
-  _sock=/var/run/docker.sock
+  _sock=$PLATTER_DOCKER_SOCKET
+  # Rootless Docker maps the daemon user's primary group to container GID 0.
+  case "$(docker info --format '{{json .SecurityOptions}}')" in
+    *rootless*) printf '0\n'; return 0 ;;
+  esac
   [ -S "$_sock" ] || return 1
   stat -c '%g' "$_sock" 2>/dev/null && return 0 # GNU coreutils
   stat -f '%g' "$_sock" 2>/dev/null && return 0 # BSD and macOS
@@ -461,17 +439,30 @@ detect_lan_ip() {
 # sign every user out.
 # ---------------------------------------------------------------------------
 
+# Never source an operator's .env as shell code. Read simple assignments and
+# quoted values, ignoring inline comments and retaining the last assignment.
 env_get() {
   [ -f "$ENV_FILE" ] || return 1
-  _v=$(sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1 || true)
-  [ -n "${_v:-}" ] || return 1
-  printf '%s\n' "$_v"
+  awk -v key="$1" '
+    { sub(/^[[:space:]]*(export[[:space:]]+)?/, "") }
+    $0 ~ ("^" key "[[:space:]]*=") {
+      sub(/^[^=]*=[[:space:]]*/, "")
+      sub(/[[:space:]]+#.*/, "")
+      sub(/[[:space:]]+$/, "")
+      quote=substr($0, 1, 1)
+      if ((quote=="\"" || quote=="\047") && substr($0,length)==quote)
+        $0=substr($0,2,length-2)
+      value=$0
+    }
+    END { if (length(value)) print value; else exit 1 }
+  ' "$ENV_FILE"
 }
 
-env_has() { [ -f "$ENV_FILE" ] && grep -q "^$1=" "$ENV_FILE" 2>/dev/null; }
+env_has() { [ -f "$ENV_FILE" ] && grep -qE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$ENV_FILE"; }
 
 env_append() {
-  printf '%s=%s\n' "$1" "$2" >>"$ENV_FILE"
+  env_has "$1" && return 0
+  printf '\n%s=%s\n' "$1" "$2" >>"$ENV_FILE"
   info "added $1 to .env"
 }
 
@@ -485,239 +476,252 @@ say ''
 
 preflight
 
-# Resolve the target path without creating it. Every check below has to be able to fail
-# without leaving a half-made install directory behind on a machine that refused the install.
-if [ -d "$PLATTER_DIR" ]; then
-  DIR=$(cd "$PLATTER_DIR" && pwd)
-else
-  case "$PLATTER_DIR" in
+# Read installed settings before validating any paths or choosing an image.
+case "$PLATTER_DIR" in
   /*) DIR=$PLATTER_DIR ;;
-  *) DIR="$(pwd)/${PLATTER_DIR#./}" ;;
-  esac
-fi
+  *) DIR="$(pwd -P)/${PLATTER_DIR#./}" ;;
+esac
+DIR=${DIR%/}
+[ -n "$DIR" ] || die "Choose a dedicated install directory."
+if [ -d "$DIR" ]; then DIR=$(cd "$DIR" && pwd -P); fi
 ENV_FILE="$DIR/.env"
 COMPOSE_FILE="$DIR/docker-compose.yml"
-
-# Default the data directory under the install directory, and require it absolute: it is used
-# verbatim on both sides of a bind mount, and Docker rejects a relative bind source.
-[ -n "$PLATTER_DATA_DIR" ] || PLATTER_DATA_DIR="$DIR/data"
-case "$PLATTER_DATA_DIR" in
-/*) ;;
-*) die "--data-dir must be an absolute path, got '$PLATTER_DATA_DIR'." "Example: --data-dir /srv/platter/data" ;;
-esac
-case "$PLATTER_DATA_DIR" in
-*:*) die "--data-dir cannot contain ':' — Docker reads it as a bind-mount separator." ;;
-esac
+if [ -L "$ENV_FILE" ] || [ -L "$COMPOSE_FILE" ]; then
+  die "Refusing to write configuration through a symbolic link in $DIR."
+fi
+if [ -e "$COMPOSE_FILE" ] && ! grep -q '^# Platter. Managed by install.sh' "$COMPOSE_FILE"; then
+  die "An unmanaged docker-compose.yml already exists in $DIR." "Choose a separate --dir for this install."
+fi
 
 UPGRADE=no
-[ -f "$ENV_FILE" ] && UPGRADE=yes
-
-# On an upgrade the file on disk is the authority, so reconcile against it *here* — before the
-# port is checked and before the banner is printed. Doing it later meant probing whichever port
-# the flags asked for rather than the one Platter is actually on (a free-port check against the
-# wrong number), and printing a banner promising settings the install then declined to apply.
-if [ "$UPGRADE" = yes ]; then
-  _file_port=$(env_get PLATTER_PORT || true)
-  if [ -n "${_file_port:-}" ] && [ "$_file_port" != "$PLATTER_PORT" ]; then
-    warn ".env says PLATTER_PORT=$_file_port; keeping it rather than switching to $PLATTER_PORT"
-    warn "edit $ENV_FILE if you meant to change it"
-    PLATTER_PORT=$_file_port
+if [ -e "$ENV_FILE" ]; then
+  [ -f "$ENV_FILE" ] && [ -r "$ENV_FILE" ] || die "Cannot read $ENV_FILE."
+  UPGRADE=yes
+  PLATTER_PORT=$(env_get PLATTER_PORT || echo "$PLATTER_PORT")
+  PLATTER_IMAGE=$(env_get PLATTER_IMAGE || echo "$PLATTER_IMAGE")
+  PLATTER_BIND=$(env_get PLATTER_BIND || echo "$PLATTER_BIND")
+  PLATTER_DOCKER_SOCKET=$(env_get PLATTER_DOCKER_SOCKET || echo "$PLATTER_DOCKER_SOCKET")
+  if env_has PLATTER_DATA_DIR; then
+    PLATTER_DATA_DIR=$(env_get PLATTER_DATA_DIR) || die "Set PLATTER_DATA_DIR in $ENV_FILE."
+    [ -d "$PLATTER_DATA_DIR" ] || die "The configured data directory is missing." \
+      "Check that the existing data is mounted at $PLATTER_DATA_DIR before upgrading."
   fi
-  _file_image=$(env_get PLATTER_IMAGE || true)
-  [ -n "${_file_image:-}" ] && PLATTER_IMAGE=$_file_image
-  _file_bind=$(env_get PLATTER_BIND || true)
-  [ -n "${_file_bind:-}" ] && PLATTER_BIND=$_file_bind
-  # Never silently relocate an existing install's data: the servers, worlds and database all
-  # live there, and a moved path would present as a brand-new empty Platter.
-  _file_data=$(env_get PLATTER_DATA_DIR || true)
-  [ -n "${_file_data:-}" ] && PLATTER_DATA_DIR=$_file_data
+  _secret=$(env_get JWT_SECRET || true)
+  [ "${#_secret}" -ge 32 ] || die "Set JWT_SECRET in $ENV_FILE to at least 32 characters." \
+    "Keep the original secret to preserve existing sessions."
 fi
 
-check_port
+if [ "$BUILD" = yes ]; then
+  [ "${IMAGE_FLAG:-no}" = no ] || die "Choose either --build or --image."
+  if env_has PLATTER_IMAGE && [ "$PLATTER_IMAGE" != "$LOCAL_IMAGE" ]; then
+    die "Build refused to replace the configured image $PLATTER_IMAGE." \
+      "To switch to source builds, set PLATTER_IMAGE=$LOCAL_IMAGE in $ENV_FILE."
+  fi
+  SOURCE_DIR=$(cd "$(dirname "$0")" && pwd -P)
+  [ -f "$SOURCE_DIR/Dockerfile" ] && [ -f "$SOURCE_DIR/Cargo.lock" ] && [ -f "$SOURCE_DIR/.dockerignore" ] ||
+    die "Run sh ./install.sh --build from a Platter checkout."
+  PLATTER_IMAGE=$LOCAL_IMAGE
+fi
 
-# df needs a path that exists, so walk up to the closest ancestor that does. That is the
-# filesystem the new directory will land on anyway.
-_probe=$DIR
-while [ ! -d "$_probe" ]; do
-  _parent=$(dirname "$_probe")
-  [ "$_parent" = "$_probe" ] && break
-  _probe=$_parent
-done
+# Restrict values written to .env to single literals. Paths also pass through
+# docker --mount and SQLite URL parsing. Keep commas and separators out.
+validate_path() {
+  case "$1" in
+    /*) ;;
+    *) die "$2 must be an absolute path." ;;
+  esac
+  case "$1/" in
+    /|//|*//*|*/../*|*/./*|*[!a-zA-Z0-9_./+\ -]*|*" /") die "Unsafe or non-canonical path for $2: $1" ;;
+  esac
+}
+[ -n "$PLATTER_DATA_DIR" ] || PLATTER_DATA_DIR="$DIR/data"
+validate_path "$PLATTER_DATA_DIR" PLATTER_DATA_DIR
+case "$DIR/" in
+  "$PLATTER_DATA_DIR/"*) die "Keep the install settings outside the game data directory." ;;
+esac
+case "$PLATTER_DATA_DIR" in
+  /root|/root/*|/app|/app/*|/proc|/proc/*|/dev|/dev/*|/sys|/sys/*|/etc|/etc/*|/var/run|/var/run/*|/run/docker.sock)
+    die "Choose a dedicated data directory accessible inside the container." "Example: --data-dir /srv/platter/data" ;;
+esac
+[ ! -L "$PLATTER_DATA_DIR" ] || die "Use the actual data directory instead of a symlink."
+case "$PLATTER_PUBLIC_HOST" in
+  *[!a-zA-Z0-9._:-]*) die "Use a hostname or IP address for --public-host." ;;
+esac
+case "$PLATTER_IMAGE" in
+  ''|-*|*[!a-zA-Z0-9_.:@/-]*) die "Invalid Platter image reference." ;;
+esac
+case "$PLATTER_PORT" in
+  ''|0*|*[!0-9]*|??????*) die "Port must be a number from 1 to 65535." ;;
+esac
+[ "$PLATTER_PORT" -le 65535 ] || die "Port must be between 1 and 65535."
+case "$PLATTER_BIND" in
+  ''|*[!0-9.]*) die "Use a local IPv4 address for --bind." ;;
+esac
+printf '%s\n' "$PLATTER_BIND" | awk -F. '
+  NF != 4 { exit 1 }
+  { for(i=1;i<=4;i++) if ($i=="" || $i>255 || $i~/^0[0-9]/) exit 1 }
+' || die "Use a local IPv4 address for --bind."
+
+# A remote daemon would interpret host directory paths on another machine.
+_endpoint=${DOCKER_HOST:-}
+if [ -n "${DOCKER_CONTEXT:-}" ] || [ -z "$_endpoint" ]; then
+  _endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}') ||
+    die "Could not determine the active Docker endpoint."
+fi
+case "$_endpoint" in
+  unix:///*) PLATTER_DOCKER_SOCKET=${PLATTER_DOCKER_SOCKET:-${_endpoint#unix://}} ;;
+  *) die "Use a local Docker daemon with a Unix socket. Remote bind paths are unsafe." ;;
+esac
+validate_path "$PLATTER_DOCKER_SOCKET" PLATTER_DOCKER_SOCKET
+[ -S "$PLATTER_DOCKER_SOCKET" ] && [ -w "$PLATTER_DOCKER_SOCKET" ] ||
+  die "Cannot access Docker socket $PLATTER_DOCKER_SOCKET." "Check PLATTER_DOCKER_SOCKET and group membership."
+DOCKER_GID=$(env_get DOCKER_GID || detect_docker_gid) || die "Could not determine the Docker socket group."
+case "$DOCKER_GID" in
+  ''|*[!0-9]*) die "Invalid Docker socket group. Check DOCKER_GID." ;;
+esac
+
+# A fixed container name and identical Compose project names must never
+# allow a second install directory to replace the first one on the same daemon.
+if _active=$(docker container inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$CONTAINER_NAME" 2>/dev/null); then
+  [ "$UPGRADE" = yes ] && [ "$_active" = "$DIR" ] ||
+    die "A Platter container already exists outside this install." "Check its working directory and run the installer there."
+fi
+check_port
+_probe=$PLATTER_DATA_DIR
+while [ ! -d "$_probe" ]; do _probe=$(dirname "$_probe"); done
 check_disk "$_probe"
 
-say ''
 if [ "$UPGRADE" = yes ]; then
-  step "Upgrading the install in $DIR"
-  note "Found an existing .env. It will be read, not rewritten — your secret,"
-  note "settings and data volume are kept exactly as they are."
+  step "Upgrading the install in $DIR and keeping existing .env values"
 else
   step "Installing into $DIR"
-  note "Two files will be written here: .env and docker-compose.yml."
-  note "Nothing outside this directory is touched, and no packages are installed."
 fi
-say ''
 info "image             $PLATTER_IMAGE"
 info "data directory    $PLATTER_DATA_DIR"
-if [ "$PLATTER_BIND" = 0.0.0.0 ]; then
-  info "published on      every interface on this host (0.0.0.0)"
-else
-  info "published on      $PLATTER_BIND only"
-fi
-info "web interface     http://localhost:$PLATTER_PORT"
-info "data             $PLATTER_DATA_DIR (on this host)"
-say ''
-note "Platter manages game servers as sibling containers, so the compose file mounts"
-note "/var/run/docker.sock. Anything that can write to that socket is equivalent to"
-note "root on this host. That is the trade every Docker control panel makes."
-say ''
-
+info "Docker socket     $PLATTER_DOCKER_SOCKET (group $DOCKER_GID)"
+info "web interface     $PLATTER_BIND:$PLATTER_PORT"
+note "Access to Docker gives Platter control of the daemon and its containers."
+case "$PLATTER_BIND" in
+  127.*) ;;
+  *) warn "The first visitor to a fresh install becomes owner. Restrict access until setup is complete." ;;
+esac
 if ! confirm "Continue?"; then
   say 'Nothing was written.'
   exit 0
 fi
-say ''
 
-# Everything above could still bail without touching the disk. This is the first write.
-# The data directory must exist before compose starts: Docker would otherwise create the bind
-# source itself, as root, and Platter runs unprivileged.
-mkdir -p "$PLATTER_DATA_DIR" 2>/dev/null ||
-  die "Could not create $PLATTER_DATA_DIR." "Check permissions, or pass --data-dir."
+if [ "$BUILD" = yes ]; then
+  step "Building $PLATTER_IMAGE from $SOURCE_DIR"
+  DOCKER_BUILDKIT=1 docker build --tag "$PLATTER_IMAGE" "$SOURCE_DIR" ||
+    die "Local build failed. Check Docker BuildKit and the build log."
+elif [ "$PLATTER_IMAGE" = "$LOCAL_IMAGE" ]; then
+  docker image inspect "$PLATTER_IMAGE" >/dev/null 2>&1 ||
+    die "Local image missing. Run sh ./install.sh --build from the checkout."
+elif ! docker pull "$PLATTER_IMAGE"; then
+  docker image inspect "$PLATTER_IMAGE" >/dev/null 2>&1 ||
+    die "Could not pull $PLATTER_IMAGE and no local copy exists." \
+      "From a Platter checkout, run sh ./install.sh --build to build from source."
+  warn "Using the local copy of $PLATTER_IMAGE."
+fi
 
-mkdir -p "$DIR" 2>/dev/null ||
-  die "Cannot create $DIR." \
-    "Check the parent directory exists and that you may write to it, or pick another:" \
-    "  install.sh --dir \$HOME/platter"
-
-# --- .env -------------------------------------------------------------------
+# Use the daemon's UID map, including rootless Docker. A private random marker
+# ties the one-time ownership change to the directory just created by mkdir.
+# No helper sees the Docker socket. Never chown existing files or directories.
+umask 077
+mkdir -p "$DIR" || die "Cannot create $DIR."
+data_probe() {
+  _target=$1
+  shift
+  docker run --rm --pull never --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint /bin/sh \
+    --mount "type=bind,source=$PLATTER_DATA_DIR,target=$_target" "$@"
+}
+if [ ! -d "$PLATTER_DATA_DIR" ]; then
+  mkdir -p "$(dirname "$PLATTER_DATA_DIR")" && mkdir "$PLATTER_DATA_DIR" ||
+    die "Cannot create $PLATTER_DATA_DIR." "Choose a writable --data-dir."
+  _marker=$(mktemp "$PLATTER_DATA_DIR/.platter-new.XXXXXXXX")
+  # The creator may be a non-root host user and the directory is mode 700.
+  data_probe /data --user 0:0 --cap-add CHOWN --cap-add DAC_OVERRIDE "$PLATTER_IMAGE" -ec '
+    test -f "/data/$1"
+    rm "/data/$1"
+    chown 1001:1001 /data
+  ' sh "${_marker##*/}" || die "Could not prepare new data directory $PLATTER_DATA_DIR." \
+    "Give container UID 1001 access to the new directory and retry."
+fi
+# Check the actual container path too. Even a writable directory can be
+# inaccessible below one of the image's private parent directories.
+data_probe "$PLATTER_DATA_DIR" --user 1001:1001 --group-add "$DOCKER_GID" "$PLATTER_IMAGE" -ec '
+  cd "$1"
+  for dir in . servers backups; do
+    [ ! -e "$dir" ] || { test -d "$dir" && test -r "$dir" && test -w "$dir" && test -x "$dir"; } || exit 1
+  done
+  [ ! -e platter.db ] || { test -f platter.db && test -r platter.db && test -w platter.db; } || exit 1
+  probe=$(mktemp .platter-write.XXXXXXXX)
+  rm "$probe"
+' sh "$PLATTER_DATA_DIR" || die "Container UID 1001 cannot use $PLATTER_DATA_DIR." \
+  "Grant container UID 1001 read/write access to this path, including any SQLite database, servers and backups." \
+  "For rootless Docker, use its mapped UID. Existing data ownership was left untouched."
 
 step "Configuration"
 
 if [ "$UPGRADE" = no ]; then
-  SECRET=$(generate_secret) ||
-    die "Could not generate a signing secret: no openssl and no readable /dev/urandom." \
-      "Install openssl and run this again:" \
-      "  sudo apt-get install openssl   # or: sudo dnf install openssl"
-  [ -n "$SECRET" ] ||
-    die "Generated an empty signing secret." "Please open an issue — this should not happen."
-
-  DOCKER_GID=$(detect_docker_gid || true)
-  if [ -n "${DOCKER_GID:-}" ]; then
-    info "docker socket GID $DOCKER_GID (read from /var/run/docker.sock)"
-  else
-    DOCKER_GID=999
-    warn "could not read the Docker socket's group; falling back to $DOCKER_GID"
-    warn "if Platter cannot reach the daemon, set DOCKER_GID in $ENV_FILE to the output of:"
-    warn "  stat -c '%g' /var/run/docker.sock"
+  SECRET=$(generate_secret) || die "Install openssl to generate a signing secret."
+  [ "${#SECRET}" -ge 32 ] || die "Could not generate a secure signing secret."
+  PUBLIC_HOST=${PLATTER_PUBLIC_HOST:-}
+  if [ -z "$PUBLIC_HOST" ]; then
+    PUBLIC_HOST=$(ask "  Address players will use to reach your game servers" "$(detect_lan_ip || echo 127.0.0.1)")
   fi
-
-  if [ -n "$PLATTER_PUBLIC_HOST" ]; then
-    PUBLIC_HOST=$PLATTER_PUBLIC_HOST
-    info "public host       $PUBLIC_HOST (given)"
-  else
-    PUBLIC_HOST=$(detect_lan_ip || true)
-    if [ -n "${PUBLIC_HOST:-}" ]; then
-      info "public host       $PUBLIC_HOST (this host's address on its default route)"
-      PUBLIC_HOST=$(ask "  Address players will use to reach your game servers" "$PUBLIC_HOST")
-    else
-      PUBLIC_HOST=127.0.0.1
-      warn "could not work out this host's network address; using $PUBLIC_HOST"
-      warn "game servers will show an address only this machine can reach until you set"
-      warn "PUBLIC_HOST in $ENV_FILE to your LAN address or public DNS name"
-    fi
-  fi
-
-  umask 077
-  cat >"$ENV_FILE.tmp" <<EOF
-# Platter configuration. Written by install.sh on $(date -u '+%Y-%m-%d %H:%M:%S UTC').
-#
-# Edit anything here, then: docker compose up -d
-# The full annotated set is at https://github.com/thekozugroup/Platter/blob/main/.env.example
-
-# Signs access and refresh tokens. Changing it signs everybody out, which is exactly what
-# you want if it ever leaks. Keep it out of version control.
+  case "$PUBLIC_HOST" in
+    ''|*[!a-zA-Z0-9._:-]*) die "Use a hostname or IP address for --public-host." ;;
+  esac
+  _tmp=$(mktemp "$DIR/.platter-env.XXXXXXXX")
+  cat >"$_tmp" <<EOF
+# Platter configuration. Run docker compose up -d after editing this file.
+# Keep this signing secret private. Changing it signs everyone out.
 JWT_SECRET=$SECRET
-
-# The container image. Pin a version here to stop 'docker compose pull' moving you.
 PLATTER_IMAGE=$PLATTER_IMAGE
 
-# Where Platter keeps its database, every server's files and backups. It is mounted into the
-# container at this same absolute path so that Platter and the Docker daemon agree on what
-# every path means — a game server's files must be one directory, not two. Moving this moves
-# every world, so change it only with the container stopped and the data moved with it.
+# This host directory holds SQLite, servers and backups.
 PLATTER_DATA_DIR=$PLATTER_DATA_DIR
-
-# Which interface the web interface is published on. 0.0.0.0 is every interface. On a host
-# with a public address, set this to a private or VPN address unless you intend Platter to be
-# reachable from the internet — first-run setup is unauthenticated, so a fresh instance is
-# claimed by whoever opens it first.
-PLATTER_BIND=$PLATTER_BIND
-
-# The port Platter's web interface listens on.
-PLATTER_PORT=$PLATTER_PORT
-
-# The address players use to reach your game servers. Platter shows this for every server,
-# so a wrong value here shows everyone an address that does not work.
-PUBLIC_HOST=$PUBLIC_HOST
-
-# Host ports Platter may allocate to game servers. Forward these on your router if you want
-# people outside your network to connect. One server usually takes two or three.
-PORT_RANGE_START=25000
-PORT_RANGE_END=25999
-
-# GID of the group owning /var/run/docker.sock. Platter runs unprivileged and needs it to
-# reach the daemon. Re-read it with: stat -c '%g' /var/run/docker.sock
+PLATTER_DOCKER_SOCKET=$PLATTER_DOCKER_SOCKET
 DOCKER_GID=$DOCKER_GID
 
-# Off by default: on a self-hosted panel, open registration means anyone who finds the URL
-# can make an account. Invite people from the admin area instead. The first account is
-# created regardless of this setting, and always owns the installation.
+# Keep initial setup local until you have claimed the administrator account.
+PLATTER_BIND=$PLATTER_BIND
+PLATTER_PORT=$PLATTER_PORT
+PUBLIC_HOST=$PUBLIC_HOST
+PORT_RANGE_START=25000
+PORT_RANGE_END=25999
 REGISTRATION_ENABLED=false
-
 LOG_LEVEL=info
 EOF
-  mv "$ENV_FILE.tmp" "$ENV_FILE"
-  umask 022
-  info "wrote $ENV_FILE"
-  note "It holds your signing secret. Mode 600, and it should stay out of git."
+  ln "$_tmp" "$ENV_FILE" || die "Could not safely create $ENV_FILE."
+  unlink "$_tmp"
+  info "wrote $ENV_FILE (mode 600)"
 else
-  # Upgrade. Fill gaps only; never overwrite.
-  if ! env_has JWT_SECRET || [ -z "$(env_get JWT_SECRET || true)" ]; then
-    SECRET=$(generate_secret) || die "Could not generate a signing secret." "Install openssl and retry."
-    env_append JWT_SECRET "$SECRET"
-    warn "the existing .env had no JWT_SECRET; a new one was appended and everyone will be signed out"
+  env_append PLATTER_IMAGE "$PLATTER_IMAGE"
+  env_append PLATTER_PORT "$PLATTER_PORT"
+  env_append PLATTER_BIND "$PLATTER_BIND"
+  env_append PLATTER_DATA_DIR "$PLATTER_DATA_DIR"
+  env_append PUBLIC_HOST "$(detect_lan_ip || echo 127.0.0.1)"
+  env_append DOCKER_GID "$DOCKER_GID"
+  if [ "$PLATTER_DOCKER_SOCKET" != /var/run/docker.sock ]; then
+    env_append PLATTER_DOCKER_SOCKET "$PLATTER_DOCKER_SOCKET"
   fi
-  # Missing keys are appended; present ones are never touched. The port and image were already
-  # reconciled against this file before the banner.
-  env_has PLATTER_IMAGE || env_append PLATTER_IMAGE "$PLATTER_IMAGE"
-  env_has PLATTER_PORT || env_append PLATTER_PORT "$PLATTER_PORT"
-  env_has PLATTER_BIND || env_append PLATTER_BIND "$PLATTER_BIND"
-  env_has PLATTER_DATA_DIR || env_append PLATTER_DATA_DIR "$PLATTER_DATA_DIR"
-  env_has PUBLIC_HOST || env_append PUBLIC_HOST "$(detect_lan_ip || echo 127.0.0.1)"
-  env_has DOCKER_GID || env_append DOCKER_GID "$(detect_docker_gid || echo 999)"
-
-  info "kept the existing .env unchanged"
 fi
 
-# --- docker-compose.yml -----------------------------------------------------
-#
-# Fully static: every value it needs comes from .env, so this file is byte-identical on every
-# run and an upgrade has nothing to diff. Quoted heredoc, so `${…}` reaches Compose intact.
-
-cat >"$COMPOSE_FILE.tmp" <<'COMPOSE'
-# Platter. Managed by install.sh — edit .env for configuration, not this file.
-#
-# One container, one data directory on this host. Everything it reads comes from .env beside
-# it. PLATTER_DATA_DIR is mounted at the same absolute path inside the container on purpose:
-# Platter asks the Docker daemon to bind-mount each server's files, and the daemon resolves
-# those paths on the host, so the two must mean the same directory.
-
+# Static for standalone installs. Same service as the checkout, minus build.
+_tmp=$(mktemp "$DIR/.platter-compose.XXXXXXXX")
+cat >"$_tmp" <<'COMPOSE'
+# Platter. Managed by install.sh — edit .env for configuration.
 services:
   platter:
-    image: ${PLATTER_IMAGE:-ghcr.io/thekozugroup/platter:latest}
+    image: ${PLATTER_IMAGE:-platter:local}
     container_name: platter
     restart: unless-stopped
+    # The first visitor can claim a new instance. Keep setup local by default.
     ports:
-      - '${PLATTER_BIND:-0.0.0.0}:${PLATTER_PORT:-8080}:8080'
+      - '${PLATTER_BIND:-127.0.0.1}:${PLATTER_PORT:-8080}:8080'
     environment:
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
       PUBLIC_HOST: ${PUBLIC_HOST:-127.0.0.1}
@@ -725,37 +729,27 @@ services:
       PORT_RANGE_END: ${PORT_RANGE_END:-25999}
       REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      # All three derive from the one directory below. The image's defaults point at /data,
-      # which is not where the data is mounted any more, so these are not optional.
-      DATA_DIR: ${PLATTER_DATA_DIR}
+      DATA_DIR: ${PLATTER_DATA_DIR:?set an absolute writable PLATTER_DATA_DIR in .env}
       BACKUP_DIR: ${PLATTER_DATA_DIR}/backups
       DATABASE_URL: ${DATABASE_URL:-file:${PLATTER_DATA_DIR}/platter.db}
-      # Lets the boot-time mount check run without inspecting its own container.
-      PLATTER_IMAGE: ${PLATTER_IMAGE:-ghcr.io/thekozugroup/platter:latest}
+      # The startup bind-mount probe needs the exact image present on this host.
+      PLATTER_IMAGE: ${PLATTER_IMAGE:-platter:local}
     volumes:
-      # The same absolute path on both sides, which is what makes a path mean one directory
-      # to Platter and to the Docker daemon. See PLATTER_DATA_DIR in .env.
-      - ${PLATTER_DATA_DIR}:${PLATTER_DATA_DIR}
-      # Platter manages game servers as sibling containers on this host's daemon. Anything
-      # that can write to this socket can start a container that mounts the host filesystem,
-      # so this is equivalent to root here. Prefer a rootless daemon or a socket proxy for
-      # anything multi-tenant, and read docs/DEPLOYMENT.md before exposing this instance.
-      - /var/run/docker.sock:/var/run/docker.sock
-    # The container runs unprivileged, so it needs the host group that owns the socket.
+      # Platter asks the Docker daemon to bind each game server's directory. Both
+      # must see the same absolute path, and neither should create a missing mount.
+      - type: bind
+        source: ${PLATTER_DATA_DIR}
+        target: ${PLATTER_DATA_DIR}
+        bind:
+          create_host_path: false
+      # Anyone who can write to this socket controls the host Docker daemon.
+      - type: bind
+        source: ${PLATTER_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
     group_add:
-      - ${DOCKER_GID:-999}
-    healthcheck:
-      test:
-        [
-          'CMD',
-          'node',
-          '-e',
-          "fetch('http://127.0.0.1:8080/api/v1/system/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
-        ]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 40s
+      - '${DOCKER_GID:?set the Docker socket group in .env}'
     security_opt:
       - no-new-privileges:true
     logging:
@@ -763,53 +757,31 @@ services:
       options:
         max-size: '10m'
         max-file: '3'
-
-# No named volume: Platter's data is a host directory (PLATTER_DATA_DIR) so that the daemon
-# and Platter resolve every path to the same place.
 COMPOSE
-mv "$COMPOSE_FILE.tmp" "$COMPOSE_FILE"
+mv "$_tmp" "$COMPOSE_FILE"
 info "wrote $COMPOSE_FILE"
-
-# --- up ---------------------------------------------------------------------
-
-say ''
-step "Starting Platter"
-
 cd "$DIR"
 
-# Deliberately not piped through `sed` for indentation. Without `pipefail` — which is not in
-# POSIX sh — the exit status of `cmd | sed` is sed's, so a failed pull would report success and
-# the script would sail past it. Live progress on a 900 MB download is worth more than a
-# four-space indent, and an honest exit status is worth more than both.
-#
-# A pull failure is only fatal when there is no image to fall back on. That covers three real
-# cases: an upgrade on a host that has briefly lost the network, an operator running an image
-# they built themselves, and a pinned tag already on disk.
-if ! compose pull; then
-  if docker image inspect "$PLATTER_IMAGE" >/dev/null 2>&1; then
-    warn "could not pull $PLATTER_IMAGE; using the copy already on this host"
-  else
-    die "Could not pull $PLATTER_IMAGE, and it is not already on this host." \
-      "Check this host can reach the registry:" \
-      "  docker pull $PLATTER_IMAGE" \
-      "If you are behind a proxy, Docker needs it set for the daemon, not just your shell:" \
-      "  https://docs.docker.com/engine/daemon/proxy/"
-  fi
-fi
+# Compose prefers exported variables to .env. A caller's shell must never
+# silently change an upgrade's bind, data directory or signing secret.
+compose() (
+  unset JWT_SECRET PUBLIC_HOST PORT_RANGE_START PORT_RANGE_END REGISTRATION_ENABLED LOG_LEVEL DATABASE_URL
+  unset PLATTER_PORT PLATTER_BIND PLATTER_IMAGE PLATTER_DATA_DIR PLATTER_DOCKER_SOCKET DOCKER_GID
+  docker compose --env-file .env -f docker-compose.yml "$@"
+)
 
-if ! compose up -d; then
-  die "docker compose up failed." \
-    "The output above says why. The usual causes are a port conflict and a bad .env value." \
-    "Look at the full log with:" \
-    "  cd $DIR && docker compose logs"
-fi
+step "Starting Platter"
+compose config --quiet || die "Check the settings in $ENV_FILE."
+compose up --pull never -d || die "docker compose up failed." "Check the logs in $DIR with docker compose logs."
 
 # --- wait -------------------------------------------------------------------
 
 say ''
 step "Waiting for Platter to answer"
 
-READY_URL="http://127.0.0.1:$PLATTER_PORT$READY_PATH"
+READY_HOST=$PLATTER_BIND
+[ "$READY_HOST" != 0.0.0.0 ] || READY_HOST=127.0.0.1
+READY_URL="http://$READY_HOST:$PLATTER_PORT$READY_PATH"
 elapsed=0
 ready=no
 while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
@@ -841,29 +813,19 @@ if [ "$ready" != yes ]; then
     "  curl $READY_URL"
 fi
 
-# --- done -------------------------------------------------------------------
-
-PUBLIC_HOST=$(env_get PUBLIC_HOST || echo 127.0.0.1)
+# A green HTTP probe alone cannot prove the panel has permission to manage games.
+compose exec -T platter sh -ec 'test -S /var/run/docker.sock && test -w /var/run/docker.sock' ||
+  die "Platter cannot access the Docker socket." "Check PLATTER_DOCKER_SOCKET and DOCKER_GID in $ENV_FILE."
 
 say ''
 printf '%s  Platter is running.%s\n' "$GRN$B" "$R"
-say ''
-say "  ${B}http://localhost:$PLATTER_PORT${R}"
-if [ "$PUBLIC_HOST" != 127.0.0.1 ] && [ "$PUBLIC_HOST" != localhost ]; then
-  say "  ${D}http://$PUBLIC_HOST:$PLATTER_PORT${R}  ${D}— from another machine on your network${R}"
+say "  ${B}http://$READY_HOST:$PLATTER_PORT${R}"
+if [ "$UPGRADE" = no ]; then
+  say "  Open that address to claim the first administrator account."
 fi
-say ''
-say "  ${B}Next:${R} open that address and create the first account."
-say '        No account exists yet and there is no default password. The first'
-say '        one you create owns the installation — it can add servers, nodes'
-say '        and everyone else.'
-say ''
 note "Installed in $DIR"
 note "  docker compose logs -f     follow the log"
 note "  docker compose restart     restart"
-note "  docker compose pull && docker compose up -d    upgrade"
-note "  docker compose down        stop (the data volume is kept)"
-say ''
-note "Players will be given $PUBLIC_HOST to connect to — change PUBLIC_HOST in"
-note "$ENV_FILE if that is not the address your players use."
-say ''
+note "  docker compose down        stop and keep game data"
+note "Run the original installer command again to upgrade."
+note "Edit PUBLIC_HOST in $ENV_FILE to change the address shown to players."
