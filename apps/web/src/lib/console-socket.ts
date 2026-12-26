@@ -92,7 +92,9 @@ export class ConsoleSocket {
     }
     this.#socket = socket;
 
+    // A closing socket can still dispatch queued frames after navigation.
     socket.addEventListener('open', () => {
+      if (this.#socket !== socket) return;
       this.#setState('authenticating');
       // The token goes in the first frame, never the URL — query strings land in
       // proxy access logs and browser history.
@@ -104,7 +106,7 @@ export class ConsoleSocket {
     });
 
     socket.addEventListener('message', (event) => {
-      if (typeof event.data !== 'string') return;
+      if (this.#socket !== socket || typeof event.data !== 'string') return;
 
       let parsed: ServerMessage;
       try {
@@ -119,6 +121,7 @@ export class ConsoleSocket {
     });
 
     socket.addEventListener('close', (event) => {
+      if (this.#socket !== socket) return;
       this.#clearTimers();
       this.#socket = null;
 
@@ -241,6 +244,7 @@ export class ConsoleSocket {
 
   #setState(state: ConnectionState, detail?: { canWrite: boolean }): void {
     if (this.#state === state) return;
+    if (state !== 'open') this.#canWrite = false;
     this.#state = state;
     this.#handlers.onStateChange?.(state, detail);
   }

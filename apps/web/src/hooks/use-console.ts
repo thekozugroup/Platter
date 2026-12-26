@@ -95,6 +95,8 @@ export function useConsole(serverId: string): UseConsoleResult {
   const [notice, setNotice] = useState<string | null>(null);
 
   const pendingRef = useRef(emptyBuffer());
+  const latest = useRef<number | undefined>(undefined);
+  const clearedThrough = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
   const socketRef = useRef<ConsoleSocket | null>(null);
 
@@ -115,7 +117,8 @@ export function useConsole(serverId: string): UseConsoleResult {
     mountedRef.current = true;
     pendingRef.current = emptyBuffer();
     setBuffer(emptyBuffer());
-    let lastSequence: number | undefined;
+    latest.current = undefined;
+    clearedThrough.current = undefined;
     let streamId: string | undefined;
     setHistoryGap(false);
     setServerStatus(null);
@@ -126,8 +129,11 @@ export function useConsole(serverId: string): UseConsoleResult {
 
     const socket = new ConsoleSocket(serverId, {
       onLog: (line) => {
-        if (lastSequence !== undefined && line.seq !== lastSequence + 1) setHistoryGap(true);
-        lastSequence = line.seq;
+        if (latest.current !== undefined && line.seq !== latest.current + 1) {
+          setHistoryGap(true);
+          if (line.seq <= latest.current) clearedThrough.current = undefined;
+        }
+        latest.current = line.seq;
         // Background tabs can suspend the flush timer. Trim in chunks so a
         // burst cannot accumulate indefinitely or copy the buffer per line.
         const pending = pendingRef.current;
@@ -145,22 +151,25 @@ export function useConsole(serverId: string): UseConsoleResult {
         // sequence. Older servers omit the ID, so also check both ends of the replay.
         const first = backlog[0]?.seq;
         const last = backlog.at(-1)?.seq;
-        if (
-          lastSequence !== undefined &&
-          (streamId !== nextStreamId ||
-            first === undefined ||
-            last === undefined ||
-            first > lastSequence + 1 ||
-            last < lastSequence)
-        ) {
+        const previous = latest.current;
+        const rewind = previous !== undefined && (last === undefined || last < previous);
+        // A delayed, shorter snapshot from this exact hub cannot reset the cursor.
+        if (streamId && streamId === nextStreamId && rewind) return;
+        const reset = streamId !== nextStreamId || rewind;
+        if (previous !== undefined && (reset || (first !== undefined && first > previous + 1))) {
           setHistoryGap(true);
         }
-        const knownSequence = streamId && streamId === nextStreamId ? lastSequence : undefined;
+        // Clear also covers queued output. A replay from the same stream must
+        // leave that output hidden, but a new stream can reuse its numbers.
+        if (reset) clearedThrough.current = undefined;
+        const cutoff = clearedThrough.current;
+        const replay = cutoff === undefined ? backlog : backlog.filter((line) => line.seq > cutoff);
+        const knownSequence = streamId && !reset ? previous : undefined;
         streamId = nextStreamId;
-        lastSequence = last;
+        latest.current = last;
         const pending = pendingRef.current;
         pendingRef.current = emptyBuffer();
-        setBuffer((previous) => append(previous, pending, backlog, knownSequence));
+        setBuffer((buffer) => append(buffer, pending, replay, knownSequence));
       },
       onStatus: (status, exitCode) => {
         setServerStatus(status);
@@ -191,6 +200,7 @@ export function useConsole(serverId: string): UseConsoleResult {
 
     return () => {
       mountedRef.current = false;
+      flush.cancel();
       socket.close();
       socketRef.current = null;
     };
@@ -205,6 +215,7 @@ export function useConsole(serverId: string): UseConsoleResult {
     [],
   );
   const clear = useCallback(() => {
+    clearedThrough.current = latest.current;
     pendingRef.current = emptyBuffer();
     setHistoryGap(false);
     setBuffer(emptyBuffer());
