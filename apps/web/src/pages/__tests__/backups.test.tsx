@@ -254,10 +254,27 @@ describe('Archive verification', () => {
   const report = { entries: 1234, bytes: 1024, verifiedAt: '2026-09-02T13:15:00Z' };
   const actions = (id = 'first') =>
     screen.findByRole('button', { name: 'More actions for Snapshot ' + id });
+  // The portal is visible before Ark moves focus and installs its key handlers.
+  async function activeMenu(trigger: HTMLElement) {
+    const menu = await screen.findByRole('menu', {
+      name: trigger.getAttribute('aria-label') ?? '',
+    });
+    await waitFor(() => expect(menu).toHaveFocus());
+    return within(menu);
+  }
+
+  async function dismiss(user: ReturnType<typeof userEvent.setup>, trigger: HTMLElement) {
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    await waitFor(() => expect(trigger).toHaveFocus());
+  }
+
   async function verify(user: ReturnType<typeof userEvent.setup>) {
     const button = await actions();
     await user.click(button);
-    await user.click(await screen.findByRole('menuitem', { name: 'Verify archive' }));
+    const menu = await activeMenu(button);
+    await user.click(menu.getByRole('menuitem', { name: 'Verify archive' }));
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
     return button;
   }
 
@@ -294,10 +311,12 @@ describe('Archive verification', () => {
     await actions();
     expect(screen.getAllByText(/Verification unavailable/)).toHaveLength(2);
     for (const id of ['first', 'bad', 'busy']) {
-      await user.click(await actions(id));
-      await screen.findByRole('menuitem', { name: /Download/ });
-      expect(screen.queryByRole('menuitem', { name: 'Verify archive' })).toBeNull();
-      await user.keyboard('{Escape}');
+      const trigger = await actions(id);
+      await user.click(trigger);
+      const menu = await activeMenu(trigger);
+      expect(menu.getByRole('menuitem', { name: /Download/ })).toBeVisible();
+      expect(menu.queryByRole('menuitem', { name: 'Verify archive' })).toBeNull();
+      await dismiss(user, trigger);
     }
     expect(post).not.toHaveBeenCalled();
   });
@@ -312,19 +331,22 @@ describe('Archive verification', () => {
         }),
     );
     const button = await verify(user);
-    await user.click(await actions('two'));
-    expect(
-      await screen.findByRole('menuitem', { name: 'Verifying another archive…' }),
-    ).toHaveAttribute('data-disabled');
-    await user.keyboard('{Escape}');
+    const other = await actions('two');
+    await user.click(other);
+    const menu = await activeMenu(other);
+    expect(menu.getByRole('menuitem', { name: 'Verifying another archive…' })).toHaveAttribute(
+      'data-disabled',
+    );
+    await dismiss(user, other);
     const cancel = await screen.findByRole('button', { name: 'Cancel verification' });
     cancel.focus();
     await user.keyboard('{Enter}');
     expect(await screen.findByText(/Verification cancelled/)).toBeVisible();
     await waitFor(() => expect(button).toHaveFocus());
     await user.keyboard('{Enter}');
-    await screen.findByRole('menuitem', { name: 'Verify archive' });
-    await user.keyboard('{Escape}');
+    const reopened = await activeMenu(button);
+    expect(reopened.getByRole('menuitem', { name: 'Verify archive' })).toBeVisible();
+    await dismiss(user, button);
     expect(post.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
     finish(report);
     await waitFor(() => expect(screen.queryByText(/entries/)).toBeNull());
