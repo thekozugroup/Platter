@@ -86,9 +86,12 @@ previous result.
   newer Minecraft release when the pack supports one.
 - Weekly snapshots such as `24w14a` lack a reliable Java mapping. The pack
   picker supports numbered releases and their numbered `-pre` and `-rc` builds.
-- The selector lists up to 200 compatible builds. An exact version link can reach
-  an older release beyond that list. If a release label matches more than one build,
-  use its unique Modrinth version ID.
+- The selector lists up to 200 compatible builds. For projects with a long
+  release history, the creation form reserves space for a stable build of
+  each Minecraft version and loader it can fit. It then includes targets
+  that have only previews and fills remaining slots with recent releases.
+  An exact version link can reach older releases beyond this list. If a
+  release label matches more than one build, use its Modrinth version ID.
 
 ## Check a pack daily
 

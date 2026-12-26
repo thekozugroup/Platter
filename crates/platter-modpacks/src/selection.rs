@@ -3,6 +3,7 @@
 use crate::catalog::{self, Channel, Pack, Version, Versions};
 use crate::{Error, Operation, Request, Result, notes, success};
 use serde::Serialize;
+use std::collections::HashSet;
 
 mod updates;
 
@@ -110,6 +111,49 @@ fn recommendation<'a>(
     (stable, update)
 }
 
+const MAX_CHOICES: usize = 200;
+
+// When creating a server, a busy release line can otherwise hide every
+// installable build for older Minecraft versions or other loaders. Reserve
+// one stable per target first, then cover preview-only targets. Ties follow
+// the catalog order. Keep the exact link first and the newest row available.
+fn cover_targets<'a>(
+    choices: &mut Vec<&'a Version>,
+    versions: &'a [Version],
+    requested: Option<&'a Version>,
+) {
+    let mut keep = HashSet::new();
+    for v in requested.into_iter().chain(versions.first()) {
+        keep.insert(v.id.as_str());
+    }
+    let mut targets = HashSet::new();
+    let stable = versions
+        .iter()
+        .filter(|v| v.version_type == Channel::Release);
+    for v in stable.chain(versions) {
+        if targets.insert((&v.game_versions[0], &v.loaders[0])) {
+            keep.insert(v.id.as_str());
+            if keep.len() == MAX_CHOICES {
+                break;
+            }
+        }
+    }
+    // Fill any spare slots from the original newest-first selection.
+    for &v in choices.iter() {
+        if keep.len() == MAX_CHOICES {
+            break;
+        }
+        keep.insert(v.id.as_str());
+    }
+    choices.clear();
+    choices.extend(
+        requested
+            .into_iter()
+            .chain(versions)
+            .filter(|v| keep.remove(v.id.as_str())),
+    );
+}
+
 fn detail(
     project: &Pack,
     versions: &Versions,
@@ -130,15 +174,18 @@ fn detail(
                 .clone()
                 .filter(|v| requested.is_none_or(|r| r.id != v.id)),
         )
-        .take(200)
+        .take(MAX_CHOICES)
         .collect();
-    // A busy prerelease channel must not push the recommended stable build
-    // out of the selector. Preserve a requested exact link in the first slot.
-    if let Some(release) = stable
-        && choices.len() == 200
+    if versions.eligible.len() > MAX_CHOICES
+        && filter.is_some_and(|f| f.game.is_none() && f.loader.is_none())
+    {
+        cover_targets(&mut choices, &versions.eligible, requested);
+    } else if let Some(release) = stable
+        && choices.len() == MAX_CHOICES
         && !choices.iter().any(|item| item.id == release.id)
     {
-        choices[199] = release;
+        // Keep the stable recommendation visible even after a preview burst.
+        choices[MAX_CHOICES - 1] = release;
     }
     let release_notes = versions
         .note_sources

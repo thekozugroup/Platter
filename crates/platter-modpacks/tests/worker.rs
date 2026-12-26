@@ -367,6 +367,107 @@ fn old_pin_is_resolved_before_the_200_version_display_limit() {
     fails(&r, "bad_request");
 }
 
+fn target(id: &str, game: &str, loader: &str, channel: &str, date: &str) -> Value {
+    let mut row = version(id, id, date);
+    row["game_versions"] = json!([game]);
+    row["loaders"] = json!([loader]);
+    row["version_type"] = json!(channel);
+    row["changelog"] = json!(format!("Changes for {id}"));
+    row
+}
+
+#[test]
+fn busy_release_lines_preserve_stable_choices_and_preview_only_targets() {
+    let recent = "2026-08-01T00:00:00Z";
+    let older = "2025-05-01T00:00:00Z";
+    let mut rows: Vec<_> = (0..205)
+        .map(|i| target(&format!("n{i:07}"), "26.1.2", "fabric", "release", recent))
+        .collect();
+    rows.extend([
+        target(
+            "OldBeta1",
+            "1.21.1",
+            "fabric",
+            "beta",
+            "2025-06-02T00:00:00Z",
+        ),
+        target("NeoBeta1", "26.1.2", "neoforge", "beta", older),
+        target("OldBld02", "1.21.1", "fabric", "release", older),
+        target("OldBld01", "1.21.1", "fabric", "release", older),
+        target("Quilt001", "1.21.1", "quilt", "release", older),
+        target("NewFab01", "26.1.1", "fabric", "release", older),
+    ]);
+    let mut req = request("detail");
+    req["versions"] = json!(rows);
+    req["includeReleaseNotes"] = json!(true);
+    let result = data(&req);
+    let choices = result["versions"].as_array().unwrap();
+    assert_eq!(choices.len(), 200);
+    assert_eq!(choices[0]["id"], "n0000000");
+    let ids = choices[196..]
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["NeoBeta1", "NewFab01", "OldBld01", "Quilt001"]);
+    assert!(result["update"].is_null());
+    for (i, item) in choices.iter().enumerate() {
+        assert_eq!(result["releaseNotes"][i]["id"], item["id"]);
+    }
+    req["requestedVersion"] = json!("OldBld02");
+    let linked = data(&req);
+    assert_eq!(linked["versions"][0]["id"], "OldBld02");
+    assert_eq!(linked["versions"][1]["id"], "n0000000");
+    assert_eq!(linked["versions"][198]["id"], "OldBld01");
+    req["currentVersion"] = json!("n0000204");
+    fails(&req, "bad_request");
+    req["requestedVersion"] = Value::Null;
+    let pinned = data(&req);
+    assert_eq!(pinned["versions"][199]["id"], "n0000199");
+    assert!(pinned["update"].is_null());
+    assert!(
+        pinned["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["loaders"][0] == "fabric" && v["gameVersions"][0] == "26.1.2")
+    );
+}
+
+#[test]
+fn more_targets_than_slots_keep_the_exact_link_and_the_preferred_stable() {
+    let mut req = request("detail");
+    let mut rows: Vec<_> = (0..210)
+        .rev()
+        .map(|i| {
+            target(
+                &format!("s{i:07}"),
+                &format!("1.21.{i}"),
+                "fabric",
+                "release",
+                "2025-01-01T00:00:00Z",
+            )
+        })
+        .collect();
+    rows.push(target(
+        "Preview1",
+        "26.2",
+        "fabric",
+        "beta",
+        "2026-02-01T00:00:00Z",
+    ));
+    req["versions"] = json!(rows);
+    req["requestedVersion"] = json!("s0000209");
+    let result = data(&req);
+    let choices = result["versions"].as_array().unwrap();
+    assert_eq!(choices.len(), 200);
+    assert_eq!(choices[0]["id"], "s0000209");
+    assert_eq!(choices[1]["id"], "Preview1");
+    assert_eq!(choices[2]["id"], "s0000000");
+    assert_eq!(choices[199]["id"], "s0000197");
+    req["versions"].as_array_mut().unwrap().reverse();
+    assert_eq!(data(&req), result);
+}
+
 #[test]
 fn stable_is_selectable_even_after_more_than_200_prereleases() {
     let mut r = request("detail");
