@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { createQueryClient } from '@/lib/query.js';
 import { NodesPage } from '@/pages/admin/NodesPage';
@@ -9,6 +9,7 @@ const fixture = vi.hoisted(() => ({
   sample: vi.fn(),
   history: vi.fn(),
   capacity: vi.fn(),
+  test: vi.fn(),
 }));
 vi.mock('@/pages/server/ServerLayout', () => ({
   SECTION_HEADING: '',
@@ -60,7 +61,7 @@ vi.mock('@/hooks', () => ({
     },
   }),
   useNodeCapacity: () => ({ data: fixture.capacity() }),
-  useTestNode: () => ({}),
+  useTestNode: () => ({ mutate: fixture.test }),
   useCreateNode: () => ({}),
   useUpdateNode: () => ({}),
   useDeleteNode: () => ({}),
@@ -125,4 +126,78 @@ it('keeps allocation visible without displaying a partial disk total as usage', 
     'aria-valuetext',
     expect.stringContaining('used'),
   );
+});
+
+it('keeps allocations and disk when the node memory sample is incomplete', () => {
+  const partial = {
+    usageAvailable: false,
+    memoryAllocatedMb: 4096,
+    memoryTotalMb: 8192,
+    memoryUsedMb: 128,
+    diskAllocatedMb: 100,
+    diskTotalMb: 1024,
+    diskUsedMb: 7,
+    containersRunningAvailable: false,
+    containersRunning: 0,
+  };
+  fixture.capacity.mockReturnValue(partial);
+  const client = createQueryClient();
+  const page = () => (
+    <QueryClientProvider client={client}>
+      <NodesPage />
+    </QueryClientProvider>
+  );
+  const { rerender } = render(page());
+  expect(screen.getByText(/Memory usage unavailable. 4.0 GB allocated of 8.0 GB/)).toBeVisible();
+  expect(screen.queryByRole('meter', { name: 'Memory' })).toBeNull();
+  expect(screen.queryByText(/128 MB|0 containers running/)).toBeNull();
+  expect(screen.getByRole('meter', { name: 'Disk' })).toBeVisible();
+  fixture.capacity.mockReturnValue({ ...partial, usageAvailable: undefined, memoryUsedMb: 0 });
+  rerender(page());
+  expect(screen.getByRole('meter', { name: 'Memory' })).toBeVisible();
+});
+
+it('distinguishes unavailable cgroups from unsupported individual resource controls', () => {
+  const client = createQueryClient();
+  const page = () => (
+    <QueryClientProvider client={client}>
+      <NodesPage />
+    </QueryClientProvider>
+  );
+  fixture.capacity.mockReturnValue({
+    resourceWarnings: ['cgroups_disabled'],
+    usageAvailable: false,
+  });
+  const { rerender } = render(page());
+  expect(screen.getByText('Docker has no active cgroup driver')).toBeVisible();
+  expect(screen.getByText(/Docker can report host totals/)).toBeVisible();
+  for (const [warnings, label] of [
+    [['memory_limit_unsupported'], 'memory limits'],
+    [['cpu_quota_unsupported'], 'CPU quotas'],
+    [['memory_limit_unsupported', 'cpu_quota_unsupported'], 'CPU quotas and memory limits'],
+  ] as const) {
+    fixture.capacity.mockReturnValue({ resourceWarnings: warnings });
+    rerender(page());
+    expect(screen.getByText('Docker cannot enforce ' + label)).toBeVisible();
+    expect(screen.queryByText(/report host totals/)).toBeNull();
+  }
+  fixture.capacity.mockReturnValue({ resourceWarnings: [] });
+  rerender(page());
+  expect(screen.queryByText(/Docker cannot enforce/)).toBeNull();
+  fixture.test.mockImplementation((_input, { onSuccess }) =>
+    onSuccess({
+      reachable: true,
+      testedAt: new Date().toISOString(),
+      latencyMs: 11,
+      driverVersion: '29.9.2',
+      containersRunning: null,
+      memoryTotalMb: null,
+      cpuCores: null,
+      resourceWarnings: ['cgroups_disabled'],
+    }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+  expect(screen.getByText(/Reachable · tested/)).toBeVisible();
+  expect(screen.getByText(/Docker can report host totals/)).toBeVisible();
+  expect(screen.queryByText(/0 containers running/)).toBeNull();
 });

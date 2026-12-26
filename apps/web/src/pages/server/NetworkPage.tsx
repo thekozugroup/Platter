@@ -179,7 +179,12 @@ function ZoneRecords() {
           <p className="text-caption text-label-tertiary">
             For a provider that accepts a BIND-style import rather than one record at a time.
           </p>
-          <pre className="max-h-64 overflow-auto rounded-md border border-separator-strong bg-bg-sunken p-3 font-mono text-caption text-label-secondary">
+          <pre
+            role="region"
+            aria-label="DNS zone file"
+            tabIndex={0}
+            className="max-h-64 overflow-auto rounded-md border border-separator-strong bg-bg-sunken p-3 font-mono text-caption text-label-secondary"
+          >
             <code>{zone.zoneFileText}</code>
           </pre>
           <CopyField

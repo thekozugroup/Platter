@@ -1,16 +1,11 @@
-import { formatDuration } from '@platter/shared';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 
 /**
  * A compact history of when this server was up.
  *
- * Platter has no uptime table, and inventing one would be worse than not having it. What it
- * does have is the sample record: `services/metrics.ts` samples CPU and memory **only while a
- * server's status is `running`**, so a bucket with samples in it is a bucket the server was
- * up for. A bucket without samples is genuinely ambiguous — the server was stopped, or
- * Platter itself was not running — and this component says exactly that rather than picking
- * the flattering interpretation. Three states, named honestly: running, crashed, no samples.
+ * CPU samples establish that the server ran at some point in an interval,
+ * never the total duration. Missing samples cannot establish downtime.
  *
  * Colour is not the signal. A crashed segment is taller than the others and an unrecorded one
  * is drawn hollow, so the strip is still readable in greyscale; the legend spells all three
@@ -108,7 +103,7 @@ export function UptimeStrip({
   if (isLoading) {
     return (
       <div className={cn('flex flex-col gap-3', className)}>
-        <Skeleton className="h-5 w-56 rounded-sm" />
+        <Skeleton className="h-5 w-56 max-w-full rounded-sm" />
         <Skeleton className="h-7 w-full rounded-sm" />
       </div>
     );
@@ -125,14 +120,14 @@ export function UptimeStrip({
   const running = buckets.filter((bucket) => bucket.state === 'running').length;
   const crashes = buckets.filter((bucket) => bucket.state === 'crashed').length;
   const unknown = buckets.length - running - crashes;
-  const bucketSeconds = (buckets[0] ? buckets[0].end - buckets[0].start : 0) / 1000;
-
   const summary =
-    `Up for about ${formatDuration(running * bucketSeconds)} of ${rangeLabel}.` +
-    (crashes > 0 ? ` ${crashes === 1 ? 'One crash' : `${crashes} crashes`} recorded.` : '') +
-    (unknown > 0
-      ? ` No samples for about ${formatDuration(unknown * bucketSeconds)} — the server was stopped, or Platter was not running either.`
-      : '');
+    unknown === buckets.length
+      ? `No CPU samples for ${rangeLabel}. Uptime is unknown.`
+      : `Observed running in ${running} of ${buckets.length} intervals over ${rangeLabel}.` +
+        (crashes > 0 ? ' The most recent crash is marked separately.' : '') +
+        (unknown > 0
+          ? ` No samples in ${unknown} ${unknown === 1 ? 'interval' : 'intervals'}.`
+          : '');
 
   return (
     <div className={cn('flex flex-col gap-3', className)}>

@@ -6,6 +6,7 @@ import {
   type CreateNodeRequest,
   type Node,
   type NodeCapacity,
+  type NodeResourceWarning,
 } from '@platter/shared';
 import { api } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
@@ -17,6 +18,7 @@ type UpdateNodeRequest = z.infer<typeof updateNodeRequestSchema>;
  *  — this is the minimal mirror this client needs. */
 export interface TestNodeResult {
   reachable: boolean;
+  resourceWarnings?: NodeResourceWarning[];
   driverVersion: string | null;
   cpuCores: number | null;
   memoryTotalMb: number | null;

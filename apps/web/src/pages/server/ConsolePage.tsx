@@ -78,7 +78,17 @@ export function ConsolePage() {
   }
 
   const connection = CONNECTION_COPY[live.connectionState] ?? CONNECTION_COPY.closed;
-  const stats = live.stats;
+  const stats =
+    server.permissions.includes('server.view') &&
+    live.connectionState === 'open' &&
+    status === 'running' &&
+    live.stats?.serverId === server.id &&
+    live.stats.status === status
+      ? live.stats
+      : null;
+  const usageMissing = stats?.usageAvailable === false;
+  const memoryLimit =
+    stats?.memoryLimitBytes || (usageMissing ? server.limits.memoryMb * 1024 * 1024 : 0);
 
   return (
     <PageBody className="flex min-h-0 flex-1 flex-col gap-4" fullWidth>
@@ -102,6 +112,9 @@ export function ConsolePage() {
             )}
           />
           <span className="font-medium text-label-secondary">{connection?.label}</span>
+          {usageMissing ? (
+            <span className="sr-only">CPU and memory readings unavailable.</span>
+          ) : null}
           {connection?.detail ? (
             <span className="hidden sm:inline">{connection.detail}</span>
           ) : null}
@@ -124,13 +137,19 @@ export function ConsolePage() {
           <dl className="tabular flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1 font-mono text-caption text-label-secondary sm:ms-auto">
             <div className="flex min-w-0 flex-wrap gap-x-1.5">
               <dt>CPU</dt>
-              <dd className="text-label-secondary">{formatPercent(stats.cpuPercent)}</dd>
+              <dd className="text-label-secondary">
+                {usageMissing ? 'Unavailable' : formatPercent(stats.cpuPercent)}
+              </dd>
             </div>
             <div className="flex min-w-0 flex-wrap gap-x-1.5">
               <dt>Memory</dt>
               <dd className="text-label-secondary">
-                {formatBytes(stats.memoryBytes)}
-                {stats.memoryLimitBytes > 0 ? ` / ${formatBytes(stats.memoryLimitBytes)}` : null}
+                {usageMissing ? 'Unavailable' : formatBytes(stats.memoryBytes)}
+                {memoryLimit > 0
+                  ? usageMissing
+                    ? ` · ${formatBytes(memoryLimit)} allocated`
+                    : ` / ${formatBytes(memoryLimit)}`
+                  : null}
               </dd>
             </div>
             <div className="flex min-w-0 flex-wrap gap-x-1.5">

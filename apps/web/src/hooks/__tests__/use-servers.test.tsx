@@ -178,6 +178,41 @@ describe('useUpdateServer', () => {
       'Old Name',
     );
   });
+  it.each([200, 409])(
+    'drops the stale game address and probes after a Bedrock address edit (%i)',
+    async (status) => {
+      const expectedSettingsRevision = 'A'.repeat(43);
+      const id = 'srv_1';
+      const current = makeServer({
+        id,
+        blueprintKey: 'minecraft-bedrock',
+        settingsRevision: expectedSettingsRevision,
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(queryKeys.servers.detail(id), current);
+      const address = ['servers', id, 'network'];
+      const probe = [...address, 'reachability', 'signal'];
+      const other = ['servers', 'srv_2', 'network'];
+      const list = queryKeys.servers.list({});
+      for (const key of [address, probe, other, list]) client.setQueryData(key, { old: true });
+      mockFetch(() =>
+        status === 200
+          ? json({ ...current, settingsRevision: 'b'.repeat(43), connectString: '192.0.2.7:26000' })
+          : json({ error: { code: 'conflict', message: 'Changed' } }, status),
+      );
+      const { result } = renderHook(() => useUpdateServer(id), { wrapper: wrapperFor(client) });
+      result.current.mutate({
+        expectedSettingsRevision,
+        variables: { SERVER_PUBLIC_IP: '192.0.2.7' },
+      });
+      await waitFor(() => expect(result.current.status).toBe(status === 200 ? 'success' : 'error'));
+      expect(client.getQueryData(address)).toBeUndefined();
+      expect(client.getQueryData(probe)).toBeUndefined();
+      expect(client.getQueryState(list)?.isInvalidated).toBe(true);
+      expect(client.getQueryData(other)).toEqual({ old: true });
+    },
+  );
+
   it.each([200, 409])('does not restore a previous grant after a late %i reply', async (status) => {
     const expectedSettingsRevision = 'A'.repeat(43);
     const id = 'srv_1';

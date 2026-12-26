@@ -3,7 +3,7 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { WS_CLOSE } from '@platter/shared';
 import { api } from '@/lib/api-client';
-import { createQueryClient } from '@/lib/query';
+import { createQueryClient, queryKeys } from '@/lib/query';
 import { useConsole } from '../use-console';
 
 const connections: Wire[] = [];
@@ -220,4 +220,65 @@ it('closes immediately on a session change and never authenticates a late socket
   expect(wire.send).not.toHaveBeenCalled();
   expect(connections).toHaveLength(1);
   expect(result.current.connectionState).toBe('closed');
+});
+
+it('separates console access from stats, expires silent samples and clears the live cache on access changes', () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('WebSocket', Wire);
+  api.setAccessToken('fixture');
+  const client = createQueryClient();
+  const { result, rerender } = renderHook((readStats) => useConsole('srv_first', true, readStats), {
+    initialProps: false,
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  const wire = connections[0]!;
+  const key = queryKeys.servers.stats('srv_first');
+  const stats = {
+    serverId: 'srv_first',
+    status: 'running',
+    usageAvailable: false,
+    cpuPercent: 42,
+    memoryBytes: 900,
+    memoryLimitBytes: 1024,
+    diskBytes: 9,
+    networkRxBytes: 13,
+    networkTxBytes: 42,
+    uptimeSeconds: 10,
+    playersOnline: 4,
+    playersMax: 10,
+    sampledAt: new Date().toISOString(),
+  };
+  const emit = () => act(() => wire.frame({ type: 'stats', stats }));
+  act(() => {
+    wire.frame({ type: 'ready', serverId: 'srv_first', status: 'running', canWrite: true });
+    wire.frame({ type: 'logs', lines: [line(1)] });
+  });
+  emit();
+  expect(result.current.stats).toBeNull();
+  expect(client.getQueryData(key)).toBeUndefined();
+  rerender(true);
+  emit();
+  expect(result.current.stats).toEqual(stats);
+  expect(client.getQueryData(key)).toEqual(stats);
+  rerender(false);
+  expect(result.current.stats).toBeNull();
+  expect(client.getQueryData(key)).toBeUndefined();
+  expect(result.current.lines).toEqual([line(1)]);
+  expect(result.current.canWrite).toBe(true);
+  expect(connections).toHaveLength(1);
+  rerender(true);
+  emit();
+  act(() => {
+    vi.advanceTimersByTime(20_001);
+  });
+  expect(result.current.stats).toBeNull();
+  expect(client.getQueryData(key)).toBeUndefined();
+  emit();
+  act(() => api.setAccessToken(null));
+  expect(result.current.stats).toBeNull();
+  expect(client.getQueryData(key)).toBeUndefined();
+  emit();
+  expect(result.current.stats).toBeNull();
 });

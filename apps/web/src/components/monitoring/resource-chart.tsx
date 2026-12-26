@@ -208,7 +208,13 @@ export function buildSeries(
         //
         // A counter that went *backwards* means the container restarted and the counter
         // reset. That is a discontinuity worth seeing, not a negative rate.
-        if (deltaMs <= 0 || deltaMs > gapThreshold || current.avg < previous.avg) {
+        if (
+          previous.samples <= 0 ||
+          current.samples <= 0 ||
+          deltaMs <= 0 ||
+          deltaMs > gapThreshold ||
+          current.avg < previous.avg
+        ) {
           values.set(end, null);
           continue;
         }
@@ -494,7 +500,9 @@ export function ResourceChart({
         than tucked under it: it is the part that survives a screen reader, a printout and
         a colour-blind reader, and it is what most people actually wanted.
       */}
-      <ChartReadout built={built} definition={definition} isPending={isPending} range={range} />
+      {!error ? (
+        <ChartReadout built={built} definition={definition} isPending={isPending} range={range} />
+      ) : null}
 
       {isPending ? (
         <Skeleton className="h-56 w-full rounded-md sm:h-72" />
@@ -661,7 +669,9 @@ function ChartReadout({ built, definition, range, isPending }: ChartReadoutProps
                   className="size-2 shrink-0 rounded-[2px]"
                   style={{ backgroundColor: series.color }}
                 />
-                {definition.mode === 'rate' ? `${series.label} now` : `Latest ${interval} average`}
+                {definition.mode === 'rate'
+                  ? `Latest ${series.label.toLowerCase()}`
+                  : `Latest ${interval} average`}
               </dt>
               <dd className="mt-1 font-mono text-title-3 font-semibold text-label tabular">
                 {definition.format(stats.latest)}
@@ -679,7 +689,7 @@ function ChartReadout({ built, definition, range, isPending }: ChartReadoutProps
         {observations} over {describeRange(range)}.
         {built.pointCount === 1 ? ' There is not enough history to draw a line yet.' : null}
         {built.gapCount > 0
-          ? ` The line breaks ${built.gapCount === 1 ? 'once' : `${built.gapCount} times`}: nothing was recorded there, because the server was not running or Platter was not either.`
+          ? ` The line breaks ${built.gapCount === 1 ? 'once' : `${built.gapCount} times`}. Readings are missing${definition.mode === 'rate' ? ' or a counter reset' : ''}.`
           : null}
       </p>
     </div>
@@ -715,7 +725,7 @@ function EmptyChart({
   hint?: string | undefined;
 }) {
   return (
-    <div className="flex h-56 flex-col items-center justify-center gap-2 rounded-md border border-dashed border-separator-strong px-6 text-center sm:h-72">
+    <div className="flex min-h-56 flex-col items-center justify-center gap-2 rounded-md border border-dashed border-separator-strong px-[min(1.5rem,10%)] py-5 text-center wrap-anywhere sm:min-h-72">
       <p className="font-sans text-title-3 font-semibold text-label">
         Nothing recorded for {label} in {describeRange(range)}
       </p>

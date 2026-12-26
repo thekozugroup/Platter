@@ -389,8 +389,13 @@ error says the command may have run, check the logs or resulting game
 state before issuing another command. A lost reply never triggers a
 second delivery over stdin.
 
-`get_server_status` is cheap enough to poll. `playersOnline` is `null` when the count could not be
-read — the server is off, or the game has no way to report it. **Null is not zero.**
+`get_server_status` supplies a separate availability flag for each group
+of readings. When `usageAvailable` is false, ignore CPU, memory usage and
+network counters. `memoryLimitBytes` then shows the configured allocation.
+Check [resource limits on the node](DEPLOYMENT.md#check-docker-resource-limits)
+before relying on enforcement. When `diskUsageAvailable` is false, disk
+usage is unknown. `playersOnline` is `null` when no count is available.
+Allow time for one request to finish before polling again.
 
 ### Debugging
 

@@ -193,6 +193,7 @@ const MonitoringView = memo(function MonitoringView({
   const recentSnapshot = useRecent(localTime(snapshot.data?.sampledAt), SAMPLE_TTL);
   const sample = live ?? (recentSnapshot && !snapshot.isError ? snapshot.data : null);
   const stats = isRunning ? sample : null;
+  const usage = stats?.usageAvailable === false ? null : stats;
   const heading = useRef<HTMLHeadingElement>(null);
   const recover = useCallback((button: HTMLButtonElement | null) => {
     if (button)
@@ -209,7 +210,9 @@ const MonitoringView = memo(function MonitoringView({
         ? 'Live readings paused.'
         : 'Waiting for the first sample.';
   const notice = live
-    ? 'Live readings are available.'
+    ? stats?.usageAvailable === false
+      ? 'Live CPU and memory readings are unavailable.'
+      : 'Live readings are available.'
     : snapshot.isFetching
       ? 'Checking usage…'
       : snapshot.isError
@@ -259,7 +262,9 @@ const MonitoringView = memo(function MonitoringView({
     const to = cpuRange.data ? Date.parse(cpuRange.data.to) : Date.now();
     const from = cpuRange.data ? Date.parse(cpuRange.data.from) : to - RANGE_MS[range];
     return buildUptimeBuckets({
-      timestamps: (cpuRange.data?.points ?? []).map((point) => Date.parse(point.timestamp)),
+      timestamps: (cpuRange.data?.points ?? [])
+        .filter((point) => point.samples > 0)
+        .map((point) => Date.parse(point.timestamp)),
       from,
       to,
       segments: 48,
@@ -268,6 +273,12 @@ const MonitoringView = memo(function MonitoringView({
   }, [cpuRange.data, range, lastCrashAt]);
 
   const memoryLimitBytes = stats?.memoryLimitBytes || limits.memoryMb * MB;
+  const cpuNotice = stats
+    ? `CPU usage unavailable. ${formatCpu(limits.cpuCores)} allocated.`
+    : unavailable;
+  const memoryNotice = stats
+    ? `Memory usage unavailable. ${formatBytes(memoryLimitBytes)} allocated.`
+    : unavailable;
   const diskLimitBytes = limits.diskMb * MB;
   const diskPending = diskHour.isPending && !sample;
   const diskFailed = sample?.diskUsageAvailable === false || (!sample && diskHour.isError);
@@ -333,21 +344,21 @@ const MonitoringView = memo(function MonitoringView({
               history={historyOf(cpuHour.data)}
               icon={<Cpu />}
               label="CPU"
-              {...(stats ? {} : { unavailable })}
-              value={stats ? formatPercent(stats.cpuPercent) : null}
+              {...(usage ? {} : { unavailable: cpuNotice })}
+              value={usage ? formatPercent(usage.cpuPercent) : null}
             />
 
             <StatTile
               detail={
-                stats
-                  ? `${Math.round((stats.memoryBytes / memoryLimitBytes) * 100)}% of the ${formatBytes(memoryLimitBytes)} allocated to this server.`
+                usage
+                  ? `${Math.round((usage.memoryBytes / memoryLimitBytes) * 100)}% of the ${formatBytes(memoryLimitBytes)} allocated to this server.`
                   : `${formatBytes(memoryLimitBytes)} is allocated to this server.`
               }
               history={historyOf(memoryHour.data)}
               icon={<MemoryStick />}
               label="Memory"
-              {...(stats ? {} : { unavailable })}
-              value={stats ? formatBytes(stats.memoryBytes) : null}
+              {...(usage ? {} : { unavailable: memoryNotice })}
+              value={usage ? formatBytes(usage.memoryBytes) : null}
             />
 
             <StatTile
@@ -420,12 +431,17 @@ const MonitoringView = memo(function MonitoringView({
                   emptyHint:
                     'Platter checks server files every minute, even while the server is stopped.',
                 }
-              : startedAt === null
+              : stats?.usageAvailable === false && ['cpu', 'memory', 'network'].includes(metric)
                 ? {
                     emptyHint:
-                      'This server has not started yet. History begins the first time it runs.',
+                      'Usage readings are unavailable. History resumes when Platter can measure this server.',
                   }
-                : {})}
+                : startedAt === null
+                  ? {
+                      emptyHint:
+                        'This server has not started yet. History begins the first time it runs.',
+                    }
+                  : {})}
             live={isRunning || metric === 'disk'}
             metric={metric}
             onMetricChange={setMetric}
@@ -446,8 +462,8 @@ const MonitoringView = memo(function MonitoringView({
               format={(value) => formatBytes(value)}
               label="Memory"
               limit={memoryLimitBytes}
-              {...(stats ? {} : { unavailable })}
-              value={stats?.memoryBytes ?? 0}
+              {...(usage ? {} : { unavailable: memoryNotice })}
+              value={usage?.memoryBytes ?? 0}
             />
             <LiveMeter
               description={`${diskAge}This measures the server’s data directory. Backup archives are stored separately.`}
@@ -466,13 +482,20 @@ const MonitoringView = memo(function MonitoringView({
           <h2 className={MONITORING_HEADING} id="monitoring-uptime">
             Availability
           </h2>
-          <UptimeStrip
-            buckets={uptimeBuckets}
-            isLoading={cpuRange.isPending}
-            rangeLabel={describeRange(range)}
-          />
+          {cpuRange.isError ? (
+            <p className="text-subhead text-label-secondary">
+              Could not read CPU history for this range.
+            </p>
+          ) : (
+            <UptimeStrip
+              buckets={uptimeBuckets}
+              isLoading={cpuRange.isPending}
+              rangeLabel={describeRange(range)}
+            />
+          )}
           <p className="text-caption text-label-tertiary">
-            Follows the range selected above. Samples are recorded only while the server is running.
+            Based on CPU samples in the selected range. Gaps can mean the server was stopped or
+            usage readings were unavailable.
           </p>
         </section>
       </div>

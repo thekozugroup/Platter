@@ -47,6 +47,11 @@ change behaviour — the entry will say so.
 
 ### Added
 
+- [Check Docker resource limits](docs/DEPLOYMENT.md#check-docker-resource-limits)
+  in Nodes. Platter flags missing resource controllers and hides readings
+  that Docker may have taken from a shared host cgroup. Earlier history
+  stays in place. Live requests share work when several people open the
+  same server or node. Console statistics now require `server.view`.
 - [Check the saved Minecraft version](docs/DEPLOYMENT.md#check-a-minecraft-java-save)
   in Backups or a Modrinth review. A stopped Java server can warn you if
   its primary save is newer than the configured game.

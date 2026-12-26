@@ -118,8 +118,8 @@ for fresh installs. For manual deployments, use the
 UID 1001 inside the container can write the data directory.
 
 Rootless deployments may need extra configuration for low ports, resource
-limits and storage drivers. Verify readiness and the game port mapping on
-your host before inviting players.
+limits and storage drivers. [Check the Docker limits](DEPLOYMENT.md#check-docker-resource-limits),
+readiness and game port mapping on your host before inviting players.
 
 ### Socket proxy
 
@@ -365,6 +365,9 @@ applies to API keys and MCP server resources.
 
 Moderation commands need `console.write`. Console output, files and
 backups can also reveal private information independently of `players.read`.
+
+Console WebSockets send live resource figures only with `server.view`.
+A console reader can still see any figures a game writes into its own logs.
 
 **Can run it** includes both permissions above, start, stop, restart,
 console read and write, file and backup downloads, and schedule and

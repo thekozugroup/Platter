@@ -8,6 +8,7 @@ import { ConsolePage } from '../server/ConsolePage';
 const scope = vi.hoisted(() => ({
   server: {
     id: 'srv_1',
+    limits: { memoryMb: 4096 },
     name: 'Factory',
     startedAt: '2026-02-03T08:58:00Z',
     containerId: 'example',
@@ -16,6 +17,7 @@ const scope = vi.hoisted(() => ({
   blueprint: { features: { console: true } },
   status: 'running',
   console: {
+    stats: null as null | Record<string, unknown>,
     connectionState: 'open',
     lines: [],
     received: 0,
@@ -35,6 +37,8 @@ afterEach(() => {
   scope.server = { ...original };
   scope.status = 'running';
   scope.console.received = 0;
+  scope.console.stats = null;
+  scope.console.connectionState = 'open';
   scope.blueprint.features.console = true;
 });
 
@@ -274,4 +278,48 @@ it('does not imply a clean sample when every line was skipped or an exit before 
   await user.click(button('Check again'));
   expect(await screen.findByText(/No start time recorded/)).toBeVisible();
   expect(screen.queryByText(/Exit code|Stopped at|No known log patterns/)).toBeNull();
+});
+
+it('shows only permitted current readings and distinguishes unavailable usage from zero', () => {
+  scope.console.stats = {
+    serverId: 'srv_1',
+    status: 'running',
+    usageAvailable: false,
+    cpuPercent: 45,
+    memoryBytes: 512,
+    memoryLimitBytes: 1024,
+    uptimeSeconds: 62,
+    playersOnline: 2,
+    playersMax: 10,
+  };
+  const { rerender } = render(<ConsolePage />);
+  expect(screen.queryByText('CPU')).toBeNull();
+  expect(screen.getByRole('textbox')).toBeEnabled();
+  scope.server.permissions = [...scope.server.permissions, 'server.view'];
+  rerender(<ConsolePage />);
+  expect(screen.getByText('Unavailable')).toBeVisible();
+  expect(screen.getByText('Unavailable · 1.0 KB allocated')).toBeVisible();
+  expect(screen.getByText('2 / 10')).toBeVisible();
+  expect(screen.queryByText('45.0%')).toBeNull();
+  scope.console.stats = { ...scope.console.stats, memoryLimitBytes: 0 };
+  rerender(<ConsolePage />);
+  expect(screen.getByText('Unavailable · 4.0 GB allocated')).toBeVisible();
+  scope.console.stats = {
+    ...scope.console.stats,
+    usageAvailable: undefined,
+    memoryLimitBytes: 1024,
+    cpuPercent: 0,
+    memoryBytes: 0,
+  };
+  rerender(<ConsolePage />);
+  expect(screen.getByText('0.0%')).toBeVisible();
+  expect(screen.getByText('0 B / 1.0 KB')).toBeVisible();
+  scope.console.connectionState = 'reconnecting';
+  rerender(<ConsolePage />);
+  expect(screen.queryByText('CPU')).toBeNull();
+  scope.console.connectionState = 'open';
+  scope.server.permissions = ['console.read', 'console.write'];
+  rerender(<ConsolePage />);
+  expect(screen.queryByText('CPU')).toBeNull();
+  expect(screen.getByText('Game output')).toBeVisible();
 });

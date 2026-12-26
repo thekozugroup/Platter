@@ -655,6 +655,7 @@ function LimitsCard({ revision }: { revision: string }) {
 function VariablesCard({ revision }: { revision: string }) {
   const { server, blueprint } = useServerScope();
   const update = useUpdateServer(server.id);
+  const saveButton = useRef<HTMLButtonElement>(null);
 
   const managedPack =
     server.blueprintKey === 'minecraft-java' &&
@@ -839,6 +840,7 @@ function VariablesCard({ revision }: { revision: string }) {
         ) : null}
         <div className="flex flex-wrap items-center gap-3">
           <Button
+            ref={saveButton}
             {...(dirty && valid ? {} : { 'aria-describedby': 'variables-save-hint' })}
             className={ACTION}
             disabled={!dirty || !valid || edit.stale}
@@ -854,7 +856,14 @@ function VariablesCard({ revision }: { revision: string }) {
                 },
                 {
                   onSuccess: () => {
-                    edit.discard();
+                    // The native Save button becomes disabled. Keep keyboard
+                    // focus in this section unless the operator moved away.
+                    if (
+                      document.activeElement === saveButton.current ||
+                      document.activeElement === document.body
+                    )
+                      edit.loadCurrent();
+                    else edit.discard();
                     setApiErrors({});
                     toast.create({
                       title: 'Settings saved',

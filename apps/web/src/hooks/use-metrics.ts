@@ -59,10 +59,15 @@ export function useMetricSeries(
   const { range = '1h', from, to, resolution, refetchInterval = false } = options;
   return useQuery({
     queryKey: ['servers', serverId, 'metrics', metric, { range, from, to, resolution }] as const,
-    queryFn: () =>
-      api.get<MetricSeries>(`/servers/${serverId}/metrics/${metric}`, {
+    queryFn: async ({ signal }) => {
+      const series = await api.get<MetricSeries>(`/servers/${serverId}/metrics/${metric}`, {
         query: { range, from, to, resolution },
-      }),
+        signal,
+      });
+      if (series.serverId !== serverId || series.metric !== metric)
+        throw new Error('Could not verify this history. Reload and try again.');
+      return series;
+    },
     refetchInterval,
   });
 }

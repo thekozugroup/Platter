@@ -5,6 +5,7 @@ import {
   formatRelativeTime,
   type Node,
   type NodeDriver,
+  type NodeResourceWarning,
   type NodeStatus,
 } from '@platter/shared';
 import { Cpu } from 'pixelarticons/react/Cpu.js';
@@ -100,6 +101,7 @@ const NODE_STATUS_TONE: Record<NodeStatus, StatusTone> = {
 function NodeStatusPill({ status }: { status: NodeStatus }) {
   return (
     <StatusCapsule
+      className="h-auto min-h-7 max-w-full whitespace-normal"
       data-status={status}
       pulse={status === 'online'}
       ring={status === 'offline' ? 'danger' : undefined}
@@ -146,6 +148,30 @@ function TestResultPanel({ result }: { result: TestNodeResult }) {
   );
 }
 
+function ResourceWarning({ warnings }: { warnings: readonly NodeResourceWarning[] }) {
+  const disabled = warnings.includes('cgroups_disabled');
+  const memory = warnings.includes('memory_limit_unsupported');
+  const cpu = warnings.includes('cpu_quota_unsupported');
+  if (!disabled && !memory && !cpu) return null;
+  const limits =
+    memory && cpu ? 'CPU quotas and memory limits' : memory ? 'memory limits' : 'CPU quotas';
+  return (
+    <div
+      role="status"
+      className="flex min-w-0 flex-col gap-1 rounded-sm border border-warning/30 bg-warning-subtle px-3 py-2.5 text-subhead text-label"
+    >
+      <p className="font-medium">
+        {disabled ? 'Docker has no active cgroup driver' : `Docker cannot enforce ${limits}`}
+      </p>
+      <p className="max-w-prose">
+        {disabled
+          ? 'CPU and memory limits may not work. Platter hides per-game readings because Docker can report host totals. Check cgroup delegation on the host, then test the connection again.'
+          : 'Check the resource controllers available to the Docker daemon before relying on these limits. Test the connection again after changing the host.'}
+      </p>
+    </div>
+  );
+}
+
 interface NodeCardProps {
   node: Node;
   onEdit: () => void;
@@ -156,12 +182,21 @@ function NodeCard({ node, onEdit, onDelete }: NodeCardProps) {
   const queryClient = useQueryClient();
   const capacity = useNodeCapacity(node.id);
   const test = useTestNode(node.id);
-  const [lastResult, setLastResult] = useState<TestNodeResult | null>(null);
+  const [lastResult, setLastResult] = useState<(TestNodeResult & { receivedAt: number }) | null>(
+    null,
+  );
+  // Compare client receipt times so clock skew on the node cannot hide a
+  // new warning or leave it up after a successful repair.
+  const reports = lastResult?.resourceWarnings;
+  const warnings =
+    reports && lastResult && !(capacity.dataUpdatedAt > lastResult.receivedAt)
+      ? reports
+      : (capacity.data?.resourceWarnings ?? reports ?? []);
 
   function runTest() {
     test.mutate(undefined, {
       onSuccess: (result) => {
-        setLastResult(result);
+        setLastResult({ ...result, receivedAt: Date.now() });
         // `useTestNode` already refreshes this node's own detail and capacity; the list this
         // page renders from is a separate cache entry, so it is invalidated here too, or the
         // status pill and driver version would keep showing what was true before the test.
@@ -182,22 +217,22 @@ function NodeCard({ node, onEdit, onDelete }: NodeCardProps) {
       : undefined;
 
   return (
-    <li className="flex flex-col gap-5 rounded-md border border-separator-strong bg-surface p-5">
+    <li className="@container flex min-w-0 flex-col gap-5 rounded-md border border-separator-strong bg-surface p-5 px-[min(1.25rem,5vw)] wrap-anywhere">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
-          <span className="flex size-11 shrink-0 items-center justify-center rounded-sm bg-fill-tertiary text-label-secondary">
+          <span className="hidden size-11 shrink-0 items-center justify-center rounded-sm bg-fill-tertiary text-label-secondary @min-[14rem]:flex">
             <Cpu aria-hidden className="size-5" />
           </span>
           <div className="min-w-0">
-            <p className="truncate font-sans text-body font-semibold text-label">{node.name}</p>
-            <p className="truncate text-footnote text-label-secondary">
+            <p className="font-sans text-body font-semibold text-label">{node.name}</p>
+            <p className="text-footnote text-label-secondary">
               {DRIVER_LABEL[node.driver]} · {node.serverCount}{' '}
               {node.serverCount === 1 ? 'server' : 'servers'}
             </p>
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex max-w-full flex-wrap items-center gap-2">
           <NodeStatusPill status={node.status} />
           <Menu
             onSelect={({ value }) => {
@@ -239,6 +274,7 @@ function NodeCard({ node, onEdit, onDelete }: NodeCardProps) {
         <p className="text-subhead text-label-secondary">{node.description}</p>
       ) : null}
 
+      <ResourceWarning warnings={warnings} />
       <div className="grid gap-5 border-t border-separator pt-5 sm:grid-cols-3">
         <CapacityBar
           allocated={capacity.data?.memoryAllocatedMb ?? 0}
@@ -247,7 +283,11 @@ function NodeCard({ node, onEdit, onDelete }: NodeCardProps) {
           label="Memory"
           total={capacity.data?.memoryTotalMb ?? node.memoryTotalMb}
           unavailable={
-            capacity.isError ? 'Could not read live memory usage from this node.' : undefined
+            capacity.isError
+              ? 'Could not read live memory usage from this node.'
+              : capacity.data?.usageAvailable === false
+                ? `Memory usage unavailable. ${formatMegabytes(capacity.data.memoryAllocatedMb)} allocated of ${formatMegabytes(capacity.data.memoryTotalMb)}.`
+                : undefined
           }
           used={capacity.data?.memoryUsedMb ?? 0}
         />
@@ -283,13 +323,13 @@ function NodeCard({ node, onEdit, onDelete }: NodeCardProps) {
       <dl className="grid gap-x-6 gap-y-2 border-t border-separator pt-5 text-footnote sm:grid-cols-2 lg:grid-cols-4">
         <div className="min-w-0">
           <dt className="text-caption text-label-tertiary">Endpoint</dt>
-          <dd className="truncate font-mono text-label-secondary" title={node.endpoint}>
+          <dd className="font-mono text-label-secondary" title={node.endpoint}>
             {node.endpoint}
           </dd>
         </div>
         <div className="min-w-0">
           <dt className="text-caption text-label-tertiary">Public host</dt>
-          <dd className="truncate font-mono text-label-secondary">{node.publicHost}</dd>
+          <dd className="font-mono text-label-secondary">{node.publicHost}</dd>
         </div>
         <div className="min-w-0">
           <dt className="text-caption text-label-tertiary">Port range</dt>
@@ -299,7 +339,7 @@ function NodeCard({ node, onEdit, onDelete }: NodeCardProps) {
         </div>
         <div className="min-w-0">
           <dt className="text-caption text-label-tertiary">Driver version</dt>
-          <dd className="truncate font-mono text-label-secondary">
+          <dd className="font-mono text-label-secondary">
             {node.driverVersion ?? 'Unknown until tested'}
           </dd>
         </div>
@@ -320,7 +360,7 @@ function NodeCard({ node, onEdit, onDelete }: NodeCardProps) {
 
       <div className="flex flex-wrap items-center gap-3">
         <Button
-          className={cn(ACTION, 'px-4')}
+          className={cn(ACTION, 'h-auto min-h-11 max-w-full py-2 whitespace-normal')}
           isLoading={test.isPending}
           onClick={runTest}
           variant="outline"
@@ -423,7 +463,10 @@ export function NodesPage() {
     <>
       <PageHeader
         actions={
-          <PageAction onClick={openCreate}>
+          <PageAction
+            className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
+            onClick={openCreate}
+          >
             <Plus aria-hidden />
             Add node
           </PageAction>

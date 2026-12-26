@@ -73,7 +73,7 @@ export interface ZoneRecords {
   zoneFileText: string;
 }
 
-const networkKeys = {
+export const networkKeys = {
   address: (serverId: string) => ['servers', serverId, 'network'] as const,
   allocations: (serverId: string) => ['servers', serverId, 'network', 'allocations'] as const,
   reachability: (serverId: string) => ['servers', serverId, 'network', 'reachability'] as const,

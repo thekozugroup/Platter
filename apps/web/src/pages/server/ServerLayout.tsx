@@ -143,6 +143,7 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
   const consoleState = useConsole(
     serverId,
     serverQuery.isSuccess && serverQuery.data.permissions.includes('console.read'),
+    serverQuery.isSuccess && serverQuery.data.permissions.includes('server.view'),
   );
   // The Network tab issues the same query under the same key, so opening it is a cache hit
   // rather than a second request. It is worth one query here because the allocation on the

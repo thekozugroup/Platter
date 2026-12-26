@@ -18,7 +18,9 @@ live in that process.
 - [Back up and recover the installation](#backing-up-platter-itself)
 - [Upgrade](#upgrades-and-migrations)
 - [Reverse proxy and TLS](#reverse-proxy-and-tls)
+- [Docker resource limits](#check-docker-resource-limits)
 - [Game ports](#ports-forwarding-and-the-reachability-probe)
+- [Bedrock networking](#set-up-bedrock-networking)
 - [Troubleshooting](#troubleshooting)
 
 ## Install from a checkout
@@ -205,7 +207,7 @@ directory. An exported environment variable takes precedence.
 
 | Variable           | Default     | What it does, and what happens when it is wrong                                                                                                                                                                              |
 | ------------------ | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PUBLIC_HOST`      | `127.0.0.1` | The host part of every address Platter shows a player. Wrong value = every server displays an address nobody can reach; nothing else breaks. **Only read when the first node is created** — see the note below.              |
+| `PUBLIC_HOST`      | `127.0.0.1` | Default game host. Check that players can reach it. Paired Bedrock servers use their own advertised IP. **Only read when the first node is created** — see the note below.                                                   |
 | `PORT_RANGE_START` | `25000`     | First host port Platter may allocate. Same caveat: first-node only.                                                                                                                                                          |
 | `PORT_RANGE_END`   | `25999`     | Last one. `PORT_RANGE_END` below `PORT_RANGE_START` fails validation with `PORT_RANGE_END must be at or above PORT_RANGE_START`. Too small a range and server creation eventually fails with no free port.                   |
 | `TRUST_PROXY`      | `false`     | `true`, a hop count (`1`), or a comma-separated subnet list. Controls whether `X-Forwarded-For` is believed. Leave it off unless a proxy you control actually sets it — see [Reverse proxy and TLS](#reverse-proxy-and-tls). |
@@ -803,6 +805,37 @@ Game traffic does not go through it. A Minecraft client speaks the Minecraft pro
 console and the API — not the game ports.
 
 ---
+
+## Check Docker resource limits
+
+Open **Nodes** as an administrator. Select **Test connection**. A reachable
+daemon can still lack the controllers that enforce CPU or memory limits.
+To check the same daemon from its host, run the following command.
+
+```sh
+docker info --format 'driver={{.CgroupDriver}} version={{.CgroupVersion}} memory={{.MemoryLimit}} cpu={{.CPUCfsQuota}}'
+```
+
+- **No active cgroup driver.** Docker can give several containers the
+  same host totals. Platter skips new container readings and displays the
+  configured allocations. Check earlier history before using it to size a
+  server. Upgrading leaves saved readings in place.
+- **Memory limits or CPU quotas unavailable.** Review the host before
+  starting a game that depends on those limits. Usage measurements may
+  still be available. Platter leaves placement and existing games alone.
+- **No warning.** Some Docker-compatible engines omit capability fields.
+  Confirm enforcement on the host before sharing it with other operators.
+
+For rootless Docker, check [cgroup v2 and systemd delegation](https://docs.docker.com/engine/security/rootless/tips/#limiting-resources).
+Plan any required daemon restart around running games. Test again after
+making changes. Platter normally refreshes the capability check within
+30 seconds.
+
+A slow or unreachable game can leave a capacity total incomplete.
+Platter shows the allocated memory and disk when it cannot measure the
+whole node. **Ports** counts occupied numbers inside the automatic range.
+A Bedrock or Satisfactory pair uses a single number for TCP and UDP.
+Host programs outside Platter can still block a port at creation time.
 
 ## Ports, forwarding, and the reachability probe
 

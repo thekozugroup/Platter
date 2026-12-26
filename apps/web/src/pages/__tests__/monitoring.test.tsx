@@ -265,3 +265,46 @@ it('applies the same independent clock reference to a requested snapshot', async
   expect(await screen.findByText('Reading expired. Check usage again.')).toBeVisible();
   expect(screen.queryByText('25.0%')).toBeNull();
 });
+
+it('keeps disk, limits, players and uptime when live CPU, memory and network cannot be measured', () => {
+  const { state, update, get } = setup();
+  state.console.stats = sample({ usageAvailable: false });
+  update();
+  expect(screen.getByText(/Uptime is unknown/)).toBeVisible();
+  expect(screen.getByText(/Live CPU and memory readings are unavailable/)).toBeInTheDocument();
+  expect(screen.queryByText('25.0%')).toBeNull();
+  expect(screen.queryByText('128 B')).toBeNull();
+  expect(screen.queryByRole('meter', { name: 'Memory' })).toBeNull();
+  expect(screen.getAllByText(/Memory usage unavailable. 1.0 KB allocated/)).toHaveLength(2);
+  expect(screen.getAllByText('50 B')).toHaveLength(2);
+  expect(screen.getByText('15m 00s')).toBeVisible();
+  expect(screen.getByText('2')).toBeVisible();
+  expect(hooks.chart).toHaveBeenLastCalledWith(
+    expect.objectContaining({ emptyHint: expect.stringMatching(/Usage readings are unavailable/) }),
+    undefined,
+  );
+  expect(get).not.toHaveBeenCalled();
+  state.console.stats = sample({
+    usageAvailable: true,
+    cpuPercent: 0,
+    memoryBytes: 0,
+    diskUsageAvailable: false,
+  });
+  update();
+  expect(screen.getByText('0.0%')).toBeVisible();
+  expect(screen.getByRole('meter', { name: 'Memory' })).toHaveAttribute('aria-valuenow', '0');
+  expect(screen.queryByText(/Memory usage unavailable/)).toBeNull();
+  expect(screen.getAllByText(/Could not measure disk/)).toHaveLength(2);
+});
+it('treats a partial one-time reading as partial and preserves the configured memory limit', async () => {
+  const { state, update, get } = setup();
+  state.server.permissions = ['server.view'];
+  update();
+  get.mockResolvedValueOnce(sample({ usageAvailable: false, memoryLimitBytes: 0 }));
+  fireEvent.click(button());
+  expect(await screen.findByText(/One-time reading/)).toBeVisible();
+  expect(screen.getAllByText(/Memory usage unavailable. 512 MB allocated/)).toHaveLength(2);
+  expect(screen.queryByText('25.0%')).toBeNull();
+  expect(screen.getByText('2')).toBeVisible();
+  expect(get).toHaveBeenCalledTimes(1);
+});

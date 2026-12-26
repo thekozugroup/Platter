@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { LogLine, Server, ServerStats, ServerStatus } from '@platter/shared';
 import { ConsoleSocket, type ConnectionState } from '@/lib/console-socket.js';
@@ -83,7 +83,7 @@ export interface UseConsoleResult extends BufferState {
   clear: () => void;
 }
 
-export function useConsole(serverId: string, enabled = true): UseConsoleResult {
+export function useConsole(serverId: string, enabled = true, readStats = true): UseConsoleResult {
   const queryClient = useQueryClient();
   const [historyGap, setHistoryGap] = useState(false);
   const [buffer, setBuffer] = useState(emptyBuffer);
@@ -99,6 +99,21 @@ export function useConsole(serverId: string, enabled = true): UseConsoleResult {
   const clearedThrough = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
   const socketRef = useRef<ConsoleSocket | null>(null);
+
+  // Losing server.view does not revoke console.read or the command channel.
+  // Drop the exact live cache entry, never an explicit Monitoring snapshot.
+  const canReadStats = useRef(readStats);
+  const expiry = useRef<number | undefined>(undefined);
+  const forgetStats = useCallback(() => {
+    window.clearTimeout(expiry.current);
+    setStats(null);
+    queryClient.removeQueries({ queryKey: queryKeys.servers.stats(serverId), exact: true });
+  }, [queryClient, serverId]);
+
+  useLayoutEffect(() => {
+    canReadStats.current = readStats;
+    if (!readStats) forgetStats();
+  }, [readStats, forgetStats]);
 
   // Stable for the component's lifetime: recreating the throttle on every render would
   // reset its window and defeat the batching.
@@ -120,6 +135,7 @@ export function useConsole(serverId: string, enabled = true): UseConsoleResult {
     latest.current = undefined;
     clearedThrough.current = undefined;
     let streamId: string | undefined;
+    let statusSeen: ServerStatus | undefined;
     setHistoryGap(false);
     setServerStatus(null);
     setLastExitCode(null);
@@ -178,7 +194,8 @@ export function useConsole(serverId: string, enabled = true): UseConsoleResult {
       },
       onStatus: (status, exitCode) => {
         setServerStatus(status);
-        setStats((previous) => (previous?.status === status ? previous : null));
+        if (statusSeen !== status) forgetStats();
+        statusSeen = status;
         setLastExitCode(exitCode);
         // Keeps every other screen reading this server's status (the header pill, the
         // dashboard grid) in sync without waiting for their own next poll.
@@ -191,14 +208,24 @@ export function useConsole(serverId: string, enabled = true): UseConsoleResult {
         void queryClient.invalidateQueries({ queryKey: queryKeys.servers.lists });
       },
       onStats: (nextStats) => {
-        if (nextStats.serverId !== serverId) return;
+        if (
+          !canReadStats.current ||
+          nextStats.serverId !== serverId ||
+          nextStats.status !== statusSeen
+        )
+          return;
+        // Even a healthy console can stop receiving readings. Bound their lifetime
+        // from receipt without assuming the browser and server clocks are aligned.
+        window.clearTimeout(expiry.current);
+        expiry.current = window.setTimeout(forgetStats, 20_000);
         setStats(nextStats);
         queryClient.setQueryData(queryKeys.servers.stats(serverId), nextStats);
       },
       onStateChange: (state, detail) => {
         setConnectionState(state);
         if (state !== 'open') {
-          setStats(null);
+          statusSeen = undefined;
+          forgetStats();
           setServerStatus(null);
         }
         setCanWrite(state === 'open' ? (detail?.canWrite ?? false) : false);
@@ -231,7 +258,7 @@ export function useConsole(serverId: string, enabled = true): UseConsoleResult {
       socket.close();
       socketRef.current = null;
     };
-  }, [serverId, queryClient, flush, enabled]);
+  }, [serverId, queryClient, flush, enabled, forgetStats]);
 
   const sendCommand = useCallback(
     (command: string) => socketRef.current?.sendCommand(command) ?? false,
@@ -256,7 +283,7 @@ export function useConsole(serverId: string, enabled = true): UseConsoleResult {
     serverStatus: enabled ? serverStatus : null,
     lastExitCode: enabled ? lastExitCode : null,
     canWrite: enabled && canWrite,
-    stats: enabled ? stats : null,
+    stats: enabled && readStats && stats?.serverId === serverId ? stats : null,
     notice: enabled ? notice : null,
     dismissNotice,
     sendCommand,

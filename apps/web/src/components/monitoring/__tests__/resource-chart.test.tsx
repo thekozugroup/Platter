@@ -134,6 +134,21 @@ describe('buildSeries', () => {
     expect(built.rows.every((row) => row.cpu !== null)).toBe(true);
   });
 
+  it('does not treat missing network buckets as measured counters or reset values', () => {
+    const response = series(
+      [
+        [0, 20],
+        [MINUTE, 0],
+        [2 * MINUTE, 877],
+        [3 * MINUTE, 1477],
+      ],
+      { metric: 'networkRx' },
+    );
+    response.points[1]!.samples = 0;
+    const built = buildSeries([{ key: 'rx', response }], 'rate');
+    expect(built.stats.rx).toEqual({ min: 10, avg: 10, max: 10, latest: 10 });
+    expect(built.pointCount).toBe(1);
+  });
   it('breaks the line across a hole instead of interpolating history that never happened', () => {
     const built = buildSeries(
       inputs(
@@ -394,7 +409,8 @@ describe('ResourceChart', () => {
     );
 
     expect(await screen.findByText(/The line breaks once/)).toBeInTheDocument();
-    expect(screen.getByText(/was not running/)).toBeInTheDocument();
+    expect(screen.getByText(/Readings are missing/)).toBeInTheDocument();
+    expect(screen.queryByText(/was not running/)).toBeNull();
   });
 
   it('explains an empty window instead of drawing an empty axis', async () => {

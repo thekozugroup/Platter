@@ -13,6 +13,7 @@ import {
 } from '@platter/shared';
 import { api } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
+import { networkKeys } from './use-network.js';
 
 /**
  * Everything about one server: detail, power, reinstall, delete, subusers.
@@ -69,7 +70,7 @@ export function useServerStats(
 ): UseQueryResult<ServerStats> {
   return useQuery({
     queryKey: queryKeys.servers.stats(serverId ?? ''),
-    queryFn: () => api.get<ServerStats>(`/servers/${serverId}/stats`),
+    queryFn: ({ signal }) => api.get<ServerStats>(`/servers/${serverId}/stats`, { signal }),
     enabled: Boolean(serverId) && (options.enabled ?? true),
     refetchInterval: options.refetchInterval ?? false,
   });
@@ -119,8 +120,18 @@ export function useUpdateServer(
     },
     onSettled: (_server, _error, body) => {
       void queryClient.invalidateQueries({ queryKey });
-      if (body.name !== undefined)
+      const addressChanged =
+        body.name !== undefined ||
+        body.variables?.SERVER_PUBLIC_IP !== undefined ||
+        (body.variables?.VERSION !== undefined &&
+          queryClient.getQueryData<Server>(queryKey)?.blueprintKey === 'minecraft-bedrock');
+      if (addressChanged) {
+        // A previous address may point to a different machine. Remove it
+        // immediately, including on a conflict with another operator.
+        void queryClient.resetQueries({ queryKey: networkKeys.address(serverId), exact: true });
+        void queryClient.resetQueries({ queryKey: networkKeys.reachability(serverId) });
         void queryClient.invalidateQueries({ queryKey: queryKeys.servers.lists });
+      }
     },
   });
 }
