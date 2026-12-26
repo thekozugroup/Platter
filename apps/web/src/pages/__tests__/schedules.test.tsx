@@ -87,6 +87,8 @@ it('wakes near the first due job and avoids idle, paused, overdue and distant ti
   const soon = job({ nextRunAt: new Date(now + 5000).toISOString() });
   const paused = job({ enabled: false, nextRunAt: null });
   expect(scheduleRefreshDelay([paused], now)).toBe(false);
+  expect(scheduleRefreshDelay([soon], now, 'invalid')).toBe(6000);
+  expect(scheduleRefreshDelay([soon], now, new Date(now + 120_000).toISOString())).toBe(30000);
   expect(scheduleRefreshDelay([], now)).toBe(false);
   expect(scheduleRefreshDelay([job({ nextRunAt: moment }), soon], now)).toBe(6000);
   expect(scheduleRefreshDelay([job({ nextRunAt: new Date(now - 1).toISOString() })], now)).toBe(
@@ -96,40 +98,45 @@ it('wakes near the first due job and avoids idle, paused, overdue and distant ti
   expect(scheduleRefreshDelay([{ ...paused, lastRunStatus: 'running' }], now)).toBe(3000);
 });
 
-it('uses one visible timer across a due check, an active run, and a paused terminal result', async () => {
-  vi.useFakeTimers();
-  const client = createQueryClient();
-  const get = vi
-    .spyOn(api, 'get')
-    .mockResolvedValueOnce({
-      data: [job({ nextRunAt: new Date(Date.now() + 4000).toISOString() })],
-    })
-    .mockResolvedValueOnce({
-      data: [job({ lastRunStatus: 'running', enabled: false, nextRunAt: null })],
-    })
-    .mockResolvedValue({
-      data: [job({ lastRunStatus: 'success', enabled: false, nextRunAt: null })],
+it.each([0, -120_000, 120_000])(
+  'uses one timer for due, running and paused jobs at a server offset of %i ms',
+  async (offset) => {
+    vi.useFakeTimers();
+    const client = createQueryClient();
+    const serverNow = Date.now() + offset;
+    const get = vi
+      .spyOn(api, 'get')
+      .mockResolvedValueOnce({
+        ...(offset === 0 ? {} : { serverTime: new Date(serverNow).toISOString() }),
+        data: [job({ nextRunAt: new Date(serverNow + 4000).toISOString() })],
+      })
+      .mockResolvedValueOnce({
+        data: [job({ lastRunStatus: 'running', enabled: false, nextRunAt: null })],
+      })
+      .mockResolvedValue({
+        data: [job({ lastRunStatus: 'success', enabled: false, nextRunAt: null })],
+      });
+    const { unmount } = renderHook(() => useSchedules('srv_a'), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
     });
-  const { unmount } = renderHook(() => useSchedules('srv_a'), {
-    wrapper: ({ children }) => (
-      <QueryClientProvider client={client}>{children}</QueryClientProvider>
-    ),
-  });
-  const step = async (ms: number) => {
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(ms);
-    });
-  };
-  await step(4999);
-  expect(get).toHaveBeenCalledTimes(1);
-  await step(2);
-  expect(get).toHaveBeenCalledTimes(2);
-  await step(3000);
-  expect(get).toHaveBeenCalledTimes(3);
-  await step(90000);
-  expect(get).toHaveBeenCalledTimes(3);
-  unmount();
-});
+    const step = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+    await step(4999);
+    expect(get).toHaveBeenCalledTimes(1);
+    await step(2);
+    expect(get).toHaveBeenCalledTimes(2);
+    await step(3000);
+    expect(get).toHaveBeenCalledTimes(3);
+    await step(90000);
+    expect(get).toHaveBeenCalledTimes(3);
+    unmount();
+  },
+);
 it('treats 202 as accepted, blocks duplicate submissions until the first read, then follows the terminal status', async () => {
   const { user, get, post } = setup();
   const trigger = await actions();

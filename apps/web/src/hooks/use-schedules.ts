@@ -12,17 +12,28 @@ import { queryKeys } from '@/lib/query.js';
 /** `updateScheduleRequestSchema` has no exported named type; inferred rather than hand-typed. */
 type UpdateScheduleRequest = z.infer<typeof updateScheduleRequestSchema>;
 
+// Only a GET result carries a fresh server clock. Local cache patches drop it
+// and invalidate the list immediately, so an older timestamp cannot be reused.
+interface ScheduleList {
+  data: Schedule[];
+  serverTime?: string;
+}
+
 // One timer for the visible list. Re-renders must not postpone a due check,
 // so measure the wake-up from the response time, not each render's clock.
 export function scheduleRefreshDelay(
   rows: readonly Schedule[],
   receivedAt: number,
+  serverTime?: string,
 ): number | false {
+  // nextRunAt and serverTime share a clock. Older APIs lack this reference.
+  const stamp = Date.parse(serverTime ?? '');
+  const now = Number.isFinite(stamp) ? stamp : receivedAt;
   let delay = Infinity;
   for (const row of rows) {
     if (row.lastRunStatus === 'running') return 3000;
     if (!row.enabled || !row.nextRunAt) continue;
-    const due = Date.parse(row.nextRunAt) - receivedAt;
+    const due = Date.parse(row.nextRunAt) - now;
     if (!Number.isFinite(due)) continue;
     // Give the scheduler time to claim the job. An already overdue timestamp
     // (including a clock difference) must never spin the browser in a tight loop.
@@ -31,20 +42,16 @@ export function scheduleRefreshDelay(
   return Number.isFinite(delay) ? Math.min(delay, 2147483647) : false;
 }
 
-export function useSchedules(
-  serverId: string,
-  enabled = true,
-): UseQueryResult<{ data: Schedule[] }> {
+export function useSchedules(serverId: string, enabled = true): UseQueryResult<ScheduleList> {
   return useQuery({
     queryKey: queryKeys.schedules.all(serverId),
-    queryFn: ({ signal }) =>
-      api.get<{ data: Schedule[] }>(`/servers/${serverId}/schedules`, { signal }),
+    queryFn: ({ signal }) => api.get<ScheduleList>(`/servers/${serverId}/schedules`, { signal }),
     enabled,
     staleTime: 0,
     retry: false,
     refetchInterval: ({ state }) =>
       state.status === 'success' && state.data
-        ? scheduleRefreshDelay(state.data.data, state.dataUpdatedAt)
+        ? scheduleRefreshDelay(state.data.data, state.dataUpdatedAt, state.data.serverTime)
         : false,
     refetchIntervalInBackground: false,
   });
