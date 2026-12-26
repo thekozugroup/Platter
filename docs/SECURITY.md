@@ -293,12 +293,12 @@ grant _something_.
 
 ### Per-server permissions
 
-Twenty, granted individually to a subuser on a specific server:
+Each collaborator has a separate set of grants for each server.
 
 ```
 server.view      server.update    server.delete
 power.start      power.stop       power.restart
-console.read     console.write
+console.read     console.write    players.read
 files.read       files.write      files.delete
 backups.read     backups.create   backups.restore   backups.delete
 schedules.read   schedules.write
@@ -306,8 +306,25 @@ settings.read    settings.write
 ai.use
 ```
 
-The default grant for an invited collaborator is "run it, don't destroy it": view, all three power
-actions, console read/write, `files.read`, `backups.read`, `schedules.read`, `settings.read`.
+**View server** gives new collaborators `server.view`. It covers status,
+resource usage, connection details, installed mods and non-secret settings.
+Grant `players.read` separately to share player history. On Minecraft Java
+this also exposes the allowlist, operator status, IP bans and ban reasons.
+Moderation commands need `console.write`. Console output, files and
+backups can also reveal private information independently of `players.read`.
+
+**Can run it** includes both permissions above, start, stop, restart,
+console read and write, file and backup downloads, and schedule and
+settings reads. Only grant it to someone you trust with the contents of a
+full backup. **Review existing grants after upgrading.** The old **Can
+play** preset included `backups.read`. Changing the preset for new invites
+does not revoke old grants or keys.
+
+In **Settings**, edit a collaborator’s permissions and save to apply
+the whole set. The panel sends the previous set as `expectedPermissions`
+on PATCH. A different saved set returns `409` so you can reload it and
+review the other changes. A server with unrecognized grants refuses a
+replacement. Upgrade the panel or remove that collaborator’s access.
 
 Two rules make this hold up:
 
@@ -327,7 +344,7 @@ action permission in addition to schedule write access.
 
 ### API key scopes
 
-The scope vocabulary is the 20 server permissions verbatim, plus two that have no per-server
+API keys use the server permissions above, plus two that have no per-server
 analogue: `server.create` and `audit.read`. That reuse is deliberate — a key must not be grantable
 something a subuser could not be granted.
 
@@ -337,8 +354,12 @@ the database, so an under-scoped credential learns nothing about which servers e
 surfaces — REST and MCP — parse scopes through the same `lib/scopes.ts`, because a scope system
 only one surface consults is not a scope system.
 
-An empty scope list means unrestricted, i.e. "whatever the owning user can do". A scopes column
-that cannot be parsed yields the empty _set_, which denies everything: fail closed.
+The profile starts new keys with `server.view`. Review existing keys there
+and replace any with broader access than their integration needs. The API
+treats an empty `scopes: []` as unrestricted within the account's access.
+The panel distinguishes that case from malformed or entirely unknown stored
+scopes, which grant no access. A key with only `server.view` cannot retrieve
+a player list through REST or MCP.
 
 ---
 

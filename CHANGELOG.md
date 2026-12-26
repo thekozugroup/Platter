@@ -19,6 +19,13 @@ change behaviour — the entry will say so.
 > [administration port rules](docs/DEPLOYMENT.md#forwarding). Palworld's
 > REST port moves to game-host loopback on the next start through Platter.
 
+> [!IMPORTANT]
+> [Review collaborator and key permissions](docs/SECURITY.md#per-server-permissions).
+> The old **Can play** preset included backup downloads. Existing grants
+> stay in place. New invitations and keys created in the panel start with
+> `server.view`. Player records and MCP `list_players` now require
+> `players.read`. Replace scoped keys that need those records.
+
 ### Added
 
 - Choose a [local Counter-Strike 2 image](docs/DEPLOYMENT.md#counter-strike-2-with-a-dedicated-panel-user)

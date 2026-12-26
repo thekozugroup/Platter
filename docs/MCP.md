@@ -72,7 +72,8 @@ almost never what you want for an agent. Grant exactly what the tools you intend
 
 | If you want the agent to…                                          | Grant                         |
 | ------------------------------------------------------------------ | ----------------------------- |
-| See servers, blueprints, status, metrics, mods, players, addresses | `server.view`                 |
+| See servers, blueprints, status, metrics, mods, addresses | `server.view` |
+| Read player history and Minecraft Java access flags | `players.read` |
 | Read and search logs, and diagnose crashes                         | `console.read`                |
 | Run console commands, kick, ban, whitelist                         | `console.write`               |
 | Start servers                                                      | `power.start`                 |
@@ -466,15 +467,18 @@ important argument: it is the first thing the reviewer reads.
 
 | Tool                   | Arguments                                         | Scope           |
 | ---------------------- | ------------------------------------------------- | --------------- |
-| **`list_players`**     | `serverId*`                                       | `server.view`   |
+| **`list_players`**     | `serverId*`                                       | `players.read`   |
 | **`kick_player`**      | `serverId*`, `player*`, `reason`                  | `console.write` |
 | **`ban_player`**       | `serverId*`, `player*`, `reason`, `confirm`=false | `console.write` |
 | **`whitelist_player`** | `serverId*`, `player*`, `action`=`add`            | `console.write` |
 
-`list_players` returns who is on now and everyone the server has ever seen, with playtime, session
-count and op/whitelist/ban flags. History comes back even when the server is off. `source` says
-where the live list came from: `rcon` and `query` are the running server, `logs` means nothing live
-could be reached and the online set is inferred from join/leave lines.
+`list_players` requires `players.read` on the key and the account.
+Replace older scoped keys if they need this tool. A status request can
+still report the current count without disclosing names. The list includes
+past sessions while the game is offline. For Minecraft Java it includes
+operator, whitelist and ban flags. `rcon` and `query` indicate a live
+response. `logs` means Platter observed events in the console. A game
+that reports only sightings cannot supply reliable session lengths.
 
 `kick_player` is a nudge, not a ban — they can rejoin immediately. `ban_player` persists in the
 game's own ban list, survives restarts, and needs `confirm: true`; lifting it is a manual step.
