@@ -220,15 +220,19 @@ impl Candidate {
         {
             return Ok(None);
         }
-        let mut prefix = [0; 512];
-        let count = file.read_at(&mut prefix, 0)?;
-        let bytes = &prefix[..count];
-        let controls = bytes
-            .iter()
-            .filter(|&&b| b < 7 || (14..32).contains(&b))
-            .count();
-        Ok(Some(!bytes.contains(&0) && controls * 10 <= count * 3))
+        Ok(Some(is_text(&file)?))
     }
+}
+
+pub(super) fn is_text(file: &File) -> Result<bool> {
+    let mut prefix = [0; 512];
+    let count = file.read_at(&mut prefix, 0)?;
+    let bytes = &prefix[..count];
+    let controls = bytes
+        .iter()
+        .filter(|&&b| b < 7 || (14..32).contains(&b))
+        .count();
+    Ok(!bytes.contains(&0) && controls * 10 <= count * 3)
 }
 
 pub(super) fn read(options: Options) -> Result<Page> {

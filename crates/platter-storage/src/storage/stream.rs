@@ -1,0 +1,275 @@
+//! Stream only through verified descriptors. Upload bytes and control fields
+//! never share a parser. A missing final frame cannot publish a partial file.
+use super::{CHANGED, LIMIT, browser, caller_connected, list};
+use crate::{Error, Result};
+use rustix::fs::{self, AtFlags, FileType, Mode, RenameFlags, Stat};
+use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+const PREVIEW: u64 = 8 * 1024 * 1024;
+const UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_FRAME: usize = 1024 * 1024;
+const EXISTS: Error = Error::new("already_exists", "That file or folder already exists.");
+const UNSAFE_TARGET: Error = Error::new("conflict", "Choose a regular file without links.");
+const INCOMPLETE: Error = Error::new("bad_request", "The upload was interrupted or malformed.");
+const TOO_LARGE: Error = Error::new(
+    "payload_too_large",
+    "That file is larger than the upload limit.",
+);
+const RETAINED: Error = Error::new(
+    "conflict",
+    "The destination changed during the save. Check the file and the retained .platter-write-* folder before retrying.",
+);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Download {
+    size_bytes: u64,
+    bytes: u64,
+    #[serde(skip)]
+    exact: bool,
+    #[serde(skip)]
+    file: File,
+}
+
+pub(super) fn read(root: &Path, path: &Path, max_bytes: Option<u64>) -> Result<Download> {
+    if max_bytes.is_some_and(|limit| !(1..=PREVIEW).contains(&limit)) {
+        return Err(Error::REQUEST);
+    }
+    let (file, info) = browser::source(&browser::server(root)?, path)?;
+    if !info.is_file() {
+        return Err(Error::new("bad_request", "Choose a regular file."));
+    }
+    let size_bytes = info.len();
+    if size_bytes >= (1 << 53) {
+        return Err(LIMIT);
+    }
+    Ok(Download {
+        file,
+        size_bytes,
+        bytes: max_bytes.unwrap_or(size_bytes).min(size_bytes),
+        exact: max_bytes.is_none(),
+    })
+}
+
+impl Download {
+    pub(crate) fn send(self, output: &mut impl Write) -> io::Result<()> {
+        let n = io::copy(&mut self.file.take(self.bytes), output)?;
+        output.flush()?;
+        if self.exact && n != self.bytes {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WriteOptions {
+    root: PathBuf,
+    path: PathBuf,
+    max_bytes: u64,
+    create_only: bool,
+    blueprint: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Written {
+    size_bytes: u64,
+    mode: String,
+    modified_ms: u64,
+    text: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+}
+
+fn receive(mut input: impl Read, file: &mut File, limit: u64) -> Result<()> {
+    let mut buffer = [0; 64 * 1024];
+    let mut file = io::BufWriter::with_capacity(buffer.len(), file);
+    let mut total = 0;
+    let mut next_poll = 16 * 1024 * 1024;
+    loop {
+        let mut header = [0; 4];
+        input.read_exact(&mut header).map_err(|_| INCOMPLETE)?;
+        let mut length = u32::from_be_bytes(header) as usize;
+        if length == 0 {
+            if input.read(&mut buffer[..1])? != 0 {
+                return Err(INCOMPLETE);
+            }
+            file.flush()?;
+            return Ok(());
+        }
+        if length > MAX_FRAME {
+            return Err(INCOMPLETE);
+        }
+        total += length as u64;
+        if total > limit {
+            return Err(TOO_LARGE);
+        }
+        if total >= next_poll {
+            caller_connected()?;
+            next_poll += 16 * 1024 * 1024;
+        }
+        while length > 0 {
+            let count = length.min(buffer.len());
+            input
+                .read_exact(&mut buffer[..count])
+                .map_err(|_| INCOMPLETE)?;
+            file.write_all(&buffer[..count])?;
+            length -= count;
+        }
+    }
+}
+
+fn existing(dir: &File, name: &OsStr, opts: &WriteOptions) -> Result<Option<Stat>> {
+    let info = match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::NAMETOOLONG) => return Err(Error::REQUEST),
+        result => result?,
+    };
+    if opts.create_only && !opts.blueprint {
+        return Err(EXISTS);
+    }
+    if info.st_dev != fs::fstat(dir)?.st_dev
+        || info.st_nlink != 1
+        || FileType::from_raw_mode(info.st_mode) != FileType::RegularFile
+    {
+        return Err(UNSAFE_TARGET);
+    }
+    // Only a safe, existing regular file is a valid operator override.
+    if opts.create_only {
+        return Err(EXISTS);
+    }
+    Ok(Some(info))
+}
+
+fn same(old: &Stat, new: &Stat) -> bool {
+    old.st_dev == new.st_dev
+        && old.st_ino == new.st_ino
+        && old.st_mode == new.st_mode
+        && new.st_nlink == 1
+        && old.st_size == new.st_size
+        && old.st_mtime == new.st_mtime
+        && old.st_mtime_nsec == new.st_mtime_nsec
+}
+
+pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
+    if !(1..=UPLOAD).contains(&opts.max_bytes) {
+        return Err(Error::REQUEST);
+    }
+    browser::validate(&opts.path)?;
+    let (parent, name) = browser::split(&opts.path)?;
+    let root = browser::server(&opts.root)?;
+    let original = match browser::folder(&root, parent) {
+        Ok(dir) => Some(dir),
+        Err(e) if opts.blueprint && e.code == "not_found" => None,
+        Err(e) => return Err(e),
+    };
+    let previous = match &original {
+        Some(dir) => existing(dir, name, &opts)?,
+        None => None,
+    };
+    // The game cannot inspect, rename or replace a partially written file.
+    let stage = tempfile::Builder::new()
+        .prefix(".platter-write-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(opts.root.parent().ok_or(Error::REQUEST)?)?;
+    let path = stage.path().join("file");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    receive(input, &mut file, opts.max_bytes)?;
+    if let Some(info) = &previous {
+        fs::fchmod(&file, Mode::from_raw_mode(info.st_mode & 0o777))?;
+    }
+    // Include mode changes in the sync before publication.
+    file.sync_all()?;
+    let info = file.metadata()?;
+    let mut result = Written {
+        size_bytes: info.len(),
+        mode: format!("{:04o}", info.mode() & 0o777),
+        modified_ms: info
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        text: list::is_text(&file)?,
+        warning: None,
+    };
+    caller_connected()?;
+    let current = browser::server(&opts.root)?;
+    let unchanged = |a: &File, b: &File| -> Result<()> {
+        let (a, b) = (a.metadata()?, b.metadata()?);
+        if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+            return Err(CHANGED);
+        }
+        Ok(())
+    };
+    unchanged(&root, &current)?;
+    let dir = browser::open_folder(&current, parent, opts.blueprint && original.is_none())?;
+    if let Some(before) = &original {
+        unchanged(before, &dir)?;
+    }
+    caller_connected()?;
+    match (previous, existing(&dir, name, &opts)?) {
+        (None, None) => {
+            if let Err(error) = browser::publish(&path, &dir, name, EXISTS) {
+                if error.code == "already_exists" {
+                    existing(&dir, name, &opts)?;
+                    return Err(CHANGED);
+                }
+                return Err(error);
+            }
+        }
+        (Some(old), Some(now))
+            if same(&old, &now)
+                && old.st_ctime == now.st_ctime
+                && old.st_ctime_nsec == now.st_ctime_nsec =>
+        {
+            // Plain rename cannot check the destination inode atomically.
+            // Exchange keeps the displaced object so we can validate the
+            // actual winner of any race, without ever following a link.
+            let swap = || fs::renameat_with(fs::CWD, &path, &dir, name, RenameFlags::EXCHANGE);
+            swap().map_err(|error| match error {
+                Errno::NOENT => CHANGED,
+                Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP | Errno::XDEV => Error::UNSUPPORTED,
+                other => other.into(),
+            })?;
+            let displaced = fs::statat(fs::CWD, &path, AtFlags::SYMLINK_NOFOLLOW);
+            if !displaced.is_ok_and(|s| same(&old, &s)) {
+                // Do not run TempDir cleanup on an untrusted displaced object.
+                let _ = stage.keep();
+                if fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|s| s.st_ino == info.ino() && s.st_dev == old.st_dev)
+                {
+                    let _ = swap();
+                }
+                return Err(RETAINED);
+            }
+        }
+        _ => return Err(CHANGED),
+    }
+    if dir.sync_all().is_err() {
+        if previous.is_some() {
+            let _ = stage.keep();
+            result.warning = Some(
+                "File saved, but the volume could not confirm the change was durable. Check disk health. The previous file was retained in a sibling .platter-write-* folder.",
+            );
+        } else {
+            result.warning = Some(
+                "File saved, but the volume could not confirm the change was durable. Check disk health.",
+            );
+        }
+    }
+    Ok(result)
+}

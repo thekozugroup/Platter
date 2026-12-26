@@ -1,7 +1,10 @@
-//! Internal worker protocol, one UTF-8 JSON object on stdin per invocation.
+//! Internal worker protocol. One UTF-8 JSON control object per invocation.
 //! The API supplies trusted absolute paths, claims the backup and holds the
 //! server's lifecycle lock with the game stopped throughout a restore.
 //!
+//!   {"op":"read","root":"/data/servers/srv_abc","path":"latest.log","maxBytes":8388608}
+//!   {"op":"write","root":"/data/servers/srv_abc","path":"server.properties",
+//!    "maxBytes":2147483648,"createOnly":false,"blueprint":true}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
 //!   {"op":"list","root":"/data/servers/srv_abc","directory":"world","search":"",
 //!    "sort":"name","direction":"asc","offset":0,"limit":100,
@@ -16,12 +19,20 @@
 //!   {"op":"restore","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
 //!    "checksum":"<lowercase SHA-256>","truncate":false,"maxBytes":2147483648}
 //!
+//! Read returns a JSON line with data {sizeBytes,bytes}, then raw bytes from
+//! one pinned file. maxBytes=null requires an exact-length download. A numeric
+//! cap requests a preview, which may end early if a log is truncated.
+//! Write requires one compact JSON line followed by binary frames. Each is
+//! a big-endian u32 length and 1..=1048576 bytes. Only a zero length followed
+//! by EOF commits. Never send that marker on abort or a truncated multipart
+//! upload. Only blueprint writes may create missing parent directories.
+//!
 //! List accepts a normalized relative directory ("" for root), limits 1–200,
 //! and the legacy first page of 4096. It returns {total,unavailable,entries}
 //! with directory, file and symlink metadata, never file contents. Total counts
 //! matching entries before paging. Unavailable counts unrepresentable names,
-//! unsafe file types and entries lost to concurrent changes. Only list permits
-//! up to 8 MiB of stdout. See storage/list.rs for the ordering and filters.
+//! unsafe file types and entries lost to concurrent changes. The JSON page is
+//! capped at 8 MiB. See storage/list.rs for the ordering and filters.
 //!
 //! Compress and extract are file manager operations. The API excludes other
 //! edits and passes normalized server-relative paths ("" means the root).
@@ -48,7 +59,7 @@
 mod storage;
 
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
@@ -56,6 +67,14 @@ use std::path::PathBuf;
 enum Request {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Options),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Write(storage::stream::WriteOptions),
+    Read {
+        root: PathBuf,
+        path: PathBuf,
+        #[serde(rename = "maxBytes", deserialize_with = "Option::deserialize")]
+        max_bytes: Option<u64>,
+    },
     Compress {
         root: PathBuf,
         paths: Vec<PathBuf>,
@@ -100,6 +119,10 @@ enum Output {
     Stats(Stats),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Page),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Read(storage::stream::Download),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Written(storage::stream::Written),
 }
 
 #[derive(Default, Serialize)]
@@ -140,11 +163,19 @@ fn run() -> Result<Output> {
     // Compress accepts 500 paths of 1024 possibly JSON-escaped UTF-16 units.
     const MAX_INPUT: usize = 3 * 1024 * 1024;
     let mut bytes = Vec::new();
-    io::stdin()
-        .lock()
-        .take(MAX_INPUT as u64 + 1)
-        .read_to_end(&mut bytes)
+    let mut input = io::stdin().lock().take(MAX_INPUT as u64 + 1);
+    input
+        .read_until(b'\n', &mut bytes)
         .map_err(|_| Error::REQUEST)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if bytes.ends_with(b"\n")
+        && bytes.len() <= 96 * 1024
+        && let Ok(Request::Write(options)) = serde_json::from_slice(&bytes)
+    {
+        return storage::stream::write(options, input.into_inner()).map(Output::Written);
+    }
+    // Preserve support for ordinary JSON with whitespace and reject trailing frames.
+    input.read_to_end(&mut bytes).map_err(|_| Error::REQUEST)?;
     if bytes.len() > MAX_INPUT {
         return Err(Error::REQUEST);
     }
@@ -163,14 +194,22 @@ fn run() -> Result<Output> {
 
 fn main() -> io::Result<()> {
     #[derive(Serialize)]
-    struct Success {
+    struct Success<'a> {
         ok: bool,
-        data: Output,
+        data: &'a Output,
     }
+    let result = run();
     let mut output = io::stdout().lock();
-    match run() {
+    match &result {
         Ok(data) => serde_json::to_writer(&mut output, &Success { ok: true, data })?,
-        Err(error) => serde_json::to_writer(&mut output, &error)?,
+        Err(error) => serde_json::to_writer(&mut output, error)?,
     }
-    output.flush()
+    writeln!(output)?;
+    output.flush()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Ok(Output::Read(body)) = result {
+        // After the header, an I/O error must never append JSON to file contents.
+        body.send(&mut output)?;
+    }
+    Ok(())
 }

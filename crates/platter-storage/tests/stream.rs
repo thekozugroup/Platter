@@ -1,0 +1,365 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use serde_json::{Value, json};
+use std::fs::{self, File, Permissions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+struct Files {
+    tmp: TempDir,
+    root: PathBuf,
+}
+
+impl Files {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("server");
+        fs::create_dir(&root).unwrap();
+        Self { tmp, root }
+    }
+
+    fn write(&self, path: &str) -> Value {
+        json!({"op":"write","root":self.root,"path":path,"maxBytes":2147483648u64,"createOnly":false,"blueprint":false})
+    }
+
+    fn read(&self, path: &str, limit: Option<u64>) -> Value {
+        json!({"op":"read","root":self.root,"path":path,"maxBytes":limit})
+    }
+
+    fn clean(&self) {
+        assert_eq!(fs::read_dir(self.tmp.path()).unwrap().count(), 1);
+    }
+
+    fn pending(&self, path: &str) -> Child {
+        self.start_upload(self.write(path))
+    }
+
+    fn start_upload(&self, control: Value) -> Child {
+        let initial = fs::read_dir(self.tmp.path()).unwrap().count();
+        let mut child = begin(control);
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&frame(b"new"))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::read_dir(self.tmp.path()).unwrap().count() == initial {
+            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child
+    }
+}
+
+fn frame(data: &[u8]) -> Vec<u8> {
+    let mut frame = (data.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(data);
+    frame
+}
+
+fn begin(control: Value) -> Child {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_platter-storage"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{control}").unwrap();
+    child
+}
+
+fn finish(mut child: Child, body: &[u8]) -> (Value, Vec<u8>) {
+    let _ = child.stdin.take().unwrap().write_all(body);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let mut parts = output.stdout.splitn(2, |&b| b == b'\n');
+    (
+        serde_json::from_slice(parts.next().unwrap()).unwrap(),
+        parts.next().unwrap().to_vec(),
+    )
+}
+
+fn write(control: Value, bytes: &[u8]) -> Value {
+    let mut body = Vec::new();
+    for chunk in bytes.chunks(1024 * 1024) {
+        body.extend(frame(chunk));
+    }
+    body.extend([0; 4]);
+    let (result, extra) = finish(begin(control), &body);
+    assert!(extra.is_empty());
+    result
+}
+
+#[test]
+fn missing_or_excessive_caps_and_invalid_names_never_transfer_bytes() {
+    let f = Files::new();
+    fs::write(f.root.join("a"), b"old").unwrap();
+    let missing = json!({"op":"read","path":"a","root":f.root});
+    for request in [
+        missing,
+        f.read("a", Some(0)),
+        f.read("a", Some(8 * 1024 * 1024 + 1)),
+        f.read(&"x".repeat(256), None),
+    ] {
+        let (error, body) = finish(begin(request), &[]);
+        assert_eq!(error["code"], "bad_request", "{error}");
+        assert!(body.is_empty());
+    }
+    let mut request = f.write("a");
+    for cap in [0_u64, 2 * 1024 * 1024 * 1024 + 1] {
+        request["maxBytes"] = json!(cap);
+        assert_eq!(write(request.clone(), b"new")["code"], "bad_request");
+    }
+    assert_eq!(
+        write(f.write(&"x".repeat(256)), b"new")["code"],
+        "bad_request"
+    );
+    assert_eq!(fs::read(f.root.join("a")).unwrap(), b"old");
+    f.clean();
+}
+
+#[test]
+fn only_one_of_two_exclusive_uploads_can_commit() {
+    let f = Files::new();
+    let mut control = f.write("config");
+    control["createOnly"] = json!(true);
+    let first = f.start_upload(control.clone());
+    let second = f.start_upload(control);
+    let mut end = frame(b" winner");
+    end.extend([0; 4]);
+    assert_eq!(finish(second, &end).0["ok"], true);
+    assert_eq!(finish(first, &[0; 4]).0["code"], "already_exists");
+    assert_eq!(fs::read(f.root.join("config")).unwrap(), b"new winner");
+    f.clean();
+}
+
+#[test]
+fn binary_round_trip_preserves_metadata_and_clips_the_preview_without_padding() {
+    let f = Files::new();
+    let path = "🌍.bin";
+    let bytes = vec![0u8; 1024 * 1024 + 15];
+    let reply = write(f.write(path), &bytes);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["data"]["sizeBytes"], bytes.len());
+    assert_eq!(reply["data"]["mode"], "0600");
+    assert_eq!(reply["data"]["text"], false);
+    assert!(reply["data"]["modifiedMs"].is_u64());
+    for (limit, n) in [(None, bytes.len()), (Some(19), 19)] {
+        let (header, body) = finish(begin(f.read(path, limit)), &[]);
+        assert_eq!(
+            header,
+            json!({"ok":true,"data":{"sizeBytes":bytes.len(),"bytes":n}})
+        );
+        assert_eq!(body, bytes[..n]);
+    }
+    fs::set_permissions(f.root.join(path), Permissions::from_mode(0o6751)).unwrap();
+    let mut input = frame(b"line\n");
+    input.extend(frame(b"{\"op\":\"usage\"}"));
+    input.extend([0; 4]);
+    let (reply, _) = finish(begin(f.write(path)), &input);
+    assert_eq!(reply["data"]["text"], true, "{reply}");
+    assert_eq!(reply["data"]["mode"], "0751");
+    assert_eq!(
+        fs::read(f.root.join(path)).unwrap(),
+        b"line\n{\"op\":\"usage\"}"
+    );
+    assert_eq!(f.root.join(path).metadata().unwrap().mode() & 0o7777, 0o751);
+    assert_eq!(write(f.write(path), &[])["data"]["sizeBytes"], 0);
+    f.clean();
+}
+
+#[test]
+fn missing_commit_truncated_or_oversized_frames_and_trailing_bytes_never_publish() {
+    let f = Files::new();
+    fs::write(f.root.join("a"), b"old").unwrap();
+    for body in [
+        vec![],
+        vec![0, 0],
+        vec![0, 0, 0, 10, 1],
+        frame(b"partial"),
+        vec![0; 8],
+        (1_048_577_u32).to_be_bytes().to_vec(),
+    ] {
+        let (error, _) = finish(begin(f.write("a")), &body);
+        assert_eq!(error["code"], "bad_request", "{error}");
+        assert_eq!(fs::read(f.root.join("a")).unwrap(), b"old");
+        f.clean();
+    }
+    let mut request = f.write("a");
+    request["maxBytes"] = json!(8);
+    assert_eq!(write(request, b"too large")["code"], "payload_too_large");
+    assert_eq!(fs::read(f.root.join("a")).unwrap(), b"old");
+    f.clean();
+}
+
+#[test]
+fn only_complete_blueprints_can_create_parents_and_defaults_never_replace_user_edits() {
+    let f = Files::new();
+    let file = "server/config/settings.conf";
+    let mut control = f.write(file);
+    assert_eq!(write(control.clone(), b"missing")["code"], "not_found");
+    control["blueprint"] = json!(true);
+    control["createOnly"] = json!(true);
+    assert_eq!(
+        finish(begin(control.clone()), &frame(b"partial")).0["code"],
+        "bad_request"
+    );
+    assert!(!f.root.join("server").exists());
+    assert_eq!(write(control.clone(), b"default")["ok"], true);
+    fs::write(f.root.join(file), b"custom").unwrap();
+    assert_eq!(write(control.clone(), b"new")["code"], "already_exists");
+    assert_eq!(fs::read(f.root.join(file)).unwrap(), b"custom");
+    control["createOnly"] = json!(false);
+    assert_eq!(write(control, b"forced")["ok"], true);
+    assert_eq!(fs::read(f.root.join(file)).unwrap(), b"forced");
+    f.clean();
+}
+
+#[test]
+fn neither_links_nor_special_files_are_regular_targets_or_blueprint_defaults() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let f = Files::new();
+    let other = f.tmp.path().join("other");
+    fs::write(&other, b"keep").unwrap();
+    fs::hard_link(&other, f.root.join("hard")).unwrap();
+    symlink(&other, f.root.join("link")).unwrap();
+    symlink("missing", f.root.join("dangling")).unwrap();
+    fs::create_dir(f.root.join("folder")).unwrap();
+    mkfifoat(CWD, f.root.join("fifo"), Mode::RWXU).unwrap();
+    for name in ["hard", "link", "dangling", "folder", "fifo"] {
+        assert_eq!(
+            finish(begin(f.read(name, None)), &[]).0["code"],
+            "bad_request",
+            "{name}"
+        );
+        let mut control = f.write(name);
+        assert_eq!(
+            write(control.clone(), b"edit")["code"],
+            "conflict",
+            "{name}"
+        );
+        control["createOnly"] = json!(true);
+        assert_eq!(
+            write(control.clone(), b"new")["code"],
+            "already_exists",
+            "{name}"
+        );
+        control["blueprint"] = json!(true);
+        assert_eq!(write(control, b"default")["code"], "conflict", "{name}");
+    }
+    assert_eq!(fs::read(&other).unwrap(), b"keep");
+    assert!(!f.root.join("missing").exists());
+}
+
+#[test]
+fn symlink_parents_and_noncanonical_paths_fail_before_writing() {
+    let f = Files::new();
+    symlink(f.tmp.path(), f.root.join("escape")).unwrap();
+    for path in [
+        "/outside",
+        "../outside",
+        "./outside",
+        "a//b",
+        "escape/outside",
+        "a\\b",
+        "",
+    ] {
+        let mut request = f.write(path);
+        request["blueprint"] = json!(true);
+        assert_eq!(write(request, b"content")["code"], "bad_request", "{path}");
+        assert_eq!(
+            finish(begin(f.read(path, None)), &[]).0["code"],
+            "bad_request",
+            "{path}"
+        );
+    }
+    let mut deep = f.write(&("d/".repeat(128) + "x"));
+    deep["blueprint"] = json!(true);
+    assert_eq!(write(deep, b"data")["code"], "bad_request");
+    assert!(!f.tmp.path().join("outside").exists());
+    assert!(!f.root.join("d").exists());
+    f.clean();
+}
+
+#[test]
+fn a_replaced_parent_or_leaf_during_upload_cannot_redirect_publication() {
+    let f = Files::new();
+    let folder = f.root.join("config");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("notes");
+    fs::write(&file, b"old").unwrap();
+    let child = f.pending("config/notes");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    fs::rename(&folder, f.root.join("old")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    assert_eq!(finish(child, &[0; 4]).0["code"], "conflict");
+    assert_eq!(fs::read(f.root.join("old/notes")).unwrap(), b"old");
+    assert!(!file.exists());
+    let child = f.pending("config/notes");
+    fs::write(&file, b"game").unwrap();
+    assert_eq!(finish(child, &[0; 4]).0["code"], "conflict");
+    let child = f.pending("config/notes");
+    fs::write(&file, b"changed in place").unwrap();
+    assert_eq!(finish(child, &[0; 4]).0["code"], "conflict");
+    assert_eq!(fs::read(file).unwrap(), b"changed in place");
+    let child = f.pending("config/extra");
+    fs::rename(&folder, f.root.join("moved")).unwrap();
+    symlink(f.tmp.path(), &folder).unwrap();
+    assert_eq!(finish(child, &[0; 4]).0["code"], "bad_request");
+    assert!(!f.tmp.path().join("extra").exists());
+    f.clean();
+}
+
+#[test]
+fn disconnected_writer_never_publishes() {
+    let f = Files::new();
+    let mut child = f.pending("partial");
+    drop(child.stdout.take());
+    child.stdin.take().unwrap().write_all(&[0; 4]).unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(!f.root.join("partial").exists());
+    f.clean();
+}
+
+fn start_read(f: &Files, limit: Option<u64>) -> (Child, BufReader<std::process::ChildStdout>) {
+    let mut child = begin(f.read("log", limit));
+    drop(child.stdin.take());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut header = String::new();
+    stdout.read_line(&mut header).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&header).unwrap()["ok"], true);
+    (child, stdout)
+}
+
+#[test]
+fn pinned_download_survives_rotation_and_fails_on_short_read_or_disconnect() {
+    let f = Files::new();
+    let log = f.root.join("log");
+    let original = vec![b'a'; 4 * 1024 * 1024];
+    fs::write(&log, &original).unwrap();
+    let (mut child, mut stdout) = start_read(&f, None);
+    fs::rename(&log, f.root.join("old")).unwrap();
+    fs::write(&log, b"different").unwrap();
+    let mut bytes = Vec::new();
+    stdout.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, original);
+    assert!(child.wait().unwrap().success());
+    fs::rename(f.root.join("old"), &log).unwrap();
+    let (mut child, stdout) = start_read(&f, None);
+    drop(stdout);
+    assert!(!child.wait().unwrap().success());
+    for limit in [None, Some(8 * 1024 * 1024)] {
+        fs::write(&log, &original).unwrap();
+        let (mut child, mut stdout) = start_read(&f, limit);
+        File::create(&log).unwrap();
+        bytes.clear();
+        stdout.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.len() < original.len() && bytes.iter().all(|&b| b == b'a'));
+        assert_eq!(child.wait().unwrap().success(), limit.is_some());
+    }
+}

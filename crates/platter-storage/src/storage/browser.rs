@@ -74,13 +74,32 @@ pub(super) fn mount_root(_file: &File) -> Result<bool> {
 }
 
 pub(super) fn folder(root: &File, path: &Path) -> Result<File> {
+    open_folder(root, path, false)
+}
+
+pub(super) fn open_folder(root: &File, path: &Path, create: bool) -> Result<File> {
     validate(path)?;
     let device = root.metadata()?.dev();
     let mut current = root.try_clone()?;
     for part in path {
-        current = fs::openat(&current, part, DIRECTORY, Mode::empty())
-            .map_err(file_error)?
-            .into();
+        let open = || fs::openat(&current, part, DIRECTORY, Mode::empty());
+        current = match open() {
+            Err(Errno::NOENT) if create => {
+                match fs::mkdirat(
+                    &current,
+                    part,
+                    Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
+                ) {
+                    Ok(()) => current.sync_all()?,
+                    Err(Errno::EXIST) => {}
+                    Err(err) => return Err(err.into()),
+                }
+                open()
+            }
+            result => result,
+        }
+        .map_err(file_error)?
+        .into();
         if current.metadata()?.dev() != device || mount_root(&current)? {
             return Err(INVALID);
         }
@@ -88,7 +107,7 @@ pub(super) fn folder(root: &File, path: &Path) -> Result<File> {
     Ok(current)
 }
 
-fn split(path: &Path) -> Result<(&Path, &OsStr)> {
+pub(super) fn split(path: &Path) -> Result<(&Path, &OsStr)> {
     Ok((
         path.parent().ok_or(Error::REQUEST)?,
         path.file_name().ok_or(Error::REQUEST)?,
@@ -97,7 +116,7 @@ fn split(path: &Path) -> Result<(&Path, &OsStr)> {
 
 // Inspect before opening so special files and links cannot be used as sources.
 // Check again against the open descriptor in case the game replaced the path.
-fn source(root: &File, path: &Path) -> Result<(File, Metadata)> {
+pub(super) fn source(root: &File, path: &Path) -> Result<(File, Metadata)> {
     validate(path)?;
     let (parent, name) = split(path)?;
     let dir = folder(root, parent)?;
@@ -124,7 +143,7 @@ fn source(root: &File, path: &Path) -> Result<(File, Metadata)> {
     Ok((file, actual))
 }
 
-fn publish(path: &Path, dir: &File, name: &OsStr, exists: Error) -> Result<()> {
+pub(super) fn publish(path: &Path, dir: &File, name: &OsStr, exists: Error) -> Result<()> {
     fs::renameat_with(fs::CWD, path, dir, name, RenameFlags::NOREPLACE).map_err(|err| match err {
         Errno::EXIST | Errno::NOTEMPTY => exists,
         Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::XDEV => Error::UNSUPPORTED,

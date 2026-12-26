@@ -7,6 +7,7 @@ mod browser;
 mod ignore;
 pub(crate) mod list;
 mod stage;
+pub(crate) mod stream;
 mod sync;
 mod walk;
 
@@ -155,6 +156,12 @@ fn caller_connected() -> Result<()> {
 pub fn run(request: Request) -> Result<Output> {
     match request {
         Request::List(options) => return list::read(options).map(Output::List),
+        Request::Write(_) => return Err(Error::REQUEST), // Missing frame separator.
+        Request::Read {
+            root,
+            path,
+            max_bytes,
+        } => return stream::read(&root, &path, max_bytes).map(Output::Read),
         Request::Compress {
             root,
             paths,
