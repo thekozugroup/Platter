@@ -226,7 +226,7 @@ export function absoluteTime(input: string | number | Date): string {
   if (Number.isNaN(date.getTime())) return 'Unknown time';
   return date.toLocaleString(undefined, {
     dateStyle: 'medium',
-    timeStyle: 'medium',
-    timeZoneName: 'short',
+    // The long time style includes a zone. Intl rejects combining style and component options.
+    timeStyle: 'long',
   });
 }
