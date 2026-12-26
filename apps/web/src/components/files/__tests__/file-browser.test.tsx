@@ -342,6 +342,104 @@ describe('Folder pages', () => {
     await waitFor(() => expect(extract).toBeEnabled());
   });
 
+  it('guards Compress before pending state renders and on repeated keyboard activation', async () => {
+    const { user, post } = setup(() => listing(['one.txt', 'two.txt']));
+    let finish!: (entry: FileEntry) => void;
+    post.mockImplementation(
+      () =>
+        new Promise<FileEntry>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await user.click(await screen.findByRole('button', { name: 'Select all items on this page' }));
+    const compress = within(selected()!).getByRole('button', { name: 'Compress' });
+    compress.focus();
+    act(() => {
+      compress.click();
+      compress.click();
+    });
+    await waitFor(() => expect(compress).toHaveAttribute('aria-busy', 'true'));
+    expect(compress).toHaveFocus();
+    await user.keyboard('{Enter}{Enter}');
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith('/servers/srv_1/files/compress', {
+      paths: ['world/one.txt', 'world/two.txt'],
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Actions for one.txt' }));
+    const action = await screen.findByRole('menuitem', { name: 'Compress' });
+    expect(action).toHaveAttribute('aria-disabled', 'true');
+    await waitFor(() => expect(screen.getByRole('menu')).toHaveFocus());
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    finish(row('archive.tar.gz'));
+    await waitFor(() => expect(selected()).toBeNull());
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a separate selection when archiving one row and blocks duplicate bulk requests', async () => {
+    const { user, post } = setup(() => listing(['one.txt', 'two.txt']));
+    let finish!: (entry: FileEntry) => void;
+    post.mockImplementation(
+      () =>
+        new Promise<FileEntry>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await user.click(await screen.findByRole('checkbox', { name: 'Select one.txt' }));
+    await user.click(screen.getByRole('button', { name: 'Actions for two.txt' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Compress' }));
+    const compress = within(selected()!).getByRole('button', { name: 'Compress' });
+    await waitFor(() => expect(compress).toHaveAttribute('aria-busy', 'true'));
+    compress.focus();
+    await user.keyboard('{Enter}');
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith('/servers/srv_1/files/compress', {
+      paths: ['world/two.txt'],
+    });
+    finish(row('archive.tar.gz'));
+    await waitFor(() => expect(compress).toHaveAttribute('aria-busy', 'false'));
+    expect(selected()).toHaveTextContent('1 item selected');
+  });
+
+  it('retains the selection and allows a deliberate retry after an archive fails', async () => {
+    const { user, post } = setup(() => listing(['one.txt', 'two.txt']));
+    post
+      .mockRejectedValueOnce(new Error('Volume full'))
+      .mockResolvedValueOnce(row('archive.tar.gz'));
+    await user.click(await screen.findByRole('checkbox', { name: 'Select one.txt' }));
+    const compress = within(selected()!).getByRole('button', { name: 'Compress' });
+    await user.click(compress);
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(compress).toHaveAttribute('aria-busy', 'false'));
+    expect(selected()).toHaveTextContent('1 item selected');
+    await user.click(compress);
+    await waitFor(() => expect(selected()).toBeNull());
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps Clear accessible on phones when bulk permissions change', async () => {
+    const { user, update, post } = setup(() => listing(['one.txt', 'two.txt']));
+    await user.click(await screen.findByRole('button', { name: 'Select all items on this page' }));
+    const bar = within(selected()!);
+    expect(bar.getByText('2 items selected')).toBeVisible();
+    const compress = bar.getByRole('button', { name: 'Compress' });
+    compress.focus();
+    await user.tab();
+    expect(bar.getByRole('button', { name: 'Delete' })).toHaveFocus();
+    await user.tab();
+    const clear = bar.getByRole('button', { name: 'Clear' });
+    expect(clear).toHaveFocus();
+
+    update({ canWrite: false, canDelete: false, readOnlyReason: 'permission' });
+    expect(compress).toBeDisabled();
+    expect(bar.getByRole('button', { name: 'Delete' })).toBeDisabled();
+    expect(clear).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(selected()).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('lets phone users read and copy the exact name and select an individual row by keyboard', async () => {
     const name = 'region-' + 'long'.repeat(45) + '-β-100% #.mca';
     const { user, update } = setup(() => listing(['first.txt', name]));

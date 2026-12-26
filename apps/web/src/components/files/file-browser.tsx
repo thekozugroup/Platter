@@ -115,6 +115,8 @@ import { cn, copyToClipboard } from '@/lib/utils';
  * invalidated by hand afterwards, the same way the hook would have.
  */
 
+const BULK_ACTION =
+  'h-auto min-h-(--pl-hit-target) max-w-full rounded-button px-(--pl-space-xs) py-0.5 text-subhead font-medium whitespace-normal wrap-anywhere md:min-h-11 md:px-4 md:py-2';
 const ACTION = 'h-11 rounded-button px-4 text-subhead font-medium';
 
 /** Archives the API can actually extract. Anything else gets a disabled item with a reason. */
@@ -587,6 +589,7 @@ const FolderBrowser = memo(function FolderBrowser({
   const writeFile = useWriteFile(serverId);
   const deletePaths = useDeletePaths(serverId);
   const compress = useCompressPaths(serverId);
+  const archiveInFlight = useRef(false);
   const extract = useExtractArchive(serverId);
   const copyPath = useCopyPath(serverId);
   const downloadFile = useDownloadFile(serverId);
@@ -679,6 +682,24 @@ const FolderBrowser = memo(function FolderBrowser({
     },
     [],
   );
+
+  // The loading button stays focusable. Guard both entry points synchronously,
+  // including repeated activation before React renders the pending state.
+  async function createArchive(entry?: FileEntry) {
+    const targets = entry ? [entry] : selectedEntries;
+    if (!canWrite || !targets.length || archiveInFlight.current || compress.isPending) return;
+    archiveInFlight.current = true;
+    try {
+      const ok = await runAction(
+        'Couldn’t create the archive',
+        () => compress.mutateAsync({ paths: targets.map((target) => target.path) }),
+        entry ? `Compressed ${entry.name}` : 'Archive created in this folder',
+      );
+      if (ok && !entry) setSelected((current) => (current === selected ? new Set() : current));
+    } finally {
+      archiveInFlight.current = false;
+    }
+  }
 
   const destination = subfolder.trim();
   const existing = entries.map((entry) => entry.name);
@@ -975,7 +996,8 @@ const FolderBrowser = memo(function FolderBrowser({
                 entries={entries}
                 canDelete={canDelete}
                 canWrite={canWrite}
-                compress={compress.mutateAsync}
+                compressing={compress.isPending}
+                onCompress={(entry) => void createArchive(entry)}
                 copyPath={copyPath.mutateAsync}
                 downloadFile={downloadFile.mutateAsync}
                 onExtract={reviewExtract}
@@ -992,36 +1014,29 @@ const FolderBrowser = memo(function FolderBrowser({
         ) : null}
       </FileUpload>
 
-      {/* ---- selection action bar ---- */}
+      {/* Reserve the fixed phone nav and safe area. Let the actions scroll on short,
+          enlarged screens so the selected files remain reachable above them. */}
       {selectedEntries.length > 0 ? (
         <div
-          className="sticky bottom-4 z-10 flex flex-wrap items-center gap-2 rounded-md border border-separator-strong bg-surface p-3 shadow-2"
+          className="@container/selection sticky bottom-[calc(var(--pl-nav-clearance)+env(safe-area-inset-bottom,0px))] z-10 flex max-h-[38dvh] flex-wrap items-center gap-(--pl-space-xs) overflow-y-auto rounded-md border border-separator-strong bg-surface p-(--pl-space-xs) shadow-2 md:bottom-4 md:p-3"
           role="group"
           aria-label="Actions for the selected files"
         >
-          <p className="me-auto text-subhead text-label">
+          <p className="me-auto text-subhead text-label wrap-anywhere @max-[24rem]/selection:basis-full">
             {formatCount(selectedEntries.length, 'item')} selected
           </p>
           <Button
-            className={ACTION}
+            className={BULK_ACTION}
             disabled={!canWrite}
             isLoading={compress.isPending}
-            onClick={() =>
-              void runAction(
-                'Couldn’t create the archive',
-                () => compress.mutateAsync({ paths: selectedEntries.map((entry) => entry.path) }),
-                'Archive created in this folder',
-              ).then((ok) => {
-                if (ok) setSelected((current) => (current === selected ? new Set() : current));
-              })
-            }
+            onClick={() => void createArchive()}
             variant="outline"
           >
-            <Archive aria-hidden />
+            <Archive aria-hidden className="@max-[14rem]/selection:hidden" />
             Compress
           </Button>
           <Button
-            className={ACTION}
+            className={BULK_ACTION}
             disabled={!canDelete}
             onClick={() => setDeleting(selectedEntries)}
             variant="outline"
@@ -1029,7 +1044,7 @@ const FolderBrowser = memo(function FolderBrowser({
           >
             Delete
           </Button>
-          <Button className={ACTION} onClick={() => setSelected(new Set())} variant="ghost">
+          <Button className={BULK_ACTION} onClick={() => setSelected(new Set())} variant="ghost">
             Clear
           </Button>
           {!canDelete ? (
@@ -1386,7 +1401,8 @@ interface RowActionsProps {
   onDelete: (entries: FileEntry[]) => void;
   runAction: (label: string, action: () => Promise<unknown>, success: string) => Promise<boolean>;
   downloadFile: ReturnType<typeof useDownloadFile>['mutateAsync'];
-  compress: ReturnType<typeof useCompressPaths>['mutateAsync'];
+  compressing: boolean;
+  onCompress: (entry: FileEntry) => void;
   onExtract: (entry: FileEntry, trigger: HTMLElement | null) => void;
   copyPath: ReturnType<typeof useCopyPath>['mutateAsync'];
 }
@@ -1400,7 +1416,8 @@ function RowActions({
   onDelete,
   runAction,
   downloadFile,
-  compress,
+  compressing,
+  onCompress,
   onExtract,
   copyPath,
 }: RowActionsProps) {
@@ -1526,15 +1543,8 @@ function RowActions({
       <MenuSeparator />
 
       <MenuItem
-        disabled={!canWrite}
-        onClick={() =>
-          canWrite &&
-          void runAction(
-            'Couldn’t create the archive',
-            () => compress({ paths: [entry.path] }),
-            `Compressed ${entry.name}`,
-          )
-        }
+        disabled={!canWrite || compressing}
+        onClick={() => onCompress(entry)}
         value="compress"
       >
         <Archive aria-hidden />
