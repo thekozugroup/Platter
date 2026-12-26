@@ -525,6 +525,20 @@ checking its type. Uploads and blueprint files use a private staging directory
 beside the server tree. An incomplete or oversized upload cannot publish.
 Creating a file refuses to overwrite a name claimed by another writer.
 
+**Browser downloads.** A signed-in user can request one download for a
+specific file or archive. The API ties the grant to the account, server and
+target. It stores a digest of the proof and limits its lifetime to 30
+seconds or the remaining access-token lifetime, whichever is shorter.
+The browser sends the proof in a form body. A status ID alone grants no
+access. When the browser omits Fetch Metadata, an additional short-lived
+HttpOnly cookie binds the request to that browser. Cross-site submissions
+with Fetch Metadata are rejected.
+
+The API consumes the grant once. It checks the account and permission again
+after opening the file. Logout invalidates that user's pending grants on
+the process. Transfers that already started can finish. Do not log request
+bodies on the proxy. API keys retain the existing scoped GET endpoints.
+
 **Archive imports.** The Files tab accepts tar, gzip-compressed tar and
 unencrypted single-disk ZIP files. ZIP imports support stored or deflated
 members with UTF-8 paths. The Rust worker checks record boundaries, expanded

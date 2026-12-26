@@ -22,6 +22,10 @@ change behaviour — the entry will say so.
   the game. The result includes the check time, entry count and expanded
   size. Restores also check the archive against the server's disk limit
   before stopping a running game.
+- Download worlds and backups through the browser's download manager. The
+  panel no longer buffers the entire file in JavaScript.
+- Check individual mods in batches. Platter reports unavailable releases
+  and lets you continue past the first 60 installed mods.
 - Prepare files before a server's first start. Search and page large directories,
   confirm upload replacements and extract ZIP or tar archives into a new directory.
   If a file changes during editing, the browser keeps your draft so you can

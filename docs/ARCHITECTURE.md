@@ -100,6 +100,12 @@ the staged file. Slow transfers have their own limits, separate from the jobs
 that prepare configuration files at startup. Mod installations use separate
 bounded queues so a slow browser download cannot block recovery of a JAR.
 
+For browser downloads, [the API](../apps/api/src/routes/downloads.ts) issues
+a short-lived, single-use grant. A native form POST hands the attachment to
+the browser, so JavaScript only handles the grant and a small status receipt.
+The API streams the length and bytes from one open handle. The receipt
+indicates whether the stream started. The browser reports completion.
+
 The editor submits the SHA-256 revision it originally read. A conditional
 save rechecks the bytes and the original file identity before publication.
 The browser keeps an unsaved draft until the operator explicitly reloads.

@@ -483,11 +483,11 @@ Creating another owner in a new empty database will not recover the original sta
 
 ## Reverse proxy and TLS
 
-Platter serves everything from one origin and one port: the API under `/api/v1`, the OpenAPI
+Platter serves everything from one origin and one port. This includes the API under `/api/v1`, the OpenAPI
 browser at `/docs`, the console WebSocket at `/ws/servers/:serverId/console`, and MCP at
 `/api/v1/mcp`. There is no second service to route.
 
-Three things people get wrong, in order of how often:
+Check these settings before moving players to the new address.
 
 1. **The WebSocket upgrade.** The live console is a WebSocket on the same origin. A proxy that
    does not forward `Upgrade` and `Connection` turns it into a plain HTTP request, which fails
@@ -498,6 +498,17 @@ Three things people get wrong, in order of how often:
 3. **Upload size.** File uploads stream through the API with a 2 GiB per-file ceiling
    (`LIMITS.maxUploadBytes`). A proxy with a 1 MB default body limit rejects a world upload before
    Platter ever sees it.
+4. **Downloads.** Keep file and backup downloads on the panel's origin.
+   Forward POST bodies, cookies and `Sec-Fetch-Site` without logging request
+   bodies. Pass through `Content-Disposition`, `Content-Length` and 204
+   responses. Keep buffering off for downloads and route each handoff to
+   the same API process. In nginx, keep `X-Accel-Buffering` enabled as
+   a response control so Platter can turn off buffering for attachments.
+
+A successful handoff starts the browser's download manager. Use it to check
+progress or cancel a transfer. If the panel cannot confirm a handoff, check
+the downloads list before retrying. An authenticated API client can still
+use the existing file and backup GET routes.
 
 ### nginx
 
