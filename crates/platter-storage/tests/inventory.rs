@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::{ffi::OsStrExt, fs::symlink};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
@@ -88,14 +88,20 @@ fn checks_exact_names_in_one_directory_and_never_reads_or_repairs_files() {
         "bak_.tar.gz",
         "private.tar.gz",
         "bak_*.tar.gz",
+        "bak_世界.tar.gz",
     ] {
         fs::write(server.join(name), "test").unwrap();
     }
-    fs::write(
-        server.join(std::ffi::OsStr::from_bytes(b"bak_\xff.tar.gz")),
-        "ignored",
-    )
-    .unwrap();
+    // APFS requires well-formed UTF-8. Linux also accepts arbitrary name bytes.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs::write(
+            server.join(std::ffi::OsStr::from_bytes(b"bak_\xff.tar.gz")),
+            "ignored",
+        )
+        .unwrap();
+    }
     fs::create_dir(server.join("nested")).unwrap();
     fs::write(server.join("nested/bak_private.tar.gz"), "private").unwrap();
     let records = json!([record("bak_ok",Some(4)),record("bak_size",Some(7)),record("bak_legacy",None),

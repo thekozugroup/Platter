@@ -1,8 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use serde_json::{Value, json};
-use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener};
+use std::os::unix::{fs::symlink, net::UnixListener};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -38,11 +37,17 @@ fn retries_and_unlinked_names_are_confined_to_one_server() {
     fs::write(&victim, "keep").unwrap();
     fs::write(history.join("bak.tar.gz"), "archive").unwrap();
     fs::create_dir(data.join("world")).unwrap();
-    fs::write(
-        data.join("world").join(OsStr::from_bytes(b"region-\xff")),
-        b"world",
-    )
-    .unwrap();
+    fs::write(data.join("world/region-雪"), b"world").unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs::write(
+            data.join("world")
+                .join(std::ffi::OsStr::from_bytes(b"region-\xff")),
+            b"world",
+        )
+        .unwrap();
+    }
     symlink(&neighbor, data.join("pointer")).unwrap();
     symlink(tmp.path().join("absent"), history.join("dangling")).unwrap();
     fs::hard_link(&victim, data.join("hard")).unwrap();
