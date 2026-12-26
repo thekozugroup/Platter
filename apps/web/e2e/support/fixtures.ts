@@ -210,6 +210,8 @@ export class PlatterApi {
     expect(backup.status).toBe('completed');
     const archive = await this.http.get(`${path}/${backup.id}/download`, { headers: this.headers });
     expect(archive.ok()).toBe(true);
+    expect(archive.headers()['content-length']).toBe(String(backup.sizeBytes));
+    expect(archive.headers()['cache-control']).toContain('no-store');
     const bytes = await archive.body();
     expect(bytes.length).toBe(backup.sizeBytes);
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(backup.checksum);

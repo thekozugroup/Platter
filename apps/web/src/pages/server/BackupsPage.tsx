@@ -1,10 +1,11 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { Backup, BackupStatus } from '@platter/shared';
 import { formatBytes, formatCount, formatDuration, formatRelativeTime } from '@platter/shared';
 import { Archive } from 'pixelarticons/react/Archive.js';
 import { Download } from 'pixelarticons/react/Download.js';
 import { Lock } from 'pixelarticons/react/Lock.js';
 import { MoreVertical } from 'pixelarticons/react/MoreVertical.js';
+import { Shield } from 'pixelarticons/react/Shield.js';
 import { Reload } from 'pixelarticons/react/Reload.js';
 import { Unlock } from 'pixelarticons/react/Unlock.js';
 import { BackupPack, backupPin } from '@/components/servers/backup-pack';
@@ -39,6 +40,7 @@ import {
   useLockBackup,
   useRestoreBackup,
 } from '@/hooks';
+import { canVerify, useBackupVerification } from '@/hooks/use-backup-verification';
 import { errorMessage } from '@/lib/api-client.js';
 import { SECTION_HEADING, useServerScope } from './ServerLayout';
 import { AdvancedOnly } from '@/components/common/advanced-disclosure';
@@ -151,6 +153,8 @@ function ServerBackups() {
         : [],
     [canRead, backups.isSuccess, backups.data, server.id],
   );
+
+  const verification = useBackupVerification(rows);
 
   // Rotation can remove a newer restore. Only compare the visible archives.
   const justRestored = rows.find((row) => row.id === restoredId);
@@ -337,6 +341,7 @@ function ServerBackups() {
                   }
                   downloadPending={download.isPending && download.variables === backup.id}
                   key={backup.id}
+                  verification={verification}
                   lockPending={lock.isPending && lock.variables?.backupId === backup.id}
                   restored={backup.id === restoredId}
                   note={backup.id === jumpTarget?.id ? restoredNote : null}
@@ -464,6 +469,7 @@ function ServerBackups() {
 // ---------------------------------------------------------------------------------------
 
 interface BackupRowProps {
+  verification: ReturnType<typeof useBackupVerification>;
   backup: Backup;
   unavailable: string | null;
   restored: boolean;
@@ -479,6 +485,7 @@ interface BackupRowProps {
 
 function BackupRow({
   backup,
+  verification,
   unavailable,
   restored,
   note,
@@ -492,6 +499,20 @@ function BackupRow({
 }: BackupRowProps) {
   const { server } = useServerScope();
   const descriptionId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const check = verification.result(backup);
+  const checking = check === 'pending';
+  // A completed check can remove Cancel while it still owns keyboard focus.
+  const cancelRef = useCallback((button: HTMLButtonElement | null) => {
+    if (button)
+      return () => {
+        if (document.activeElement !== button) return;
+        // Wait until React resumes focus events so the menu also receives its focus.
+        queueMicrotask(() => {
+          if (document.activeElement === document.body) trigger.current?.focus();
+        });
+      };
+  }, []);
   const canDelete = server.permissions.includes('backups.delete');
   const canRestore = server.permissions.includes('backups.restore');
   const inFlight = IN_FLIGHT.includes(backup.status);
@@ -591,6 +612,60 @@ function BackupRow({
         ) : null}
         <BackupPack server={server} backup={backup} busy={restoring} />
 
+        {canVerify(backup) ? (
+          <>
+            <p
+              role="status"
+              aria-atomic="true"
+              className={cn(
+                'text-caption text-label-secondary',
+                !check && 'sr-only',
+                typeof check === 'object' && 'error' in check && 'text-danger',
+              )}
+            >
+              {check ? <span className="sr-only">{backup.name}. </span> : null}
+              {checking ? (
+                'Verifying archive…'
+              ) : check === 'cancelled' ? (
+                'Verification cancelled.'
+              ) : check ? (
+                'error' in check ? (
+                  `Could not verify the archive. ${check.error}`
+                ) : (
+                  <>
+                    Verified{' '}
+                    <time dateTime={check.verifiedAt}>
+                      {new Date(check.verifiedAt).toLocaleString(undefined, {
+                        dateStyle: 'medium',
+                        timeStyle: 'medium',
+                      })}
+                    </time>
+                    {' · '}
+                    {formatCount(check.entries, 'entry', 'entries')}
+                    {' · '}
+                    {formatBytes(check.bytes)} expanded
+                  </>
+                )
+              ) : null}
+            </p>
+            {checking ? (
+              <Button
+                ref={cancelRef}
+                aria-describedby={descriptionId}
+                className={cn(ACTION, 'self-start')}
+                variant="outline"
+                onClick={() => verification.cancel(backup)}
+              >
+                Cancel verification
+              </Button>
+            ) : null}
+          </>
+        ) : backup.status === 'completed' ? (
+          <p className="text-caption text-label-secondary">
+            Verification unavailable. This archive has no usable checksum.
+          </p>
+        ) : null}
+
         {inFlight ? (
           <div className="flex max-w-md flex-col gap-1.5">
             {/*
@@ -626,7 +701,7 @@ function BackupRow({
           who wants their world back. The row already says "Ready" and the restore dialog
           repeats that the archive is checked, so nothing here goes unexplained without it.
         */}
-        {backup.status === 'completed' && backup.checksum ? (
+        {canVerify(backup) && backup.checksum ? (
           <AdvancedOnly>
             <p className="font-mono text-caption-2 text-label-quaternary">
               SHA-256 {backup.checksum.slice(0, 16)}… — verified before any restore.
@@ -642,6 +717,8 @@ function BackupRow({
               <span
                 aria-describedby={descriptionId}
                 aria-label={`Restore — unavailable. ${restoreReason}`}
+                aria-disabled="true"
+                role="button"
                 className="inline-flex"
                 tabIndex={0}
               >
@@ -670,6 +747,7 @@ function BackupRow({
         <Menu>
           <MenuTrigger asChild>
             <Button
+              ref={trigger}
               aria-label={`More actions for ${backup.name}`}
               className="hit-target size-11 text-label-tertiary hover:text-label"
               size="icon-lg"
@@ -691,6 +769,20 @@ function BackupRow({
                   : 'Download the archive'
                 : 'Download (not finished yet)'}
             </MenuItem>
+            {canVerify(backup) ? (
+              <MenuItem
+                disabled={verification.busy}
+                onClick={() => void verification.verify(backup)}
+                value="verify"
+              >
+                <Shield aria-hidden />
+                {checking
+                  ? 'Verifying archive…'
+                  : verification.busy
+                    ? 'Verifying another archive…'
+                    : 'Verify archive'}
+              </MenuItem>
+            ) : null}
             {canDelete ? (
               <>
                 <MenuItem disabled={lockPending || restoring} onClick={onToggleLock} value="lock">

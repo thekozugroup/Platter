@@ -146,7 +146,8 @@ const menuItemVariants = tv({
   variants: {
     variant: {
       default: [
-        "data-highlighted:bg-accent data-highlighted:text-accent-foreground",
+        // Platter maps bg-accent to ink. Its matching text token is accent-on.
+        "data-highlighted:bg-accent data-highlighted:text-accent-on",
       ],
       destructive: [
         "text-destructive dark:text-destructive-foreground",

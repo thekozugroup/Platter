@@ -173,6 +173,29 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await expect(metadata).toContainText(/PltrPack.*Trail100/);
     await expect(recovery).toBeVisible();
     await fits(recovery);
+    const menu = page.getByRole('button', {
+      name: /^More actions for Before a Modrinth pack change/,
+    });
+    await activate(menu);
+    const verified = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        response.url().endsWith('/backups/' + backupId + '/verify'),
+    );
+    await activate(page.getByRole('menuitem', { name: 'Verify archive' }));
+    const report = (await (await verified).json()) as {
+      bytes: number;
+      entries: number;
+      verifiedAt: string;
+    };
+    expect(report.bytes).toBeGreaterThan(0);
+    expect(report.entries).toBeGreaterThan(0);
+    const validation = page.getByRole('status').filter({ hasText: /Verified .*expanded/ });
+    await expect(validation).toBeVisible();
+    await expect(validation.locator('time')).toHaveAttribute('datetime', report.verifiedAt);
+    await fits(validation);
+    expect((await platter.server(id)).status).toBe('running');
+    expect(await platter.readNote(id)).toBe('After the upgrade');
     await activate(button('Restore'));
     await expect(dialog).toContainText('pack version unchanged');
     await expect(dialog).toContainText(/PltrPack.*Trail100.*installed version may differ/);

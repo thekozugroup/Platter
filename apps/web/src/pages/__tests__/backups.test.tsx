@@ -88,6 +88,18 @@ describe('Server backups', () => {
     expect(screen.queryByText('Snapshot first')).toBeNull();
     expect(get).toHaveBeenCalledTimes(1);
   });
+  it('labels a failed archive’s disabled Restore control and explains why', async () => {
+    const { post, user } = setup([read, restore], [{ ...archive(), status: 'failed' }]);
+    const button = await screen.findByRole('button', { name: /Restore — unavailable.*failed/ });
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    expect(button).toHaveAccessibleDescription(/Snapshot first/);
+    button.focus();
+    await user.keyboard('{Enter} ');
+    expect(button).toHaveFocus();
+    expect(post).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
   it('jumps to the latest confirmed restore in this list after reopening the page', async () => {
     const recent = '2026-06-19T17:15:00.000Z';
     const prior = '2026-06-01T16:00:00.000Z';
@@ -234,5 +246,116 @@ describe('Server backups', () => {
     client.setQueryData(queryKeys.backups.all('srv_a'), { data: [{ ...archive(), locked: true }] });
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     expect(remove).not.toHaveBeenCalled();
+  });
+});
+
+describe('Archive verification', () => {
+  const ready = { ...archive(), checksum: 'b'.repeat(64), locked: true };
+  const report = { entries: 1234, bytes: 1024, verifiedAt: '2026-09-02T13:15:00Z' };
+  const actions = (id = 'first') =>
+    screen.findByRole('button', { name: 'More actions for Snapshot ' + id });
+  async function verify(user: ReturnType<typeof userEvent.setup>) {
+    const button = await actions();
+    await user.click(button);
+    await user.click(await screen.findByRole('menuitem', { name: 'Verify archive' }));
+    return button;
+  }
+
+  it('verifies only the requested archive with read access and reports expanded bytes', async () => {
+    const { user, post, update } = setup([read], [ready]);
+    post.mockResolvedValueOnce(report);
+    await actions();
+    expect(post).not.toHaveBeenCalled();
+    await verify(user);
+    const result = await screen.findByText(/1,234 entries · 1.0 KB expanded/);
+    expect(result.querySelector('time')).toHaveAttribute('datetime', report.verifiedAt);
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/servers/srv_a/backups/first/verify',
+      {},
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(screen.queryByRole('button', { name: 'Restore' })).toBeNull();
+    update([]);
+    expect(screen.queryByText(/entries/)).toBeNull();
+    update([read]);
+    await actions();
+    expect(screen.queryByText(/entries/)).toBeNull();
+  });
+
+  it('explains legacy backups and never offers verification without a usable checksum', async () => {
+    const { user, post } = setup(
+      [read],
+      [
+        archive(),
+        { ...archive('bad'), checksum: 'no' },
+        { ...archive('busy'), status: 'restoring', checksum: ready.checksum },
+      ],
+    );
+    await actions();
+    expect(screen.getAllByText(/Verification unavailable/)).toHaveLength(2);
+    for (const id of ['first', 'bad', 'busy']) {
+      await user.click(await actions(id));
+      await screen.findByRole('menuitem', { name: /Download/ });
+      expect(screen.queryByRole('menuitem', { name: 'Verify archive' })).toBeNull();
+      await user.keyboard('{Escape}');
+    }
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('cancels without losing focus or accepting delayed results, and prevents competing checks', async () => {
+    const { user, post } = setup([read], [ready, { ...ready, id: 'two', name: 'Snapshot two' }]);
+    let finish!: (value: unknown) => void;
+    post.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const button = await verify(user);
+    await user.click(await actions('two'));
+    expect(
+      await screen.findByRole('menuitem', { name: 'Verifying another archive…' }),
+    ).toHaveAttribute('data-disabled');
+    await user.keyboard('{Escape}');
+    const cancel = await screen.findByRole('button', { name: 'Cancel verification' });
+    cancel.focus();
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText(/Verification cancelled/)).toBeVisible();
+    await waitFor(() => expect(button).toHaveFocus());
+    await user.keyboard('{Enter}');
+    await screen.findByRole('menuitem', { name: 'Verify archive' });
+    await user.keyboard('{Escape}');
+    expect(post.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
+    finish(report);
+    await waitFor(() => expect(screen.queryByText(/entries/)).toBeNull());
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows an actionable error and verifies again without blocking restore', async () => {
+    const { user, post } = setup([read, restore], [ready]);
+    post
+      .mockRejectedValueOnce(new Error('The archive checksum does not match.'))
+      .mockResolvedValueOnce(report);
+    await verify(user);
+    expect(await screen.findByText(/Could not verify.*checksum does not match/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Restore' })).toBeEnabled();
+    await verify(user);
+    await screen.findByText(/1,234 entries/);
+    expect(screen.queryByText(/Could not verify/)).toBeNull();
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidates the check on checksum replacement or loss of read access', async () => {
+    const { user, post, update, client, get } = setup([read], [ready]);
+    post.mockImplementation(() => new Promise(() => {}));
+    await verify(user);
+    const replacement = { ...ready, checksum: 'a'.repeat(64) };
+    get.mockResolvedValue({ data: [replacement] });
+    client.setQueryData(queryKeys.backups.all('srv_a'), { data: [replacement] });
+    await waitFor(() => expect(post.mock.calls[0]?.[2]?.signal?.aborted).toBe(true));
+    await verify(user);
+    update([]);
+    expect(post.mock.calls[1]?.[2]?.signal?.aborted).toBe(true);
+    expect(screen.queryByText(/Verifying archive/)).toBeNull();
   });
 });
