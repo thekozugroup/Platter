@@ -2,6 +2,7 @@ import { expect, signIn, test } from './support/fixtures';
 import { scheduledBackup } from './support/scheduled-backup';
 import { exerciseModpack } from './support/modpack';
 import { changeFactoryPorts } from './support/satisfactory';
+import { upgradeBedrock } from './support/bedrock';
 
 /**
  * The same app on a 390px phone.
@@ -19,6 +20,12 @@ import { changeFactoryPorts } from './support/satisfactory';
  */
 
 test.describe('on a phone', () => {
+  test('add TCP and move both Bedrock ports by touch', async ({ page, platter }) => {
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+    await signIn(page);
+    await upgradeBedrock(page, platter, true);
+  });
+
   test('a Modrinth pack opens from a version link and can be updated by touch', async ({
     page,
     platter,

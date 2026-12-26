@@ -499,6 +499,31 @@ describe('PowerControls', () => {
     await waitFor(() => expect(http).toHaveBeenCalledTimes(1));
   });
 
+  it.each(['offline', 'provisioning', 'install_failed', 'running'] as const)(
+    'holds Bedrock launch actions for TCP setup while %s without blocking a stop',
+    (status) => {
+      const server = serverFixture({
+        status,
+        blueprintKey: 'minecraft-bedrock',
+        bedrockIssue: 'tcp',
+        primaryAddress: null,
+      });
+      renderComponent(
+        <>
+          <ServerCard server={server} />
+          <PowerControls server={server} />
+        </>,
+      );
+      expect(screen.getByText('Check Bedrock setup')).toBeInTheDocument();
+      const blocked = screen.getByRole('button', {
+        name: status === 'running' ? /^Restart — unavailable\./ : /^Start — unavailable\./,
+      });
+      expect(blocked).toHaveAccessibleName(/enable TCP/);
+      expect(blocked).toHaveAttribute('aria-disabled', 'true');
+      if (status === 'running') expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
+    },
+  );
+
   it('offers only the legal actions and explains the rest', () => {
     renderComponent(<PowerControls server={serverFixture()} />);
 

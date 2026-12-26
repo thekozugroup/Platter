@@ -70,7 +70,7 @@ import {
   withServerLock,
   withStoppedServer,
 } from './lifecycle.js';
-import { bedrockPlayerIp, resolveConnectStrings } from './network.js';
+import { bedrockConnection, resolveConnectStrings } from './network.js';
 import { detectModpack, type ModpackRef } from './modpacks.js';
 import type { ContainerUsage } from '../orchestration/driver.js';
 import { getPlayerCount } from './players.js';
@@ -338,7 +338,7 @@ export function settingsRevision(row: ServerRecord): string {
 export function toServerDto(
   row: ServerWithAllocations,
   blueprint: Blueprint | null,
-  connectString: string | null,
+  connection: Pick<Server, 'connectString' | 'bedrockIssue'>,
   permissions: Iterable<ServerPermission>,
   log?: FastifyBaseLogger,
 ): Server {
@@ -359,7 +359,7 @@ export function toServerDto(
     containerId: row.containerId,
     limits: toLimits(row),
     allocations: toAllocations(row.allocations, blueprint),
-    connectString,
+    ...connection,
     permissions: granted,
     ...(granted.includes('server.update') && { settingsRevision: settingsRevision(row) }),
     variables,
@@ -384,6 +384,7 @@ function toServerSummary(
   row: SummaryRow,
   connectString: string | undefined,
   source: ServerSummary['modpackSource'],
+  issue: ServerSummary['bedrockIssue'],
 ): ServerSummary {
   const primary = row.allocations.find((allocation) => allocation.primary) ?? row.allocations[0];
   return {
@@ -396,8 +397,10 @@ function toServerSummary(
     // The resolved connect string, never `hostIp` — that column is the bind address
     // (`0.0.0.0`), which is not something any player can dial. `publicHost:port` is the
     // fallback when no hostname resolves, which is what `connectString` already returns.
-    primaryAddress:
-      connectString ?? (primary ? formatAddress(row.node.publicHost, primary.hostPort) : null),
+    ...(issue && { bedrockIssue: issue }),
+    primaryAddress: issue
+      ? null
+      : (connectString ?? (primary ? formatAddress(row.node.publicHost, primary.hostPort) : null)),
     memoryMb: row.memoryMb,
     cpuCores: row.cpuCores,
     // Player counts need a live query against the game; the grid must stay cheap enough
@@ -415,22 +418,26 @@ function toServerSummary(
  * `publicHost` column is wanted, and only as the numeric fallback for a hostname that does
  * not resolve.
  */
-async function connectStringFor(row: ServerWithAllocations): Promise<string | null> {
+async function connectStringFor(
+  row: ServerWithAllocations,
+): Promise<Pick<Server, 'connectString' | 'bedrockIssue'>> {
+  const { ip, issue } = bedrockConnection(row, row.allocations);
+  if (issue) return { connectString: null, bedrockIssue: issue };
   const node = await prisma.node.findUnique({
     where: { id: row.nodeId },
     select: { publicHost: true },
   });
-  if (!node) return null;
+  if (!node) return { connectString: null };
   const resolved = await resolveConnectStrings([
     {
       id: row.id,
       blueprintKey: row.blueprintKey,
       publicHost: node.publicHost,
-      bedrockIp: bedrockPlayerIp(row, row.allocations),
+      bedrockIp: ip,
       allocations: row.allocations,
     },
   ]);
-  return resolved.get(row.id) ?? null;
+  return { connectString: resolved.get(row.id) ?? null };
 }
 
 /**
@@ -531,12 +538,13 @@ export async function listServers(
 
   // One pass for the whole page: the zone and the hostname assignment are per-install, not
   // per-server, so resolving them inside the map would repeat both for every card.
+  const connections = rows.map((row) => bedrockConnection(row, row.allocations));
   const connectStrings = await resolveConnectStrings(
-    rows.map((row) => ({
+    rows.map((row, index) => ({
       id: row.id,
       blueprintKey: row.blueprintKey,
       publicHost: row.node.publicHost,
-      bedrockIp: bedrockPlayerIp(row, row.allocations),
+      bedrockIp: connections[index]?.ip ?? null,
       allocations: row.allocations,
     })),
   );
@@ -547,7 +555,12 @@ export async function listServers(
   return {
     data: rows.map((row, index) => {
       const pack = row.blueprintKey === 'minecraft-java' ? modpackFor(row) : null;
-      const summary = toServerSummary(row, connectStrings.get(row.id), pack?.source);
+      const summary = toServerSummary(
+        row,
+        connectStrings.get(row.id),
+        pack?.source,
+        connections[index]?.issue,
+      );
       if (!includePowerPermissions) return summary;
       const held =
         admin || row.ownerId === user.id

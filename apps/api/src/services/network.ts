@@ -4,7 +4,7 @@ import type { Prisma, Allocation, Node as NodeRow, Server as ServerRow } from '@
 import type { FastifyBaseLogger } from 'fastify';
 import {
   bedrockTransport,
-  bedrockPublicIpSchema,
+  type BedrockIssue,
   formatAddress,
   type BedrockSignalRequest,
   LIMITS,
@@ -41,6 +41,7 @@ import {
   type ZoneSrvRecord,
 } from '../net/zone.js';
 import { getBlueprint } from './blueprints.js';
+import { bedrockLaunchPlan } from '../blueprints/minecraft-bedrock.js';
 
 /**
  * Friendly addressing: turns a server row into something a player can type.
@@ -253,8 +254,9 @@ export interface ServerNetworkAddress {
   /** Whether this process is actually advertising the hostname over mDNS right now. */
   mdnsAvailable: boolean;
   bedrockSignal?: boolean;
+  bedrockIssue?: BedrockIssue;
   srv: ServerSrvInfo | null;
-  connectString: string;
+  connectString: string | null;
   allocations: ServerAllocation[];
 }
 
@@ -282,27 +284,20 @@ function addressFacts(
 
 /** A Bedrock address is display data. A port check always uses the
  * operator's node, never an address supplied by a game administrator. */
-export function bedrockPlayerIp(
+export function bedrockConnection(
   server: Pick<ServerRow, 'blueprintKey' | 'variables'>,
   allocations: readonly Allocation[],
-): string | null {
-  if (server.blueprintKey !== 'minecraft-bedrock' || allocations.length !== 2) return null;
-  const game = allocations.find(
-    (row) => row.portName === 'game' && row.primary && row.protocol === 'udp',
-  );
-  const signal = allocations.find(
-    (row) => row.portName === 'signal' && !row.primary && row.protocol === 'tcp',
-  );
-  if (!game || !signal || game.hostPort !== signal.hostPort || game.hostIp !== signal.hostIp)
-    return null;
+): { ip: string | null; issue?: BedrockIssue } {
+  if (server.blueprintKey !== 'minecraft-bedrock') return { ip: null };
+  let values: Record<string, string>;
   try {
-    const values = bedrockVariables(server.variables);
-    if (bedrockTransport(values.VERSION ?? 'LATEST') !== 'nethernet') return null;
-    const parsed = bedrockPublicIpSchema.safeParse(values.SERVER_PUBLIC_IP);
-    return parsed.success ? parsed.data : null;
+    values = bedrockVariables(server.variables);
   } catch {
-    return null;
+    return { ip: null, issue: 'settings' };
   }
+  const rows = toWireAllocations(allocations, getBlueprint(server.blueprintKey));
+  const plan = bedrockLaunchPlan(values, rows);
+  return 'issue' in plan ? { ip: null, issue: plan.issue } : { ip: plan.ip };
 }
 
 /** Enough of a server row to say what a player types at it. */
@@ -388,7 +383,7 @@ export async function getServerAddress(serverId: string): Promise<ServerNetworkA
   const mdnsAvailable = isMdnsEligible(zone) && isMdnsAvailable() && isAdvertised(serverId);
   const minecraftSrv = srvCoversPort;
 
-  const bedrockIp = bedrockPlayerIp(server, allocations);
+  const { ip: bedrockIp, issue } = bedrockConnection(server, allocations);
   const protocol: 'tcp' | 'udp' = !bedrockIp && primary.protocol === 'udp' ? 'udp' : 'tcp';
   const srv: ServerSrvInfo | null = minecraftSrv
     ? { service: '_minecraft', protocol: 'tcp', target: address, port: primary.hostPort }
@@ -401,19 +396,22 @@ export async function getServerAddress(serverId: string): Promise<ServerNetworkA
     fqdn: address,
     ip: bedrockIp ?? node.publicHost,
     ...(bedrockIp && { bedrockSignal: true }),
+    ...(issue && { bedrockIssue: issue }),
     port: primary.hostPort,
     protocol,
     mdnsAvailable,
     srv,
-    connectString: bedrockIp
-      ? formatAddress(bedrockIp, primary.hostPort)
-      : connectString({
-          hostname: address,
-          ip: node.publicHost,
-          port: primary.hostPort,
-          hostnameResolves,
-          srvCoversPort,
-        }),
+    connectString: issue
+      ? null
+      : bedrockIp
+        ? formatAddress(bedrockIp, primary.hostPort)
+        : connectString({
+            hostname: address,
+            ip: node.publicHost,
+            port: primary.hostPort,
+            hostnameResolves,
+            srvCoversPort,
+          }),
     allocations: toWireAllocations(allocations, blueprint),
   };
 }

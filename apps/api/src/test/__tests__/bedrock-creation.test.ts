@@ -70,6 +70,8 @@ it('keeps deferred installs on UDP until explicit confirmation, even after savin
   expect(old.statusCode).toBe(201);
   const prior = serverSchema.parse(old.json());
   expect(prior.status).toBe('provisioning');
+  expect(prior.bedrockIssue).toBeUndefined();
+  expect(prior.connectString).toContain(':26854');
   expect(prior.allocations).toHaveLength(1);
   const env = buildEnvironment(blueprint, prior.variables, prior);
   expect(env).toMatchObject({ SERVER_PORT: '19132', EULA: 'false' });
@@ -85,6 +87,23 @@ it('keeps deferred installs on UDP until explicit confirmation, even after savin
   expect(select.statusCode).toBe(200);
   const updated = serverSchema.parse(select.json());
   expect(updated.allocations).toEqual(prior.allocations);
+  expect(updated).toMatchObject({ bedrockIssue: 'tcp', connectString: null });
+  const blocked = await app.inject({
+    method: 'POST',
+    url: url + '/power',
+    headers,
+    payload: { action: 'start' },
+  });
+  expect(blocked.statusCode).toBe(409);
+  expect(blocked.body).toContain('TCP');
+  const waiting = await app.inject({ method: 'GET', url, headers });
+  expect(serverSchema.parse(waiting.json())).toMatchObject({
+    status: 'provisioning',
+    installedAt: null,
+    containerId: null,
+    bedrockIssue: 'tcp',
+    settingsRevision: updated.settingsRevision,
+  });
   expect(() => buildEnvironment(blueprint, updated.variables, updated)).toThrow(/TCP/);
   const enable = () =>
     app.inject({
@@ -107,6 +126,8 @@ it('keeps deferred installs on UDP until explicit confirmation, even after savin
   const after = serverSchema.parse(read.json());
   expect(after).toMatchObject({ status: 'provisioning', containerId: null, installedAt: null });
   expect(after.allocations).toHaveLength(2);
+  expect(after.connectString).toBe('192.0.2.24:26854');
+  expect(after.bedrockIssue).toBeUndefined();
   expect(buildEnvironment(blueprint, after.variables, after)).toMatchObject({
     SERVER_PORT: '26854',
     SERVER_UDP_PORTS: '26854',

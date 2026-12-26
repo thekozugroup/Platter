@@ -1,4 +1,4 @@
-import { formatAddress } from '@platter/shared';
+import { bedrockIssueMessages, formatAddress } from '@platter/shared';
 import { CopyField } from '@/components/common/copy-field';
 import { ErrorState } from '@/components/common/error-state';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -72,6 +72,15 @@ export function AddressPanel({ serverId, serverName, className }: AddressPanelPr
   }
 
   const address = query.data;
+  if (address.bedrockIssue || !address.connectString) {
+    return (
+      <p className="max-w-prose text-subhead text-label-secondary wrap-anywhere">
+        {address.bedrockIssue
+          ? bedrockIssueMessages[address.bedrockIssue]
+          : 'No player address is available yet.'}
+      </p>
+    );
+  }
   const hostPort = formatAddress(address.fqdn, address.port);
   const ipPort = formatAddress(address.ip, address.port);
   const isMdnsZone = address.zone.endsWith('.local');

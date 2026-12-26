@@ -1,6 +1,12 @@
 import { createContext, useContext, useEffect, useMemo, useRef } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate, useParams } from 'react-router';
-import type { Blueprint, Server, ServerPermission, ServerStatus } from '@platter/shared';
+import {
+  bedrockIssueMessages,
+  type Blueprint,
+  type Server,
+  type ServerPermission,
+  type ServerStatus,
+} from '@platter/shared';
 import { ArrowLeft } from 'pixelarticons/react/ArrowLeft.js';
 import { connectAddress } from '@/components/common/connect-address';
 import { CopyField } from '@/components/common/copy-field';
@@ -162,10 +168,13 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
       blueprint: blueprintQuery.data,
       console: consoleState,
       status,
-      primaryAddress: connectAddress(
-        { connectString: addressQuery.data?.connectString ?? null },
-        primary ? { host: primary.hostIp, port: primary.hostPort } : null,
-      ),
+      primaryAddress:
+        server.bedrockIssue || addressQuery.data?.bedrockIssue
+          ? null
+          : connectAddress(
+              { connectString: addressQuery.data?.connectString ?? null },
+              primary ? { host: primary.hostIp, port: primary.hostPort } : null,
+            ),
     };
   }, [server, blueprintQuery.data, consoleState, status, addressQuery.data]);
 
@@ -261,6 +270,10 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
                     value={scope.primaryAddress}
                     variant="inline"
                   />
+                ) : server.bedrockIssue || addressQuery.data?.bedrockIssue ? (
+                  <span className="text-caption text-label-secondary">
+                    Player address pending setup
+                  </span>
                 ) : server.allocations.length === 0 ? (
                   <span className="text-caption text-label-tertiary">
                     No port assigned yet. One is allocated when the container is created.
@@ -276,7 +289,7 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
             </div>
 
             <ServerBanner
-              onConsole={activeValue === 'console'}
+              activeTab={activeValue}
               exitCode={consoleState.lastExitCode}
               server={server}
               status={status}
@@ -336,14 +349,14 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
  * above the tabs would push the page itself off screen.
  */
 function ServerBanner({
-  onConsole,
+  activeTab,
   server,
   status,
   exitCode,
 }: {
   server: Server;
   status: ServerStatus;
-  onConsole: boolean;
+  activeTab: string;
   exitCode: number | null;
 }) {
   if (status === 'deleting') {
@@ -370,8 +383,31 @@ function ServerBanner({
     );
   }
 
+  const onConsole = activeTab === 'console';
   const canReadConsole = server.permissions.includes('console.read');
   const canEdit = server.permissions.includes('server.update');
+  if (server.bedrockIssue) {
+    const network = ['udp', 'tcp', 'pair'].includes(server.bedrockIssue);
+    const tab = network ? 'network' : 'settings';
+    const needsPorts = network || server.bedrockIssue === 'address';
+    return (
+      <Alert variant="warning">
+        <AlertTitle className="font-sans wrap-anywhere">
+          Check Bedrock before the next start
+        </AlertTitle>
+        <AlertDescription className="wrap-anywhere">
+          <p>{bedrockIssueMessages[server.bedrockIssue]}</p>
+          {!canEdit || (needsPorts && !server.permissions.includes('settings.write')) ? (
+            <p>Ask the server owner to finish setup.</p>
+          ) : activeTab !== tab ? (
+            <Link className={BANNER_LINK} to={`/servers/${server.id}/${tab}`}>
+              {network ? 'Open Network' : 'Open Settings'}
+            </Link>
+          ) : null}
+        </AlertDescription>
+      </Alert>
+    );
+  }
   if (status === 'install_failed') {
     return (
       <Alert variant="destructive">

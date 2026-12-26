@@ -1,65 +1,55 @@
 import {
   bedrockEndpointProblem,
+  bedrockIssueMessages,
+  type BedrockIssue,
+  type ServerAllocation,
   bedrockPublicIpSchema,
   bedrockTransport,
   PlatterError,
 } from '@platter/shared';
 import type { BlueprintDefinition, EnvironmentHook } from './index.js';
 
-const modernVersionHelp =
-  'Choose LATEST, PREVIEW or a Bedrock release from 1.26.70 onward. Earlier NetherNet builds use a different address format.';
-
-export const bedrockEnvironment: EnvironmentHook = ({ server, values }): Record<string, string> => {
-  const game = server.allocations.find((row) => row.name === 'game');
-  const signal = server.allocations.find((row) => row.name === 'signal');
+/** One decision for the advertised player address, power controls and the
+ * actual container. A saved UDP-only LATEST selection needs a separate,
+ * deliberate TCP reservation before the server can start. */
+export function bedrockLaunchPlan(
+  values: Readonly<Record<string, string>>,
+  allocations: readonly ServerAllocation[],
+): { issue: BedrockIssue } | { ip: string | null; env: Record<string, string> } {
+  const game = allocations.find((row) => row.name === 'game');
+  const signal = allocations.find((row) => row.name === 'signal');
   const transport = bedrockTransport(values['VERSION'] ?? 'LATEST');
   const ip = values['SERVER_PUBLIC_IP'];
-  if (!game || game.protocol !== 'udp' || !game.primary) {
-    throw new PlatterError(
-      'invalid_state',
-      'Bedrock needs a primary UDP game port. Check Network before starting.',
-    );
-  }
+  if (!game || game.protocol !== 'udp' || !game.primary) return { issue: 'udp' };
 
-  if (transport === 'unsupported') throw new PlatterError('invalid_state', modernVersionHelp);
+  if (transport === 'unsupported') return { issue: 'version' };
   if (transport === 'legacy' || transport === 'custom') {
-    if (server.allocations.length !== 1 || game.containerPort !== 19132 || ip) {
-      throw new PlatterError(
-        'invalid_state',
-        'These ports are set up for a newer Bedrock release. Check the server version in Settings before starting.',
-      );
-    }
-    return { SERVER_PORT: '19132' };
+    if (allocations.length !== 1 || game.containerPort !== 19132 || ip)
+      return { issue: 'mismatch' };
+    return { ip: null, env: { SERVER_PORT: '19132' } };
   }
-  if (!signal) {
-    throw new PlatterError(
-      'invalid_state',
-      'Bedrock now needs TCP and UDP. Open Network and enable TCP before starting.',
-    );
-  }
+  if (!signal) return { issue: 'tcp' };
   if (
-    server.allocations.length !== 2 ||
+    allocations.length !== 2 ||
     signal.primary ||
     signal.protocol !== 'tcp' ||
     signal.hostIp !== game.hostIp ||
     signal.hostPort !== game.hostPort ||
     game.containerPort !== game.hostPort ||
     signal.containerPort !== game.hostPort
-  ) {
-    throw new PlatterError(
-      'invalid_state',
-      'Bedrock needs TCP and UDP on the same address and port. Check Network before starting.',
-    );
-  }
-  if (!bedrockPublicIpSchema.safeParse(ip).success) {
-    throw new PlatterError(
-      'invalid_state',
-      'Enter the IPv4 address players can reach in Bedrock settings before starting.',
-    );
-  }
+  )
+    return { issue: 'pair' };
 
+  const parsed = bedrockPublicIpSchema.safeParse(ip);
+  if (!parsed.success) return { issue: 'address' };
   const port = String(game.hostPort);
-  return { SERVER_PORT: port, SERVER_UDP_PORTS: port };
+  return { ip: parsed.data, env: { SERVER_PORT: port, SERVER_UDP_PORTS: port } };
+}
+
+export const bedrockEnvironment: EnvironmentHook = ({ server, values }) => {
+  const plan = bedrockLaunchPlan(values, server.allocations);
+  if ('issue' in plan) throw new PlatterError('invalid_state', bedrockIssueMessages[plan.issue]);
+  return plan.env;
 };
 
 /**

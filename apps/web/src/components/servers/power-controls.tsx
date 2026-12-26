@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
   ALLOWED_POWER_ACTIONS,
+  bedrockIssueMessages,
   POWER_ACTION_PERMISSION,
   isTransitional,
   type PowerAction,
@@ -162,7 +163,7 @@ function BlockedAction({
 export interface PowerControlsProps {
   server: Pick<Server, 'id' | 'name' | 'status'> &
     Partial<Pick<Server, 'permissions'>> &
-    Pick<ServerSummary, 'powerPermissions'>;
+    Pick<ServerSummary, 'powerPermissions' | 'bedrockIssue'>;
   /** Icon-only buttons for dense rows. Still 44px, still labelled. */
   dense?: boolean;
   /** Renders the live status pill beside the buttons. Use on a page watching one server. */
@@ -193,6 +194,12 @@ export function PowerControls({
     : server.powerPermissions;
   function allowed(action: PowerAction) {
     return !!grants?.includes(POWER_ACTION_PERMISSION[action]) && (showKill || action !== 'kill');
+  }
+  function blockedReason(action: PowerAction) {
+    const reason = powerBlockedReason(server.status, action, allowed('start'));
+    if (reason || !server.bedrockIssue || (action !== 'start' && action !== 'restart'))
+      return reason;
+    return bedrockIssueMessages[server.bedrockIssue];
   }
   const visible = ACTIONS.filter(({ action }) => allowed(action));
   const canKill = allowed('kill') && !powerBlockedReason(server.status, 'kill');
@@ -242,8 +249,7 @@ export function PowerControls({
 
   const busy = power.isPending;
   function send(action: PowerAction) {
-    if (sending.current || busy || !allowed(action) || powerBlockedReason(server.status, action))
-      return;
+    if (sending.current || busy || !allowed(action) || blockedReason(action)) return;
     sending.current = true;
     power.mutate(action);
   }
@@ -280,7 +286,7 @@ export function PowerControls({
       ) : null}
       {visible.map((spec) => {
         const Icon = spec.icon;
-        const reason = powerBlockedReason(server.status, spec.action, allowed('start'));
+        const reason = blockedReason(spec.action);
         const isThisPending = busy && power.variables === spec.action;
         const destructive = spec.action === 'kill';
 

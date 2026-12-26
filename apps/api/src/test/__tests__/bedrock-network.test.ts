@@ -412,6 +412,9 @@ it('shows the same operator-supplied address on the list, detail and Network wit
     return response.json();
   };
   expect(await address()).not.toHaveProperty('bedrockSignal');
+  expect(await address()).toMatchObject({ bedrockIssue: 'tcp', connectString: null });
+  expect((await get()).json()).toMatchObject({ bedrockIssue: 'tcp', connectString: null });
+  expect(await listed()).toMatchObject({ bedrockIssue: 'tcp', primaryAddress: null });
   expect((await enable()).statusCode).toBe(200);
   const destination = ip + ':' + port;
   expect((await get()).json().connectString).toBe(destination);
@@ -449,7 +452,8 @@ it('shows the same operator-supplied address on the list, detail and Network wit
       data: { variables: JSON.stringify({ ...legacy, SERVER_PUBLIC_IP: invalid }) },
     });
     expect(await address()).not.toHaveProperty('bedrockSignal');
-    expect((await listed()).primaryAddress).not.toBe(destination);
+    expect(await address()).toMatchObject({ bedrockIssue: 'address', connectString: null });
+    expect(await listed()).toMatchObject({ bedrockIssue: 'address', primaryAddress: null });
   }
 });
 

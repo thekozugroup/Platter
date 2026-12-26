@@ -127,7 +127,9 @@ function ServerRow({
 
         <div className="flex min-w-0 basis-56 flex-col gap-0.5">
           <code className="wrap-anywhere font-mono text-caption text-label-secondary">
-            {connectAddress(server) ?? 'Address assigned during install'}
+            {server.bedrockIssue
+              ? 'Check Bedrock setup'
+              : (connectAddress(server) ?? 'Address assigned during install')}
           </code>
           <span className="tabular wrap-anywhere font-mono text-caption text-label-secondary">
             {formatMegabytes(server.memoryMb)}

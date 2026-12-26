@@ -9,6 +9,7 @@ import {
   PlatterError,
   SERVER_STATUSES,
   canPerformPowerAction,
+  bedrockIssueMessages,
   type Blueprint,
   type LogLine,
   type PowerAction,
@@ -37,7 +38,7 @@ import {
   getBlueprint,
   renderFileTemplates,
 } from './blueprints.js';
-import { advertiseServer, withdrawServer } from './network.js';
+import { advertiseServer, bedrockConnection, withdrawServer } from './network.js';
 import { forgetPlayerHistory } from './players.js';
 import { purgeServerProposals } from './proposals.js';
 
@@ -768,6 +769,10 @@ async function runInstall(serverId: string, options: InstallOptions): Promise<vo
   }
 
   const blueprint = await loadBlueprint(server);
+  // Deferred installs can predate TCP signaling. Refuse an incomplete setup
+  // before changing status, touching storage or pulling a game image.
+  const { issue } = bedrockConnection(server, loaded.allocations);
+  if (issue) throw invalidState(bedrockIssueMessages[issue]);
   // A stale offline row is not permission to rewrite a running game's files.
   if (options.force) await requireStopped(driver, serverId, 'before');
   const hub = getLogHub(serverId);

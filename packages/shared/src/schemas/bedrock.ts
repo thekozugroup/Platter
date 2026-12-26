@@ -1,6 +1,19 @@
 import { z } from 'zod';
 import { portSchema } from './common.js';
-import { settingsRevisionSchema } from './server.js';
+import { settingsRevisionSchema, type BedrockIssue } from './server.js';
+
+export const bedrockIssueMessages: Record<BedrockIssue, string> = {
+  udp: 'Bedrock needs a primary UDP game port. Check Network before starting.',
+  version:
+    'Choose LATEST, PREVIEW or a Bedrock release from 1.26.70 onward. Earlier NetherNet builds use a different address format.',
+  mismatch:
+    'These ports are set up for a newer Bedrock release. Check the server version in Settings before starting.',
+  tcp: 'Bedrock now needs TCP and UDP. Open Network and enable TCP before starting.',
+  pair: 'Bedrock needs TCP and UDP on the same address and port. Check Network before starting.',
+  address: 'Enter the IPv4 address players can reach in Bedrock settings before starting.',
+  settings:
+    'Platter could not read the Bedrock settings. Check the saved settings before starting.',
+};
 
 /** The addresses BDS advertises go to players, not the Docker bridge.
  * No DNS, public address lookup tokens or operator-supplied port syntax.
@@ -55,8 +68,7 @@ export function bedrockEndpointProblem(
   if (transport === 'unsupported' || (mode === 'paired' && transport !== 'nethernet')) {
     return {
       key: 'VERSION',
-      message:
-        'Choose LATEST, PREVIEW or a Bedrock release from 1.26.70 onward. Earlier NetherNet builds use a different address format.',
+      message: bedrockIssueMessages.version,
     };
   }
   if (mode === 'udp') {

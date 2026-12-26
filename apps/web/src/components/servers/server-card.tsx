@@ -138,7 +138,9 @@ export function ServerCard({ server, blueprint, className }: ServerCardProps) {
           className="min-w-0 flex-1 basis-36 line-clamp-3 wrap-anywhere font-mono text-caption text-label-secondary"
           title={address ?? undefined}
         >
-          {address ?? 'Address assigned during install'}
+          {server.bedrockIssue
+            ? 'Check Bedrock setup'
+            : (address ?? 'Address assigned during install')}
         </code>
         <span className="tabular min-w-0 wrap-anywhere font-mono text-caption text-label-secondary">
           {detail}

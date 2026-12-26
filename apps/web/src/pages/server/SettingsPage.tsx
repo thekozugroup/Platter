@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router';
 import type { ServerPermission, ServerSubuser } from '@platter/shared';
 import {
   bedrockEndpointProblem,
+  bedrockIssueMessages,
   bedrockTransport,
   DEFAULT_SUBUSER_PERMISSIONS,
   RUN_SUBUSER_PERMISSIONS,
@@ -1595,6 +1596,19 @@ function MaintenanceCard() {
   const { server, blueprint } = useServerScope();
   const reinstall = useReinstallServer(server.id);
   const [confirming, setConfirming] = useState(false);
+
+  if (server.bedrockIssue) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className={SECTION_TITLE}>Reinstall unavailable</CardTitle>
+        </CardHeader>
+        <CardContent className="wrap-anywhere">
+          {bedrockIssueMessages[server.bedrockIssue]}
+        </CardContent>
+      </Card>
+    );
+  }
 
   return (
     <Card>

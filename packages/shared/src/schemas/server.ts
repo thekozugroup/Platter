@@ -38,6 +38,18 @@ export type ServerAllocation = z.infer<typeof serverAllocationSchema>;
 
 export const settingsRevisionSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
+/** A Bedrock start blocked by an existing version or network binding. */
+export const bedrockIssueSchema = z.enum([
+  'udp',
+  'version',
+  'mismatch',
+  'tcp',
+  'pair',
+  'address',
+  'settings',
+]);
+export type BedrockIssue = z.infer<typeof bedrockIssueSchema>;
+
 export const serverSchema = z.object({
   id: idSchema,
   name: serverNameSchema,
@@ -56,6 +68,7 @@ export const serverSchema = z.object({
    * a thing anyone can connect to.
    */
   connectString: z.string().nullable(),
+  bedrockIssue: bedrockIssueSchema.optional(),
   /**
    * What the account asking for this server may do to it, already intersected with the
    * scopes of the credential that asked.
@@ -121,6 +134,7 @@ export const serverSummarySchema = z.object({
   modpackGroup: z.number().int().min(0).max(99).optional(),
   /** The address a player types — same rule as `serverSchema.connectString`. */
   primaryAddress: z.string().nullable(),
+  bedrockIssue: bedrockIssueSchema.optional(),
   memoryMb: z.number().int(),
   cpuCores: z.number(),
   playersOnline: z.number().int().nullable(),

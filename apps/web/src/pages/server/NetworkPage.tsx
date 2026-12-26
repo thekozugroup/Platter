@@ -25,12 +25,14 @@ export function NetworkPage() {
   return (
     <PageBody>
       <div className="flex flex-col gap-16 sm:gap-24">
-        <section aria-labelledby="network-address">
-          <h2 className="sr-only" id="network-address">
-            Connect address
-          </h2>
-          <AddressPanel serverId={server.id} serverName={server.name} />
-        </section>
+        {server.bedrockIssue ? null : (
+          <section aria-labelledby="network-address">
+            <h2 className="sr-only" id="network-address">
+              Connect address
+            </h2>
+            <AddressPanel serverId={server.id} serverName={server.name} />
+          </section>
+        )}
 
         <section aria-labelledby="network-ports" className="flex flex-col gap-5">
           <div className="flex flex-col gap-2">

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query';
-import type { BedrockSignalRequest, ServerAllocation } from '@platter/shared';
+import type { BedrockIssue, BedrockSignalRequest, ServerAllocation } from '@platter/shared';
 import { api } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
 
@@ -27,9 +27,10 @@ export interface ServerAddress {
   protocol: 'tcp' | 'udp';
   mdnsAvailable: boolean;
   bedrockSignal?: boolean;
+  bedrockIssue?: BedrockIssue;
   srv: SrvRecordInfo | null;
   /** The shortest thing a player can actually type. */
-  connectString: string;
+  connectString: string | null;
   allocations: ServerAllocation[];
 }
 

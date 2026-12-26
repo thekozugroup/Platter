@@ -298,6 +298,24 @@ export class PlatterApi {
     return (await response.json()) as Server;
   }
 
+  /** Start with a pre-TCP release so the test can opt into LATEST separately. */
+  async createLegacyBedrock(): Promise<string> {
+    const response = await this.http.post('/api/v1/servers', {
+      headers: this.headers,
+      data: {
+        name: 'Legacy Bedrock ' + Date.now().toString(36),
+        blueprintKey: 'minecraft-bedrock',
+        limits: { memoryMb: 2048, cpuCores: 1, diskMb: 4096 },
+        variables: { VERSION: '1.20.60.04', EULA: 'false' },
+        startOnCreate: false,
+        autoStart: false,
+        autoRestart: false,
+      },
+    });
+    expect(response.status()).toBe(201);
+    return ((await response.json()) as Server).id;
+  }
+
   async createFactory(): Promise<string> {
     const response = await this.http.post('/api/v1/servers', {
       headers: this.headers,

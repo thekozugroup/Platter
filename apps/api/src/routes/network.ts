@@ -3,6 +3,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
   bedrockSignalRequestSchema,
+  bedrockIssueSchema,
   idSchema,
   isoDateSchema,
   portSchema,
@@ -53,8 +54,9 @@ const addressResponseSchema = z.object({
   protocol: z.enum(['tcp', 'udp']),
   mdnsAvailable: z.boolean(),
   bedrockSignal: z.boolean().optional(),
+  bedrockIssue: bedrockIssueSchema.optional(),
   srv: srvInfoSchema,
-  connectString: z.string(),
+  connectString: z.string().nullable(),
   allocations: z.array(serverAllocationSchema),
 });
 
