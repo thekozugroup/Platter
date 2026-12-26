@@ -160,7 +160,7 @@ fn walk(
                 let subdir = File::from(fd);
                 let actual = subdir.metadata()?;
                 if actual.dev() != device || actual.ino() != info.st_ino {
-                    return Err(CHANGED);
+                    return Err(task.changed());
                 }
                 match task {
                     Task::Merge(stage) => {
@@ -197,21 +197,26 @@ fn walk(
                         continue;
                     }
                 }
-                let file = File::from(fs::openat(
+                let Some(fd) = task.observed(fs::openat(
                     dir,
                     name,
                     REGULAR | rustix::fs::OFlags::NOCTTY,
                     Mode::empty(),
-                )?);
+                ))?
+                else {
+                    continue;
+                };
+                let file = File::from(fd);
                 let actual = file.metadata()?;
                 if !actual.is_file()
                     || actual.dev() != device
-                    || actual.ino() != info.st_ino
-                    || actual.len() != size
                     || actual.nlink() != 1
                     || super::browser::mount_root(&file)?
                 {
                     return Err(CHANGED);
+                }
+                if actual.ino() != info.st_ino || actual.len() != size {
+                    return Err(task.changed());
                 }
                 match task {
                     Task::Copy(stage) | Task::Merge(stage) => {
@@ -269,6 +274,27 @@ impl Task<'_> {
 mod tests {
     use super::*;
     use rustix::io::Errno;
+
+    #[test]
+    fn missing_backup_source_is_a_conflict_but_access_errors_are_not() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = backup::Writer::new(
+            tempfile::tempfile().unwrap(),
+            super::super::ignore::Ignore::new(vec![]).ok().unwrap(),
+            32,
+            root.path(),
+            false,
+        );
+        let task = Task::Backup(&mut writer);
+        let changed = task.observed::<()>(Err(Errno::NOENT)).err().unwrap();
+        assert_eq!(changed.code, "conflict");
+        assert_eq!(changed.message, backup::SAVE_CHANGED.message);
+        assert_eq!(task.changed().message, changed.message);
+        for error in [Errno::ACCESS, Errno::LOOP, Errno::NOTDIR] {
+            let blocked = task.observed::<()>(Err(error)).err().unwrap();
+            assert_ne!(blocked.message, changed.message);
+        }
+    }
 
     #[test]
     fn only_usage_skips_a_disappearing_child_and_only_for_not_found() {
