@@ -55,7 +55,7 @@ pub(super) fn recovery(parent: &Path) -> Result<Stats> {
 
 // Account across file boundaries, so thousands of medium-sized members do
 // not postpone cancellation by many gigabytes. The caller checks headers too.
-fn copy_file(
+pub(super) fn copy_file(
     mut source: impl Read,
     mut target: impl io::Write,
     previous_bytes: u64,

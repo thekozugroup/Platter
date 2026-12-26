@@ -52,6 +52,15 @@ impl Fixture {
         })
     }
 
+    fn verify(&self, bytes: &[u8]) -> Value {
+        fs::write(&self.archive, bytes).unwrap();
+        json!({
+            "op":"verifybackup","root":self.root,"archive":self.archive,
+            "checksum":format!("{:x}", Sha256::digest(bytes)),
+            "sizeBytes":bytes.len(),"maxBytes":1024
+        })
+    }
+
     fn expect_failure(&self, request: Value) -> Value {
         let original = fs::metadata(&self.root).unwrap();
         let result = run(request);
@@ -156,10 +165,117 @@ fn valid_checksum_does_not_authorize_corrupt_or_incomplete_archives() {
         [valid.clone(), valid.clone()].concat(),
         [valid.clone(), vec![0]].concat(),
     ] {
+        assert_eq!(f.expect_failure(f.verify(&damaged))["code"], "bad_request");
         for truncate in [true, false] {
             f.expect_failure(f.request(&damaged, truncate));
         }
     }
+}
+
+#[test]
+fn verify_backup_checks_all_members_without_a_server_or_staging_directory() {
+    let f = Fixture::new();
+    let mut tar = Builder::new(Vec::new());
+    append(
+        &mut tar,
+        "./world/region/r.0.0.mca",
+        EntryType::Regular,
+        b"data",
+    );
+    append(&mut tar, "world/", EntryType::Directory, &[]);
+    append(&mut tar, ".", EntryType::Directory, &[]);
+    let mut request = f.verify(&compress(&tar.into_inner().unwrap()));
+    let parent = f.tmp.path().join("absent");
+    request["root"] = json!(parent.join("world"));
+    request["maxBytes"] = json!(4);
+    for legacy in [false, true] {
+        if legacy {
+            request["sizeBytes"] = Value::Null;
+        }
+        assert_eq!(
+            run(request.clone()),
+            json!({"ok":true,"data":{"bytes":4,"entries":3}})
+        );
+        assert!(!parent.exists());
+        f.no_staging();
+    }
+}
+
+#[test]
+fn verify_backup_enforces_compressed_size_checksum_and_expanded_bounds() {
+    let f = Fixture::new();
+    let bytes = archive();
+    let request = f.verify(&bytes);
+    for (field, value, code) in [
+        ("checksum", json!("0".repeat(64)), "conflict"),
+        ("sizeBytes", json!(bytes.len() + 1), "conflict"),
+        ("maxBytes", json!(7), "insufficient_resources"),
+        ("checksum", json!("g".repeat(64)), "bad_request"),
+        ("maxBytes", json!(0), "bad_request"),
+        ("root", json!("relative"), "bad_request"),
+        ("truncate", json!(false), "bad_request"),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = value;
+        assert_eq!(f.expect_failure(invalid)["code"], code);
+    }
+    let mut corrupt = bytes;
+    corrupt[0] ^= 1;
+    fs::write(&f.archive, &corrupt).unwrap();
+    assert_eq!(f.expect_failure(request.clone())["code"], "conflict");
+    fs::remove_file(&f.archive).unwrap();
+    assert_eq!(f.expect_failure(request.clone())["code"], "not_found");
+    // A sparse file exercises the compressed-input limit without reading
+    // or writing its contents, including on legacy rows without a size.
+    fs::File::create(&f.archive)
+        .unwrap()
+        .set_len(257 * 1024 * 1024)
+        .unwrap();
+    let mut legacy = request;
+    legacy.as_object_mut().unwrap().remove("sizeBytes");
+    assert_eq!(f.expect_failure(legacy)["code"], "insufficient_resources");
+}
+
+#[test]
+fn verify_backup_counts_implicit_parents_and_conflicts_in_either_order() {
+    let f = Fixture::new();
+    for paths in [
+        ["world", "world/file"],
+        ["world/file", "world"],
+        ["world/file", "./world/file"],
+    ] {
+        let mut tar = Builder::new(Vec::new());
+        for path in paths {
+            append(&mut tar, path, EntryType::Regular, &[]);
+        }
+        assert_eq!(
+            f.expect_failure(f.verify(&compress(&tar.into_inner().unwrap())))["code"],
+            "conflict"
+        );
+    }
+    let mut tar = Builder::new(Vec::new());
+    for n in 0..2049 {
+        append(&mut tar, &format!("{n}/empty"), EntryType::Regular, &[]);
+    }
+    let request = f.verify(&compress(&tar.into_inner().unwrap()));
+    assert_eq!(f.expect_failure(request)["code"], "insufficient_resources");
+}
+
+#[test]
+fn verify_backup_rejects_archive_links_and_does_not_follow_parent_aliases() {
+    let f = Fixture::new();
+    let mut request = f.verify(&archive());
+    let alias = f.tmp.path().join("alias");
+    symlink(&f.archive, &alias).unwrap();
+    request["archive"] = json!(alias);
+    assert_eq!(f.expect_failure(request.clone())["code"], "bad_request");
+    fs::remove_file(&alias).unwrap();
+    symlink(f.tmp.path(), &alias).unwrap();
+    request["archive"] = json!(alias.join("backup.tar.gz"));
+    assert_eq!(f.expect_failure(request.clone())["code"], "bad_request");
+    fs::hard_link(&f.archive, f.tmp.path().join("second")).unwrap();
+    request["archive"] = json!(f.archive);
+    assert_eq!(f.expect_failure(request)["code"], "bad_request");
 }
 
 #[test]
@@ -193,6 +309,7 @@ fn refuse_conflicts_traversal_links_and_special_files_even_after_a_valid_member(
         let mut builder = tree();
         append(&mut builder, path, kind, &[]);
         let bytes = compress(&builder.into_inner().unwrap());
+        f.expect_failure(f.verify(&bytes));
         f.expect_failure(f.request(&bytes, true));
         assert_eq!(fs::read(&outside).unwrap(), b"safe");
     }
@@ -214,6 +331,10 @@ fn respects_file_and_merge_budgets_before_committing() {
         &vec![0; 65537],
     );
     let oversized = compress(&builder.into_inner().unwrap());
+    assert_eq!(
+        f.expect_failure(f.verify(&oversized))["code"],
+        "insufficient_resources"
+    );
     assert_eq!(
         f.expect_failure(f.request(&oversized, true))["code"],
         "insufficient_resources"
@@ -282,18 +403,19 @@ fn live_file_directory_collisions_are_never_merged_destructively() {
 #[test]
 fn a_disconnected_caller_does_not_publish_a_restore() {
     let f = Fixture::new();
-    let request = f.request(&archive(), true);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_platter-storage"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    // Close the API side before sending the request. The worker must see the
-    // broken reply channel before its commit, even with a valid archive.
-    drop(child.stdout.take());
-    serde_json::to_writer(child.stdin.take().unwrap(), &request).unwrap();
-    assert!(!child.wait().unwrap().success());
+    for request in [f.request(&archive(), true), f.verify(&archive())] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_platter-storage"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Close the API side before sending the request. The worker must see the
+        // broken reply channel before its commit, even with a valid archive.
+        drop(child.stdout.take());
+        serde_json::to_writer(child.stdin.take().unwrap(), &request).unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
     assert_eq!(fs::read(f.root.join("world/level.dat")).unwrap(), b"old");
     assert_eq!(fs::read(f.root.join("extra")).unwrap(), b"keep");
     f.no_staging();
@@ -373,6 +495,13 @@ fn native_backup_round_trips_long_unicode_paths_modes_and_times_in_both_modes() 
     request["maxBytes"] = json!(13);
     let saved = f.create_and_check(&request);
     assert_eq!(saved["entries"], 4);
+    assert_eq!(
+        run(json!({
+            "op":"verifybackup","root":f.root,"archive":request["archive"],
+            "sizeBytes":saved["bytes"],"maxBytes":13,"checksum":saved["checksum"]
+        })),
+        json!({"ok":true,"data":{"entries":4,"bytes":13}})
+    );
     for truncate in [false, true] {
         fs::write(&path, b"new").unwrap();
         fs::create_dir_all(f.root.join("unrelated")).unwrap();

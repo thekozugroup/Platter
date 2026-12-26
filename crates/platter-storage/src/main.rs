@@ -25,6 +25,8 @@
 //!   {"op":"recovery","root":"/data/servers"}
 //!   {"op":"backup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz.part",
 //!    "ignore":["*.log","cache/**"],"maxBytes":2147483648}
+//!   {"op":"verifybackup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
+//!    "checksum":"<lowercase SHA-256>","sizeBytes":12345,"maxBytes":2147483648}
 //!   {"op":"restore","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
 //!    "checksum":"<lowercase SHA-256>","truncate":false,"maxBytes":2147483648}
 //!
@@ -82,6 +84,11 @@
 //! On success the API promotes the .part file. maxBytes limits uncompressed
 //! file bytes. Backup returns compressed bytes and an additional checksum
 //! field (lowercase SHA-256). All operations count entries excluding root.
+//! Verifybackup checks the recorded compressed size (nullable for legacy
+//! rows), SHA-256 and the full restore stream without creating a stage or
+//! opening the server tree. It returns expanded bytes and entries, including
+//! implicit parents. It cannot predict free space or conflicts in a merge.
+//! Restore checks its own stream again, even after successful verification.
 //! Recovery checks only the trusted servers parent at API startup. It counts
 //! retained restore, upload and JAR directories without touching their contents.
 //! Log data.warning for an admin on recovery or when a committed restore
@@ -172,6 +179,15 @@ enum Request {
         archive: PathBuf,
         #[serde(default)]
         ignore: Vec<String>,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u64,
+    },
+    Verifybackup {
+        root: PathBuf,
+        archive: PathBuf,
+        checksum: String,
+        #[serde(rename = "sizeBytes")]
+        size_bytes: Option<u64>,
         #[serde(rename = "maxBytes")]
         max_bytes: u64,
     },

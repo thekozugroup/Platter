@@ -12,6 +12,7 @@ pub(crate) mod roster;
 mod stage;
 pub(crate) mod stream;
 mod sync;
+mod verify;
 mod walk;
 mod zip;
 
@@ -208,6 +209,13 @@ pub fn run(request: Request) -> Result<Output> {
             ignore,
             max_bytes,
         } => backup::create(&root, &archive, ignore, max_bytes),
+        Request::Verifybackup {
+            root,
+            archive,
+            checksum,
+            size_bytes,
+            max_bytes,
+        } => verify::backup(&root, &archive, &checksum, size_bytes, max_bytes),
         Request::Restore {
             root,
             archive,
@@ -215,17 +223,11 @@ pub fn run(request: Request) -> Result<Output> {
             truncate,
             max_bytes,
         } => {
-            if !(1..=MAX_BYTES).contains(&max_bytes)
-                || checksum.len() != 64
-                || !checksum.bytes().all(|b| b.is_ascii_hexdigit())
-                || archive.starts_with(&root)
-            {
-                return Err(Error::REQUEST);
-            }
+            verify::validate(&root, &archive, &checksum, max_bytes)?;
             let live = open_absolute(&root, DIRECTORY)?;
             let original = live.metadata()?;
             let parent = root.parent().ok_or(Error::REQUEST)?;
-            let file = open_absolute(&archive, REGULAR)?;
+            let file = verify::open(&archive)?;
             let mut stage = Stage::new(parent, max_bytes)?;
             archive::extract(file, archive::Source::Backup(&checksum), &mut stage)?;
             // Validate even a tree being discarded before recursive cleanup.

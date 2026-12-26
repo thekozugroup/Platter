@@ -9,17 +9,24 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::{Archive, EntryType, PaxExtensions};
 
 struct Hashed<R> {
     source: R,
     digest: Option<Sha256>,
+    since_poll: usize,
 }
 
 impl<R: Read> Read for Hashed<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Empty DEFLATE blocks may consume a long input with no output.
+        if self.since_poll >= 16 * 1024 * 1024 {
+            super::caller_connected().map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            self.since_poll = 0;
+        }
         let n = self.source.read(buf)?;
+        self.since_poll += n;
         if let Some(digest) = &mut self.digest {
             digest.update(&buf[..n]);
         }
@@ -95,33 +102,75 @@ pub enum Source<'a> {
     Browser(&'a Path),
 }
 
-pub fn extract(file: File, source: Source<'_>, stage: &mut Stage) -> Result<()> {
+// Both verification and restore consume every member of the same checked
+// stream. Only the restore target may create directories or persist bytes.
+pub(super) trait Target {
+    fn max_bytes(&self) -> u64;
+    fn metadata(&mut self, size: u64) -> Result<()>;
+    fn directory(&mut self, path: &Path, mode: u32, time: Option<SystemTime>) -> Result<()>;
+    fn file(
+        &mut self,
+        path: &Path,
+        size: u64,
+        mode: u32,
+        time: Option<SystemTime>,
+        data: &mut dyn Read,
+    ) -> Result<()>;
+}
+
+impl Target for Stage {
+    fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+    fn metadata(&mut self, size: u64) -> Result<()> {
+        self.metadata(size)
+    }
+    fn directory(&mut self, path: &Path, mode: u32, time: Option<SystemTime>) -> Result<()> {
+        self.directory(path, mode, time, false)
+    }
+    fn file(
+        &mut self,
+        path: &Path,
+        size: u64,
+        mode: u32,
+        time: Option<SystemTime>,
+        data: &mut dyn Read,
+    ) -> Result<()> {
+        self.file(path, size, mode, time, data)
+    }
+}
+
+pub fn extract(file: File, source: Source<'_>, target: &mut dyn Target) -> Result<()> {
     let info = file.metadata()?;
     if !info.is_file() {
         return Err(UNSAFE);
     }
-    if info.len() > super::compressed_limit(stage.max_bytes) {
+    if info.len() > super::compressed_limit(target.max_bytes()) {
         return Err(LIMIT);
     }
     let compressed = Hashed {
         source: file.take(info.len() + 1),
         digest: matches!(source, Source::Backup(_)).then(Sha256::new),
+        since_poll: 0,
     };
     let mut reader = BufReader::with_capacity(64 * 1024, compressed);
     let destination = match source {
         Source::Backup(_) => None,
         Source::Browser(dest) => Some(dest),
     };
-    if destination.is_none() || reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
-        members(GzDecoder::new(&mut reader), info.len(), stage, destination)?;
-        if !reader.fill_buf()?.is_empty() {
-            return Err(CORRUPT);
+    let result = if destination.is_none() || reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        let result = members(GzDecoder::new(&mut reader), info.len(), target, destination);
+        if result.is_ok() && !reader.fill_buf()?.is_empty() {
+            Err(CORRUPT)
+        } else {
+            result
         }
     } else {
-        members(&mut reader, info.len(), stage, destination)?;
-    }
+        members(&mut reader, info.len(), target, destination)
+    };
     let hashed = reader.into_inner();
     if hashed.source.limit() != 1 {
+        result?;
         return Err(super::CHANGED);
     }
     if let Source::Backup(checksum) = source
@@ -132,13 +181,13 @@ pub fn extract(file: File, source: Source<'_>, stage: &mut Stage) -> Result<()> 
             "That backup archive failed its checksum check and will not be restored.",
         ));
     }
-    Ok(())
+    result
 }
 
 fn members(
     reader: impl Read,
     length: u64,
-    stage: &mut Stage,
+    target: &mut dyn Target,
     destination: Option<&Path>,
 ) -> Result<()> {
     let mut tar = Archive::new(reader);
@@ -167,7 +216,7 @@ fn members(
             if pending.is_some() {
                 return Err(CORRUPT);
             }
-            stage.metadata(size)?;
+            target.metadata(size)?;
             let mut data = vec![0; size as usize];
             item.read_exact(&mut data).map_err(|_| CORRUPT)?;
             pending = Some(extension(kind, &data)?);
@@ -198,9 +247,9 @@ fn members(
             .ok()
             .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
         match kind {
-            EntryType::Directory if size == 0 => stage.directory(&path, mode, modified, false)?,
+            EntryType::Directory if size == 0 => target.directory(&path, mode, modified)?,
             EntryType::Regular if !path.as_os_str().is_empty() => {
-                stage.file(&path, size, mode, modified, item)?
+                target.file(&path, size, mode, modified, &mut item)?
             }
             _ => return Err(CORRUPT),
         }
