@@ -690,9 +690,9 @@ Check these settings before moving players to the new address.
 2. **Response buffering.** MCP over streamable HTTP answers with Server-Sent Events. A proxy that
    buffers responses holds the entire stream until it ends, so an MCP client sits there receiving
    nothing.
-3. **Upload size.** File uploads stream through the API with a 2 GiB per-file ceiling
-   (`LIMITS.maxUploadBytes`). A proxy with a 1 MB default body limit rejects a world upload before
-   Platter ever sees it.
+3. **Upload size.** Platter accepts up to 2 GiB per file. The proxy counts
+   the whole request, including the browser's multipart form. The examples
+   allow another 1 MiB for the form. Platter still enforces the file limit.
 4. **Downloads.** Keep file and backup downloads on the panel's origin.
    Forward POST bodies, cookies and `Sec-Fetch-Site` without logging request
    bodies. Pass through `Content-Disposition`, `Content-Length` and 204
@@ -710,6 +710,9 @@ original length through every proxy.
 
 ### nginx
 
+The example uses nginx 1.25.1 or newer. On older versions, replace
+`listen 443 ssl;` and `http2 on;` with `listen 443 ssl http2;`.
+
 ```nginx
 map $http_upgrade $connection_upgrade {
   default upgrade;
@@ -717,14 +720,15 @@ map $http_upgrade $connection_upgrade {
 }
 
 server {
-  listen 443 ssl http2;
+  listen 443 ssl;
+  http2 on;
   server_name platter.example.com;
 
   ssl_certificate     /etc/letsencrypt/live/platter.example.com/fullchain.pem;
   ssl_certificate_key /etc/letsencrypt/live/platter.example.com/privkey.pem;
 
-  # World uploads stream through the API. Platter's own ceiling is 2 GiB per file.
-  client_max_body_size 2g;
+  # 2 GiB file plus 1 MiB for the form
+  client_max_body_size 2049m;
   # Do not buffer a 2 GiB upload to disk before forwarding it.
   proxy_request_buffering off;
 
@@ -765,8 +769,8 @@ server {
 
 ### Caddy
 
-Caddy handles the WebSocket upgrade and streaming without being told, which is most of why it is
-worth recommending. The whole file:
+Caddy handles WebSocket upgrades automatically. Set the request limit
+in bytes. `2GB` is smaller than a 2 GiB file even before form data.
 
 ```caddyfile
 platter.example.com {
@@ -785,13 +789,16 @@ platter.example.com {
   }
 
   request_body {
-    max_size 2GB
+    # 2 GiB file plus 1 MiB for the form
+    max_size 2148532224
   }
 }
 ```
 
-`flush_interval -1` disables response buffering for that route. Everything else — TLS
-certificates, HTTP/2, the `Upgrade` header — Caddy does correctly by default.
+`flush_interval -1` disables response buffering on the MCP route.
+Check downloaded backups against the expected size and SHA-256.
+In a test with Caddy 2.6.2 and Chromium over HTTP/2, the browser saved
+a partial file even though Caddy logged an incomplete response.
 
 ### After you put a proxy in front
 
