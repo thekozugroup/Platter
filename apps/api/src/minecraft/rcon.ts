@@ -448,7 +448,7 @@ export class RconConnection {
         if (!this.connected && !(error instanceof CommandError)) {
           // A failed handshake or retired socket invalidates this burst.
           // Do not reconnect per waiter or replay commands on a new target.
-          const failure = job.sent ? deliveryError(error, false) : error;
+          const failure = deliveryError(error, false);
           for (const queued of this.#queue.slice(1)) {
             clearTimeout(queued.waiting);
             queued.reject(failure);
@@ -494,6 +494,11 @@ export class RconConnection {
           resolve(pending.body.toString('utf8', 0, pending.bytes));
           return;
         }
+        // A Docker attachment can still hold bytes even when its outer
+        // Duplex reports no pending writes. Retire it before another job
+        // can queue behind an unanswered command. A direct socket with
+        // fully flushed writes can still discard late replies by ID.
+        if (this.#endpoint.relay || socket.writableLength > 0) this.teardown();
         reject(rconError('timeout', `${this.label} did not answer an RCON command in time.`));
       }, Math.ceil(remaining));
       timer.unref();
@@ -684,7 +689,13 @@ export class RconConnection {
       try {
         socket.write(encodeRconPacket({ id, type: RCON_TYPE.auth, body: this.#endpoint.password }));
       } catch (error) {
-        settle(rconError('unreachable', `Could not write to RCON on ${this.label}.`, error));
+        settle(
+          rconError(
+            'unreachable',
+            `Could not write to RCON on ${this.label}.`,
+            this.#endpoint.relay ? undefined : error,
+          ),
+        );
       }
     });
   }

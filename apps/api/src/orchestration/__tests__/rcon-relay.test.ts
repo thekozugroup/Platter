@@ -5,6 +5,7 @@ import { setImmediate as tick } from 'node:timers/promises';
 import type Docker from 'dockerode';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import { Deferred } from '../../lib/async.js';
+import { RconConnection, RCON_TYPE, encodeRconPacket } from '../../minecraft/rcon.js';
 import { DRIVER_LABELS } from '../driver.js';
 import { DockerDriver } from '../docker.js';
 import { relayImage } from '../relay-image.js';
@@ -110,7 +111,8 @@ function engine() {
   });
   const docker = { getContainer: get, createContainer: create } as unknown as Docker;
   const abort = new AbortController();
-  const launch = (id = game) => openRconRelay(docker, node, server, id, abort.signal);
+  const launch = (id = game, signal = abort.signal) =>
+    openRconRelay(docker, node, server, id, signal);
   return {
     launch,
     abort,
@@ -276,6 +278,61 @@ describe('Private Minecraft relay', () => {
     expect(e.raw.destroyed).toBe(true);
     e.raw.emit('error', new Error('late transport error'));
   });
+
+  it.each(['timeout', 'abort'])(
+    'discards buffered writes and unsent jobs after %s',
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      const e = engine();
+      const client = new RconConnection({
+        host: 'private.invalid',
+        port: 25575,
+        password: 'synthetic',
+        relay: {
+          containerId: game,
+          open: (signal) => e.launch(game, AbortSignal.any([signal, e.abort.signal])),
+        },
+      });
+      const submit = (line: string, commandTimeoutMs: number) =>
+        client.command(line, { commandTimeoutMs }).catch((err: unknown) => err);
+      const active = submit('first', 1000);
+      const queued = submit('second', 3000);
+      try {
+        await tick();
+        expect(e.writes).toHaveLength(1);
+        // A stalled attachment can buffer a write even when the outer
+        // Duplex.from reports no transport backpressure.
+        e.raw.cork();
+        e.raw.push(
+          frame(
+            encodeRconPacket({
+              id: e.writes[0]!.readInt32LE(4),
+              type: RCON_TYPE.command,
+              body: '',
+            }),
+          ),
+        );
+        await tick();
+        expect(e.raw.writableLength).toBeGreaterThan(0);
+        if (mode === 'abort') e.abort.abort();
+        await vi.advanceTimersByTimeAsync(3001);
+        expect(await active).toMatchObject({
+          retryable: false,
+          message: expect.stringMatching(/may have run/),
+        });
+        expect(await queued).toMatchObject({
+          message: expect.stringMatching(/before this queued command was sent/),
+        });
+        expect(e.raw.destroyed).toBe(true);
+        e.raw.uncork();
+        await tick();
+        expect(e.writes).toHaveLength(1);
+        expect(e.create).toHaveBeenCalledTimes(1);
+      } finally {
+        client.close();
+      }
+    },
+  );
 
   it('respects downstream pressure and rejects a corrupt frame after readiness', async () => {
     const e = engine();

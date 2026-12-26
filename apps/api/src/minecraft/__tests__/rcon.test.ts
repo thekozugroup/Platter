@@ -335,6 +335,29 @@ describe('commands', () => {
     );
   });
 
+  it('retires a direct socket if a timed-out command is still buffered', async () => {
+    const server = await fakeRcon({ password: 'test', respond: (line) => line });
+    const connection = new RconConnection({
+      host: '127.0.0.1',
+      port: server.port,
+      password: 'test',
+    });
+    try {
+      expect(await connection.command('first')).toBe('first');
+      const socket = connection['socket']!;
+      socket.cork();
+      await expect(connection.command('stalled', { commandTimeoutMs: 120 })).rejects.toMatchObject({
+        retryable: false,
+      });
+      expect(socket.destroyed).toBe(true);
+      socket.uncork();
+      expect(await connection.command('next')).toBe('next');
+      expect(server.commands).toEqual(['first', 'next']);
+    } finally {
+      connection.close();
+    }
+  });
+
   it('discards late output and sentinel packets after timeout on a reused connection', async () => {
     const late: Buffer[] = [];
     let received = 0;
@@ -446,6 +469,27 @@ describe('private relay transport', () => {
       expect(panel.connections).toBe(0);
     },
   );
+
+  it('does not retain private relay write errors during authentication', async () => {
+    const stream = new PassThrough();
+    vi.spyOn(stream, 'write').mockImplementationOnce(() => {
+      throw new Error('private-daemon-detail');
+    });
+    const connection = new RconConnection({
+      host: 'private.invalid',
+      port: 25575,
+      password: 'synthetic',
+      relay: { containerId: 'fixture', open: async () => stream },
+    });
+    try {
+      const failure = await connection.command('list').catch((error: unknown) => error);
+      expect(rconFailureOf(failure)).toBe('unreachable');
+      expect((failure as Error).cause).toBeUndefined();
+      expect(stream.destroyed).toBe(true);
+    } finally {
+      connection.close();
+    }
+  });
 
   it.each(['cancel', 'timeout'])(
     'closes a late stream without writing credentials after %s',
@@ -854,7 +898,11 @@ describe('failures', () => {
       );
       await reached;
       connection.close();
-      expect((await Promise.all(replies)).map(rconFailureOf)).toEqual(['offline', 'offline']);
+      const results = await Promise.all(replies);
+      expect(results.map(rconFailureOf)).toEqual(['offline', 'offline']);
+      expect(results[1]).toMatchObject({
+        message: expect.stringMatching(/before this queued command was sent/),
+      });
       expect(connection.connected).toBe(false);
       expect(server.commands).toEqual(phase === 'auth' ? [] : ['one']);
     }
