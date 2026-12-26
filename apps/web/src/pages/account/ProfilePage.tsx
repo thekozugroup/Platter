@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ApiKey, ApiKeyScope, SessionUser } from '@platter/shared';
 import { formatRelativeTime } from '@platter/shared';
 import { Lightbulb } from 'pixelarticons/react/Lightbulb.js';
@@ -558,32 +558,37 @@ function TwoFactorCard({ user }: { user: SessionUser }) {
 
 // ---------------------------------------------------------------------------------------
 
-/**
- * What a key is allowed to do, as three answers rather than twenty-six checkboxes.
- *
- * The API has taken a `scopes` array since scopes existed; this form never sent one, so
- * every key the product could mint was unrestricted — while the page that tells you to make
- * one for your assistant said "choose what it is allowed to do". The scope vocabulary is
- * per-permission and long, and a list of twenty-six checkboxes is a form nobody reads: what
- * an operator is actually deciding is how much of their server they are handing over.
- *
- * `[]` is unrestricted, and stays the last option rather than the first. It is what every
- * key minted before this existed already is, so it cannot be removed — but it should not be
- * what someone picks by not reading.
- */
+// Empty scopes grant every permission the account holds. An unknown choice
+// and each new key start with server visibility alone.
 const KEY_PRESETS = [
   {
-    id: 'read',
+    id: 'view',
+    label: 'View servers',
+    detail: 'See server status, usage, addresses, installed mods and non-secret settings.',
+    scopes: ['server.view'],
+  },
+  {
+    id: 'diagnose',
     label: 'Read and diagnose',
-    detail: 'See servers, read logs and metrics. Changes nothing.',
-    scopes: ['server.view', 'console.read', 'files.read', 'backups.read', 'schedules.read'],
+    detail:
+      'View servers and read logs. Console output can include private messages and connection details.',
+    scopes: ['server.view', 'console.read'],
+  },
+  {
+    id: 'download',
+    label: 'Download files and backups',
+    detail:
+      'View servers, browse files and download full backups. Files and archives can contain passwords.',
+    scopes: ['server.view', 'files.read', 'backups.read'],
   },
   {
     id: 'operate',
     label: 'Operate',
-    detail: 'Everything above, plus start, stop, restart and console commands.',
+    detail:
+      'All the reads and downloads above, plus player records and IP bans. Control power, send commands, read schedules, create backups and propose mods.',
     scopes: [
       'server.view',
+      'players.read',
       'console.read',
       'console.write',
       'files.read',
@@ -599,7 +604,8 @@ const KEY_PRESETS = [
   {
     id: 'full',
     label: 'Everything this account can do',
-    detail: 'No restriction. The key can do anything you can, including delete a server.',
+    detail:
+      'Unrestricted access can include deleting servers, changing settings and managing collaborators.',
     scopes: [],
   },
 ] as const satisfies ReadonlyArray<{
@@ -611,11 +617,16 @@ const KEY_PRESETS = [
 
 type KeyPresetId = (typeof KEY_PRESETS)[number]['id'];
 
-function ApiKeysCard() {
+export function ApiKeysCard() {
   const queryClient = useQueryClient();
   const [name, setName] = useState('');
-  const [preset, setPreset] = useState<KeyPresetId>('operate');
-  const [issued, setIssued] = useState<{ name: string; token: string } | null>(null);
+  const [preset, setPreset] = useState<KeyPresetId>('view');
+  const [issued, setIssued] = useState<{ id: string; name: string; token: string } | null>(null);
+  const issuedTitle = useRef<HTMLDivElement>(null);
+  const keyName = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (issued) issuedTitle.current?.focus();
+  }, [issued]);
 
   const keys = useQuery({
     queryKey: ['auth', 'keys'] as const,
@@ -623,14 +634,18 @@ function ApiKeysCard() {
   });
 
   const create = useMutation({
-    mutationFn: (input: { name: string; scopes: readonly ApiKeyScope[] }) =>
-      api.post<ApiKey & { token: string }>('/auth/keys', {
+    // Only the local one-time display receives the token. Returning the response
+    // would keep it in the mutation cache even after the warning is dismissed.
+    mutationFn: async (input: { name: string; scopes: readonly ApiKeyScope[] }) => {
+      const created = await api.post<ApiKey & { token: string }>('/auth/keys', {
         name: input.name,
         scopes: input.scopes,
         expiresInDays: null,
-      }),
-    onSuccess: (created) => {
-      setIssued({ name: created.name, token: created.token });
+      });
+      setIssued({ id: created.id, name: created.name, token: created.token });
+    },
+    onSuccess: () => {
+      setPreset('view');
       setName('');
       void queryClient.invalidateQueries({ queryKey: ['auth', 'keys'] });
     },
@@ -644,7 +659,8 @@ function ApiKeysCard() {
 
   const revoke = useMutation({
     mutationFn: (keyId: string) => api.delete<{ ok: true }>(`/auth/keys/${keyId}`),
-    onSuccess: () => {
+    onSuccess: (_, keyId) => {
+      setIssued((previous) => (previous?.id === keyId ? null : previous));
       void queryClient.invalidateQueries({ queryKey: ['auth', 'keys'] });
       toast.create({ title: 'Key revoked', type: 'success' });
     },
@@ -661,15 +677,17 @@ function ApiKeysCard() {
       <CardHeader>
         <CardTitle className={SECTION_TITLE}>API keys</CardTitle>
         <CardDescription>
-          Long-lived credentials for scripts, Prometheus and the MCP transport. A key cannot change
-          your password or create more keys, and never carries more than the account that made it.
+          Keys for scripts, Prometheus and MCP stay active until you revoke them. Choose the
+          smallest permission set your tool needs. Your own access still applies.
         </CardDescription>
       </CardHeader>
 
       <CardContent className="flex flex-col gap-6">
         {issued ? (
           <Alert variant="warning">
-            <AlertTitle className="font-sans">Copy this token now</AlertTitle>
+            <AlertTitle className="font-sans" ref={issuedTitle} tabIndex={-1}>
+              Copy this token now
+            </AlertTitle>
             <AlertDescription>
               <p>
                 This is the only time{' '}
@@ -677,7 +695,15 @@ function ApiKeysCard() {
                 Platter stores a hash, so it cannot show it again.
               </p>
               <CopyField label="API token" value={issued.token} />
-              <Button className="w-fit" onClick={() => setIssued(null)} size="sm" variant="outline">
+              <Button
+                className="w-fit"
+                onClick={() => {
+                  setIssued(null);
+                  keyName.current?.focus();
+                }}
+                size="sm"
+                variant="outline"
+              >
                 I have saved it
               </Button>
             </AlertDescription>
@@ -689,7 +715,8 @@ function ApiKeysCard() {
           noValidate
           onSubmit={(event) => {
             event.preventDefault();
-            const chosen = KEY_PRESETS.find((option) => option.id === preset) ?? KEY_PRESETS[1];
+            if (!name.trim() || create.isPending || issued) return;
+            const chosen = KEY_PRESETS.find((option) => option.id === preset) ?? KEY_PRESETS[0];
             create.mutate({ name: name.trim(), scopes: chosen.scopes });
           }}
         >
@@ -699,6 +726,8 @@ function ApiKeysCard() {
               className={FIELD_HEIGHT}
               maxLength={64}
               name="keyName"
+              ref={keyName}
+              disabled={create.isPending}
               onChange={(event) => setName(event.target.value)}
               placeholder="Backup script"
               value={name}
@@ -706,6 +735,7 @@ function ApiKeysCard() {
           </Field>
           <RadioGroup
             aria-label="What this key may do"
+            disabled={create.isPending}
             className="flex flex-col gap-2"
             onValueChange={({ value: next }) => {
               if (next !== null) setPreset(next as KeyPresetId);
@@ -713,7 +743,11 @@ function ApiKeysCard() {
             value={preset}
           >
             {KEY_PRESETS.map((option) => (
-              <RadioGroupItem className="items-start gap-2.5" key={option.id} value={option.id}>
+              <RadioGroupItem
+                className="min-h-11 min-w-0 items-start gap-2.5 py-1 whitespace-normal wrap-anywhere"
+                key={option.id}
+                value={option.id}
+              >
                 <span className="flex flex-col">
                   <span className="text-subhead font-medium text-label">{option.label}</span>
                   <span className="text-caption text-label-secondary">{option.detail}</span>
@@ -726,7 +760,7 @@ function ApiKeysCard() {
             <Button
               {...(name.trim().length === 0 ? { 'aria-describedby': 'key-create-hint' } : {})}
               className={ACTION}
-              disabled={name.trim().length === 0}
+              disabled={name.trim().length === 0 || Boolean(issued)}
               isLoading={create.isPending}
               size="lg"
               type="submit"
@@ -770,10 +804,43 @@ function ApiKeysCard() {
                     {key.prefix}…{' · '}
                     {key.lastUsedAt ? `used ${formatRelativeTime(key.lastUsedAt)}` : 'never used'}
                   </p>
+                  {key.unrestricted === true ? (
+                    <p className="mt-1 text-caption font-medium text-danger">Unrestricted access</p>
+                  ) : key.scopes.length ? (
+                    <details className="mt-1 text-caption text-label-secondary">
+                      <summary className="min-h-11 cursor-pointer py-3 text-label">
+                        {key.scopes.length === 1
+                          ? '1 permission'
+                          : `${key.scopes.length} permissions`}
+                      </summary>
+                      <ul className="flex flex-wrap gap-2">
+                        {key.scopes.map((scope) => (
+                          <li
+                            className="max-w-full rounded-sm bg-pill px-2 py-1 font-mono wrap-anywhere"
+                            key={scope}
+                          >
+                            {scope}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  ) : (
+                    <p className="mt-1 text-caption text-label-secondary">
+                      {key.unrestricted === false
+                        ? 'No recognized permissions'
+                        : 'Check permissions with the current panel version.'}
+                    </p>
+                  )}
+                  {key.expiresAt ? (
+                    <p className="text-caption text-label-secondary">
+                      Expires {new Date(key.expiresAt).toLocaleDateString()}
+                    </p>
+                  ) : null}
                 </div>
                 <Button
                   className={cn(ACTION, 'px-4')}
                   isLoading={revoke.isPending && revoke.variables === key.id}
+                  aria-label={`Revoke ${key.name}`}
                   onClick={() => revoke.mutate(key.id)}
                   size="lg"
                   variant="outline"

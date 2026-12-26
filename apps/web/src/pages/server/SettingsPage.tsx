@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router';
 import type { ServerPermission, ServerSubuser } from '@platter/shared';
 import {
   DEFAULT_SUBUSER_PERMISSIONS,
+  RUN_SUBUSER_PERMISSIONS,
   LIMITS,
   SERVER_PERMISSIONS,
   formatCpu,
@@ -739,10 +740,8 @@ interface PermissionGroup {
   permissions: readonly { key: ServerPermission; label: string; detail: string }[];
 }
 
-/**
- * Twenty checkboxes in one column is an unanswerable question, so they are grouped by the
- * thing they act on and each one says what it actually lets a person do.
- */
+const viewerDetail =
+  'See the address, status, usage, limits, non-secret settings and installed mods.';
 const PERMISSION_GROUPS: readonly PermissionGroup[] = [
   {
     title: 'The server',
@@ -751,7 +750,7 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
       {
         key: 'server.view',
         label: 'View',
-        detail: 'View the server and its status. Required by every other permission.',
+        detail: viewerDetail,
       },
       {
         key: 'server.update',
@@ -767,6 +766,18 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
     ],
   },
   {
+    title: 'Players',
+    blurb: 'Roster and moderation records.',
+    permissions: [
+      {
+        key: 'players.read',
+        label: 'View records',
+        detail:
+          'See who is online, player history, the whitelist and bans, including banned IP addresses.',
+      },
+    ],
+  },
+  {
     title: 'Power',
     blurb: 'Start, stop and restart.',
     permissions: [
@@ -774,7 +785,7 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
       {
         key: 'power.stop',
         label: 'Stop',
-        detail: 'Stop the server, or kill it if it does not stop.',
+        detail: 'Stop the server or force it to quit without saving.',
       },
       { key: 'power.restart', label: 'Restart', detail: 'Stop then start in one action.' },
     ],
@@ -783,11 +794,11 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
     title: 'Console',
     blurb: 'Log output and commands.',
     permissions: [
-      { key: 'console.read', label: 'Read', detail: 'Watch the live output and its scrollback.' },
+      { key: 'console.read', label: 'Read', detail: 'Read live console output and recent logs.' },
       {
         key: 'console.write',
         label: 'Send commands',
-        detail: 'Send commands directly to the game process, including op and ban.',
+        detail: 'Run game commands, including granting operator access and banning players.',
       },
     ],
   },
@@ -804,12 +815,16 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
     title: 'Backups',
     blurb: 'Archives of the volume.',
     permissions: [
-      { key: 'backups.read', label: 'View', detail: 'See the list and download archives.' },
+      {
+        key: 'backups.read',
+        label: 'View',
+        detail: 'Inspect, verify and download backups, including server files.',
+      },
       { key: 'backups.create', label: 'Create', detail: 'Take a new backup.' },
       {
         key: 'backups.restore',
         label: 'Restore',
-        detail: 'Stop the server and put an archive back over the volume.',
+        detail: 'Restore a backup while the server is stopped. Can replace all server files.',
       },
       {
         key: 'backups.delete',
@@ -870,11 +885,123 @@ function PeopleCard() {
   const [draftPermissions, setDraftPermissions] = useState<ServerPermission[]>([
     ...DEFAULT_SUBUSER_PERMISSIONS,
   ]);
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{
+    id: string;
+    original: ServerPermission[];
+    draft: ServerPermission[];
+  } | null>(null);
+  const expanded = editing?.id;
+  const editButton = useRef<HTMLButtonElement>(null);
+  const submitting = useRef(false);
+  const inviting = useRef(false);
   const [removing, setRemoving] = useState<ServerSubuser | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   const rows = subusers.data ?? [];
+  const busy = updatePermissions.isPending;
+  function edit(member: ServerSubuser | null) {
+    updatePermissions.reset();
+    setEditing(
+      member ? { id: member.id, original: member.permissions, draft: member.permissions } : null,
+    );
+  }
+  function closeEditor() {
+    const trigger = editButton.current;
+    edit(null);
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) trigger?.focus();
+    });
+  }
+
+  function review(member: ServerSubuser) {
+    if (!editing || member.id !== editing.id) return null;
+    const { original, draft } = editing;
+    const failed = updatePermissions.error;
+    const conflict = failed instanceof ApiError && failed.status === 409;
+    const stale = !samePermissions(original, member.permissions) || conflict;
+    const changed = !samePermissions(original, draft);
+    const unknown = member.permissions.some((grant) => !SERVER_PERMISSIONS.includes(grant));
+    const canSave = !stale && !unknown && changed && draft.length > 0;
+    const idPrefix = `subuser-${member.id}`;
+    return (
+      <>
+        {stale && !busy ? (
+          <p role="alert" className="text-subhead text-label">
+            Access changed while you were editing. Reload access to review the current permissions
+            and discard your draft.
+          </p>
+        ) : (
+          <PermissionPicker
+            idPrefix={idPrefix}
+            label={`Permissions for ${member.displayName}`}
+            value={draft}
+            disabled={busy}
+            custom={
+              !PERMISSION_PRESETS.some((preset) => samePermissions(preset.permissions, original))
+            }
+            onChange={(permissions) => {
+              if (!busy) setEditing({ ...editing, draft: permissions });
+            }}
+          />
+        )}
+        {failed && !stale ? (
+          <p role="alert" className="text-subhead text-danger">
+            {errorMessage(failed)}
+          </p>
+        ) : null}
+        {!stale && !draft.length ? (
+          <p className="text-subhead text-label-secondary">
+            Keep at least one permission or use Remove to revoke all access.
+          </p>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {stale && !busy ? (
+            <Button
+              className={ACTION}
+              disabled={subusers.isFetching}
+              onClick={() => {
+                edit(member);
+                requestAnimationFrame(() => document.getElementById(idPrefix + '-legend')?.focus());
+              }}
+            >
+              Reload access
+            </Button>
+          ) : !unknown ? (
+            <Button
+              className={ACTION}
+              isLoading={busy}
+              disabled={!busy && !canSave}
+              aria-describedby={idPrefix + '-warnings'}
+              onClick={() => {
+                if (!canSave || busy || submitting.current) return;
+                submitting.current = true;
+                updatePermissions.mutate(
+                  { subuserId: member.id, permissions: draft, expectedPermissions: original },
+                  {
+                    onSuccess: () => {
+                      toast.create({
+                        title: `Access saved for ${member.displayName}`,
+                        type: 'success',
+                      });
+                      closeEditor();
+                    },
+                    onSettled: () => {
+                      submitting.current = false;
+                    },
+                  },
+                );
+              }}
+            >
+              Save access
+            </Button>
+          ) : null}
+          <Button className={ACTION} variant="outline" disabled={busy} onClick={closeEditor}>
+            Cancel
+          </Button>
+        </div>
+      </>
+    );
+  }
 
   return (
     <Card>
@@ -888,10 +1015,16 @@ function PeopleCard() {
           noValidate
           onSubmit={(event) => {
             event.preventDefault();
+            if (inviting.current || add.isPending || !email.trim() || !draftPermissions.length)
+              return;
+            inviting.current = true;
             setFieldErrors({});
             add.mutate(
               { email: email.trim(), permissions: draftPermissions },
               {
+                onSettled: () => {
+                  inviting.current = false;
+                },
                 onSuccess: (subuser) => {
                   setEmail('');
                   setDraftPermissions([...DEFAULT_SUBUSER_PERMISSIONS]);
@@ -918,6 +1051,7 @@ function PeopleCard() {
               className={FIELD}
               inputMode="email"
               name="subuserEmail"
+              readOnly={add.isPending}
               onChange={(event) => setEmail(event.target.value)}
               placeholder="ada@example.com"
               type="email"
@@ -929,15 +1063,20 @@ function PeopleCard() {
 
           <PermissionPicker
             idPrefix="new-subuser"
-            onChange={setDraftPermissions}
+            disabled={add.isPending}
+            onChange={(next) => {
+              if (!add.isPending) setDraftPermissions(next);
+            }}
             value={draftPermissions}
           />
 
           <div className="flex flex-wrap items-center gap-3">
             <Button
-              {...(email.trim() && draftPermissions.length > 0
-                ? {}
-                : { 'aria-describedby': 'subuser-add-hint' })}
+              aria-describedby={
+                email.trim() && draftPermissions.length > 0
+                  ? 'new-subuser-warnings'
+                  : 'subuser-add-hint'
+              }
               className={ACTION}
               disabled={email.trim().length === 0 || draftPermissions.length === 0}
               isLoading={add.isPending}
@@ -981,26 +1120,29 @@ function PeopleCard() {
                     >
                       {subuser.displayName.slice(0, 2).toUpperCase()}
                     </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-subhead font-medium text-label">
-                        {subuser.displayName}
-                      </p>
-                      <p className="truncate text-caption text-label-tertiary">
+                    <div className="min-w-0 flex-1 basis-44 wrap-anywhere">
+                      <p className="text-subhead font-medium text-label">{subuser.displayName}</p>
+                      <p className="text-caption text-label-secondary">
                         {subuser.email} · added {formatRelativeTime(subuser.createdAt)}
                       </p>
                     </div>
                     <Button
                       aria-expanded={expanded === subuser.id}
-                      className="h-11 rounded-button px-4 text-subhead"
-                      onClick={() => setExpanded(expanded === subuser.id ? null : subuser.id)}
+                      className={ACTION}
+                      ref={expanded === subuser.id ? editButton : undefined}
+                      disabled={busy}
+                      onClick={() => edit(expanded === subuser.id ? null : subuser)}
                       variant="outline"
                     >
                       {expanded === subuser.id
                         ? 'Hide permissions'
-                        : `${subuser.permissions.length} permissions`}
+                        : subuser.permissions.length === 1
+                          ? '1 permission'
+                          : `${subuser.permissions.length} permissions`}
                     </Button>
                     <Button
-                      className="h-11 rounded-button px-4 text-subhead text-danger"
+                      className={cn(ACTION, 'text-danger')}
+                      disabled={busy}
                       onClick={() => setRemoving(subuser)}
                       variant="outline"
                     >
@@ -1008,25 +1150,7 @@ function PeopleCard() {
                     </Button>
                   </div>
 
-                  {expanded === subuser.id ? (
-                    <PermissionPicker
-                      idPrefix={`subuser-${subuser.id}`}
-                      onChange={(permissions) =>
-                        updatePermissions.mutate(
-                          { subuserId: subuser.id, permissions },
-                          {
-                            onError: (cause: unknown) =>
-                              toast.create({
-                                title: 'Could not change permissions',
-                                description: errorMessage(cause),
-                                type: 'error',
-                              }),
-                          },
-                        )
-                      }
-                      value={subuser.permissions}
-                    />
-                  ) : null}
+                  {review(subuser)}
                 </li>
               ))}
             </ul>
@@ -1094,21 +1218,23 @@ function PeopleCard() {
  */
 const PERMISSION_PRESETS = [
   {
-    id: 'play',
-    label: 'Can play',
-    detail: 'Sees the server and reads the console. Changes nothing.',
-    permissions: ['server.view', 'console.read', 'backups.read'],
+    id: 'view',
+    label: 'View server',
+    detail: viewerDetail,
+    permissions: DEFAULT_SUBUSER_PERMISSIONS,
   },
   {
     id: 'run',
     label: 'Can run it',
-    detail: 'Starts, stops and restarts, sends console commands, manages players and backups.',
-    permissions: DEFAULT_SUBUSER_PERMISSIONS,
+    detail:
+      'Control power, use the console, manage players, read schedules and download files and backups.',
+    permissions: RUN_SUBUSER_PERMISSIONS,
   },
   {
     id: 'everything',
-    label: 'Full access, short of deleting it',
-    detail: 'Everything above, plus files, schedules and settings.',
+    label: 'Manage server',
+    detail:
+      'Also edit files and settings, reinstall, manage schedules and restore or delete backups.',
     permissions: SERVER_PERMISSIONS.filter((entry) => entry !== 'server.delete'),
   },
 ] as const satisfies ReadonlyArray<{
@@ -1128,15 +1254,43 @@ function PermissionPicker({
   value,
   onChange,
   idPrefix,
+  label = 'Permissions',
+  disabled = false,
+  custom = false,
 }: {
   value: readonly ServerPermission[];
   onChange: (permissions: ServerPermission[]) => void;
   idPrefix: string;
+  label?: string;
+  disabled?: boolean;
+  custom?: boolean;
 }) {
   const held = new Set(value);
-  const matched = PERMISSION_PRESETS.find((preset) =>
-    samePermissions(preset.permissions, value),
-  )?.id;
+  const matched = custom
+    ? undefined
+    : PERMISSION_PRESETS.find((preset) => samePermissions(preset.permissions, value))?.id;
+
+  // Preserve grants introduced by newer servers instead of silently dropping them.
+  if (value.some((permission) => !SERVER_PERMISSIONS.includes(permission))) {
+    return (
+      <p role="alert">Some permissions are unknown. Update Platter before editing this access.</p>
+    );
+  }
+  const downloads = held.has('files.read')
+    ? held.has('backups.read')
+      ? 'Files and backups'
+      : 'Files'
+    : held.has('backups.read')
+      ? 'Backups'
+      : null;
+  const warnings = [
+    downloads && `${downloads} can be downloaded and may contain passwords and tokens.`,
+    held.has('console.read') && 'Console logs may contain private messages and credentials.',
+    held.has('console.write') && 'Commands can grant in-game administrator access.',
+    held.has('players.read') && 'Player records include player history and banned IP addresses.',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   function toggle(permission: ServerPermission, checked: boolean) {
     const next = new Set(held);
@@ -1152,8 +1306,18 @@ function PermissionPicker({
   }
 
   return (
-    <fieldset className="flex flex-col gap-4">
-      <legend className="mb-2 text-subhead font-medium text-label">Permissions</legend>
+    <fieldset
+      className="flex min-w-0 flex-col gap-4 wrap-anywhere"
+      inert={disabled}
+      aria-describedby={warnings ? idPrefix + '-warnings' : undefined}
+    >
+      <legend
+        id={idPrefix + '-legend'}
+        tabIndex={-1}
+        className="mb-2 text-subhead font-medium text-label"
+      >
+        {label}
+      </legend>
 
       {/*
         Easy mode gets the presets — unless the grant on this person does not match one of
@@ -1164,7 +1328,7 @@ function PermissionPicker({
       <EasyOnly className="flex flex-col gap-3">
         {matched === undefined ? (
           <p className="text-caption text-label-secondary">
-            These permissions were set one by one, so they are shown in full below.
+            Custom access. Review each permission below.
           </p>
         ) : (
           <>
@@ -1178,7 +1342,17 @@ function PermissionPicker({
               value={matched}
             >
               {PERMISSION_PRESETS.map((preset) => (
-                <RadioGroupItem className="items-start gap-2.5" key={preset.id} value={preset.id}>
+                <RadioGroupItem
+                  className="min-h-11 min-w-0 items-start gap-2.5"
+                  onFocus={({ currentTarget, target }) => {
+                    if (!target.matches(':focus-visible')) return;
+                    const bounds = currentTarget.getBoundingClientRect();
+                    if (bounds.bottom > window.innerHeight - 112 || bounds.top < 72)
+                      currentTarget.scrollIntoView?.({ block: 'center' });
+                  }}
+                  key={preset.id}
+                  value={preset.id}
+                >
                   <span className="flex flex-col">
                     <span className="text-subhead font-medium text-label">{preset.label}</span>
                     <span className="text-caption text-label-secondary">{preset.detail}</span>
@@ -1186,18 +1360,29 @@ function PermissionPicker({
                 </RadioGroupItem>
               ))}
             </RadioGroup>
-            <AdvancedHint hidden="To choose permissions one at a time," />
+            <AdvancedHint
+              className="text-label-secondary [&_button]:min-h-11 [&_button]:max-w-full [&_button]:text-left"
+              hidden="To choose permissions one at a time,"
+            />
           </>
         )}
       </EasyOnly>
 
+      <p
+        id={idPrefix + '-warnings'}
+        role="status"
+        aria-atomic="true"
+        className="max-w-prose text-subhead text-label empty:sr-only"
+      >
+        {warnings}
+      </p>
       <AdvancedOnly className="contents" force={matched === undefined}>
         <div className="grid gap-5 sm:grid-cols-2">
           {PERMISSION_GROUPS.map((group) => (
             <div className="flex flex-col gap-2" key={group.title}>
               <div>
                 <p className="text-subhead font-medium text-label">{group.title}</p>
-                <p className="text-caption text-label-tertiary">{group.blurb}</p>
+                <p className="text-caption text-label-secondary">{group.blurb}</p>
               </div>
               <ul className="flex flex-col gap-2">
                 {group.permissions.map((permission) => {
@@ -1205,6 +1390,7 @@ function PermissionPicker({
                   return (
                     <li className="flex items-start gap-2.5" key={permission.key}>
                       <Checkbox
+                        aria-label={`${group.title} ${permission.label}`}
                         aria-describedby={`${id}-detail`}
                         checked={held.has(permission.key)}
                         className="hit-target mt-0.5"
@@ -1215,7 +1401,7 @@ function PermissionPicker({
                         <label className="text-footnote font-medium text-label" htmlFor={id}>
                           {permission.label}
                         </label>
-                        <p className="text-caption text-label-tertiary" id={`${id}-detail`}>
+                        <p className="text-caption text-label-secondary" id={`${id}-detail`}>
                           {permission.detail}
                         </p>
                       </div>

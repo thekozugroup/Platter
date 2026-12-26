@@ -1,12 +1,14 @@
 import { QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, it, expect, vi } from 'vitest';
+import { RUN_SUBUSER_PERMISSIONS, SERVER_PERMISSIONS } from '@platter/shared';
 import { SettingsPage } from '@/pages/server/SettingsPage';
 import { AdvancedModeProvider } from '@/lib/advanced-mode';
 import { createQueryClient } from '@/lib/query';
-import { api } from '@/lib/api-client';
+import { api, ApiError } from '@/lib/api-client';
+import { queryKeys } from '@/lib/query';
 
 const { scope, auth } = vi.hoisted(() => ({
   auth: { user: { id: 'member' }, isAdmin: false },
@@ -45,11 +47,11 @@ vi.mock('@/pages/server/ServerLayout', () => ({ useServerScope: () => scope }));
 vi.mock('@/lib/auth', () => ({ useAuth: () => auth }));
 vi.mock('@/components/ui/toast', () => ({ toast: { create: vi.fn() } }));
 
-function setup(permissions: string[], role = 'member') {
+function setup(permissions: string[], role = 'member', rows: unknown[] = []) {
   auth.user = { id: role };
   auth.isAdmin = role === 'admin';
   scope.server.permissions = permissions;
-  const handlers = vi.spyOn(api, 'get').mockResolvedValue([]);
+  const handlers = vi.spyOn(api, 'get').mockResolvedValue(rows);
   const client = createQueryClient();
   const view = () => (
     <QueryClientProvider client={client}>
@@ -63,6 +65,7 @@ function setup(permissions: string[], role = 'member') {
   const entry = render(view());
   return {
     handlers,
+    client,
     update(next: string[]) {
       scope.server.permissions = next;
       entry.rerender(view());
@@ -113,5 +116,177 @@ describe('Settings access', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     update(['server.view', 'server.delete']);
     expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+});
+
+const member = (permissions: string[]) => ({
+  id: 'sub1',
+  userId: 'user1',
+  username: 'sam',
+  displayName: 'Sam Taylor',
+  avatarColor: '#146346',
+  createdAt: '2026-02-02T08:00:00.000Z',
+  email: 'sam@example.test',
+  permissions,
+});
+const openAccess = async (permissions: string[]) => {
+  const user = userEvent.setup();
+  const context = setup(['server.view'], 'owner', [member(permissions)]);
+  const toggle = await screen.findByRole('button', { name: /^\d+ permissions?$/ });
+  await user.click(toggle);
+  return { user, toggle, ...context };
+};
+
+describe('Collaborator access', () => {
+  it('starts with View server only and resets to it after an intentional higher-access invitation', async () => {
+    const user = userEvent.setup();
+    const post = vi.spyOn(api, 'post').mockResolvedValue(member([...RUN_SUBUSER_PERMISSIONS]));
+    setup(['server.view'], 'owner');
+    const view = screen.getByRole('radio', { name: /View server/ });
+    expect(view).toBeChecked();
+    expect(screen.getByText(/See the address, status/)).toBeVisible();
+    await user.click(screen.getByText('Can run it'));
+    expect(screen.getByText(/Files and backups can be downloaded/)).toHaveTextContent(
+      /private messages.*administrator access.*player history and banned IP addresses/,
+    );
+    const input = screen.getByRole('textbox', { name: /Invite by email/ });
+    await user.type(input, 'sam@example.test');
+    await user.click(screen.getByRole('button', { name: 'Add them' }));
+    await waitFor(() => expect(view).toBeChecked());
+    expect(post).toHaveBeenCalledWith('/servers/srv_1/subusers', {
+      email: 'sam@example.test',
+      permissions: RUN_SUBUSER_PERMISSIONS,
+    });
+    expect(input).toHaveValue('');
+    expect(screen.queryByText(/Files and backups can be downloaded/)).toBeNull();
+    await user.type(input, 'other@example.test');
+    await user.click(screen.getByRole('button', { name: 'Add them' }));
+    await waitFor(() =>
+      expect(post).toHaveBeenLastCalledWith('/servers/srv_1/subusers', {
+        email: 'other@example.test',
+        permissions: ['server.view'],
+      }),
+    );
+  });
+
+  it.each([
+    ['server.view', 'console.read', 'backups.read'],
+    RUN_SUBUSER_PERMISSIONS.filter((permission) => permission !== 'players.read'),
+    SERVER_PERMISSIONS.filter(
+      (permission) => permission !== 'server.delete' && permission !== 'players.read',
+    ),
+  ])('shows older grants as custom access without migrating them (%#)', async (...permissions) => {
+    const patch = vi.spyOn(api, 'patch');
+    await openAccess(permissions);
+    expect(screen.getByText(/Custom access/)).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: 'Backups View' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Console Read' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Players View records' })).not.toBeChecked();
+    expect(
+      screen.getByRole('checkbox', { name: 'Players View records' }),
+    ).toHaveAccessibleDescription(/player history.*banned IP addresses/);
+    expect(screen.getAllByRole('checkbox', { checked: true })).toHaveLength(permissions.length);
+    expect(screen.getByText(/can be downloaded and may contain passwords/)).toHaveTextContent(
+      /Console logs/,
+    );
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it('does not rewrite an unrecognized grant through an older picker', async () => {
+    const patch = vi.spyOn(api, 'patch');
+    await openAccess(['server.view', 'future.permission']);
+    expect(screen.getByRole('alert')).toHaveTextContent(/permissions are unknown/);
+    expect(screen.getAllByRole('radiogroup')).toHaveLength(1);
+    expect(patch).not.toHaveBeenCalled();
+  });
+});
+
+describe('Changing an existing grant', () => {
+  const save = () => screen.getByRole('button', { name: 'Save access' });
+  it('keeps choices local until saved and submits the exact original grant once', async () => {
+    let finish!: (row: ReturnType<typeof member>) => void;
+    const patch = vi.spyOn(api, 'patch').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const { user, toggle, handlers, client } = await openAccess(['server.view']);
+    const row = within(toggle.closest('li')!);
+    expect(save()).toBeDisabled();
+    await user.click(row.getByText('Can run it'));
+    expect(save()).toHaveAccessibleDescription(/private messages.*banned IP addresses/);
+    expect(patch).not.toHaveBeenCalled();
+    const submit = save();
+    act(() => {
+      submit.click();
+      submit.click();
+    });
+    await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+    expect(patch).toHaveBeenCalledWith('/servers/srv_1/subusers/sub1', {
+      permissions: RUN_SUBUSER_PERMISSIONS,
+      expectedPermissions: ['server.view'],
+    });
+    expect(client.getQueryData(queryKeys.servers.subusers('srv_1'))).toEqual([
+      member(['server.view']),
+    ]);
+    expect(submit).toHaveAttribute('aria-busy', 'true');
+    expect(row.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    const changed = member([...RUN_SUBUSER_PERMISSIONS]);
+    handlers.mockResolvedValue([changed]);
+    finish(changed);
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-expanded', 'false'));
+    await waitFor(() => expect(toggle).toHaveFocus());
+    expect(client.getQueryData(queryKeys.servers.subusers('srv_1'))).toEqual([changed]);
+    expect(patch).toHaveBeenCalledOnce();
+  });
+  it('cancels edits without sending a request and preserves the original custom choices', async () => {
+    const patch = vi.spyOn(api, 'patch');
+    const { user, toggle } = await openAccess(['server.view', 'console.read', 'backups.read']);
+    await user.click(screen.getByRole('checkbox', { name: 'Backups View' }));
+    expect(save()).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(toggle);
+    expect(screen.getByRole('checkbox', { name: 'Backups View' })).toBeChecked();
+    expect(save()).toBeDisabled();
+    expect(patch).not.toHaveBeenCalled();
+  });
+  it('blocks a stale save after a background change', async () => {
+    const patch = vi.spyOn(api, 'patch');
+    const { user, toggle, client } = await openAccess(['server.view']);
+    await user.click(within(toggle.closest('li')!).getByText('Can run it'));
+    act(() => {
+      client.setQueryData(queryKeys.servers.subusers('srv_1'), [
+        member(['server.view', 'files.read']),
+      ]);
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Access changed/);
+    expect(screen.queryByRole('button', { name: 'Save access' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Reload access' }));
+    expect(screen.getByRole('checkbox', { name: 'Files Read' })).toBeChecked();
+    expect(save()).toBeDisabled();
+    expect(patch).not.toHaveBeenCalled();
+  });
+  it('requires a fresh review after conflict, then preserves the new grant when adding one right', async () => {
+    const patch = vi
+      .spyOn(api, 'patch')
+      .mockRejectedValueOnce(new ApiError({ status: 409, code: 'conflict', message: 'Changed' }))
+      .mockResolvedValueOnce(member(['server.view', 'power.start', 'console.read']));
+    const { user, toggle, handlers } = await openAccess(['server.view']);
+    await user.click(within(toggle.closest('li')!).getByText('Can run it'));
+    handlers.mockResolvedValue([member(['server.view', 'power.start'])]);
+    await user.click(save());
+    await user.click(await screen.findByRole('button', { name: 'Reload access' }));
+    expect(save()).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: 'Power Start' })).toBeChecked();
+    await user.click(screen.getByRole('checkbox', { name: 'Console Read' }));
+    expect(patch).toHaveBeenCalledOnce();
+    await user.click(save());
+    await waitFor(() =>
+      expect(patch).toHaveBeenLastCalledWith('/servers/srv_1/subusers/sub1', {
+        permissions: ['server.view', 'power.start', 'console.read'],
+        expectedPermissions: ['server.view', 'power.start'],
+      }),
+    );
   });
 });

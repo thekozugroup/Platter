@@ -118,7 +118,8 @@ export function usePlayerRoster(
 ): UseQueryResult<PlayerRoster> {
   return useQuery({
     queryKey: playersKeys.roster(serverId),
-    queryFn: () => api.get<PlayerRoster>(`/servers/${serverId}/players`),
+    queryFn: ({ signal }) => api.get<PlayerRoster>(`/servers/${serverId}/players`, { signal }),
+    gcTime: 0,
     refetchInterval: options.refetchInterval ?? 10_000,
   });
 }
@@ -137,7 +138,9 @@ export function useServerHealth(
 export function useWhitelist(serverId: string): UseQueryResult<WhitelistState> {
   return useQuery({
     queryKey: playersKeys.whitelist(serverId),
-    queryFn: () => api.get<WhitelistState>(`/servers/${serverId}/players/whitelist`),
+    queryFn: ({ signal }) =>
+      api.get<WhitelistState>(`/servers/${serverId}/players/whitelist`, { signal }),
+    gcTime: 0,
   });
 }
 
@@ -186,7 +189,8 @@ export function useRemoveFromWhitelist(
 export function useBans(serverId: string): UseQueryResult<BansState> {
   return useQuery({
     queryKey: playersKeys.bans(serverId),
-    queryFn: () => api.get<BansState>(`/servers/${serverId}/players/bans`),
+    queryFn: ({ signal }) => api.get<BansState>(`/servers/${serverId}/players/bans`, { signal }),
+    gcTime: 0,
   });
 }
 

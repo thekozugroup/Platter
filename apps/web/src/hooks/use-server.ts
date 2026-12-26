@@ -6,7 +6,7 @@ import {
   type PowerAction,
   type Server,
   type ServerModpack,
-  type ServerPermission,
+  type UpdateSubuserRequest,
   type ServerStats,
   type ServerSubuser,
   type UpdateServerRequest,
@@ -254,42 +254,23 @@ export function useAddSubuser(
   });
 }
 
-export interface UpdateSubuserInput {
-  subuserId: string;
-  permissions: ServerPermission[];
-}
+export type UpdateSubuserInput = UpdateSubuserRequest & { subuserId: string };
 
-interface SubusersContext {
-  previous: ServerSubuser[] | undefined;
-}
-
-/** Optimistic: a permission set on an existing collaborator is a pure DB field, freely
- *  re-editable if the request fails. */
+/** Only the acknowledged permission set belongs in the access list. */
 export function useUpdateSubuserPermissions(
   serverId: string,
-): UseMutationResult<ServerSubuser, Error, UpdateSubuserInput, SubusersContext> {
+): UseMutationResult<ServerSubuser, Error, UpdateSubuserInput> {
   const queryClient = useQueryClient();
+  const key = queryKeys.servers.subusers(serverId);
   return useMutation({
-    mutationFn: ({ subuserId, permissions }: UpdateSubuserInput) =>
-      api.patch<ServerSubuser>(`/servers/${serverId}/subusers/${subuserId}`, { permissions }),
-    onMutate: async ({ subuserId, permissions }) => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.servers.subusers(serverId) });
-      const previous = queryClient.getQueryData<ServerSubuser[]>(
-        queryKeys.servers.subusers(serverId),
+    mutationFn: ({ subuserId, ...body }: UpdateSubuserInput) =>
+      api.patch<ServerSubuser>(`/servers/${serverId}/subusers/${subuserId}`, body),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<ServerSubuser[]>(key, (rows) =>
+        rows?.map((row) => (row.id === updated.id ? updated : row)),
       );
-      queryClient.setQueryData<ServerSubuser[]>(queryKeys.servers.subusers(serverId), (current) =>
-        current?.map((subuser) =>
-          subuser.id === subuserId ? { ...subuser, permissions } : subuser,
-        ),
-      );
-      return { previous };
     },
-    onError: (_error, _input, context) => {
-      if (context?.previous)
-        queryClient.setQueryData(queryKeys.servers.subusers(serverId), context.previous);
-    },
-    onSettled: () =>
-      void queryClient.invalidateQueries({ queryKey: queryKeys.servers.subusers(serverId) }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: key }),
   });
 }
 

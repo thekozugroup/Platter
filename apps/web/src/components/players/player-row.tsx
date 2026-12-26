@@ -36,7 +36,7 @@ export function PlayerAvatar({ name, size = 'md', className }: PlayerAvatarProps
   const hue = hueFromString(name);
   // Minecraft names are one word, so `initials()` would give two letters of the same word;
   // a single leading character reads better at this size.
-  const glyph = (name.trim()[0] ?? '?').toUpperCase();
+  const glyph = (name.trim()[Symbol.iterator]().next().value ?? '?').toUpperCase();
 
   return (
     <span
@@ -104,6 +104,8 @@ export interface PlayerRowProps {
   player: PlayerRecord;
   /** Why nothing can be changed right now. Null when actions are available. */
   blockedReason: string | null;
+  canModerate?: boolean;
+  sightingsOnly?: boolean;
   /** Under 768px the actions move into a sheet instead of a cramped row. */
   compact: boolean;
   now?: number;
@@ -115,11 +117,13 @@ export function PlayerRow({
   serverName,
   player,
   blockedReason,
+  canModerate = true,
+  sightingsOnly = false,
   compact,
   now = Date.now(),
   className,
 }: PlayerRowProps) {
-  const badges = badgesFor(player);
+  const badges = sightingsOnly ? [] : badgesFor(player);
   const target: PlayerTarget = {
     name: player.name,
     online: player.online,
@@ -141,9 +145,9 @@ export function PlayerRow({
 
         <div className="min-w-0">
           <p className="flex flex-wrap items-center gap-2">
-            <span className="truncate font-mono text-callout font-medium text-label">
+            <bdi className="max-w-full font-mono text-callout font-medium wrap-anywhere text-label">
               {player.name}
-            </span>
+            </bdi>
             {/*
               A dot beside the name would be colour-only. The word travels with it, exactly
               like the server status pill.
@@ -154,7 +158,7 @@ export function PlayerRow({
               failure StatusCapsule documents and exists to prevent. The dot carries the
               colour; the word stays readable.
             */}
-            {player.online ? (
+            {player.online && !sightingsOnly ? (
               <StatusCapsule pulse tone="success">
                 Online
               </StatusCapsule>
@@ -173,7 +177,18 @@ export function PlayerRow({
           </p>
 
           <p className="mt-1 text-caption text-label-secondary tabular">
-            {describePresence(player, now)} · {describeHistory(player)}
+            {sightingsOnly ? (
+              <>
+                {player.firstSeen ? `First seen ${formatRelativeTime(player.firstSeen)} · ` : ''}
+                {player.lastSeen
+                  ? `Last seen ${formatRelativeTime(player.lastSeen)}`
+                  : 'Last seen unknown'}
+              </>
+            ) : (
+              <>
+                {describePresence(player, now)} · {describeHistory(player)}
+              </>
+            )}
           </p>
 
           {player.banned && player.banReason ? (
@@ -182,14 +197,16 @@ export function PlayerRow({
         </div>
       </div>
 
-      <PlayerActions
-        blockedReason={blockedReason}
-        className="md:shrink-0"
-        player={target}
-        serverId={serverId}
-        serverName={serverName}
-        variant={compact ? 'sheet' : 'inline'}
-      />
+      {canModerate ? (
+        <PlayerActions
+          blockedReason={blockedReason}
+          className="md:shrink-0"
+          player={target}
+          serverId={serverId}
+          serverName={serverName}
+          variant={compact ? 'sheet' : 'inline'}
+        />
+      ) : null}
     </li>
   );
 }

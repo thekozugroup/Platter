@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef } from 'react';
-import { Link, Outlet, useLocation, useNavigate, useParams } from 'react-router';
-import type { Blueprint, Server, ServerStatus } from '@platter/shared';
+import { Link, Navigate, Outlet, useLocation, useNavigate, useParams } from 'react-router';
+import type { Blueprint, Server, ServerPermission, ServerStatus } from '@platter/shared';
 import { ArrowLeft } from 'pixelarticons/react/ArrowLeft.js';
 import { connectAddress } from '@/components/common/connect-address';
 import { CopyField } from '@/components/common/copy-field';
@@ -69,14 +69,31 @@ interface TabSpec {
   segment: string;
   /** Only offered when the blueprint says the game actually has this. */
   feature?: keyof Blueprint['features'];
+  anyOf?: readonly ServerPermission[];
 }
 
 const TABS: readonly TabSpec[] = [
-  { value: 'console', label: 'Console', segment: '' },
-  { value: 'files', label: 'Files', segment: 'files' },
-  { value: 'backups', label: 'Backups', segment: 'backups' },
-  { value: 'schedules', label: 'Schedules', segment: 'schedules' },
-  { value: 'players', label: 'Players', segment: 'players', feature: 'playerList' },
+  { value: 'console', label: 'Console', segment: '', anyOf: ['console.read'] },
+  { value: 'files', label: 'Files', segment: 'files', anyOf: ['files.read'] },
+  {
+    value: 'backups',
+    label: 'Backups',
+    segment: 'backups',
+    anyOf: ['backups.read', 'backups.create'],
+  },
+  {
+    value: 'schedules',
+    label: 'Schedules',
+    segment: 'schedules',
+    anyOf: ['schedules.read', 'schedules.write'],
+  },
+  {
+    value: 'players',
+    label: 'Players',
+    segment: 'players',
+    feature: 'playerList',
+    anyOf: ['players.read'],
+  },
   { value: 'mods', label: 'Mods', segment: 'mods', feature: 'mods' },
   { value: 'monitoring', label: 'Monitoring', segment: 'monitoring' },
   { value: 'network', label: 'Network', segment: 'network' },
@@ -170,8 +187,15 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
   if (!scope || !server) return <ServerSkeleton />;
 
   const tabs = TABS.filter(
-    (tab) => !tab.feature || !blueprintQuery.data || blueprintQuery.data.features[tab.feature],
+    (tab) =>
+      (!tab.anyOf || tab.anyOf.some((p) => server.permissions.includes(p))) &&
+      (!tab.feature || !blueprintQuery.data || blueprintQuery.data.features[tab.feature]),
   );
+  // The server card links to the index route. A viewer without console
+  // access lands on live monitoring, with no restricted child mounted.
+  if (!tabs.some((tab) => tab.value === activeValue)) {
+    return <Navigate replace to={`/servers/${serverId}/monitoring`} />;
+  }
   const blueprint = blueprintQuery.data;
   // The same helper the card one click away uses, so the header does not read
   // "Minecraft · Minecraft: Java Edition" beside a card that reads "Minecraft · Java Edition".
@@ -189,7 +213,7 @@ function ServerScopeProvider({ serverId }: { serverId: string }) {
         activationMode="manual"
         className="min-h-0 flex-1 gap-0"
         onValueChange={({ value }) => {
-          const target = TABS.find((tab) => tab.value === value);
+          const target = tabs.find((tab) => tab.value === value);
           if (!target) return;
           void navigate(`/servers/${serverId}${target.segment ? `/${target.segment}` : ''}`);
         }}

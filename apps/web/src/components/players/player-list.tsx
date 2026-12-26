@@ -43,6 +43,8 @@ export interface PlayerListProps {
   players: readonly PlayerRecord[];
   /** Why nothing can be changed right now. Null when actions are available. */
   blockedReason: string | null;
+  canModerate?: boolean;
+  sightingsOnly?: boolean;
   /** `online` narrows to players connected now; `all` is the whole roster. */
   scope: 'online' | 'all';
   /** A search box, worth it once a roster runs to dozens of names. */
@@ -58,6 +60,8 @@ export function PlayerList({
   serverName,
   players,
   blockedReason,
+  canModerate = true,
+  sightingsOnly = false,
   scope,
   searchable = false,
   isLoading = false,
@@ -121,6 +125,8 @@ export function PlayerList({
           {visible.map((player) => (
             <PlayerRow
               blockedReason={blockedReason}
+              canModerate={canModerate}
+              sightingsOnly={sightingsOnly}
               compact={compact}
               key={player.name}
               player={player}

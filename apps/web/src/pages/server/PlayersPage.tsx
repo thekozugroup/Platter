@@ -28,6 +28,18 @@ import { SECTION_HEADING, useServerScope } from '@/pages/server/ServerLayout';
  */
 
 export function PlayersPage() {
+  const { server } = useServerScope();
+  if (!server.permissions.includes('players.read')) {
+    return (
+      <PageBody>
+        <p role="status">Ask the server owner for access to player records.</p>
+      </PageBody>
+    );
+  }
+  return <PlayerRosterView key={server.id} />;
+}
+
+function PlayerRosterView() {
   const { server, status } = useServerScope();
   const serverId = server.id;
   const serverName = server.name;
@@ -51,10 +63,51 @@ export function PlayersPage() {
 
   const data = roster.data;
   const unavailable = data?.unavailable ?? null;
-  const blockedReason = blockedReasonFor(unavailable);
+  const canModerate = server.permissions.includes('console.write');
+  const blockedReason = canModerate
+    ? blockedReasonFor(unavailable)
+    : 'You need console write access to manage players.';
   const players = data?.players ?? [];
   const onlineCount = data?.onlineCount ?? 0;
   const upstreamDetail = rosterDetailFor(unavailable, data?.unavailableMessage);
+
+  if (server.blueprintKey !== 'minecraft-java') {
+    const sightingsOnly = server.blueprintKey === 'valheim';
+    return (
+      <PageBody>
+        <section aria-labelledby="players-observed" className="flex flex-col gap-5">
+          <div className="flex flex-col gap-2">
+            <h2 className={SECTION_HEADING} id="players-observed">
+              Seen in server logs
+            </h2>
+            <p className="max-w-prose text-subhead text-label-secondary">
+              {sightingsOnly
+                ? 'Valheim records character sightings. It does not report when each character leaves, so online counts and playtime are unavailable.'
+                : 'Platter estimates sessions from join and leave messages. Shared names and missed messages can affect these estimates.'}
+            </p>
+            {!sightingsOnly && data && isRunning ? (
+              <p className="text-subhead text-label-secondary tabular" role="status">
+                Observed online · {onlineCount}
+              </p>
+            ) : null}
+          </div>
+          <PlayerList
+            serverId={serverId}
+            serverName={serverName}
+            players={players}
+            scope="all"
+            searchable
+            isLoading={roster.isPending}
+            canModerate={false}
+            sightingsOnly={sightingsOnly}
+            blockedReason={null}
+            emptyTitle="No players recorded"
+            emptyDescription="Names appear when Platter sees a player join in the server logs."
+          />
+        </section>
+      </PageBody>
+    );
+  }
 
   return (
     <PageBody>
@@ -92,6 +145,7 @@ export function PlayersPage() {
 
           <PlayerList
             blockedReason={blockedReason}
+            canModerate={canModerate}
             emptyDescription={
               unavailable
                 ? 'Platter cannot read the live player list right now.'
@@ -126,6 +180,7 @@ export function PlayersPage() {
 
           <PlayerList
             blockedReason={blockedReason}
+            canModerate={canModerate}
             emptyDescription="No players have joined yet. Players are listed on first connection and remain listed after leaving."
             emptyTitle="No players recorded"
             isLoading={roster.isPending}
@@ -144,14 +199,21 @@ export function PlayersPage() {
               Who is allowed in
             </h2>
             <p className="text-subhead text-label-secondary">
-              Every list takes a name, whether or not that person has ever joined. Each change is a
-              command Platter sends to the running server, so it has to be up.
+              {canModerate
+                ? 'Changes use console commands and need a running server.'
+                : 'You can see these lists. Ask the server owner for console write access to change them.'}
             </p>
           </div>
 
           <AccessLists
             blockedReason={blockedReason}
-            blockedTitle={unavailable === null ? null : ROSTER_UNAVAILABLE_TITLE[unavailable]}
+            blockedTitle={
+              !canModerate
+                ? 'You have read-only access'
+                : unavailable === null
+                  ? null
+                  : ROSTER_UNAVAILABLE_TITLE[unavailable]
+            }
             isLoading={roster.isPending}
             players={players}
             serverId={serverId}
