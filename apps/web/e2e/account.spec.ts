@@ -161,7 +161,7 @@ test('an administrator can reset another person’s password and end their sessi
     expect(await sessionStatus()).toBe(200);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await signIn(page);
+    await platter.transferSession(page);
     await page.goto('/admin/users');
     await page.getByRole('button', { name: 'Actions for Server viewer' }).click();
     await page.getByRole('menuitem', { name: 'Edit account' }).click();

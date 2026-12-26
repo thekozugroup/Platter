@@ -108,8 +108,7 @@ export function copyFieldValue(page: Page, label: string): Locator {
 /**
  * Signs in and waits for the dashboard, so a caller never races the silent refresh.
  *
- * Exported because the mobile journey needs its own context at 390px and cannot share the
- * desktop one.
+ * Used by the desktop owner and by specs that exercise member sign-in.
  */
 export async function signIn(
   page: Page,
@@ -156,6 +155,20 @@ export class PlatterApi {
     }
     const body = (await response.json()) as { accessToken: string };
     return new PlatterApi(http, body.accessToken);
+  }
+
+  private transferred = false;
+
+  /** Give one isolated browser the worker's rotating cookie in memory.
+   * The API helper only uses its bearer token. Never replay the original
+   * refresh cookie into a second browser after rotation. */
+  async transferSession(page: Page): Promise<void> {
+    if (this.transferred) throw new Error('This worker already transferred its browser session.');
+    this.transferred = true;
+    const { cookies } = await this.http.storageState();
+    if (!cookies.some((cookie) => cookie.httpOnly))
+      throw new Error('No browser session after API sign-in.');
+    await page.context().addCookies(cookies);
   }
 
   private get headers(): Record<string, string> {
@@ -509,10 +522,19 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
    * as a React hook called outside a component — a lint failure with nothing behind it.
    */
   ownerSession: [
-    async ({ browser }, run) => {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    async ({ browser, platter }, run, workerInfo) => {
+      const { viewport, isMobile, hasTouch, userAgent, deviceScaleFactor } = workerInfo.project.use;
+      const context = await browser.newContext({
+        baseURL: WEB_URL,
+        viewport,
+        isMobile,
+        hasTouch,
+        userAgent,
+        deviceScaleFactor,
+      });
       const page = await context.newPage();
-      await signIn(page);
+      if (isMobile) await platter.transferSession(page);
+      else await signIn(page);
       await run(page);
       await context.close();
     },

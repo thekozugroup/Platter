@@ -1,4 +1,4 @@
-import { expect, signIn, test } from './support/fixtures';
+import { expect, test } from './support/fixtures';
 import { scheduledBackup } from './support/scheduled-backup';
 import { exerciseModpack } from './support/modpack';
 import { changeFactoryPorts } from './support/satisfactory';
@@ -13,43 +13,47 @@ import { upgradeBedrock } from './support/bedrock';
  * matters — a phone with no sidebar and no bottom bar has no navigation at all, and a phone
  * with both has two.
  *
- * This project runs with a real phone device profile, so touch and the narrow viewport are
- * the ones a phone actually gets rather than a squashed desktop. It signs in on its own
- * context for the same reason: the desktop worker's session is 1280px wide and reusing it
- * would test a resized desktop, which is not the thing.
+ * One phone context per worker keeps the production sign-in limits in
+ * place even on fast CI runners. Each test navigates to its own start
+ * page, which clears injected styles from enlarged-text checks.
  */
 
 test.describe('on a phone', () => {
-  test('add TCP and move both Bedrock ports by touch', async ({ page, platter }) => {
+  test.beforeEach(async ({ owner: page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-    await signIn(page);
+  });
+
+  test('add TCP and move both Bedrock ports by touch', async ({ owner: page, platter }) => {
     await upgradeBedrock(page, platter, true);
   });
 
   test('a Modrinth pack opens from a version link and can be updated by touch', async ({
-    page,
+    owner: page,
     platter,
   }) => {
-    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-    await signIn(page);
+    await page.goto('/');
     await exerciseModpack(page, platter, true);
   });
 
-  test('a stopped server can be backed up and checked by touch', async ({ page, platter }) => {
-    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-    await signIn(page);
+  test('a stopped server can be backed up and checked by touch', async ({
+    owner: page,
+    platter,
+  }) => {
     await scheduledBackup(page, platter, true);
   });
 
-  test('an operator can move both Satisfactory ports by touch', async ({ page, platter }) => {
-    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-    await signIn(page);
+  test('an operator can move both Satisfactory ports by touch', async ({
+    owner: page,
+    platter,
+  }) => {
     await changeFactoryPorts(page, platter, true);
   });
 
-  test('the server list fits a small phone at double text size', async ({ page, platter }) => {
-    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
-    await signIn(page);
+  test('the server list fits a small phone at double text size', async ({
+    owner: page,
+    platter,
+  }) => {
     const code = Date.now().toString(36);
     const name = 'Valley ' + code + 'v'.repeat(32);
     const id = await platter.createPaperServer(name);
@@ -86,10 +90,10 @@ test.describe('on a phone', () => {
   });
 
   test('the sidebar becomes a sheet, the bottom bar appears, and both navigate', async ({
-    page,
+    owner: page,
   }) => {
-    await signIn(page);
-
+    await page.goto('/');
+    await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
     // ---- The bottom bar is there, and it is navigation ---------------------------------
     const bottomBar = page.getByRole('navigation', { name: 'Primary' });
     await expect(bottomBar).toBeVisible();
