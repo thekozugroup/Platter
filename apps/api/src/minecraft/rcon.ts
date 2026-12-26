@@ -216,6 +216,7 @@ export interface RconEndpoint {
 
 export interface RconConnectionOptions {
   connectTimeoutMs?: number;
+  /** Admission through reply, including queue time and connection setup. */
   commandTimeoutMs?: number;
   logger?: FastifyBaseLogger;
   /** Names the connection in logs. Never the endpoint, which carries the password. */
@@ -230,7 +231,59 @@ function commandBytes(line: string): number {
   return bytes;
 }
 
+// A particular request's deadline or uncertain outcome must not become
+// the pooled transport error returned to unrelated callers.
+class CommandError extends PlatterError {}
+
+function expired(): PlatterError {
+  return new CommandError(
+    'rate_limited',
+    'RCON ran out of time before this command could be sent. Try again shortly.',
+    {
+      details: { rcon: ['timeout'] },
+    },
+  );
+}
+
+function deliveryError(error: unknown, sent: boolean): PlatterError {
+  const failure =
+    error instanceof PlatterError ? error : rconError('unreachable', 'The RCON connection failed.');
+  if (sent) {
+    return new CommandError(
+      failure.code,
+      failure.message + ' The command may have run. Check the server before sending it again.',
+      { details: failure.details, retryable: false },
+    );
+  }
+  return new CommandError(
+    failure.code,
+    'The RCON connection closed before this queued command was sent.',
+    { details: failure.details, retryable: failure.retryable },
+  );
+}
+
+// A caller's own deadline may expire before the connection timeout.
+// Only a transport timeout should apply a cooldown to the whole pool key.
+function handshakeTimer(
+  job: QueuedCommand,
+  settle: (error: unknown) => void,
+  message: string,
+): NodeJS.Timeout {
+  const remaining = Math.ceil(job.deadline - performance.now());
+  const timer = setTimeout(
+    () => settle(remaining < job.connectTimeoutMs ? expired() : rconError('timeout', message)),
+    Math.max(1, Math.min(job.connectTimeoutMs, remaining)),
+  );
+  timer.unref();
+  return timer;
+}
+
 interface QueuedCommand {
+  deadline: number;
+  minimumReplyMs: number;
+  connectTimeoutMs: number;
+  waiting?: NodeJS.Timeout;
+  sent: boolean;
   line: string;
   bytes: number;
   resolve: (body: string) => void;
@@ -323,7 +376,11 @@ export class RconConnection {
    * safe: its late packets carry an id nothing is waiting for and are dropped, instead of
    * being mistaken for the next command's output.
    */
-  async command(line: string): Promise<string> {
+  async command(
+    line: string,
+    timeouts: Pick<RconConnectionOptions, 'commandTimeoutMs' | 'connectTimeoutMs'> = {},
+  ): Promise<string> {
+    const budget = timeouts.commandTimeoutMs ?? this.commandTimeoutMs;
     if (this.disposed) throw rconError('offline', 'This RCON connection has been closed.');
     const bytes = commandBytes(line);
     if (this.#queue.length >= MAX_COMMANDS || this.queuedBytes + bytes > MAX_COMMAND_BYTES) {
@@ -332,10 +389,36 @@ export class RconConnection {
         'The RCON queue is full. This command was not sent. Try again shortly.',
       );
     }
+    if (!Number.isFinite(budget) || budget < 1 || budget > 0x7fffffff) throw expired();
     return new Promise<string>((resolve, reject) => {
-      this.#queue.push({ line, bytes, resolve, reject });
+      const job: QueuedCommand = {
+        line,
+        bytes,
+        resolve,
+        reject,
+        sent: false,
+        deadline: performance.now() + budget,
+        connectTimeoutMs: timeouts.connectTimeoutMs ?? this.connectTimeoutMs,
+        // Leave up to two Minecraft ticks for a reply. Short caller budgets
+        // reserve half their window, so no command goes out with ~0 ms left.
+        minimumReplyMs: Math.min(100, Math.max(1, budget / 2)),
+      };
+      this.#queue.push(job);
       this.queuedBytes += bytes;
-      if (this.#queue.length === 1) void this.drain();
+      if (this.#queue.length === 1) {
+        void this.drain();
+        return;
+      }
+      // A short-budget request may expire before the head. Release its
+      // place immediately, even if the head is still authenticating.
+      job.waiting = setTimeout(() => {
+        const index = this.#queue.indexOf(job);
+        if (index <= 0) return;
+        this.#queue.splice(index, 1);
+        this.queuedBytes -= bytes;
+        reject(expired());
+      }, budget);
+      job.waiting.unref();
     });
   }
 
@@ -344,27 +427,33 @@ export class RconConnection {
     // exactly once, including while the first caller is opening the socket.
     while (this.#queue.length > 0) {
       const job = this.#queue[0]!;
+      clearTimeout(job.waiting);
       try {
-        job.resolve(await this.execute(job.line));
+        job.resolve(await this.execute(job));
       } catch (error) {
-        if (!this.connected) {
+        job.reject(job.sent ? deliveryError(error, true) : error);
+        if (!this.connected && !(error instanceof CommandError)) {
           // A failed handshake or retired socket invalidates this burst.
           // Do not reconnect per waiter or replay commands on a new target.
-          for (const queued of this.#queue) queued.reject(error);
+          const failure = job.sent ? deliveryError(error, false) : error;
+          for (const queued of this.#queue.slice(1)) {
+            clearTimeout(queued.waiting);
+            queued.reject(failure);
+          }
           this.#queue.length = 0;
           this.queuedBytes = 0;
           return;
         }
-        job.reject(error);
       }
       this.#queue.shift();
       this.queuedBytes -= job.bytes;
     }
   }
 
-  private async execute(line: string): Promise<string> {
+  private async execute(job: QueuedCommand): Promise<string> {
     if (this.disposed) throw rconError('offline', 'This RCON connection has been closed.');
-    if (!this.connected) await this.connect();
+    if (job.deadline - performance.now() < job.minimumReplyMs) throw expired();
+    if (!this.connected) await this.connect(job);
     if (this.disposed) throw rconError('offline', 'This RCON connection has been closed.');
 
     const socket = this.socket;
@@ -372,6 +461,9 @@ export class RconConnection {
 
     const commandId = this.takeId();
     const sentinelId = this.takeId();
+    const command = encodeRconPacket({ id: commandId, type: RCON_TYPE.command, body: job.line });
+    const remaining = job.deadline - performance.now();
+    if (remaining < job.minimumReplyMs) throw expired();
 
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -390,14 +482,15 @@ export class RconConnection {
           return;
         }
         reject(rconError('timeout', `${this.label} did not answer an RCON command in time.`));
-      }, this.commandTimeoutMs);
+      }, Math.ceil(remaining));
       timer.unref();
 
       this.pending = { commandId, sentinelId, body: null, bytes: 0, resolve, reject, timer };
       this.lastUsedAt = Date.now();
 
       try {
-        socket.write(encodeRconPacket({ id: commandId, type: RCON_TYPE.command, body: line }));
+        job.sent = true;
+        socket.write(command);
         socket.write(encodeRconPacket({ id: sentinelId, type: RCON_TYPE.sentinel, body: '' }));
       } catch (error) {
         this.fail(rconError('unreachable', `Could not write to RCON on ${this.label}.`, error));
@@ -418,7 +511,7 @@ export class RconConnection {
     return id;
   }
 
-  private async connect(): Promise<void> {
+  private async connect(job: QueuedCommand): Promise<void> {
     this.teardown();
     const socket = new Socket();
     // Nagle would hold the two-byte sentinel packet back waiting for more to send, adding
@@ -448,12 +541,11 @@ export class RconConnection {
           else reject(error);
         };
         const onConnect = () => settle();
-        const timer = setTimeout(() => {
-          settle(
-            rconError('timeout', 'RCON on ' + this.label + ' did not accept a connection in time.'),
-          );
-        }, this.connectTimeoutMs);
-        timer.unref();
+        const timer = handshakeTimer(
+          job,
+          settle,
+          'RCON on ' + this.label + ' did not accept a connection in time.',
+        );
         this.handshakeReject = settle;
         socket.once('connect', onConnect);
         try {
@@ -464,7 +556,8 @@ export class RconConnection {
       });
       if (this.socket !== socket) throw rconError('offline', 'The RCON connection was closed.');
       socket.on('data', (chunk: Buffer) => this.onData(chunk));
-      await this.authenticate(socket);
+      if (job.deadline - performance.now() < job.minimumReplyMs) throw expired();
+      await this.authenticate(socket, job);
       if (this.socket !== socket) throw rconError('offline', 'The RCON connection was closed.');
       this.authed = true;
     } catch (error) {
@@ -478,7 +571,7 @@ export class RconConnection {
    * message, not into a log line, not into the connection's label. An operator reading a
    * debug log must not come away holding their own server's RCON credentials.
    */
-  private async authenticate(socket: Socket): Promise<void> {
+  private async authenticate(socket: Socket, job: QueuedCommand): Promise<void> {
     const id = this.takeId();
 
     await new Promise<void>((resolve, reject) => {
@@ -490,10 +583,11 @@ export class RconConnection {
         else reject(error);
       };
 
-      const timer = setTimeout(() => {
-        settle(rconError('timeout', `RCON on ${this.label} did not answer the handshake.`));
-      }, this.connectTimeoutMs);
-      timer.unref();
+      const timer = handshakeTimer(
+        job,
+        settle,
+        'RCON on ' + this.label + ' did not answer the handshake.',
+      );
 
       // So a socket that dies mid-handshake fails immediately instead of waiting out the
       // full connect timeout.
@@ -717,7 +811,7 @@ export async function rconCommand(
     }
     if (pool.size >= MAX_POOLED_CONNECTIONS) evictOldest();
     entry = {
-      connection: new RconConnection(endpoint, options),
+      connection: new RconConnection(endpoint, { label: options.label, logger: options.logger }),
       failures: 0,
       blockedUntil: 0,
       lastError: null,
@@ -729,7 +823,7 @@ export async function rconCommand(
   }
 
   try {
-    const output = await entry.connection.command(line);
+    const output = await entry.connection.command(line, options);
     entry.failures = 0;
     entry.blockedUntil = 0;
     entry.lastError = null;
@@ -741,6 +835,7 @@ export async function rconCommand(
     if (
       reason !== null &&
       error instanceof PlatterError &&
+      !(error instanceof CommandError) &&
       pool.get(key) === entry &&
       error !== entry.lastError
     ) {

@@ -203,7 +203,11 @@ administration and supported agent commands. Each of the 64 connections
 serializes at most 32 active and waiting commands, up to 256 KiB in total.
 The decoder joins split UTF-8 sequences and caps each reply at 1 MiB.
 Changing the endpoint or password retires the old connection. Commands
-left on that connection never transfer to a new one.
+left on that connection never transfer to a new one. The default ten-second
+command deadline includes time in the queue, connection setup and waiting
+for a reply. A command can expire before transmission. If the connection
+fails after transmission, Platter reports an uncertain outcome and leaves
+any decision to repeat the command to the operator.
 
 ## Monitoring history
 

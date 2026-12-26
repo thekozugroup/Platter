@@ -368,7 +368,12 @@ is line-oriented, so a second line would be a second command that nothing author
 audited. Where the game speaks RCON and Platter can reach it, the command goes over RCON and the
 game's reply comes back in `output` with `delivery: "rcon"`; otherwise it is written to stdin,
 which is fire-and-forget — `output` is `null`, `delivery` is `"stdin"`, and the result only shows
-up in the log. It **does not** validate player names; prefer the dedicated player tools.
+up in the log. Prefer dedicated player tools for commands that need a validated name.
+
+RCON commands have a ten-second deadline that includes queue time. If an
+error says the command may have run, check the logs or resulting game
+state before issuing another command. A lost reply never triggers a
+second delivery over stdin.
 
 `get_server_status` is cheap enough to poll. `playersOnline` is `null` when the count could not be
 read — the server is off, or the game has no way to report it. **Null is not zero.**

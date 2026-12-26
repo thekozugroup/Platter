@@ -1,6 +1,6 @@
 import { createServer, type Server as NetServer, type Socket } from 'node:net';
 import { PlatterError } from '@platter/shared';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   RCON_TYPE,
   RconConnection,
@@ -496,6 +496,168 @@ describe('pool identity and admission', () => {
     expect(await submit('srv_retry')).toBe('srv_retry');
     expect(server.commands).toHaveLength(65);
     expect(pooledRconCount()).toBe(64);
+  });
+});
+
+describe('request deadlines', () => {
+  it('expires short waiters in place and skips a command with too little reply time left', async () => {
+    let ready!: () => void;
+    const captured = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    let release!: () => void;
+    const replies: Buffer[] = [];
+    const server = await fakeRcon({
+      password: 'secret',
+      intercept(socket, id) {
+        if (replies.length >= 2) return false;
+        replies.push(frame(id, RCON_TYPE.response, replies.length ? '' : 'head'));
+        if (replies.length === 2) {
+          release = () => {
+            socket.write(Buffer.concat(replies));
+          };
+          ready();
+        }
+        return true;
+      },
+      respond: (line) => line,
+    });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const submit = (line: string, commandTimeoutMs: number) =>
+      rconCommand(endpoint, line, { key: 'srv_deadlines', commandTimeoutMs }).catch(
+        (error: unknown) => error,
+      );
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const head = submit('head', 5000);
+      const short = submit('short', 200);
+      const near = submit('near', 600);
+      const fresh = submit('fresh', 2000);
+      await captured;
+      await vi.advanceTimersByTimeAsync(550);
+      expect(await short).toMatchObject({ code: 'rate_limited', retryable: true });
+      expect(server.commands).toEqual([]);
+      release();
+      expect(await head).toBe('head');
+      expect(await near).toMatchObject({ code: 'rate_limited', retryable: true });
+      expect(await fresh).toBe('fresh');
+      expect(server.commands).toEqual(['fresh']);
+      expect(server.connections).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      closeAllRcon();
+      vi.useRealTimers();
+    }
+  });
+
+  it('charges queue time to the reply deadline and avoids retry advice after sending', async () => {
+    let first!: () => void;
+    let second!: () => void;
+    const sent = new Promise<void>((resolve) => {
+      first = resolve;
+    });
+    const sentNext = new Promise<void>((resolve) => {
+      second = resolve;
+    });
+    let received = 0;
+    const server = await fakeRcon({
+      password: 'secret',
+      intercept() {
+        received++;
+        if (received === 2) first();
+        if (received === 4) second();
+        return received <= 4;
+      },
+      respond: (line) => line,
+    });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const submit = (line: string, commandTimeoutMs: number) =>
+      rconCommand(endpoint, line, { key: 'srv_reply', commandTimeoutMs }).catch(
+        (error: unknown) => error,
+      );
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const one = submit('one', 1000);
+      const two = submit('two', 1200);
+      await sent;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await one).toMatchObject({
+        retryable: false,
+        message: expect.stringMatching(/may have run/),
+      });
+      await sentNext;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await two).toMatchObject({ retryable: false, details: { rcon: ['timeout'] } });
+      expect(await submit('fresh', 1000)).toBe('fresh');
+      expect(server.commands).toEqual(['fresh']);
+      expect(server.connections).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      closeAllRcon();
+      vi.useRealTimers();
+    }
+  });
+
+  it('expires an unready handshake without caching the first caller’s budget or error', async () => {
+    let ready!: () => void;
+    const held = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const settings: FakeRconOptions = {
+      password: 'secret',
+      holdAuth: ready,
+      respond: (line) => line,
+    };
+    const server = await fakeRcon(settings);
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const key = 'srv_handshake_budget';
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const early = rconCommand(endpoint, 'expired', {
+        key,
+        commandTimeoutMs: 200,
+        connectTimeoutMs: 1000,
+      }).catch((error: unknown) => error);
+      await held;
+      settings.holdAuth = undefined;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await early).toMatchObject({ code: 'rate_limited', retryable: true });
+      expect(await rconCommand(endpoint, 'ready', { key })).toBe('ready');
+      expect(server.connections).toBe(2);
+      expect(server.commands).toEqual(['ready']);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      closeAllRcon();
+      vi.useRealTimers();
+    }
+  });
+
+  it('distinguishes a lost reply from unsent work and reconnects without replay', async () => {
+    let packets = 0;
+    const server = await fakeRcon({
+      password: 'secret',
+      intercept(socket) {
+        packets++;
+        if (packets === 2) socket.destroy();
+        return packets <= 2;
+      },
+      respond: (line) => line,
+    });
+    const endpoint = { host: '127.0.0.1', port: server.port, password: 'secret' };
+    const submit = (line: string) =>
+      rconCommand(endpoint, line, { key: 'srv_disconnect' }).catch((error: unknown) => error);
+    const [active, queued] = await Promise.all([submit('lost'), submit('unsent')]);
+    expect(active).toMatchObject({
+      retryable: false,
+      message: expect.stringMatching(/may have run/),
+    });
+    expect(queued).toMatchObject({
+      retryable: true,
+      message: expect.stringMatching(/before this queued command was sent/),
+    });
+    expect(await submit('next')).toBe('next');
+    expect(server.connections).toBe(2);
+    expect(server.commands).toEqual(['next']);
   });
 });
 
