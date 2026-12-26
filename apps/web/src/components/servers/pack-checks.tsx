@@ -302,7 +302,7 @@ function PageChecks({ packs, scope }: { packs: ServerSummary[]; scope: string })
           aria-label="Pack check results"
           className={cn(
             'mt-2 max-w-4xl divide-y divide-separator border-t border-separator focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
-            scroll && 'max-h-[min(50dvh,26rem)] overflow-y-auto',
+            scroll && 'max-h-[min(50dvh,26rem)] overflow-y-auto px-1',
           )}
           tabIndex={scroll ? 0 : undefined}
         >

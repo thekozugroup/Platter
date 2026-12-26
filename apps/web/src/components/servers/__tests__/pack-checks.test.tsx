@@ -235,21 +235,19 @@ function ok(i: number, summary = release) {
 
 it('checks group zero once, maps out-of-order rows by ID and keeps a distinct review for each server', async () => {
   const get = vi.spyOn(api, 'get').mockResolvedValue(release);
-  const post = vi
-    .spyOn(api, 'post')
-    .mockResolvedValue({
-      results: [
-        { serverId: 'srv_4', status: 'unavailable', summary: null },
-        { serverId: 'srv_3', status: 'incompatible', summary: null },
-        {
-          serverId: 'srv_2',
-          status: 'unknown',
-          summary: { ...release, current: null, update: null },
-        },
-        ok(1, { ...release, current: { id: 'diff0001', versionNumber: '0.7' } }),
-        ok(0, { ...release, update: null }),
-      ],
-    });
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    results: [
+      { serverId: 'srv_4', status: 'unavailable', summary: null },
+      { serverId: 'srv_3', status: 'incompatible', summary: null },
+      {
+        serverId: 'srv_2',
+        status: 'unknown',
+        summary: { ...release, current: null, update: null },
+      },
+      ok(1, { ...release, current: { id: 'diff0001', versionNumber: '0.7' } }),
+      ok(0, { ...release, update: null }),
+    ],
+  });
   const rows = [0, 1, 2, 3, 4].map((i) => grouped(i));
   const { user, change } = setup(rows);
   expect(post).not.toHaveBeenCalled();
