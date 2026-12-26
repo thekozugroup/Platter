@@ -7,6 +7,21 @@ import {
 import { Field, FieldHelper, FieldLabel } from '@/components/ui/field';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 
+export function packLoaderName(loader: string) {
+  switch (loader.trim().toLowerCase()) {
+    case 'fabric':
+      return 'Fabric';
+    case 'forge':
+      return 'Forge';
+    case 'neoforge':
+      return 'NeoForge';
+    case 'quilt':
+      return 'Quilt';
+    default:
+      return loader;
+  }
+}
+
 export interface PackTarget {
   version: ModpackVersion | null;
   gameVersion: string;
@@ -39,7 +54,7 @@ export function PackVersion({
       <Field className="min-w-0">
         <FieldLabel>{label}</FieldLabel>
         <NativeSelect
-          className="min-w-0 w-full [&>select]:h-11 [&>select:focus-visible]:ring-ring/72"
+          className="min-w-0 w-full [&>select]:h-11 [&>select:has(option[value='']:checked)]:text-label-secondary! [&>select:focus-visible]:ring-ring/72"
           onChange={(event) =>
             onChange(packTarget(versions.find((v) => v.id === event.target.value) ?? null))
           }
@@ -50,8 +65,8 @@ export function PackVersion({
           </NativeSelectOption>
           {versions.map((item) => (
             <NativeSelectOption key={item.id} value={item.id}>
-              {item.versionNumber} · {item.versionType} · {item.loaders.join(', ')} ·{' '}
-              {item.gameVersions.join(', ')}
+              {item.versionNumber} · {item.versionType === 'release' ? 'Stable' : item.versionType}{' '}
+              · {item.loaders.map(packLoaderName).join(', ')} · {item.gameVersions.join(', ')}
               {versions.some(
                 (other) => other.id !== item.id && other.versionNumber === item.versionNumber,
               )
@@ -62,8 +77,10 @@ export function PackVersion({
         </NativeSelect>
         {version ? (
           <FieldHelper className="text-label-secondary wrap-anywhere" aria-live="polite">
+            <span className="block">{version.name}</span>
             <span className="block">
-              {version.name} · Minecraft {gameVersion || version.gameVersions.join(', ')}
+              {version.versionNumber} · {packLoaderName(target.loader)} · Minecraft{' '}
+              {gameVersion || version.gameVersions.join(', ')}
               {requiresJava25(gameVersion) ? ' · Java 25 required' : ''}
             </span>
             <time
@@ -73,7 +90,7 @@ export function PackVersion({
               {formatRelativeTime(version.datePublished)}
             </time>
             {' · '}
-            {formatBytes(version.size)} archive · {version.id}
+            {formatBytes(version.size)} archive · ID {version.id}
           </FieldHelper>
         ) : null}
       </Field>

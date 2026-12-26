@@ -1,4 +1,4 @@
-import { QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
@@ -85,6 +85,16 @@ function Picker() {
   return <PackPicker choice={choice} onChange={setChoice} />;
 }
 
+// Follow the same cache key as the server page after the API stages a pin.
+function LiveReview() {
+  const { data } = useQuery({
+    queryKey: queryKeys.servers.detail(server.id),
+    initialData: server,
+    enabled: false,
+  });
+  return <PackUpdates server={data} />;
+}
+
 function renderWithApi(ui: React.ReactNode, data: ModpackDetail = detail) {
   const client = createQueryClient();
   const get = vi.spyOn(api, 'get').mockImplementation(async (path) => {
@@ -115,6 +125,7 @@ describe('Modrinth pack selection', () => {
     await user.click(await screen.findByRole('button', { name: 'Choose Arcadia' }));
     const versions = await screen.findByRole('combobox', { name: 'Pack version' });
     expect(versions).toHaveValue(update.id);
+    expect(versions).toHaveAccessibleDescription(/Fabric · Minecraft 1.21.1/);
     await user.selectOptions(versions, preview.id);
     expect(screen.getByText(/beta build is a prerelease/)).toBeInTheDocument();
     expect(screen.getByText(/Java 25 required/)).toHaveTextContent('Minecraft 26.1.1');
@@ -185,7 +196,7 @@ describe('Modrinth pack selection', () => {
 
 describe('Modrinth version review', () => {
   it('checks on demand and sends the reviewed pin only after explicit confirmation', async () => {
-    const { user, get, post, client } = renderWithApi(<PackUpdates server={server} />);
+    const { user, get, post, client } = renderWithApi(<LiveReview />);
     expect(get.mock.calls.some(([path]) => path.endsWith('/versions'))).toBe(false);
     await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
     const review = await screen.findByRole('button', { name: 'Review update' });
@@ -208,6 +219,58 @@ describe('Modrinth version review', () => {
     expect(
       client.getQueryData<Server>(queryKeys.servers.detail(server.id))?.variables.MODRINTH_VERSION,
     ).toBe(update.id);
+    const key = queryKeys.servers.detail(server.id);
+    const updated = client.getQueryData<Server>(key)!;
+    client.setQueryData(key, { ...updated, status: 'running' });
+    await waitFor(() => expect(screen.queryByText(/Start the server to apply/)).toBeNull());
+  });
+
+  it('keeps keyboard focus and a manual choice on recheck and fails closed after withdrawal', async () => {
+    const { user, get } = renderWithApi(<PackUpdates server={server} />);
+    const check = screen.getByRole('button', { name: 'Check for pack updates' });
+    await user.tab();
+    expect(check).toHaveFocus();
+    await user.keyboard('{Enter}');
+    const target = await screen.findByRole('combobox', { name: 'Target version' });
+    expect(check).toHaveFocus();
+    await user.selectOptions(target, preview.id);
+    await user.click(check);
+    expect(await screen.findByRole('combobox', { name: 'Target version' })).toHaveValue(preview.id);
+    get.mockResolvedValueOnce({ ...detail, versions: [update, current] });
+    await user.click(check);
+    expect(await screen.findByRole('combobox', { name: 'Target version' })).toHaveValue('');
+    const review = screen.getByRole('button', { name: 'Review change' });
+    expect(review).toBeDisabled();
+    expect(review).toHaveAccessibleDescription(/no longer available/);
+  });
+
+  it('disambiguates two builds with the same version number during review', async () => {
+    const sameNumber = { ...update, versionNumber: current.versionNumber };
+    const { user } = renderWithApi(<PackUpdates server={server} />, {
+      ...detail,
+      versions: [sameNumber, current],
+      update: sameNumber,
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Review update' }));
+    const review = await screen.findByRole('alertdialog');
+    expect(review).toHaveTextContent('ID old00001');
+    expect(review).toHaveTextContent('ID new00001');
+    expect(review).toHaveAccessibleDescription(/Make a backup first/);
+  });
+
+  it('keeps Java 25 visible at the point of confirmation for recent Minecraft releases', async () => {
+    const variables = { ...server.variables, VERSION: '26.1.1', JAVA_VERSION: '25' };
+    const release = { ...update, gameVersions: ['26.1.1'] };
+    const { user } = renderWithApi(<PackUpdates server={{ ...server, variables }} />, {
+      ...detail,
+      versions: [release],
+      update: release,
+      current: { ...current, gameVersions: release.gameVersions },
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    await user.click(await screen.findByRole('button', { name: 'Review update' }));
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent(/26\.1\.1.*Java 25 required/);
   });
 
   it('warns before a downgrade and closes with Escape without saving', async () => {

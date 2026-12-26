@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import {
   canPerformPowerAction,
@@ -10,7 +10,7 @@ import {
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction, pageActionClass } from '@/components/layout/page-header';
 import { ModIcon } from '@/components/mods/mod-card';
-import { PackVersion, packTarget, type PackTarget } from '@/components/mods/pack-version';
+import { PackVersion, packTarget, packLoaderName } from '@/components/mods/pack-version';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -41,7 +41,7 @@ export function PackUpdates({ server }: { server: Server }) {
   const artwork = useServerModpack(server.id);
   const check = useModpackVersions(server);
   const pin = usePinModpack(server);
-  const [target, setTarget] = useState<PackTarget | null>(null);
+  const [targetId, setTargetId] = useState<string | null>(null);
   const [review, setReview] = useState(false);
   const checkButton = useRef<HTMLButtonElement>(null);
   const { MODRINTH_MODPACK, MODRINTH_VERSION, VERSION, MODRINTH_LOADER } = server.variables;
@@ -54,10 +54,16 @@ export function PackUpdates({ server }: { server: Server }) {
   const canPin =
     server.permissions.includes('server.update') && server.permissions.includes('files.write');
   const idle = canPerformPowerAction(server.status, 'start');
-  const chosen = target ?? packTarget(detail?.update ?? null);
-  const { version, loader, gameVersion } = chosen;
   const alternatives =
     detail?.versions.filter((item) => item.id !== (detail.current?.id ?? pinLabel)) ?? [];
+  // Refresh metadata for an explicit choice without substituting a different build.
+  const chosen = packTarget(
+    targetId === null
+      ? (detail?.update ?? null)
+      : (alternatives.find((item) => item.id === targetId) ?? null),
+  );
+  const { version, loader, gameVersion } = chosen;
+  const duplicateNumber = version && detail?.current?.versionNumber === version.versionNumber;
   const isUpdate = version && detail?.update?.id === version.id;
   const older =
     version &&
@@ -66,15 +72,23 @@ export function PackUpdates({ server }: { server: Server }) {
   const blocker = !idle
     ? 'Stop the server before changing the pack version.'
     : !version
-      ? 'Choose a target version to review the change.'
+      ? targetId
+        ? 'Your previous choice is no longer available. Choose another version.'
+        : 'Choose a target version to review the change.'
       : !loader || !gameVersion
         ? 'This build needs a single Minecraft version and loader. Choose another version.'
         : null;
 
+  const { isSuccess, reset } = pin;
+  useEffect(() => {
+    // A start ends the instruction to start, even if the game stops again later.
+    if (isSuccess && !idle) reset();
+  }, [idle, isSuccess, reset]);
+
   function refresh() {
+    if (check.isFetching || pin.isPending) return;
     setReview(false);
     pin.reset();
-    setTarget(null);
     void check.refetch();
   }
 
@@ -83,6 +97,7 @@ export function PackUpdates({ server }: { server: Server }) {
     pin.mutate(
       { projectId: detail.project.id, versionId: version.id, gameVersion, loader },
       {
+        onSuccess: () => setTargetId(null),
         onSettled: () => {
           setReview(false);
           requestAnimationFrame(() => checkButton.current?.focus());
@@ -91,19 +106,22 @@ export function PackUpdates({ server }: { server: Server }) {
     );
   }
   return (
-    <section aria-labelledby="pack-heading" className="flex min-w-0 flex-col gap-4 wrap-anywhere">
+    <section
+      aria-labelledby="pack-heading"
+      className="flex max-w-2xl min-w-0 flex-col gap-4 wrap-anywhere"
+    >
       <h2 className="text-title-2 text-label" id="pack-heading">
         Modrinth pack
       </h2>
       <div className="flex flex-wrap items-center gap-4">
-        <div className="flex min-w-0 flex-auto items-center gap-4">
+        <div className="flex min-w-0 flex-auto flex-wrap items-center gap-4">
           <ModIcon iconUrl={project?.iconUrl ?? null} title={title} size="lg" />
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1 basis-48">
             <h3 className="font-sans text-title-3 font-semibold text-label">{title}</h3>
             <p className="text-subhead text-label-secondary tabular">
               Configured · {configured}
               {VERSION && VERSION !== 'LATEST' ? ` · Minecraft ${VERSION}` : ''}
-              {MODRINTH_LOADER ? ` · ${MODRINTH_LOADER}` : ''}
+              {MODRINTH_LOADER ? ` · ${packLoaderName(MODRINTH_LOADER)}` : ''}
               {requiresJava25(VERSION ?? '') ? ' · Java 25 required' : ''}
             </p>
           </div>
@@ -111,7 +129,8 @@ export function PackUpdates({ server }: { server: Server }) {
         <PageAction
           ref={checkButton}
           isLoading={check.isFetching}
-          disabled={check.isFetching || pin.isPending}
+          disabled={pin.isPending}
+          className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
           variant="outline"
           onClick={refresh}
         >
@@ -121,7 +140,7 @@ export function PackUpdates({ server }: { server: Server }) {
       <div role="status" className="max-w-prose text-subhead text-label-secondary">
         {check.isFetching
           ? 'Checking Modrinth for compatible versions…'
-          : pin.isSuccess
+          : pin.isSuccess && idle && pin.variables.versionId === MODRINTH_VERSION
             ? 'Version pinned. Start the server to apply it, then check the console for installation progress.'
             : detail
               ? comparison(detail, !!pinLabel)
@@ -132,6 +151,7 @@ export function PackUpdates({ server }: { server: Server }) {
           variant="inline"
           error={check.error}
           title="Could not check pack versions"
+          recovery="Check Modrinth again before changing the pack version."
           onRetry={refresh}
         />
       ) : null}
@@ -156,7 +176,7 @@ export function PackUpdates({ server }: { server: Server }) {
                 label="Target version"
                 versions={alternatives}
                 target={chosen}
-                onChange={setTarget}
+                onChange={(next) => setTargetId(next.version?.id ?? null)}
               />
               {version ? (
                 <a
@@ -181,6 +201,7 @@ export function PackUpdates({ server }: { server: Server }) {
                 >
                   <AlertDialogTrigger asChild>
                     <PageAction
+                      className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
                       disabled={!!blocker}
                       aria-describedby={blocker ? 'pack-blocker' : undefined}
                     >
@@ -189,20 +210,21 @@ export function PackUpdates({ server }: { server: Server }) {
                   </AlertDialogTrigger>
                   <AlertDialogContent>
                     <AlertDialogHeader>
-                      <AlertDialogTitle className="font-sans text-title-3 font-semibold wrap-anywhere">
-                        Change the pack on {server.name}?
+                      <AlertDialogTitle className="font-sans text-title-3 font-semibold">
+                        Change pack version?
                       </AlertDialogTitle>
-                      <AlertDialogDescription className="wrap-anywhere">
-                        {title} · {configured} → {version?.versionNumber}
-                      </AlertDialogDescription>
                     </AlertDialogHeader>
-                    <AlertDialogBody>
+                    <AlertDialogBody
+                      tabIndex={0}
+                      role="region"
+                      aria-label="Version change details"
+                      className="focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
+                    >
                       <div className="flex flex-col gap-3 text-subhead text-label-secondary wrap-anywhere">
-                        <p className="font-medium text-label">
-                          Minecraft {gameVersion} · {loader} · {version?.versionType} ·{' '}
-                          {version?.id}
-                          {requiresJava25(gameVersion) ? ' · Java 25 required' : ''}
-                        </p>
+                        <AlertDialogDescription className="text-subhead text-label">
+                          Make a backup first. Changing mods can remove blocks and items from the
+                          world.
+                        </AlertDialogDescription>
                         {older ? (
                           <p>
                             This is an older build. Worlds saved by newer versions may no longer
@@ -210,13 +232,23 @@ export function PackUpdates({ server }: { server: Server }) {
                           </p>
                         ) : null}
                         <p>
-                          Changing mods can remove blocks and items from the world. Make a backup
-                          first. Players should switch to the same pack version.
+                          The server will install this pack the next time you start it. Players
+                          should switch to the same version.
                         </p>
-                        <p>
-                          Pinning saves the version. Installation starts the next time you start the
-                          server.
-                        </p>
+                        <div>
+                          <p className="font-medium text-label">{server.name}</p>
+                          <p>
+                            {title} · {configured}
+                            {duplicateNumber ? ` (ID ${detail.current?.id})` : ''} →{' '}
+                            {version?.versionNumber}
+                          </p>
+                          <p>
+                            Minecraft {gameVersion} · {packLoaderName(loader)} ·{' '}
+                            {version?.versionType === 'release' ? 'Stable' : version?.versionType} ·
+                            ID {version?.id}
+                            {requiresJava25(gameVersion) ? ' · Java 25 required' : ''}
+                          </p>
+                        </div>
                         {blocker ? <p role="alert">{blocker}</p> : null}
                       </div>
                     </AlertDialogBody>

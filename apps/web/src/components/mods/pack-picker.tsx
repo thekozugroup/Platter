@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { parseModrinthReference, type ModpackDetail } from '@platter/shared';
+import { ChevronRight } from 'pixelarticons/react/ChevronRight.js';
 import { Search } from 'pixelarticons/react/Search.js';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction } from '@/components/layout/page-header';
@@ -103,7 +104,7 @@ export function PackPicker({
     } = choice;
     return (
       <section className="flex min-w-0 flex-col gap-4 wrap-anywhere" aria-label="Modrinth pack">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex max-w-2xl flex-wrap items-center gap-4">
           <ModIcon iconUrl={project.iconUrl} size="lg" title={project.title} />
           <div className="min-w-0 flex-1 basis-40">
             <h3
@@ -124,6 +125,7 @@ export function PackPicker({
           </div>
           <PageAction
             variant="outline"
+            className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
             onClick={() => {
               focusAfterChoice.current = true;
               choose.reset();
@@ -177,7 +179,7 @@ export function PackPicker({
             <Input
               ref={searchBox}
               aria-controls={resultsId}
-              className="h-11 ps-9 focus-visible:ring-ring/72"
+              className="h-11 ps-9 placeholder:text-label-secondary focus-visible:ring-ring/72"
               autoComplete="off"
               maxLength={512}
               type="search"
@@ -196,13 +198,13 @@ export function PackPicker({
           </div>
           <FieldError>{invalid}</FieldError>
           <FieldHelper className="text-label-secondary">
-            Only packs with server support are listed.
+            Choose a pack with server support or paste its Modrinth link.
           </FieldHelper>
         </Field>
         {projectRef ? (
           <PageAction
             variant="outline"
-            className="sm:mt-6"
+            className="h-auto min-h-11 max-w-full py-2 whitespace-normal sm:mt-6"
             disabled={choose.isPending}
             isLoading={choose.isPending && choose.variables?.project === projectRef}
             onClick={() => select(projectRef)}
@@ -241,6 +243,7 @@ export function PackPicker({
             <ErrorState
               variant="inline"
               title="Could not search Modrinth"
+              recovery="Try again in a moment or paste a Modrinth pack link."
               error={results.error}
               onRetry={() => void results.refetch()}
             />
@@ -248,7 +251,7 @@ export function PackPicker({
             <>
               {hits.length === 0 ? (
                 <p className="text-subhead text-label-secondary">
-                  No matches on this page. Try another name or paste a Modrinth pack link.
+                  No matches. Try another name or paste a Modrinth pack link.
                 </p>
               ) : (
                 <ul className="grid gap-3 sm:grid-cols-2">
@@ -257,14 +260,19 @@ export function PackPicker({
                       <Button
                         variant="ghost"
                         aria-label={`Choose ${pack.title}`}
+                        aria-describedby={`${resultsId}-${pack.id}`}
                         disabled={choose.isPending}
                         className="h-full w-full items-start justify-start gap-3 rounded-md border-separator-strong p-4 text-start whitespace-normal transition-colors hover:bg-surface-hover"
                         onClick={() => select(pack.id)}
                       >
                         <ModIcon iconUrl={pack.iconUrl} title={pack.title} />
-                        <span className="flex min-w-0 flex-col gap-1">
+                        <span className="flex min-w-0 flex-1 flex-col gap-1">
                           <span className="text-body font-semibold text-label">{pack.title}</span>
-                          <span className="line-clamp-2 text-subhead font-normal text-label-secondary">
+                          <span
+                            id={`${resultsId}-${pack.id}`}
+                            className="line-clamp-2 text-subhead font-normal text-label-secondary"
+                          >
+                            <span className="sr-only">{pack.slug}. </span>
                             {pack.description}
                           </span>
                           <span className="text-caption font-normal text-label-secondary tabular">
@@ -273,6 +281,10 @@ export function PackPicker({
                               : `${pack.downloads.toLocaleString()} downloads`}
                           </span>
                         </span>
+                        <ChevronRight
+                          className="mt-1 size-4 shrink-0 text-label-secondary"
+                          aria-hidden
+                        />
                       </Button>
                     </li>
                   ))}
