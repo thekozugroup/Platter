@@ -1,8 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query';
-import type { FileEntry, ListFilesResponse } from '@platter/shared';
+import type {
+  FileEntry,
+  ListFilesResponse,
+  ReadFileResponse,
+  WriteFileRequest,
+} from '@platter/shared';
 import { api } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
+
+export type { ReadFileResponse };
+export type WriteFileInput = WriteFileRequest;
 
 /**
  * The file manager for one server.
@@ -59,14 +67,6 @@ export function useFileList(
   });
 }
 
-export interface ReadFileResponse {
-  path: string;
-  content: string;
-  sizeBytes: number;
-  truncated: boolean;
-  mimeType: string | null;
-}
-
 export function useFileContent(
   serverId: string,
   path: string,
@@ -77,13 +77,9 @@ export function useFileContent(
     queryFn: ({ signal }) =>
       api.get<ReadFileResponse>(`/servers/${serverId}/files/content`, { query: { path }, signal }),
     enabled: options.enabled ?? true,
+    staleTime: 0,
+    refetchOnMount: 'always',
   });
-}
-
-export interface WriteFileInput {
-  path: string;
-  content: string;
-  createOnly?: boolean;
 }
 
 /** Not optimistic: a save that silently "succeeded" and then bounced would cost real work. */
@@ -94,17 +90,19 @@ export function useWriteFile(
   return useMutation({
     mutationFn: (input: WriteFileInput) =>
       api.put<FileEntry>(`/servers/${serverId}/files/content`, input),
-    onSuccess: (_entry, { path, content }) => {
-      queryClient.setQueryData<ReadFileResponse>(
-        queryKeys.files.content(serverId, path),
-        (previous) => ({
-          path,
-          content,
-          sizeBytes: previous?.sizeBytes ?? content.length,
-          truncated: false,
-          mimeType: previous?.mimeType ?? null,
-        }),
-      );
+    onSuccess: async (entry, { path, content }) => {
+      const queryKey = queryKeys.files.content(serverId, path);
+      // A read started before this write must not replace the new revision.
+      await queryClient.cancelQueries({ queryKey, exact: true });
+      queryClient.setQueryData<ReadFileResponse>(queryKey, {
+        path: entry.path,
+        content,
+        sizeBytes: entry.sizeBytes,
+        editable: entry.editable,
+        sha256: entry.sha256,
+        truncated: false,
+        mimeType: entry.mimeType,
+      });
     },
     onSettled: (_entry, _error, { path }) =>
       invalidateDirs(queryClient, serverId, [parentOf(path)]),

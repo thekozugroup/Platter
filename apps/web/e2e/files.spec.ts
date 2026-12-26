@@ -65,3 +65,54 @@ test('pages a large folder and never overwrites a hidden file without consent', 
     await platter.deleteServer(server);
   }
 });
+
+test('preserves the editor draft across a concurrent server write until an explicit reload', async ({
+  owner: page,
+  platter,
+}) => {
+  const server = await platter.createPaperServer(`E2E Editor ${Date.now().toString(36)}`);
+  const path = 'travel-notes.txt';
+  try {
+    await platter.writeNote(server, 'Morning\r\nBase camp');
+    await page.goto(`/servers/${server}/files`);
+    await page.getByRole('button', { name: path, exact: true }).click();
+    const editor = page.getByRole('textbox', { name: 'Contents of ' + path });
+    await expect(editor).toContainText('Base camp');
+    await editor.press('Control+End');
+    await page.keyboard.type(' west');
+    await platter.writeNote(server, 'Evening\r\nSummit');
+    // A second operator changed the file without notifying this tab.
+    const attempted = page.waitForResponse(
+      (res) => res.url().endsWith('/files/content') && res.request().method() === 'PUT',
+    );
+    await editor.press('Control+s');
+    expect((await attempted).status()).toBe(409);
+    const stale = page.getByRole('alert').filter({ hasText: 'The file changed on the server.' });
+    await expect(stale).toBeVisible();
+    await expect(editor).toContainText('Base camp west');
+    expect(await platter.readNote(server)).toBe('Evening\r\nSummit');
+
+    const reload = page.getByRole('button', { name: 'Reload from server' });
+    await reload.click();
+    const confirmation = page.getByRole('alertdialog', { name: 'Reload from server?' });
+    await expect(confirmation.getByRole('button', { name: 'Keep editing' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(editor).toContainText('Base camp west');
+    await reload.click();
+    await confirmation.getByRole('button', { name: 'Discard and reload' }).click();
+    await expect(editor).toContainText('Summit');
+    await expect(stale).toHaveCount(0);
+
+    // Every successful save must update the revision for the next one.
+    let expected = 'Evening\r\nSummit';
+    for (const text of [' east', ' ridge']) {
+      expected += text;
+      await editor.press('Control+End');
+      await page.keyboard.type(text);
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect.poll(() => platter.readNote(server)).toBe(expected);
+    }
+  } finally {
+    await platter.deleteServer(server);
+  }
+});

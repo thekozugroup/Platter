@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useBeforeUnload, useBlocker, type BlockerFunction } from 'react-router';
 import CodeMirror, { EditorView, type Extension } from '@uiw/react-codemirror';
 import { json } from '@codemirror/lang-json';
 import { yaml } from '@codemirror/lang-yaml';
 import { oneDark } from '@codemirror/theme-one-dark';
-import { LIMITS, formatBytes } from '@platter/shared';
+import { LIMITS, fileEntrySchema, formatBytes, type ReadFileResponse } from '@platter/shared';
 import { Close } from 'pixelarticons/react/Close.js';
 import { Save } from 'pixelarticons/react/Save.js';
 import { ErrorState } from '@/components/common/error-state';
@@ -16,7 +16,6 @@ import {
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogFooter,
-  AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -25,26 +24,12 @@ import { Kbd } from '@/components/ui/kbd';
 import { Skeleton } from '@/components/ui/skeleton';
 import { toast } from '@/components/ui/toast';
 import { useFileContent, useWriteFile } from '@/hooks';
-import { errorMessage } from '@/lib/api-client.js';
+import { ApiError, errorMessage } from '@/lib/api-client.js';
 import { useTheme } from '@/lib/theme.js';
-import { cn } from '@/lib/utils';
+import { cn, copyToClipboard } from '@/lib/utils';
 
-/**
- * The text editor for one file on a server's volume.
- *
- * Editing `server.properties` on a live box is the moment where losing work matters most, so
- * three guards sit around the same piece of state:
- *
- * - **Leaving the page.** `useBlocker` catches an in-app navigation and `useBeforeUnload`
- *   catches a tab close or reload. Closing the editor itself goes through the same dialog.
- * - **A truncated read.** The API cuts a file off at its read limit and says so. Saving what
- *   came back would silently delete everything past the cut, so a truncated file opens
- *   read-only and says why.
- * - **The write limit.** `LIMITS.maxFileEditBytes` is what the API accepts; the save button
- *   refuses past it rather than letting the request bounce.
- */
-
-const ACTION = 'h-11 rounded-button px-4 text-subhead font-medium';
+const ACTION =
+  'min-h-11 h-auto max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal wrap-anywhere';
 
 /** `navigator.platform` is deprecated and lies under emulation; the UA string is what is left. */
 function isApplePlatform(): boolean {
@@ -77,156 +62,308 @@ export interface FileEditorProps {
   className?: string;
 }
 
-export function FileEditor({ serverId, path, onClose, canWrite, className }: FileEditorProps) {
+const digest = fileEntrySchema.shape.sha256.unwrap();
+const maxBytes = LIMITS.maxFileEditBytes;
+
+function readOnlyProblem(file: ReadFileResponse, path: string) {
+  if (file.path !== path) return 'The path changed. Close this editor and open the file again.';
+  if (file.truncated) return 'Only part of this file is shown. Download the full file to edit it.';
+  if (file.sizeBytes > maxBytes || byteLength(file.content) > maxBytes)
+    return `Files over ${formatBytes(maxBytes)} are read-only here. Download this file to edit it.`;
+  if (file.editable === false || file.content.includes('\0'))
+    return 'This is not editable UTF-8 text. Download the file to inspect it.';
+  if (!digest.safeParse(file.sha256).success || file.editable !== true)
+    return 'Platter could not verify this file’s revision. Reload it before editing.';
+  return null;
+}
+
+// CodeMirror edits LF text. Keep the file's own line ending when writing back.
+function documentFor(file: ReadFileResponse, path: string) {
+  const separator = /\r\n?|\n/.exec(file.content)?.[0] ?? '\n';
+  return {
+    text: file.content.replace(/\r\n?/g, '\n'),
+    // Only mixed endings need the old sequence. Keep homogeneous files on
+    // the fast path for large configs.
+    separator,
+    mixed: /[\r\n]/.test(file.content.replaceAll(separator, '')) ? file.content : null,
+    revision: file.sha256,
+    problem: readOnlyProblem(file, path),
+  };
+}
+
+export function FileEditor(props: FileEditorProps) {
+  // A route can change server without changing the relative file path.
+  return <EditorSession key={JSON.stringify([props.serverId, props.path])} {...props} />;
+}
+
+function EditorSession({ serverId, path, onClose, canWrite, className }: FileEditorProps) {
   const { resolved } = useTheme();
   const file = useFileContent(serverId, path);
   const write = useWriteFile(serverId);
+  const [base, setBase] = useState<ReturnType<typeof documentFor> | null>(null);
+  const [draft, setDraft] = useState('');
+  const [generation, setGeneration] = useState(0);
+  const [prompt, setPrompt] = useState<'close' | 'reload' | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const [issue, setIssue] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const editor = useRef<EditorView | null>(null);
+  const submitting = useRef<{ kind: 'save'; leave: boolean } | { kind: 'reload' } | null>(null);
+  const bypass = useRef(false);
+  const keepEditing = useRef<HTMLButtonElement>(null);
+  const latest = useRef('');
+  const edit = useCallback((text: string) => {
+    latest.current = text;
+    setDraft(text);
+  }, []);
 
-  const [draft, setDraft] = useState<string | null>(null);
-  /** What the server last confirmed. Comparing against this is what defines "unsaved". */
-  const [saved, setSaved] = useState<string | null>(null);
-  const [pendingClose, setPendingClose] = useState(false);
-
-  const loaded = file.data;
-
+  // Accept exactly one initial read. Invalidations and window focus must not
+  // replace a draft or promote a revision the operator has never reviewed.
   useEffect(() => {
-    if (!loaded) return;
-    setDraft(loaded.content);
-    setSaved(loaded.content);
-  }, [loaded]);
+    if (base || !file.isSuccess || !file.isFetchedAfterMount || file.isFetching) return;
+    const doc = documentFor(file.data, path);
+    setBase(doc);
+    edit(doc.text);
+  }, [file.isSuccess, file.isFetchedAfterMount, file.isFetching, file.data, base, edit, path]);
 
-  const dirty = draft !== null && saved !== null && draft !== saved;
-  const truncated = loaded?.truncated ?? false;
-  const oversize = draft !== null && byteLength(draft) > LIMITS.maxFileEditBytes;
-
-  const readOnlyReason = !canWrite
-    ? 'Editing requires the files.write permission. Ask the owner to grant it.'
-    : truncated
-      ? `This file is larger than Platter reads in one go, so only the first ${formatBytes(loaded?.sizeBytes ?? 0)} is shown. Saving would delete everything past the cut, so editing is off. Download it, change it locally, and upload it back.`
-      : null;
-  const readOnly = readOnlyReason !== null;
-
-  // -- guards ----------------------------------------------------------------------------
-
+  const dirty = !!base && base.text !== draft;
+  const busy = write.isPending || reloading;
+  const reason =
+    base?.problem ??
+    (!canWrite ? 'This server or your access is read-only. Ask the owner before editing.' : null);
+  const encoded = useMemo(() => {
+    if (!base) return draft;
+    if (base.mixed) {
+      const endings = base.mixed.matchAll(/\r\n?|\n/g);
+      return draft.replaceAll('\n', () => endings.next().value?.[0] ?? base.separator);
+    }
+    return base.separator === '\n' ? draft : draft.replaceAll('\n', base.separator);
+  }, [draft, base]);
+  const oversized = encoded.length * 3 > maxBytes && byteLength(encoded) > maxBytes;
+  const canSave = dirty && !reason && !oversized && !busy && !conflict && !!base?.revision;
+  const guarded = dirty || busy;
   const blocker = useBlocker(
     useCallback<BlockerFunction>(
       ({ currentLocation, nextLocation }) =>
-        dirty && currentLocation.pathname !== nextLocation.pathname,
-      [dirty],
+        !bypass.current &&
+        guarded &&
+        (currentLocation.pathname !== nextLocation.pathname ||
+          currentLocation.search !== nextLocation.search),
+      [guarded],
     ),
   );
-
   useBeforeUnload(
     useCallback(
       (event: BeforeUnloadEvent) => {
-        if (!dirty) return;
-        // The browser shows its own wording here; the call is only what arms it.
-        event.preventDefault();
+        if (guarded) event.preventDefault();
       },
-      [dirty],
+      [guarded],
     ),
   );
-
   const blocked = blocker.state === 'blocked';
-  const askingToLeave = blocked || pendingClose;
+  // Back can arrive after the request starts. Use the current destination
+  // when it completes, including a failed save that must keep the draft.
+  const navigation = useRef<typeof blocker | null>(blocker);
+  useEffect(() => {
+    navigation.current = blocker;
+  }, [blocker]);
 
-  // -- saving ----------------------------------------------------------------------------
+  function dismiss() {
+    setPrompt(null);
+    // Keep editing cancels navigation, never a write already on the wire.
+    // A late read must also stay out of the draft after cancellation.
+    if (submitting.current?.kind === 'save') submitting.current.leave = false;
+    if (submitting.current?.kind === 'reload') {
+      submitting.current = null;
+      setReloading(false);
+    }
+    if (navigation.current?.state === 'blocked') {
+      navigation.current.reset();
+      navigation.current = null;
+    }
+  }
 
-  const save = useCallback(
-    (options: { thenClose?: boolean } = {}) => {
-      if (draft === null || readOnly || oversize || !dirty) return;
-      write.mutate(
-        { path, content: draft },
-        {
-          onSuccess: () => {
-            setSaved(draft);
-            toast.create({ title: `Saved ${path.split('/').pop() ?? path}`, type: 'success' });
-            if (options.thenClose) onClose();
-          },
-          onError: (cause: unknown) =>
-            toast.create({
-              title: 'Could not save the file',
-              description: errorMessage(cause),
-              type: 'error',
-            }),
+  function leave() {
+    setPrompt(null);
+    if (navigation.current?.state === 'blocked') {
+      navigation.current.proceed();
+      return;
+    }
+    // Closing the editor removes ?file= from the current route. The discard
+    // decision has already been made, so don't block that same change twice.
+    bypass.current = true;
+    try {
+      onClose();
+    } finally {
+      bypass.current = false;
+    }
+  }
+
+  function save(thenLeave = false) {
+    if (!canSave || submitting.current || !base?.revision) return;
+    const request = { kind: 'save' as const, leave: thenLeave };
+    submitting.current = request;
+    if (!thenLeave && document.activeElement?.matches(':focus-visible')) editor.current?.focus();
+    setIssue(null);
+    write.mutate(
+      { path, content: encoded, ifSha256: base.revision },
+      {
+        onSuccess: (entry) => {
+          if (entry.path !== path || !entry.editable || !digest.safeParse(entry.sha256).success) {
+            setConflict(true);
+            setIssue(
+              'The save returned no usable revision. Keep a copy of your draft and reload before editing again.',
+            );
+            dismiss();
+            return;
+          }
+          setBase({
+            ...base,
+            text: draft,
+            mixed: base.mixed ? encoded : null,
+            revision: entry.sha256,
+          });
+          const newer = latest.current !== draft;
+          toast.create({
+            title: newer
+              ? 'Earlier changes saved. Your latest edits are still unsaved.'
+              : `Saved ${fileName}`,
+            type: 'success',
+          });
+          if (!newer && (request.leave || navigation.current?.state === 'blocked')) leave();
+          else dismiss();
         },
-      );
-    },
-    [draft, dirty, onClose, oversize, path, readOnly, write],
-  );
+        onError: (error) => {
+          if (
+            error instanceof ApiError &&
+            (error.code === 'conflict' || error.code === 'not_found')
+          ) {
+            setConflict(true);
+            setIssue(
+              error.code === 'conflict'
+                ? 'The file changed on the server.'
+                : 'The server file was moved or deleted.',
+            );
+          } else setIssue(`Could not save the file. ${errorMessage(error)}`);
+          dismiss();
+        },
+        onSettled: () => {
+          submitting.current = null;
+        },
+      },
+    );
+  }
 
-  /*
-   * Cmd/Ctrl+S on the wrapper rather than a CodeMirror keymap extension: the synthetic event
-   * bubbles out of the editable region either way, and this keeps the shortcut working when
-   * focus is on the toolbar rather than in the text.
-   */
-  const onKeyDown = useCallback(
-    (event: React.KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
-        event.preventDefault();
-        save();
-      }
-    },
-    [save],
-  );
+  async function reload() {
+    if (busy || submitting.current) return;
+    const request = { kind: 'reload' as const };
+    submitting.current = request;
+    setReloading(true);
+    const result = await file.refetch();
+    if (submitting.current !== request) return;
+    const next = result.isSuccess ? documentFor(result.data, path) : null;
+    if (!next || (dirty && next.problem)) {
+      setIssue(`Could not reload the file. ${next?.problem ?? errorMessage(result.error)}`);
+    } else {
+      setBase(next);
+      edit(next.text);
+      // Clear the previous document's undo history only on deliberate reload.
+      setGeneration((value) => value + 1);
+      setIssue(null);
+      setConflict(false);
+    }
+    submitting.current = null;
+    setReloading(false);
+    dismiss();
+  }
 
+  const fileName = path.split('/').pop() || path;
+  const fullPath =
+    path !== fileName ? (
+      <p className="font-mono text-caption text-label-secondary wrap-anywhere">{path}</p>
+    ) : null;
+  const description = issue ? 'editor-save-hint editor-save-issue' : 'editor-save-hint';
+  const readOnly = !!reason || reloading;
   const extensions = useMemo<Extension[]>(
     () => [
       ...languageFor(path),
       EditorView.lineWrapping,
-      // CodeMirror's editable surface is a bare contenteditable; without this it reaches a
-      // screen reader as an unnamed text box.
-      EditorView.contentAttributes.of({ 'aria-label': `Contents of ${path}` }),
+      EditorView.contentAttributes.of({
+        'aria-label': `Contents of ${path}`,
+        'aria-describedby': description,
+        'aria-readonly': String(readOnly),
+        tabindex: '0',
+      }),
     ],
-    [path],
+    [path, description, readOnly],
   );
-
-  const fileName = path.split('/').pop() ?? path;
-
-  if (file.isError) {
-    return (
-      <section className={cn('flex flex-col gap-4', className)}>
-        <EditorChrome fileName={fileName} path={path} />
-        <ErrorState
-          error={file.error}
-          onRetry={() => void file.refetch()}
-          title="Couldn’t open that file"
-          variant="inline"
-        />
-      </section>
-    );
-  }
+  const reloadPrompt = prompt === 'reload' && !blocked;
+  const dialogOpen = !!prompt || blocked;
+  useEffect(() => {
+    if (busy && dialogOpen) keepEditing.current?.focus();
+  }, [busy, dialogOpen]);
+  const hint = write.isPending
+    ? 'Saving…'
+    : reloading
+      ? 'Reloading…'
+      : !base
+        ? 'Reading file…'
+        : (reason ??
+          (oversized
+            ? `This draft exceeds the ${formatBytes(maxBytes)} edit limit. Shorten it or upload a file instead.`
+            : dirty
+              ? 'Unsaved changes. Most servers read configuration files on restart.'
+              : conflict
+                ? 'Reload from server to see the current file.'
+                : 'Saved. Changes usually take effect after a restart.'));
 
   return (
     <section
       aria-label={`Editing ${fileName}`}
-      className={cn('flex min-h-0 flex-col gap-3', className)}
-      onKeyDown={onKeyDown}
+      className={cn('flex min-h-0 min-w-0 flex-col gap-3', className)}
+      onKeyDown={(event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+          event.preventDefault();
+          if (!dialogOpen && !event.repeat) save();
+        }
+      }}
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <EditorChrome dirty={dirty} fileName={fileName} path={path} />
-
-        <div className="flex flex-wrap items-center gap-2">
-          {readOnly ? null : (
-            <span className="hidden items-center gap-1.5 text-caption text-label-tertiary sm:flex">
-              <Kbd>{isApplePlatform() ? '⌘' : 'Ctrl'}</Kbd>
-              <Kbd>S</Kbd>
-              to save
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h3 className="font-sans text-title-3 font-semibold text-label wrap-anywhere">
+            {fileName}
+          </h3>
+          {dirty ? (
+            <span className="rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption font-medium text-label">
+              Unsaved
             </span>
-          )}
+          ) : null}
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {base && !reason ? (
+            <span className="hidden items-center gap-1.5 text-caption text-label-secondary sm:flex">
+              <Kbd>{isApplePlatform() ? '⌘' : 'Ctrl'}</Kbd>
+              <Kbd>S</Kbd> to save
+            </span>
+          ) : null}
+          {base ? (
+            <Button
+              aria-describedby={description}
+              className={ACTION}
+              disabled={!canSave}
+              isLoading={write.isPending}
+              onClick={() => save()}
+            >
+              <span className="flex items-center gap-2">
+                <Save aria-hidden />
+                Save
+              </span>
+            </Button>
+          ) : null}
           <Button
-            aria-describedby={readOnly || !dirty || oversize ? 'editor-save-hint' : undefined}
             className={ACTION}
-            disabled={readOnly || !dirty || oversize}
-            isLoading={write.isPending}
-            onClick={() => save()}
-          >
-            <Save aria-hidden />
-            Save
-          </Button>
-          <Button
-            className={ACTION}
-            onClick={() => (dirty ? setPendingClose(true) : onClose())}
+            disabled={busy}
+            onClick={() => (dirty ? setPrompt('close') : onClose())}
             variant="outline"
           >
             <Close aria-hidden />
@@ -234,135 +371,153 @@ export function FileEditor({ serverId, path, onClose, canWrite, className }: Fil
           </Button>
         </div>
       </div>
-
-      {/* One line that always explains the state of the Save button. */}
-      <p className="text-caption text-label-tertiary" id="editor-save-hint">
-        {readOnlyReason ??
-          (oversize
-            ? `This is now ${formatBytes(byteLength(draft ?? ''))}, past the ${formatBytes(LIMITS.maxFileEditBytes)} the API accepts in one write. Trim it, or upload it as a file instead.`
-            : dirty
-              ? 'Unsaved changes. Most game servers only re-read their config on restart.'
-              : 'Saved. Changes usually need a restart before the server picks them up.')}
-      </p>
-
-      {truncated ? (
-        <Alert variant="warning">
-          <AlertTitle className="font-sans">Only part of this file is shown</AlertTitle>
-          <AlertDescription>{readOnlyReason}</AlertDescription>
-        </Alert>
-      ) : null}
-
-      {file.isPending || draft === null ? (
-        <div className="flex flex-col gap-2">
-          <Skeleton className="h-[clamp(16rem,44vh,36rem)] rounded-md" />
-          <span className="sr-only" role="status">
-            Reading {fileName}.
-          </span>
-        </div>
+      {fullPath && path.length > 80 ? (
+        <details>
+          <summary className="min-h-11 cursor-pointer py-3 text-subhead font-medium text-label underline underline-offset-4">
+            Full path
+          </summary>
+          {fullPath}
+        </details>
       ) : (
-        <div className="overflow-hidden rounded-md border border-separator-strong">
-          <CodeMirror
-            editable={!readOnly}
-            extensions={extensions}
-            height="clamp(16rem, 44vh, 36rem)"
-            onChange={setDraft}
-            readOnly={readOnly}
-            theme={resolved === 'dark' ? oneDark : 'light'}
-            value={draft}
-          />
-        </div>
+        fullPath
       )}
-
-      <p aria-live="polite" className="sr-only" role="status">
-        {write.isPending
-          ? 'Saving.'
-          : dirty
-            ? 'This file has unsaved changes.'
-            : 'This file is saved.'}
-      </p>
-
-      {/* One dialog for every way out: closing the editor, and navigating away. */}
-      <AlertDialog
-        onOpenChange={({ open }) => {
-          if (open) return;
-          setPendingClose(false);
-          if (blocked) blocker.reset?.();
-        }}
-        open={askingToLeave}
-      >
-        <AlertDialogContent size="sm">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="font-sans text-title-3 font-semibold">
-              Leave {fileName} without saving?
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              Unsaved changes will be discarded. The file on the server is unchanged.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogBody className="text-subhead text-label-secondary">
-            {/*
-              The reassurance about atomic writes is for someone who knows what a truncated
-              file is; to everyone else it introduces a worry it then answers. Easy mode just
-              asks the question the dialog exists for.
-            */}
-            {readOnly
-              ? 'This file is read-only here, so there is nothing to save.'
-              : 'Your changes have not been saved.'}
-          </AlertDialogBody>
-          <AlertDialogFooter>
-            <AlertDialogCancel className={ACTION}>Keep editing</AlertDialogCancel>
-            {!readOnly && !oversize ? (
+      {file.isError && !base ? (
+        <ErrorState
+          error={file.error}
+          onRetry={() => void file.refetch()}
+          title="Couldn’t open that file"
+          variant="inline"
+        />
+      ) : (
+        <>
+          <p
+            className="text-subhead text-label-secondary wrap-anywhere"
+            id="editor-save-hint"
+            role="status"
+          >
+            {hint}
+          </p>
+          {issue ? (
+            <Alert id="editor-save-issue" variant="warning" role="alert" className="wrap-anywhere">
+              <AlertTitle className="font-sans">{issue}</AlertTitle>
+              <AlertDescription>
+                {conflict && dirty
+                  ? 'Your draft is still here. Copy it before reloading the server file.'
+                  : dirty
+                    ? 'Your draft is still here.'
+                    : 'Try reloading the server file.'}
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          {base ? (
+            <div className="overflow-hidden rounded-md border border-separator-strong dark:[&_.cm-gutters]:text-label-secondary!">
+              <CodeMirror
+                key={generation}
+                editable={!readOnly}
+                onCreateEditor={(view) => {
+                  editor.current = view;
+                }}
+                extensions={extensions}
+                height="clamp(16rem,44vh,36rem)"
+                onChange={edit}
+                readOnly={readOnly}
+                theme={resolved === 'dark' ? oneDark : 'light'}
+                value={draft}
+              />
+            </div>
+          ) : (
+            <Skeleton className="h-[clamp(16rem,44vh,36rem)] rounded-md" />
+          )}
+          {base ? (
+            <div className="flex flex-wrap gap-2">
               <Button
                 className={ACTION}
-                isLoading={write.isPending}
-                onClick={() => {
-                  setPendingClose(false);
-                  save({ thenClose: !blocked });
-                  if (blocked) blocker.proceed?.();
-                }}
                 variant="outline"
+                disabled={write.isPending}
+                onClick={() => {
+                  if (reloading) return dismiss();
+                  if (dirty) setPrompt('reload');
+                  else void reload();
+                }}
               >
+                {reloading ? 'Cancel reload' : 'Reload from server'}
+              </Button>
+              {dirty ? (
+                <Button
+                  className={ACTION}
+                  variant="ghost"
+                  onClick={async () => {
+                    const copied = await copyToClipboard(encoded);
+                    toast.create({
+                      title: copied
+                        ? 'Draft copied'
+                        : 'Could not copy the draft. Select and copy the text instead.',
+                      type: copied ? 'success' : 'error',
+                    });
+                  }}
+                >
+                  Copy draft
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      )}
+      <AlertDialog
+        open={dialogOpen}
+        initialFocusEl={() => keepEditing.current}
+        finalFocusEl={() => (write.isPending ? (editor.current?.contentDOM ?? null) : null)}
+        onOpenChange={({ open }) => {
+          if (!open) dismiss();
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogBody
+            className="flex flex-col gap-3 text-subhead text-label-secondary wrap-anywhere"
+            tabIndex={0}
+            aria-label="Unsaved changes"
+            role="region"
+          >
+            <AlertDialogTitle className="font-sans text-title-3 font-semibold text-label">
+              {write.isPending
+                ? 'Saving file…'
+                : reloading
+                  ? 'Reloading file…'
+                  : reloadPrompt
+                    ? 'Reload from server?'
+                    : `Leave ${fileName} without saving?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {write.isPending
+                ? 'Wait for the save to finish or keep editing. The save will continue.'
+                : reloading
+                  ? 'Choose Keep editing to cancel the reload and keep your draft.'
+                  : reloadPrompt
+                    ? 'Reloading replaces your unsaved changes with the current server file.'
+                    : 'Leaving discards your unsaved changes.'}
+            </AlertDialogDescription>
+          </AlertDialogBody>
+          <AlertDialogFooter>
+            <AlertDialogCancel ref={keepEditing} className={ACTION}>
+              Keep editing
+            </AlertDialogCancel>
+            {!reloadPrompt && canSave ? (
+              <Button className={ACTION} onClick={() => save(true)} variant="outline">
                 Save and leave
               </Button>
             ) : null}
-            <AlertDialogAction
-              className={ACTION}
-              onClick={() => {
-                setPendingClose(false);
-                if (blocked) blocker.proceed?.();
-                else onClose();
-              }}
-              variant="destructive"
-            >
-              Discard changes
-            </AlertDialogAction>
+            {!busy ? (
+              <AlertDialogAction
+                className={ACTION}
+                onClick={() => (reloadPrompt ? void reload() : leave())}
+                variant="destructive"
+              >
+                {reloadPrompt ? 'Discard and reload' : 'Discard changes'}
+              </AlertDialogAction>
+            ) : null}
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
     </section>
-  );
-}
-
-function EditorChrome({
-  fileName,
-  path,
-  dirty = false,
-}: {
-  fileName: string;
-  path: string;
-  dirty?: boolean;
-}) {
-  return (
-    <div className="flex min-w-0 items-center gap-2">
-      <h3 className="min-w-0 truncate font-sans text-title-3 font-semibold text-label" title={path}>
-        {fileName}
-      </h3>
-      {dirty ? (
-        <span className="shrink-0 rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption-2 font-medium text-warning">
-          Unsaved
-        </span>
-      ) : null}
-      <span className="sr-only">{path}</span>
-    </div>
   );
 }
