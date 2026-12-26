@@ -198,36 +198,51 @@ verify against a dummy hash, so "unknown email" and "wrong password" take the sa
 return the same `invalid_credentials`. Both are written to the audit log with a `reason` — the
 operator can tell them apart; the attacker cannot.
 
-**Rate limits** ([`plugins/security.ts`](../apps/api/src/plugins/security.ts)): 10 requests per
-minute per source address on the auth routes, 5 per minute on anything that mints a long-lived
-credential, 300 per minute globally by default. Buckets are keyed on `request.ip` and on nothing
-a caller can choose — keying on an unverified API key prefix would let an attacker mint a fresh
-empty bucket per request by sending junk.
+**Rate limits** apply per source address and per route. Login and
+registration each allow 10 attempts per minute. The refresh route allows
+30 requests per minute, including cold page loads without a cookie. It
+accepts at most 10 failed cookie checks per minute and reserves space for
+checks still in progress. Creating a key, changing a password and each
+two-factor route allow five attempts per minute. The default general limit
+is 300 requests per minute. [The limiter](../apps/api/src/plugins/security.ts)
+uses `request.ip`. A changing API key or cookie cannot reset that count.
+
+**First setup** creates the first owner and session in one transaction.
+If another browser gets there first, a closed installation refuses the
+second registration. With registration enabled the next account is a
+member. Keep setup private until you have claimed the panel. On an older
+installation, review all owners for unrecognised accounts.
 
 ### Sessions
 
-Two tokens, deliberately split:
+The browser keeps a 15-minute access token in memory and sends it as
+`Authorization: Bearer`. Platter checks its signature, type, expiry,
+account and sign-in on each request. A token from a previous version
+without a sign-in identifier must renew before use.
 
-- **Access token** — a JWT, 15 minutes by default, held in memory by the SPA and sent as
-  `Authorization: Bearer`. It carries `typ: 'access'`, checked on verify so nothing else signed
-  with the same key can be presented as one.
-- **Refresh token** — 256 bits of CSPRNG output, stored as a SHA-256 digest, delivered in an
-  `httpOnly`, `SameSite=Lax` cookie scoped to `/api/v1/auth` and marked `Secure` in production.
+The refresh token is a random 256-bit value. The browser receives it in
+an HttpOnly, SameSite=Lax cookie scoped to `/api/v1/auth`, with Secure
+enabled in production. Platter stores a SHA-256 digest of each token.
+The default lifetime is 30 days after issue.
 
-XSS cannot read the refresh cookie; CSRF can only reach the short-lived token, which it cannot
-read either. `SameSite=Lax` rather than `Strict` so a top-level navigation from an external link
-back into Platter does not drop the session.
+**Rotation and sign-out.** Each sign-in starts a family of tokens.
+Renewing replaces the refresh token atomically. Other tabs can keep
+using their unexpired access tokens. Reusing a spent cookie before its
+original expiry revokes the whole family, including its access tokens.
+The panel removes up to 128 expired records on startup and each minute.
 
-**Rotation with replay detection.** Every refresh revokes the presented token and issues a new one
-in the same _family_. If a revoked token is ever presented again, Platter cannot tell a replay
-from a legitimate client that raced its own refresh — so it burns the whole family, logs
-`refresh token reuse detected; family revoked`, and makes the user sign in again. A fresh login
-starts a new family, so revoking one compromised chain does not sign you out on your other
-devices.
+Tabs coordinate renewal using Web Locks or a short IndexedDB lease.
+A marker in local storage lets other tabs clear their account and cached
+data when the user signs in or out. This coordination depends on browser
+storage. An offline sign-out can clear local state without delivering
+revocation to the panel. If a device is lost, change your password from
+a trusted device and review every API key.
 
-Deleting an account, suspending it, or changing `JWT_SECRET` invalidates access immediately.
-Access tokens are not individually revocable within their 15-minute window; suspension is checked
-against the database on every request, so a suspended account is refused even with a valid token.
+Successful sign-out closes that sign-in. A password change signs out
+every device. A self-service change preserves API keys. A password
+reset through user administration also removes the account's keys.
+Suspension blocks access. Rotating `JWT_SECRET` rejects access tokens
+signed with the old secret. A valid refresh cookie can still renew.
 
 An open WebSocket console also expires with its access token. The browser
 can refresh and try again. Changes to a collaborator's access close that
@@ -246,12 +261,13 @@ side of now for clock skew.
 **Codes are single-use.** The highest time step an account has spent is stored (`lastTotpStep`),
 and anything at or below it is refused. Without that, a plain "is this code right" check leaves a
 90-second window in which a phishing proxy can relay a code the human just typed. The update is
-conditional on the value that was read, so two logins racing the same code cannot both succeed —
-the loser is told `That code has already been used.`
+conditional on the value that was read. Only one login can spend a given code.
 
 Recovery codes are 10 characters from a 30-symbol alphabet (~49 bits each), stored as SHA-256
 digests and removed from the array when redeemed. The alphabet excludes I, L, O, U, 0 and 1
-because these get read off paper.
+because these get read off paper. When prompted for your authentication
+code at sign-in, choose **Use a recovery code**. Each code works once.
+Redemption and session creation commit together.
 
 Requesting a TOTP code does reveal that the password was correct. That is unavoidable: a second
 factor cannot be requested without admitting the first one passed.
@@ -602,7 +618,7 @@ beside the server tree. An incomplete or oversized upload cannot publish.
 Creating a file refuses to overwrite a name claimed by another writer.
 
 **Browser downloads.** A signed-in user can request one download for a
-specific file or archive. The API ties the grant to the account, server and
+specific file or archive. The API ties the grant to the sign-in, server and
 target. It stores a digest of the proof and limits its lifetime to 30
 seconds or the remaining access-token lifetime, whichever is shorter.
 The browser sends the proof in a form body. A status ID alone grants no
@@ -610,9 +626,8 @@ access. When the browser omits Fetch Metadata, an additional short-lived
 HttpOnly cookie binds the request to that browser. Cross-site submissions
 with Fetch Metadata are rejected.
 
-The API consumes the grant once. It checks the account and permission again
-after opening the file. Logout invalidates that user's pending grants on
-the process. Transfers that already started can finish. Do not log request
+The API consumes the grant once. It checks the sign-in and permission again
+after opening the file. Sign-out invalidates that sign-in’s pending grants. Transfers that already started can finish. Do not log request
 bodies on the proxy. API keys retain the existing scoped GET endpoints.
 
 **Server deletion.** Platter checks the data and backup directories before
@@ -755,7 +770,7 @@ In rough order of how much each one buys you.
    created becomes owner regardless of `REGISTRATION_ENABLED`. Do not leave that window open on a
    reachable port.
 3. **`JWT_SECRET` from `openssl rand -base64 48`,** in a `.env` that is `chmod 600` and not in
-   git. Rotating it signs everyone out, which is the correct response to a suspected leak.
+   git. If the secret leaks, rotate it, change affected passwords and review API keys.
 4. **Enable TOTP on every owner and admin account.** This is the single largest per-account win.
 5. **Leave `REGISTRATION_ENABLED=false`.** Invite people; do not let the internet enrol itself.
 6. **Rootless Docker**, or failing that a socket proxy. See [above](#the-docker-socket-is-root).

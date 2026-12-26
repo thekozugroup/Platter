@@ -189,16 +189,16 @@ directory. An exported environment variable takes precedence.
 
 ### Core
 
-| Variable       | Default                  | What it does, and what happens when it is wrong                                                                                                                                                                                                                                                                                                                                |
-| -------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `JWT_SECRET`   | —                        | Signs access tokens. **Required in production**: shorter than 32 characters and the process refuses to start with `JWT_SECRET must be set to at least 32 characters in production`. In development it generates a random one per process and warns — every restart then invalidates every session. Changing it signs everyone out, which is exactly what you want if it leaks. |
-| `NODE_ENV`     | `development`            | `production` enables HSTS, marks the refresh cookie `Secure`, and turns the missing-`JWT_SECRET` warning into a fatal error. Anything other than `development`/`test`/`production` fails validation.                                                                                                                                                                           |
-| `PORT`         | `8080`                   | Listen port. Non-numeric fails validation (`expected number, received NaN`).                                                                                                                                                                                                                                                                                                   |
-| `HOST`         | `0.0.0.0`                | Listen address. Set `127.0.0.1` when a reverse proxy on the same box is the only client.                                                                                                                                                                                                                                                                                       |
-| `DATABASE_URL` | `file:./data/platter.db` | SQLite. Prefer an absolute `file:/...` path. The Prisma schema and migrations here target SQLite.                                                                                                                                                                                                                                                                              |
-| `DATA_DIR`     | `./data`                 | Root of everything on disk. Resolved to an absolute path once, at boot; nothing in the app ever resolves against the current directory afterwards.                                                                                                                                                                                                                             |
-| `BACKUP_DIR`   | `./data/backups`         | Where backup archives are written. Can be a different filesystem — that is the point of it being separate.                                                                                                                                                                                                                                                                     |
-| `LOG_LEVEL`    | `info`                   | `fatal`/`error`/`warn`/`info`/`debug`/`trace`/`silent`. Anything else fails validation.                                                                                                                                                                                                                                                                                        |
+| Variable       | Default                  | What it does, and what happens when it is wrong                                                                                                                                                                                                                                                                                     |
+| -------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `JWT_SECRET`   | —                        | Signs access tokens. **Required in production**: shorter than 32 characters and the process refuses to start with `JWT_SECRET must be set to at least 32 characters in production`. In development a random value is generated at startup. Rotation invalidates old signed tokens. A current refresh cookie can still renew access. |
+| `NODE_ENV`     | `development`            | `production` enables HSTS, marks the refresh cookie `Secure`, and turns the missing-`JWT_SECRET` warning into a fatal error. Anything other than `development`/`test`/`production` fails validation.                                                                                                                                |
+| `PORT`         | `8080`                   | Listen port. Non-numeric fails validation (`expected number, received NaN`).                                                                                                                                                                                                                                                        |
+| `HOST`         | `0.0.0.0`                | Listen address. Set `127.0.0.1` when a reverse proxy on the same box is the only client.                                                                                                                                                                                                                                            |
+| `DATABASE_URL` | `file:./data/platter.db` | SQLite. Prefer an absolute `file:/...` path. The Prisma schema and migrations here target SQLite.                                                                                                                                                                                                                                   |
+| `DATA_DIR`     | `./data`                 | Root of everything on disk. Resolved to an absolute path once, at boot; nothing in the app ever resolves against the current directory afterwards.                                                                                                                                                                                  |
+| `BACKUP_DIR`   | `./data/backups`         | Where backup archives are written. Can be a different filesystem — that is the point of it being separate.                                                                                                                                                                                                                          |
+| `LOG_LEVEL`    | `info`                   | `fatal`/`error`/`warn`/`info`/`debug`/`trace`/`silent`. Anything else fails validation.                                                                                                                                                                                                                                             |
 
 ### Networking and addressing
 
@@ -291,6 +291,12 @@ pack separately at startup.
 | ------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ACCESS_TOKEN_TTL`  | `15m`   | Duration string (`900s`, `15m`, `24h`, `30d`, `2w`) or bare seconds. `15minutes` fails validation with `Use a duration like 15m, 24h or 30d`. |
 | `REFRESH_TOKEN_TTL` | `30d`   | Same format. Sets the refresh cookie's `Max-Age` and the session row's expiry.                                                                |
+
+Keep all browser tabs on one HTTPS origin so they can coordinate renewal.
+After upgrading, reload the panel in old tabs. If two clients present the
+same refresh cookie, Platter closes that sign-in. Sign in again to open a
+new one. [How sessions work](SECURITY.md#sessions) covers password changes,
+other devices and API keys.
 
 ### Startup and seeding
 
@@ -574,6 +580,11 @@ in the directory where you maintain the repository Compose file. For a published
 image, change the pinned reference, pull it and recreate the service with
 `docker compose up -d --no-build`. Verify [readiness and logs](#check-the-installation)
 and confirm the expected servers are present before opening player access.
+
+Review **Users** after upgrading. On older versions simultaneous
+registrations could both receive the owner role on a fresh installation.
+Platter leaves existing accounts in place. Verify that every owner is
+someone you authorised.
 
 **If an existing install shows first-run setup, stop.** Check the active Compose
 project, bind source, any missing disk mount, the storage marker and SQLite path.

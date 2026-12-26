@@ -26,6 +26,12 @@ change behaviour — the entry will say so.
 > `server.view`. Player records and MCP `list_players` now require
 > `players.read`. Replace scoped keys that need those records.
 
+> [!IMPORTANT]
+> Review **Users** after upgrading. Two simultaneous registrations on an
+> empty installation could both receive the owner role. The fix applies
+> to new sign-ups. Existing accounts keep their roles. Reload open tabs
+> after the update to use the new [session checks](docs/SECURITY.md#sessions).
+
 ### Added
 
 - Choose a [local Counter-Strike 2 image](docs/DEPLOYMENT.md#counter-strike-2-with-a-dedicated-panel-user)
@@ -111,6 +117,17 @@ change behaviour — the entry will say so.
   A restore needs space to stage the destination tree on the same filesystem.
 
 ### Fixed
+
+- Signing out invalidates that browser’s access tokens, open consoles and
+  pending downloads. Password changes sign out every device. Modrinth file
+  checks and version changes now verify the current sign-in after a transfer.
+- Tabs coordinate refreshes and clear cached account data on a switch.
+  Routine page reloads have a separate budget from rejected credentials.
+- Sign in with a saved two-factor recovery code if your authenticator is
+  unavailable. Simultaneous requests can spend a code only once.
+- Rust copies and verifies installed JARs during updates. If an update
+  fails and the original has changed or disappeared, Platter keeps the
+  verified copy for recovery.
 
 - Saved allowlists, bans and operator IDs now require `players.read` or
   `server.update` to view in server settings, including through MCP.

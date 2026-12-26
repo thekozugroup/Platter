@@ -358,6 +358,11 @@ current ID as `expectedVersion`, the target `versionId`, `loader`,
 `gameVersion`, `currentSize` and `targetSize` in bytes. Use the values from
 the version response. Platter checks them against the catalog before downloading.
 
+Platter checks the sign-in again before committing a new pin or returning
+a server file report. If the sign-in ends during the transfer, sign in
+again and refresh the server before retrying. Check the saved version
+first, especially if you lost the connection after submitting an update.
+
 To include a [local configuration check](#check-local-configuration), also
 send `"checkLocalConfig": true` and grant `files.read`. The response includes
 `localConfig` with counts, issue paths and `checkedAt`. A null result means
