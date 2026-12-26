@@ -646,9 +646,14 @@ const CLOCK = String.raw`\d\d:\d\d:\d\d(?:[.,]\d{1,9})?`;
 const STAMP = String.raw`(?:(?:\d{4}-\d\d-\d\d[ T])?${CLOCK}(?:Z|[+-]\d\d:?\d\d)? )?`;
 const LOGGER = String.raw`(?: \[(?:minecraft/(?:DedicatedServer|MinecraftServer)|net\.minecraft\.server\.(?:dedicated\.DedicatedServer|MinecraftServer))\])?`;
 
-function javaLog(level: string, message: string): string {
+// Forge-family builds include the emitting class. PlayerList logs the login
+// address, but only the account name is ever captured for player history.
+const PLAYER_LOGGER = String.raw`(?: \[(?:minecraft/(?:MinecraftServer|PlayerList|ServerGamePacketListenerImpl|NetHandlerPlayServer)|net\.minecraft\.server\.(?:MinecraftServer|players\.PlayerList|network\.ServerGamePacketListenerImpl))\])?`;
+const PLAYER = String.raw`([A-Za-z0-9_]{1,16})`;
+
+function javaLog(level: string, message: string, logger = LOGGER): string {
   const severity = SGR + level + SGR;
-  const server = String.raw`(?:\[${CLOCK}\]${SGR} ${SGR})?\[(?:Server thread|main)/${severity}\]${LOGGER}`;
+  const server = String.raw`(?:\[${CLOCK}\]${SGR} ${SGR})?\[(?:Server thread|main)/${severity}\]${logger}`;
   const paper = String.raw`\[${CLOCK} ${severity}\]`;
   const legacy = String.raw`\[${severity}\]`;
   return String.raw`^${SGR}${STAMP}(?:${server}|${paper}|${legacy})${SGR}:? ${SGR}${message}${SGR}$`;
@@ -1122,7 +1127,8 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
     {
       key: 'ENABLE_RCON',
       label: 'Enable RCON',
-      description: 'Required for the console, scheduled commands and the player list.',
+      description:
+        'Enables player management and live command replies. Keep the RCON port private.',
       type: 'boolean',
       default: true,
       advanced: true,
@@ -1139,7 +1145,8 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
     {
       key: 'ENABLE_QUERY',
       label: 'Enable the query protocol',
-      description: 'Lets server-list sites and Platter read the player count without RCON.',
+      description:
+        'Lets Platter and other clients with access to the Query port read player counts and names without RCON.',
       type: 'boolean',
       default: true,
       advanced: true,
@@ -1192,12 +1199,21 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
       ),
       String.raw`^${SGR}${STAMP}Exception in thread "(?:Server thread|main)" java\.lang\.OutOfMemoryError(?:$|: )`,
     ],
-    // Group 1 is the player name in all four patterns; the players service relies on that.
+    // A chat message or plugin can quote a join or departure. Require the
+    // entire announcement and its server logger, as for readiness above.
     playerJoin: [
-      '\\b([A-Za-z0-9_]{2,16}) joined the game',
-      '\\b([A-Za-z0-9_]{2,16})\\[/[\\d.:a-fA-F\\[\\]]+\\] logged in with entity id',
+      javaLog(
+        'INFO',
+        String.raw`${PLAYER}(?: \(formerly known as [A-Za-z0-9_]{1,16}\))? joined the game`,
+        PLAYER_LOGGER,
+      ),
+      javaLog(
+        'INFO',
+        String.raw`${PLAYER}\[/[\d.:a-fA-F\[\]]{1,64}\] logged in with entity id -?\d+ at \([^\r\n]{1,512}\)`,
+        PLAYER_LOGGER,
+      ),
     ],
-    playerLeave: ['\\b([A-Za-z0-9_]{2,16}) left the game'],
+    playerLeave: [javaLog('INFO', PLAYER + ' left the game', PLAYER_LOGGER)],
   },
   stop: {
     // The image's PID 1 would translate SIGTERM into the same console command, but Platter

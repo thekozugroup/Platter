@@ -245,6 +245,102 @@ it('routes a new command to a replacement driver even when the game ID and port 
   }
 });
 
+const counts = {
+  motd: 'Alpine',
+  gameType: 'SMP',
+  map: 'map',
+  onlinePlayers: 3,
+  maxPlayers: 10,
+  hostPort: 25565,
+  hostIp: '127.0.0.1',
+};
+const fullQuery = (players: string[], onlinePlayers = players.length): query.QueryFullStat => ({
+  ...counts,
+  version: '1.21.1',
+  gameId: 'MINECRAFT',
+  plugins: '',
+  players,
+  onlinePlayers,
+  raw: {},
+});
+
+it('requests counts without names and reports a live read-only roster when RCON is disabled', async () => {
+  const { variables } = await bridgedGame();
+  vi.stubEnv('PLATTER_CONTAINER_NETWORK', '');
+  const original = await prisma.setting.findUniqueOrThrow({ where: { key: 'players.' + id } });
+  const set = (enabled: boolean) =>
+    prisma.server.update({
+      where: { id },
+      data: {
+        variables: JSON.stringify({
+          ...variables,
+          ENABLE_RCON: 'false',
+          ENABLE_QUERY: String(enabled),
+        }),
+      },
+    });
+  await set(true);
+  const basic = vi.spyOn(query, 'tryQueryBasic').mockResolvedValue({ ok: true, stat: counts });
+  const full = vi.spyOn(query, 'tryQueryFull').mockResolvedValue({
+    ok: true,
+    stat: fullQuery(['Alice', 'ALICE', 'Never a username']),
+  });
+  try {
+    expect(await getPlayerCount(id)).toEqual({ online: 3, max: 10 });
+    expect(basic).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ host: '127.0.0.1', port: 25005, denyLoopback: false }),
+    );
+    expect(full).not.toHaveBeenCalled();
+    expect(await getPlayerRoster(id)).toMatchObject({
+      source: 'query',
+      onlineCount: 3,
+      maxPlayers: 10,
+      actionsUnavailable: 'not_enabled',
+      namesComplete: false,
+      unavailable: null,
+      players: [{ name: 'Alice', online: true }],
+    });
+    full.mockResolvedValueOnce({ ok: true, stat: fullQuery(['River'], 3) });
+    expect(await getPlayerRoster(id)).toMatchObject({
+      source: 'query',
+      namesComplete: false,
+      onlineCount: 3,
+      players: expect.arrayContaining([expect.objectContaining({ name: 'Alice', online: true })]),
+    });
+    full.mockResolvedValueOnce({ ok: true, stat: fullQuery(['River']) });
+    expect(await getPlayerRoster(id)).toMatchObject({
+      source: 'query',
+      namesComplete: true,
+      onlineCount: 1,
+      actionsUnavailable: 'not_enabled',
+      players: [
+        { name: 'River', online: true },
+        { name: 'Alice', online: false },
+      ],
+    });
+    await set(false);
+    expect(await getPlayerCount(id)).toBeNull();
+    expect(basic).toHaveBeenCalledTimes(1);
+    expect(full).toHaveBeenCalledTimes(3);
+  } finally {
+    await prisma.setting.update({ where: { key: original.key }, data: { value: original.value } });
+  }
+});
+
+it('keeps successful RCON actions available when only its list response needed Query', async () => {
+  await bridgedGame();
+  vi.stubEnv('PLATTER_CONTAINER_NETWORK', '');
+  vi.spyOn(rcon, 'rconCommand').mockResolvedValue('Unsupported translation');
+  vi.spyOn(query, 'tryQueryFull').mockResolvedValue({ ok: true, stat: fullQuery([]) });
+  expect(await getPlayerRoster(id)).toMatchObject({
+    source: 'query',
+    onlineCount: 0,
+    actionsUnavailable: null,
+    namesComplete: true,
+    unavailable: null,
+  });
+});
+
 it('does not target panel loopback for a failed bridge, a missing game or a Minecraft query', async () => {
   const { variables } = await bridgedGame();
   const udp = vi.spyOn(query, 'tryQueryFull');

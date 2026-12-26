@@ -4,7 +4,7 @@ import { PlatterError, type Blueprint } from '@platter/shared';
 import { z } from 'zod';
 import { runNative } from '../lib/native.js';
 import { workerPool } from '../lib/worker-pool.js';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import { withTimeout } from '../lib/async.js';
 import { notFound } from '../lib/errors.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
@@ -19,13 +19,14 @@ import {
   assertPlayerName,
   assertReason,
   compilePlayerSignals,
+  MAX_TRACKED_PLAYERS,
+  isValidPlayerName,
   looksLikeFailure,
   matchPlayerEvent,
   parseBanlistOutput,
   parseListOutput,
   parseWhitelistOutput,
   playerCommands,
-  usesDisplayNames,
   type BanEntry,
   type CompiledPlayerSignals,
   type PlayerEvent,
@@ -33,7 +34,7 @@ import {
 import { PropertiesFile, readServerProperties } from '../minecraft/properties.js';
 import { minecraftSupportsQuery, minecraftSupportsRcon } from '../blueprints/index.js';
 import { panelOnlyAddress, panelUsesBridge, remoteDaemon } from '../net/host.js';
-import { tryQueryFull } from '../minecraft/query.js';
+import { tryQueryBasic, tryQueryFull } from '../minecraft/query.js';
 import {
   closeAllRcon,
   closeRcon,
@@ -73,13 +74,6 @@ import { serverDataDir } from '../lib/paths.js';
  * to Postgres unchanged, and it needs no schema change to ship. Flagged in the handover.
  */
 const SETTING_PREFIX = 'players.';
-
-/**
- * A busy public server sees thousands of unique names a year, and this is one row. The cap
- * keeps the blob a few tens of kilobytes; the least recently seen player is dropped first,
- * and anyone currently online is never dropped.
- */
-const MAX_TRACKED_PLAYERS = 500;
 
 /**
  * Joins arrive in bursts when a server opens. Writing the row per event would be dozens of
@@ -122,24 +116,27 @@ function toStoredPlayer(value: unknown): StoredPlayer | null {
     const raw = record[key];
     return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : fallback;
   };
-  const onlineSince = record['onlineSince'];
+  const date = (key: string) => {
+    const value = number(key, 0);
+    return value <= 8_640_000_000_000_000 ? value : 0;
+  };
 
   return {
     name,
-    firstSeen: number('firstSeen', 0),
-    lastSeen: number('lastSeen', 0),
+    firstSeen: date('firstSeen'),
+    lastSeen: date('lastSeen'),
     sessions: Math.trunc(number('sessions', 0)),
     playtimeMs: number('playtimeMs', 0),
-    onlineSince:
-      typeof onlineSince === 'number' && Number.isFinite(onlineSince) ? onlineSince : null,
+    onlineSince: date('onlineSince') || null,
   };
 }
 
-async function loadRoster(server: ServerRow): Promise<Roster> {
+async function loadRoster(server: ServerRow) {
   const serverId = server.id;
   const row = await prisma.setting.findUnique({ where: { key: settingKey(serverId) } });
   const roster: Roster = new Map();
-  if (!row) return roster;
+  const snapshot = { roster, original: row?.value ?? null };
+  if (!row) return snapshot;
 
   let parsed: unknown;
   try {
@@ -147,44 +144,53 @@ async function loadRoster(server: ServerRow): Promise<Roster> {
   } catch {
     // A corrupted blob costs history, not availability. Losing the row is better than
     // failing every player request until someone edits the database by hand.
-    return roster;
+    return snapshot;
   }
-  if (!Array.isArray(parsed)) return roster;
+  if (!Array.isArray(parsed)) return snapshot;
 
   for (const item of parsed) {
     const player = toStoredPlayer(item);
-    if (!player) continue;
+    if (!player || (server.blueprintKey === 'minecraft-java' && !isValidPlayerName(player.name)))
+      continue;
     // A panel restart does not end an ongoing game session. A newer game boot does.
     // Ignore stale starts without guessing an end time or rewriting history on read.
     if (
-      usesDisplayNames(server.blueprintKey) &&
       player.onlineSince !== null &&
       (server.blueprintKey === 'valheim' ||
+        server.suspended ||
+        (server.status !== 'running' && server.status !== 'starting') ||
         (server.startedAt && player.onlineSince < server.startedAt.getTime()))
     ) {
       player.onlineSince = null;
     }
     roster.set(player.name.toLowerCase(), player);
   }
-  return roster;
+  // Older builds allowed unbounded join-only history, even on disk.
+  trim(roster);
+  return snapshot;
 }
 
-/** Drops the least recently seen players once the cap is passed. Online players stay. */
+/** Keep the most recent active sessions ahead of offline history. */
 function trim(roster: Roster): void {
   if (roster.size <= MAX_TRACKED_PLAYERS) return;
-  const candidates = [...roster.entries()]
-    .filter(([, player]) => player.onlineSince === null)
-    .sort((left, right) => left[1].lastSeen - right[1].lastSeen);
+  const candidates = [...roster.entries()].sort(
+    ([, a], [, b]) =>
+      Number(a.onlineSince !== null) - Number(b.onlineSince !== null) || a.lastSeen - b.lastSeen,
+  );
 
   for (const [key] of candidates.slice(0, roster.size - MAX_TRACKED_PLAYERS)) {
     roster.delete(key);
   }
 }
 
-async function saveRoster(serverId: string, roster: Roster): Promise<void> {
+async function saveRoster(
+  serverId: string,
+  roster: Roster,
+  db: Pick<typeof prisma, 'setting'> = prisma,
+): Promise<void> {
   trim(roster);
   const value = JSON.stringify([...roster.values()]);
-  await prisma.setting.upsert({
+  await db.setting.upsert({
     where: { key: settingKey(serverId) },
     create: { key: settingKey(serverId), value },
     update: { value },
@@ -231,9 +237,9 @@ function closeSession(roster: Roster, name: string, now: number): boolean {
   return true;
 }
 
-// Display names identify observations, not accounts. Never retain a peer ID or
-// infer which character disconnected from a socket number.
-function observeDisplayName(
+// Apply the same event ordering and bounds to Java and display names.
+// For games with no leave event, record only the sighting.
+function observePlayer(
   roster: Roster,
   event: PlayerEvent,
   at: number,
@@ -304,21 +310,23 @@ function reconcileOnline(
   now: number,
   complete: boolean,
 ): boolean {
-  const present = new Set(online.map((name) => name.toLowerCase()));
   let changed = false;
 
-  for (const name of online) {
-    if (openSession(roster, name, now)) changed = true;
-    else {
-      const player = roster.get(name.toLowerCase());
-      if (player) player.lastSeen = now;
+  // A complete list may make room for new arrivals. Never infer that
+  // an unlisted player left from a truncated or duplicate response.
+  if (complete) {
+    const present = new Set(online.map((name) => name.toLowerCase()));
+    for (const [key, player] of roster) {
+      if (player.onlineSince === null || present.has(key)) continue;
+      if (closeSession(roster, player.name, now)) changed = true;
     }
   }
-  if (!complete) return changed;
-
-  for (const [key, player] of roster) {
-    if (player.onlineSince === null || present.has(key)) continue;
-    if (closeSession(roster, player.name, now)) changed = true;
+  for (const name of online.slice(0, MAX_TRACKED_PLAYERS)) {
+    if (observePlayer(roster, { kind: 'join', name }, now, false)) changed = true;
+    else {
+      const player = roster.get(name.toLowerCase());
+      if (player) player.lastSeen = Math.max(player.lastSeen, now);
+    }
   }
   return changed;
 }
@@ -753,6 +761,10 @@ export interface PlayerRoster {
   source: 'rcon' | 'query' | 'logs';
   onlineCount: number;
   maxPlayers: number | null;
+  /** Query can show a live roster even when RCON actions cannot be sent. */
+  actionsUnavailable?: RconFailure | null;
+  /** A partial observation must not close sessions for missing players. */
+  namesComplete?: boolean;
   /** Why the live sources were not used. Null when `source` is `rcon` or `query`. */
   unavailable: RconFailure | null;
   unavailableMessage: string | null;
@@ -789,6 +801,7 @@ interface LiveOnline {
   maxPlayers: number | null;
   /** Whether `names` holds everyone, or only as many as the server was willing to print. */
   complete: boolean;
+  actionsUnavailable?: RconFailure | null;
   unavailable: RconFailure | null;
   unavailableMessage: string | null;
 }
@@ -800,7 +813,7 @@ interface LiveOnline {
  * which is a configuration plenty of operators choose deliberately. When neither answers,
  * the log-derived set stands on its own and the caller is told which it got.
  */
-async function readOnline(context: ServerContext): Promise<LiveOnline> {
+async function readOnline(context: ServerContext, includeNames = true): Promise<LiveOnline> {
   const empty: LiveOnline = {
     source: 'logs',
     names: null,
@@ -830,7 +843,7 @@ async function readOnline(context: ServerContext): Promise<LiveOnline> {
           names: parsed.players,
           onlineCount: parsed.online,
           maxPlayers: parsed.max,
-          complete: parsed.players.length >= parsed.online,
+          complete: parsed.complete,
           unavailable: null,
           unavailableMessage: null,
         };
@@ -854,18 +867,41 @@ async function readOnline(context: ServerContext): Promise<LiveOnline> {
     flag(context.variables['ENABLE_QUERY'], true) &&
     !panelOnlyAddress(context.node, hostFor(context.node, queryPort.hostIp))
   ) {
-    const outcome = await tryQueryFull({
+    const options = {
       host: hostFor(context.node, queryPort.hostIp),
       port: queryPort.hostPort,
       timeoutMs: QUERY_TIMEOUT_MS,
-    });
+      denyLoopback: panelUsesBridge() || remoteDaemon(context.node),
+    };
+    if (!includeNames) {
+      const counts = await tryQueryBasic(options);
+      if (!counts.ok) return empty;
+      return {
+        ...empty,
+        source: 'query',
+        onlineCount: counts.stat.onlinePlayers,
+        maxPlayers: counts.stat.maxPlayers,
+        unavailable: null,
+        unavailableMessage: null,
+      };
+    }
+    const outcome = await tryQueryFull(options);
     if (outcome.ok) {
+      // Duplicates, decorated names and packet limits can all make the
+      // returned set partial. Only distinct game names can prove a full list.
+      const names = new Map<string, string>();
+      for (const name of outcome.stat.players) {
+        if (isValidPlayerName(name) && !names.has(name.toLowerCase()))
+          names.set(name.toLowerCase(), name);
+      }
       return {
         source: 'query',
-        names: outcome.stat.players,
+        names: [...names.values()],
         onlineCount: outcome.stat.onlinePlayers,
         maxPlayers: outcome.stat.maxPlayers,
-        complete: outcome.stat.players.length >= outcome.stat.onlinePlayers,
+        complete:
+          outcome.stat.players.length === names.size && names.size === outcome.stat.onlinePlayers,
+        actionsUnavailable: empty.unavailable,
         unavailable: null,
         unavailableMessage: null,
       };
@@ -884,7 +920,10 @@ async function readOnline(context: ServerContext): Promise<LiveOnline> {
 export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
   const context = await loadContext(serverId);
   const tracker = trackers.get(serverId);
-  const roster = tracker?.roster ?? (await loadRoster(context.server));
+  const revision = tracker?.revision;
+  const { roster, original } = tracker
+    ? { roster: tracker.roster, original: null }
+    : await loadRoster(context.server);
   const now = Date.now();
 
   const reading = readRosterFlags(context);
@@ -896,16 +935,23 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
   ]);
 
   let changed = false;
-  if (live.names !== null) changed = reconcileOnline(roster, live.names, now, live.complete);
-  else if (
+  // A response may have spent seconds in the RCON queue. A newer log
+  // observation, shutdown or completed sample must take precedence.
+  if (tracker && (trackers.get(serverId) !== tracker || tracker.revision !== revision)) {
+    live.unavailable ??= live.actionsUnavailable ?? null;
+    live.source = 'logs';
+    live.names = null;
+    live.onlineCount = null;
+  } else if (live.names !== null) {
+    if (tracker) tracker.revision++;
+    changed = reconcileOnline(roster, live.names, now, live.complete);
+  } else if (
     context.server.suspended ||
-    (context.server.status !== 'running' &&
-      !(usesDisplayNames(context.server.blueprintKey) && context.server.status === 'starting'))
+    (context.server.status !== 'running' && context.server.status !== 'starting')
   ) {
-    // The server is down, so nobody is on it whatever the last log line said.
     changed = closeAllSessions(roster, now);
   }
-  if (changed) await persist(serverId, roster, tracker);
+  if (changed) await persist(context.server, roster, tracker, original);
 
   const players = [...roster.values()]
     .map((player) => toRecord(player, flags, now))
@@ -920,6 +966,10 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
 
   return {
     source: live.source,
+    ...(live.source === 'query' && { actionsUnavailable: live.actionsUnavailable ?? null }),
+    ...(live.source !== 'logs' && {
+      namesComplete: live.complete && onlineFromRoster === live.onlineCount,
+    }),
     onlineCount: live.onlineCount ?? onlineFromRoster,
     maxPlayers: live.maxPlayers ?? properties?.getNumber('max-players') ?? null,
     unavailable: live.unavailable,
@@ -942,7 +992,7 @@ export async function getPlayerCount(
   serverId: string,
 ): Promise<{ online: number; max: number | null } | null> {
   const context = await loadContext(serverId);
-  const live = await readOnline(context);
+  const live = await readOnline(context, false);
   if (live.onlineCount === null) return null;
   return { online: live.onlineCount, max: live.maxPlayers };
 }
@@ -1171,6 +1221,7 @@ export async function getServerHealth(serverId: string): Promise<MinecraftHealth
 // ---------------------------------------------------------------------------
 
 interface Tracker {
+  revision: number;
   serverId: string;
   roster: Roster;
   signals: CompiledPlayerSignals;
@@ -1189,15 +1240,29 @@ const retiring = new Map<string, Promise<void>>();
 let trackerLogger: FastifyBaseLogger | undefined;
 
 async function persist(
-  serverId: string,
+  server: ServerRow,
   roster: Roster,
   tracker: Tracker | undefined,
+  original: string | null,
 ): Promise<void> {
   if (tracker) {
     markDirty(tracker);
     return;
   }
-  await saveRoster(serverId, roster);
+  // The first roster read can race startup or deletion before a tracker
+  // exists. Settings have no server foreign key. Check the same live boot
+  // in the write transaction so a late reply cannot recreate deleted history.
+  const { id, startedAt, containerId } = server;
+  await writeTransaction(async (tx) => {
+    const current = await tx.server.findFirst({
+      where: { id, status: 'running', suspended: false, startedAt, containerId },
+      select: { id: true },
+    });
+    if (!current) throw notFound('running server');
+    // A second poll might already have persisted a more recent sample.
+    const stored = await tx.setting.findUnique({ where: { key: settingKey(id) } });
+    if (!trackers.has(id) && (stored?.value ?? null) === original) await saveRoster(id, roster, tx);
+  });
 }
 
 function markDirty(tracker: Tracker): void {
@@ -1247,12 +1312,13 @@ async function startTracker(
   if (trackers.has(server.id) || pass.has(server.id)) return;
 
   if (retiring.has(server.id)) await retiring.get(server.id);
-  const roster = await loadRoster(server);
+  const { roster } = await loadRoster(server);
   if (syncing !== pass || pass.has(server.id)) return;
   const signals = compilePlayerSignals(blueprint.signals, blueprint.key);
   const hub = getLogHub(server.id);
 
   const tracker: Tracker = {
+    revision: 0,
     serverId: server.id,
     roster,
     signals,
@@ -1262,8 +1328,11 @@ async function startTracker(
   };
 
   let active = true;
+  let started = server.startedAt?.getTime() ?? 0;
   tracker.unsubscribe = hub.subscribe((event) => {
     if (event.type === 'status') {
+      tracker.revision++;
+      if (event.status === 'starting' && !active) started = Date.now();
       active = event.status === 'running' || event.status === 'starting';
       if (!active && closeAllSessions(roster, Date.now())) markDirty(tracker);
       return;
@@ -1272,17 +1341,10 @@ async function startTracker(
 
     const match = matchPlayerEvent(event.line.content, signals);
     if (!match) return;
-    const now = Date.now();
-    const changed = signals.displayNames
-      ? observeDisplayName(
-          roster,
-          match,
-          Math.min(now, Date.parse(event.line.timestamp)),
-          blueprint.key === 'valheim',
-        )
-      : match.kind === 'join'
-        ? openSession(roster, match.name, now)
-        : closeSession(roster, match.name, now);
+    const at = Math.min(Date.now(), Date.parse(event.line.timestamp));
+    if (at < started) return;
+    tracker.revision++;
+    const changed = observePlayer(roster, match, at, blueprint.key === 'valheim');
     if (changed) markDirty(tracker);
   });
 

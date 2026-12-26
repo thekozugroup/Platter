@@ -25,7 +25,7 @@ import {
 } from '../blueprints/index.js';
 import { prisma } from '../db.js';
 import { invalidState, notFound } from '../lib/errors.js';
-import { panelOnlyAddress } from '../net/host.js';
+import { panelOnlyAddress, panelUsesBridge, remoteDaemon } from '../net/host.js';
 import { tryQueryBasic } from '../minecraft/query.js';
 import { modSourceSchema } from '../mods/registry.js';
 import type { DriverLogLine } from '../orchestration/driver.js';
@@ -49,7 +49,6 @@ import {
 } from '../services/mods.js';
 import {
   banPlayer,
-  getPlayerCount,
   getPlayerRoster,
   kickPlayer,
   rconStatus,
@@ -1151,22 +1150,8 @@ const getServerStatusTool = defineTool({
     const server = await authorizeServer(context.principal, args.serverId, 'server.view');
     const stats = await getServerStats(server);
 
-    let playersOnline = stats.playersOnline;
-    let playersMax = stats.playersMax;
-    const blueprint = await findBlueprint(server.blueprintKey);
-    if (blueprint?.features.playerList === true && stats.status === 'running') {
-      try {
-        const count = await getPlayerCount(server.id);
-        if (count) {
-          playersOnline = count.online;
-          playersMax = count.max;
-        }
-      } catch (error) {
-        // A game that will not answer a player query is not a failed status call.
-        context.logger.debug({ err: error, serverId: server.id }, 'mcp player count unavailable');
-      }
-    }
-
+    // A status sample already includes its one live count attempt. A
+    // failed read stays unknown and must not double the timeout window.
     return {
       serverId: server.id,
       status: stats.status,
@@ -1178,8 +1163,8 @@ const getServerStatusTool = defineTool({
       diskUsageAvailable: stats.diskUsageAvailable !== false,
       networkRxBytes: stats.networkRxBytes,
       networkTxBytes: stats.networkTxBytes,
-      playersOnline,
-      playersMax,
+      playersOnline: stats.playersOnline,
+      playersMax: stats.playersMax,
       lastExitCode: server.lastExitCode,
       lastCrashAt: server.lastCrashAt?.toISOString() ?? null,
       sampledAt: stats.sampledAt,
@@ -2389,7 +2374,8 @@ const listPlayersTool = defineTool({
     'point of persisting it — so this never fails just because nothing is running.\n' +
     '`source` says where the live list came from: `rcon` and `query` are the running server; `logs` ' +
     'means nothing live could be reached and the online set is inferred from join/leave lines. When ' +
-    'RCON is unavailable, `unavailable` and `unavailableMessage` say why. Read-only.',
+    'both live sources fail, `unavailable` says why. A query can still report players when commands are unavailable. ' +
+    'Check `actionsUnavailable` and `namesComplete` before relying on individual online names. Read-only.',
   input: z.object({ serverId: serverIdArg }),
   output: z.object({
     serverId: z.string(),
@@ -2397,6 +2383,8 @@ const listPlayersTool = defineTool({
     onlineCount: z.number().int(),
     maxPlayers: z.number().int().nullable(),
     whitelistEnabled: z.boolean().nullable(),
+    actionsUnavailable: z.string().nullable().optional(),
+    namesComplete: z.boolean().optional(),
     unavailable: z.string().nullable(),
     unavailableMessage: z.string().nullable(),
     players: z.array(
@@ -2433,6 +2421,14 @@ const listPlayersTool = defineTool({
       onlineCount: roster.onlineCount,
       maxPlayers: roster.maxPlayers,
       whitelistEnabled: roster.whitelistEnabled,
+      ...(roster.actionsUnavailable !== undefined && {
+        actionsUnavailable: roster.actionsUnavailable,
+      }),
+      ...(roster.namesComplete !== undefined && {
+        namesComplete:
+          roster.namesComplete &&
+          kept.filter((player) => player.online).length === roster.onlineCount,
+      }),
       unavailable: roster.unavailable,
       unavailableMessage: roster.unavailableMessage,
       players: kept.map((player) => ({
@@ -2842,6 +2838,7 @@ const checkReachabilityTool = defineTool({
             host,
             port: allocation.hostPort,
             timeoutMs: args.timeoutMs,
+            denyLoopback: panelUsesBridge() || remoteDaemon(node),
             signal: context.signal,
           });
           return {

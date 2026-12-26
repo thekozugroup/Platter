@@ -27,13 +27,14 @@ describe('list output', () => {
   it('reads the modern vanilla format (1.13+)', () => {
     expect(
       parseListOutput('There are 3 of a max of 20 players online: Alice, Bob, Carol_99'),
-    ).toEqual({ online: 3, max: 20, players: ['Alice', 'Bob', 'Carol_99'] });
+    ).toEqual({ online: 3, max: 20, complete: true, players: ['Alice', 'Bob', 'Carol_99'] });
   });
 
   it('reads the legacy vanilla format (1.7–1.12), where names are on the next line', () => {
     expect(parseListOutput('There are 2/20 players online:\nAlice, Bob')).toEqual({
       online: 2,
       max: 20,
+      complete: true,
       players: ['Alice', 'Bob'],
     });
   });
@@ -42,6 +43,7 @@ describe('list output', () => {
     expect(parseListOutput('There are 2 out of maximum 30 players online.\nAlice, Bob')).toEqual({
       online: 2,
       max: 30,
+      complete: true,
       players: ['Alice', 'Bob'],
     });
   });
@@ -50,6 +52,7 @@ describe('list output', () => {
     expect(parseListOutput('There are 1 of a max 10 players online: Alice')).toEqual({
       online: 1,
       max: 10,
+      complete: true,
       players: ['Alice'],
     });
   });
@@ -58,6 +61,7 @@ describe('list output', () => {
     expect(parseListOutput('There are 0 of a max of 20 players online:')).toEqual({
       online: 0,
       max: 20,
+      complete: true,
       players: [],
     });
   });
@@ -65,7 +69,7 @@ describe('list output', () => {
   it('strips colour codes a plugin added', () => {
     expect(
       parseListOutput('§6There are §a4§6 of a max of §a20§6 players online: §fAlice, Bob'),
-    ).toEqual({ online: 4, max: 20, players: ['Alice', 'Bob'] });
+    ).toEqual({ online: 4, max: 20, complete: false, players: ['Alice', 'Bob'] });
   });
 
   it('drops the decoration some permission plugins add to a name', () => {

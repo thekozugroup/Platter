@@ -385,6 +385,82 @@ describe('authorisation', () => {
     }
   });
 
+  it('uses the same count as the panel once per running status sample, including failures', async () => {
+    const players = await import('../../services/players.js');
+    const count = vi
+      .spyOn(players, 'getPlayerCount')
+      .mockResolvedValueOnce({ online: 8, max: 60 })
+      .mockRejectedValueOnce(new Error('No reply'))
+      .mockResolvedValue(null);
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'running' } });
+    const session = await connect(viewOnlyKey.token);
+    try {
+      const first = await call(session.client, 'get_server_status', { serverId: SERVER_ID });
+      expect(first.structured).toMatchObject({
+        status: 'running',
+        playersOnline: 8,
+        playersMax: 60,
+      });
+      expect(count).toHaveBeenCalledTimes(1);
+      const second = await call(session.client, 'get_server_status', { serverId: SERVER_ID });
+      expect(second.structured).toMatchObject({
+        status: 'running',
+        playersOnline: null,
+        playersMax: null,
+      });
+      expect(count).toHaveBeenCalledTimes(2);
+    } finally {
+      count.mockRestore();
+      await session.close();
+    }
+  });
+
+  it('marks a capped list of online names as incomplete, even when the live source was complete', async () => {
+    const players = await import('../../services/players.js');
+    let onlineCount = 201;
+    const roster = vi.spyOn(players, 'getPlayerRoster').mockImplementation(async () => ({
+      source: 'query',
+      onlineCount,
+      namesComplete: true,
+      maxPlayers: 300,
+      actionsUnavailable: 'not_enabled',
+      unavailable: null,
+      unavailableMessage: null,
+      whitelistEnabled: null,
+      players: Array.from({ length: 201 }, (_, index) => ({
+        name: 'Player' + index,
+        online: index < onlineCount,
+        playtimeMs: 0,
+        sessions: 1,
+        firstSeen: null,
+        lastSeen: null,
+        onlineSince: null,
+        op: false,
+        operatorLevel: null,
+        whitelisted: false,
+        banned: false,
+        banReason: null,
+      })),
+    }));
+    const session = await connect(fullKey.token);
+    try {
+      for (onlineCount of [201, 200]) {
+        const result = await call(session.client, 'list_players', { serverId: SERVER_ID });
+        expect(result.structured).toMatchObject({
+          total: 201,
+          truncated: true,
+          onlineCount,
+          namesComplete: onlineCount === 200,
+          actionsUnavailable: 'not_enabled',
+        });
+        expect(result.structured['players']).toHaveLength(200);
+      }
+    } finally {
+      roster.mockRestore();
+      await session.close();
+    }
+  });
+
   it('requires the player grant before returning player history from MCP', async () => {
     const scoped = await seedKey('playerroster', OWNER_ID, ['players.read']);
     for (const [key, allowed] of [

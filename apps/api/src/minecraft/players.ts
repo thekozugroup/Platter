@@ -77,10 +77,16 @@ export function stripFormatting(text: string): string {
   return text.replace(FORMATTING, '');
 }
 
+// Bound both active names and history per server. The count from the
+// server stays independent of the number of names retained.
+export const MAX_TRACKED_PLAYERS = 500;
+
 export interface PlayerListResult {
   online: number;
   max: number;
   players: string[];
+  /** Only a complete, unambiguous list can establish a departure. */
+  complete: boolean;
 }
 
 /**
@@ -92,11 +98,15 @@ export interface PlayerListResult {
  * - `There are 3 of a max 20 players online:` — a 1.13-era vanilla wording without "of".
  */
 const LIST_HEADERS: readonly RegExp[] = [
-  /there are (\d+) of a max(?:imum)? (?:of )?(\d+) players? online/i,
-  /there are (\d+) out of maximum (\d+) players? online/i,
-  /there are (\d+)\s*\/\s*(\d+) players? online/i,
-  /(\d+)\s*\/\s*(\d+) players? online/i,
+  /^there are (\d{1,10}) of a max(?:imum)? (?:of )?(\d{1,10}) players? online/i,
+  /^there are (\d{1,10}) out of maximum (\d{1,10}) players? online/i,
+  /^(?:there are )?(\d{1,10})\s*\/\s*(\d{1,10}) players? online/i,
 ];
+
+// Keep a whole name, optionally decorated with ranks and a UUID. Extracting
+// just the first word turns plugin messages, IPs and invalid names into users.
+const LIST_NAME =
+  /^(?:\[[^\][\r\n]{1,64}\]\s*){0,4}([A-Za-z0-9_]{1,16})(?:\s+\([a-f\d-]{1,36}\))?$/i;
 
 /**
  * A name may come back decorated — `Alice (a1b2c3d4)` from a plugin that appends the UUID,
@@ -134,27 +144,33 @@ function namesFrom(text: string): string[] {
  * players when 40 are online but only 30 fit is more honest than reporting 30.
  */
 export function parseListOutput(output: string): PlayerListResult | null {
-  const text = stripFormatting(output);
-  const lines = text.split(/\r?\n/);
+  const text = stripFormatting(output).trim();
+  for (const header of LIST_HEADERS) {
+    const match = header.exec(text);
+    if (!match) continue;
+    const online = Number(match[1]);
+    const max = Number(match[2]);
+    if (online > 2_147_483_647 || max > 2_147_483_647) return null;
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] as string;
-    for (const header of LIST_HEADERS) {
-      const match = header.exec(line);
-      if (!match) continue;
-
-      const online = Number.parseInt(match[1] ?? '', 10);
-      const max = Number.parseInt(match[2] ?? '', 10);
-      const colon = line.indexOf(':', match.index);
-      const tail = colon === -1 ? '' : line.slice(colon + 1);
-      const rest = lines.slice(index + 1).join(',');
-
-      return {
-        online: Number.isInteger(online) ? online : 0,
-        max: Number.isInteger(max) ? max : 0,
-        players: namesFrom(`${tail},${rest}`),
-      };
+    const tail = text.slice(match[0].length);
+    if (tail && !/^[:.\r\n]/.test(tail)) return null;
+    const body = tail.replace(/^[:.]/, '').trim();
+    const players: string[] = [];
+    const seen = new Set<string>();
+    let complete = true;
+    // Bound work even for a plugin returning the entire RCON response limit.
+    // Preserve the reported count independently of any omitted names.
+    for (const part of body ? body.split(/,|\r?\n/, MAX_TRACKED_PLAYERS + 1) : []) {
+      const name = LIST_NAME.exec(part.trim())?.[1];
+      if (!name || seen.has(name.toLowerCase()) || players.length === MAX_TRACKED_PLAYERS) {
+        complete = false;
+        continue;
+      }
+      players.push(name);
+      seen.add(name.toLowerCase());
     }
+    if (players.length > online) return null;
+    return { online, max, players, complete: complete && players.length === online };
   }
   return null;
 }
@@ -346,7 +362,7 @@ function observedName(
 ): string | null {
   const match = pattern.exec(text);
   if (!match?.[1]) return null;
-  if (!signals.displayNames) return cleanName(match[1]);
+  if (!signals.displayNames) return isValidPlayerName(match[1]) ? match[1] : null;
   // Check the log prefix, not the clan tags in the name itself.
   if (DISPLAY_CHAT.test(text.slice(0, match.index))) return null;
   return displayName(match[1]);
@@ -364,8 +380,10 @@ function observedName(
  * mistaking a departure for an arrival leaves a session open forever.
  */
 export function matchPlayerEvent(line: string, signals: CompiledPlayerSignals): PlayerEvent | null {
-  if (signals.displayNames && line.length > 2048) return null;
-  const text = signals.displayNames ? stripVTControlCharacters(line) : stripFormatting(line);
+  if (line.length > 2048) return null;
+  const clean =
+    line.includes('\x1b') || line.includes('\x9b') ? stripVTControlCharacters(line) : line;
+  const text = signals.displayNames ? clean : stripFormatting(clean);
   if (!signals.displayNames && CHAT_LINE.test(text)) return null;
 
   for (const pattern of signals.leave) {

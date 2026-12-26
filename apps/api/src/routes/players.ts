@@ -59,23 +59,24 @@ const playerRecordSchema = z.object({
   banReason: z.string().nullable(),
 });
 
+const rconFailure = z.enum([
+  'not_supported',
+  'not_enabled',
+  'no_password',
+  'offline',
+  'unreachable',
+  'timeout',
+  'auth_failed',
+  'protocol_error',
+]);
 const rosterResponseSchema = z.object({
   /** `logs` means the live sources were unreachable and this is derived from the console. */
   source: z.enum(['rcon', 'query', 'logs']),
   onlineCount: z.number().int(),
   maxPlayers: z.number().int().nullable(),
-  unavailable: z
-    .enum([
-      'not_supported',
-      'not_enabled',
-      'no_password',
-      'offline',
-      'unreachable',
-      'timeout',
-      'auth_failed',
-      'protocol_error',
-    ])
-    .nullable(),
+  namesComplete: z.boolean().optional(),
+  actionsUnavailable: rconFailure.nullable().optional(),
+  unavailable: rconFailure.nullable(),
   unavailableMessage: z.string().nullable(),
   whitelistEnabled: z.boolean().nullable(),
   players: z.array(playerRecordSchema),
