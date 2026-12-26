@@ -7,6 +7,7 @@ import Fastify from 'fastify';
 import { isMockDriver, MockDriver } from '../../orchestration/mock.js';
 import { measureDiskUsage, invalidateDiskUsage } from '../../lib/storage.js';
 import { withDataEdit } from '../../lib/restore-guard.js';
+import { createPackActor } from '../../test/pack-actor.js';
 import { testPaths } from '../../test/setup.js';
 import { PlatterError, blueprintSchema, type Blueprint } from '@platter/shared';
 import type * as Blueprints from '../blueprints.js';
@@ -591,6 +592,7 @@ describe('configured Modrinth pack at snapshot time', () => {
   it('captures the pin after waiting for an archive slot and never repins during restore', async () => {
     const { stageModrinthPack } = await import('../servers.js');
     await seedServer();
+    const packActor = await createPackActor(OWNER_ID);
     const before = await prisma.server.update({
       where: { id: SERVER_ID },
       data: { blueprintKey: 'minecraft-java', variables: JSON.stringify(variables) },
@@ -606,7 +608,7 @@ describe('configured Modrinth pack at snapshot time', () => {
     const row = await backups.createBackup(SERVER_ID, { automatic: true });
     try {
       expect(backups.toBackupWire(row).configuredModpack).toBeNull();
-      await stageModrinthPack(before, pin, app.log, OWNER_ID);
+      await stageModrinthPack(before, pin, app.log, packActor);
     } finally {
       release.open();
       await Promise.all(busy);
@@ -622,7 +624,7 @@ describe('configured Modrinth pack at snapshot time', () => {
       await server(),
       { ...pin, versionId: variables.MODRINTH_VERSION },
       app.log,
-      OWNER_ID,
+      packActor,
     );
     const current = await server();
     await backups.restoreBackup(row.id, { truncate: true });

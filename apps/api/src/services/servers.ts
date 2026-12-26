@@ -33,7 +33,7 @@ import {
 } from '@platter/shared';
 import { stagedPack } from './modpack-boot.js';
 import { config } from '../config.js';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import { checkBedrockSettings } from '../blueprints/minecraft-bedrock.js';
 import { valheimSchedule } from '../blueprints/valheim.js';
 import { serverDataDir } from '../lib/paths.js';
@@ -63,7 +63,12 @@ import { installServer, withServerLock, withStoppedServer } from './lifecycle.js
 import { resolveConnectStrings } from './network.js';
 import { detectModpack, type ModpackRef } from './modpacks.js';
 import { getPlayerCount } from './players.js';
-import type { AuthenticatedUser, ServerRecord } from '../plugins/auth.js';
+import {
+  activeFamily,
+  type AuthenticatedUser,
+  type BrowserAuth,
+  type ServerRecord,
+} from '../plugins/auth.js';
 
 /**
  * Everything between the `Server` row and the shapes `@platter/shared` puts on the wire.
@@ -171,23 +176,25 @@ export const PACK_WRITE_PERMISSIONS = [
   'files.write',
 ] as const satisfies readonly ServerPermission[];
 
-// Browser-only operations can outlive a grant or an administrator role while
+export type PackActor = Pick<BrowserAuth, 'familyId' | 'validUntil'> & { user: { id: string } };
+
+// Browser-only operations can outlive a login, a grant or an administrator role while
 // fetching a release. Read the principal and grants in the caller's transaction.
 export async function assertPackAccess(
   server: Pick<ServerRecord, 'id' | 'ownerId'>,
-  actorId: string,
+  actor: PackActor,
   required: readonly ServerPermission[],
   log: FastifyBaseLogger,
   db: Prisma.TransactionClient = prisma,
 ): Promise<ReadonlySet<ServerPermission>> {
   const user = await db.user.findUnique({
-    where: { id: actorId },
+    where: { id: actor.user.id, ...activeFamily(actor.familyId) },
     select: { role: true, suspended: true },
   });
   const role = USER_ROLES.find((value) => value === user?.role);
   const denied = () => forbidden('You do not have permission to do that on this server.');
-  if (!user || user.suspended || !role) throw denied();
-  const held = await serverPermissionsFor(server, { id: actorId, role }, log, db);
+  if (!user || user.suspended || !role || actor.validUntil <= Date.now()) throw denied();
+  const held = await serverPermissionsFor(server, { id: actor.user.id, role }, log, db);
   if (!held || required.some((permission) => !held.has(permission))) throw denied();
   return held;
 }
@@ -872,10 +879,10 @@ export async function stageModrinthPack(
   server: ServerRecord,
   pin: ModrinthPackPin,
   log: FastifyBaseLogger,
-  actorId: string,
+  actor: PackActor,
   signal?: AbortSignal,
-): Promise<void> {
-  await withStoppedServer(server.id, async (fresh) => {
+): Promise<Server> {
+  const { row, blueprint, held } = await withStoppedServer(server.id, async (fresh) => {
     const changed = () => conflict('The server settings changed. Review the modpack again.');
     if (
       fresh.variables !== server.variables ||
@@ -902,9 +909,9 @@ export async function stageModrinthPack(
       fresh.memoryMb,
       { value: stored['MEMORY'], memoryMb: fresh.memoryMb },
     );
-    await prisma.$transaction(async (tx) => {
+    return writeTransaction(async (tx) => {
       signal?.throwIfAborted();
-      await assertPackAccess(fresh, actorId, PACK_WRITE_PERMISSIONS, log, tx);
+      const held = await assertPackAccess(fresh, actor, PACK_WRITE_PERMISSIONS, log, tx);
       signal?.throwIfAborted();
       const result = await tx.server.updateMany({
         where: {
@@ -921,8 +928,16 @@ export async function stageModrinthPack(
         data: { variables: JSON.stringify(values), modpackBoot: stagedPack(values) },
       });
       if (result.count !== 1) throw changed();
+      // The response must reflect the same settings and permissions as
+      // the committed write, even if ownership changes during the audit.
+      const row = await tx.server.findUniqueOrThrow({
+        where: { id: server.id },
+        include: { allocations: true },
+      });
+      return { row, blueprint, held };
     });
   });
+  return toServerDto(row, blueprint, await connectStringFor(row), held, log);
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,7 +1030,7 @@ export async function createServer(
     try {
       // The initial placement preceded port probes and mount checks. Only
       // the database transaction may reserve capacity and claim these ports.
-      await prisma.$transaction(async (tx) => {
+      await writeTransaction(async (tx) => {
         const current = await checkReservation(tx, node.id, limits);
         // Neither an earlier engine's mount proof nor an obsolete automatic
         // port selection can authorize a new assignment.
@@ -1241,7 +1256,7 @@ export async function updateServer(
     ? withDataEdit(server.id, () => {
         if (limits.memoryMb <= server.memoryMb && limits.diskMb <= server.diskMb) return save();
         // A missing blueprint prevents minimum checks, never the node reservation.
-        return prisma.$transaction(async (tx) => {
+        return writeTransaction(async (tx) => {
           await checkReservation(tx, server.nodeId, limits, server);
           return save(tx);
         });
@@ -1356,7 +1371,7 @@ async function withCollaboratorAdmin<T>(
   actorId: string,
   work: (tx: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
-  return prisma.$transaction(async (tx) => {
+  return writeTransaction(async (tx) => {
     const current = await tx.server.findUnique({
       where: { id: server.id },
       select: { ownerId: true },

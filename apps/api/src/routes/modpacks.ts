@@ -19,11 +19,7 @@ import {
 } from '@platter/shared';
 import { forbidden } from '../lib/errors.js';
 import { inspectModpack, searchModpacks } from '../mods/modpack-catalog.js';
-import {
-  assertServerPermission,
-  effectiveServerPermissions,
-  requireServer,
-} from '../plugins/auth.js';
+import { assertServerPermission, requireServer } from '../plugins/auth.js';
 import { previewModpack } from '../mods/pack-comparison.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
@@ -34,7 +30,7 @@ import {
   comparePackVersions,
 } from '../services/modpack-versions.js';
 import type { Prisma } from '@prisma/client';
-import { assertPackAccess, loadServerDto, PACK_WRITE_PERMISSIONS } from '../services/servers.js';
+import { assertPackAccess, PACK_WRITE_PERMISSIONS } from '../services/servers.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
 import { withProxiedIcon } from './mods.js';
 
@@ -179,11 +175,11 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
     async (request, reply) => {
       if (request.auth?.via !== 'jwt')
         throw forbidden('Check server mods from the Platter web interface.');
-      const actorId = request.auth.user.id;
+      const actor = request.auth;
       const checkReadAccess = (db?: Prisma.TransactionClient) =>
         assertPackAccess(
           requireServer(request),
-          actorId,
+          actor,
           ['server.view', 'files.read'],
           request.log,
           db,
@@ -219,11 +215,11 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
     async (request, reply) => {
       if (request.auth?.via !== 'jwt')
         throw forbidden('Compare modpack releases from the Platter web interface.');
-      const actorId = request.auth.user.id;
+      const actor = request.auth;
       const checkAccess = (db?: Prisma.TransactionClient) =>
         assertPackAccess(
           requireServer(request),
-          actorId,
+          actor,
           request.body.checkLocalConfig
             ? [...PACK_WRITE_PERMISSIONS, 'files.read']
             : PACK_WRITE_PERMISSIONS,
@@ -261,12 +257,12 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
       await assertServerPermission(request, 'files.write');
       await assertServerPermission(request, 'server.view');
       const server = requireServer(request);
-      const pin = await changePackVersion(
+      const { pin, updated } = await changePackVersion(
         server,
         request.body,
         request.log,
         clientAbortSignal(reply),
-        request.auth.user.id,
+        request.auth,
       );
       await recordAuditFromRequest(request, {
         action: 'server.updated',
@@ -280,8 +276,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
           previousVersion: request.body.expectedVersion,
         },
       });
-      const permissions = await effectiveServerPermissions(request.auth, server, request.log);
-      return loadServerDto(server.id, [...permissions], request.log);
+      return updated;
     },
   );
 };

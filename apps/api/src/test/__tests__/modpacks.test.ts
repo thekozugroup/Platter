@@ -544,7 +544,7 @@ describe('Modrinth version staging', () => {
     const response = await pin(id, target, auth);
     expect(response.statusCode, response.body).toBe(200);
   });
-  it.each(['grant', 'account', 'role', 'ownership'] as const)(
+  it.each(['grant', 'account', 'role', 'ownership', 'logout'] as const)(
     'rechecks %s inside the write after a registry lookup',
     async (change) => {
       const { id } = await configured();
@@ -579,6 +579,11 @@ describe('Modrinth version staging', () => {
             await prisma.user.update({ where: { id: actor.id }, data: { role: 'member' } });
           if (change === 'account')
             await prisma.user.update({ where: { id: actor.id }, data: { suspended: true } });
+          if (change === 'logout')
+            await prisma.session.updateMany({
+              where: { userId: actor.id },
+              data: { revokedAt: new Date() },
+            });
         }
         return reply;
       });
@@ -1296,27 +1301,36 @@ describe('Modrinth file comparison', () => {
       }
       expect((await pending).statusCode).toBe(409);
     });
-    it('withholds results if the reader loses file access during the transfer', async () => {
-      const { id } = await server();
-      const reader = await createTestUser('member');
-      const sub = await prisma.serverSubuser.create({
-        data: {
-          id: newId('sub'),
-          serverId: id,
-          userId: reader.id,
-          permissions: JSON.stringify(['server.view', 'files.read']),
-        },
-      });
-      fetchFile = async () => {
-        await prisma.serverSubuser.update({
-          where: { id: sub.id },
-          data: { permissions: JSON.stringify(['server.view']) },
+    it.each(['access', 'session'])(
+      'withholds results if the reader loses %s during the transfer',
+      async (change) => {
+        const { id } = await server();
+        const reader = await createTestUser('member');
+        const sub = await prisma.serverSubuser.create({
+          data: {
+            id: newId('sub'),
+            serverId: id,
+            userId: reader.id,
+            permissions: JSON.stringify(['server.view', 'files.read']),
+          },
         });
-        return file(fixture);
-      };
-      expect((await verify(id, {}, authHeaders(reader))).statusCode).toBe(403);
-      expect(downloads).toHaveLength(1);
-    });
+        fetchFile = async () => {
+          if (change === 'session')
+            await prisma.session.updateMany({
+              where: { userId: reader.id },
+              data: { revokedAt: new Date() },
+            });
+          else
+            await prisma.serverSubuser.update({
+              where: { id: sub.id },
+              data: { permissions: JSON.stringify(['server.view']) },
+            });
+          return file(fixture);
+        };
+        expect((await verify(id, {}, authHeaders(reader))).statusCode).toBe(403);
+        expect(downloads).toHaveLength(1);
+      },
+    );
   });
 
   it('compares the two verified indexes online without changing settings, staging a pack or returning private data', async () => {
@@ -1695,7 +1709,7 @@ describe('Modrinth file comparison', () => {
       expect(requests).toHaveLength(0);
     });
 
-    it.each(['suspended', 'revoked', 'moved'] as const)(
+    it.each(['suspended', 'revoked', 'moved', 'signed out'] as const)(
       'withholds the report if the caller is %s during the last mount check',
       async (change) => {
         const { id } = await provision();
@@ -1716,6 +1730,11 @@ describe('Modrinth file comparison', () => {
             if (++checks !== 2) return;
             if (change === 'suspended')
               await prisma.user.update({ where: { id: reader.id }, data: { suspended: true } });
+            if (change === 'signed out')
+              await prisma.session.updateMany({
+                where: { userId: reader.id },
+                data: { revokedAt: new Date() },
+              });
             if (change === 'revoked') await prisma.serverSubuser.delete({ where: { id: sub.id } });
             if (change === 'moved')
               await prisma.server.update({ where: { id }, data: { status: 'starting' } });

@@ -10,7 +10,7 @@ import {
 import type { Prisma } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import { describePackBoot } from './modpack-boot.js';
-import { prisma } from '../db.js';
+import { prisma, writeTransaction } from '../db.js';
 import { getDriver } from '../orchestration/registry.js';
 import { badRequest, conflict, invalidState } from '../lib/errors.js';
 import { inspectModpack, resolveModpackPin, type PackSelection } from '../mods/modpack-catalog.js';
@@ -19,7 +19,7 @@ import { compareIndexedFiles } from '../mods/pack-comparison.js';
 import type { ServerRecord } from '../plugins/auth.js';
 import { parseServerVariables } from '../lib/server-variables.js';
 import { invalidatePackSummaries, packSummary } from './pack-summaries.js';
-import { stageModrinthPack, type ModrinthPackPin } from './servers.js';
+import { stageModrinthPack, type ModrinthPackPin, type PackActor } from './servers.js';
 
 function selection(variables: Record<string, string>): PackSelection {
   const reference = parseModrinthReference(variables['MODRINTH_MODPACK'] ?? '');
@@ -127,7 +127,7 @@ function diskReviewGuard(server: ServerRecord, checkAccess: AccessCheck) {
     const driver = await getDriver(server.nodeId);
     await driver.assertDataMount(server.id);
     signal.throwIfAborted();
-    const held = await prisma.$transaction(async (tx) => {
+    const held = await writeTransaction(async (tx) => {
       const matches = await tx.server.findFirst({
         where: {
           id: server.id,
@@ -222,7 +222,7 @@ export async function changePackVersion(
   input: PinModpackRequest,
   log: FastifyBaseLogger,
   signal: AbortSignal,
-  actorId: string,
+  actor: PackActor,
 ) {
   const { pack, expected } = configuredPack(server, log);
   if (
@@ -254,7 +254,7 @@ export async function changePackVersion(
   }
   if (pin.projectId !== input.projectId)
     throw conflict('The configured project changed. Check for updates again.');
-  await stageModrinthPack(server, pin, log, actorId, signal);
+  const updated = await stageModrinthPack(server, pin, log, actor, signal);
   invalidatePackSummaries(pack.projectRef, pin.projectId);
-  return pin;
+  return { pin, updated };
 }
