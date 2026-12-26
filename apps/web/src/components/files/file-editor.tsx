@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useBeforeUnload, useBlocker, type BlockerFunction } from 'react-router';
+import { Link, useBeforeUnload, useBlocker, type BlockerFunction } from 'react-router';
 import CodeMirror, { EditorView, type Extension } from '@uiw/react-codemirror';
 import { json } from '@codemirror/lang-json';
 import { yaml } from '@codemirror/lang-yaml';
@@ -59,9 +59,13 @@ export interface FileEditorProps {
   /** Called once it is safe to leave — the guard has already run. */
   onClose: () => void;
   canWrite: boolean;
+  /** A file template owned by the blueprint is written again on every start. */
+  replacedOnStart?: boolean;
+  canEditSettings?: boolean;
   className?: string;
 }
 
+const replacementWarning = 'Platter replaces this file on every start.';
 const digest = fileEntrySchema.shape.sha256.unwrap();
 const maxBytes = LIMITS.maxFileEditBytes;
 
@@ -96,7 +100,15 @@ export function FileEditor(props: FileEditorProps) {
   return <EditorSession key={JSON.stringify([props.serverId, props.path])} {...props} />;
 }
 
-function EditorSession({ serverId, path, onClose, canWrite, className }: FileEditorProps) {
+function EditorSession({
+  serverId,
+  path,
+  onClose,
+  canWrite,
+  replacedOnStart,
+  canEditSettings,
+  className,
+}: FileEditorProps) {
   const { resolved } = useTheme();
   const file = useFileContent(serverId, path);
   const write = useWriteFile(serverId);
@@ -282,7 +294,13 @@ function EditorSession({ serverId, path, onClose, canWrite, className }: FileEdi
     path !== fileName ? (
       <p className="font-mono text-caption text-label-secondary wrap-anywhere">{path}</p>
     ) : null;
-  const description = issue ? 'editor-save-hint editor-save-issue' : 'editor-save-hint';
+  const description = [
+    'editor-save-hint',
+    replacedOnStart && 'editor-overwrite',
+    issue && 'editor-save-issue',
+  ]
+    .filter(Boolean)
+    .join(' ');
   const readOnly = !!reason || reloading;
   const extensions = useMemo<Extension[]>(
     () => [
@@ -312,10 +330,14 @@ function EditorSession({ serverId, path, onClose, canWrite, className }: FileEdi
           (oversized
             ? `This draft exceeds the ${formatBytes(maxBytes)} edit limit. Shorten it or upload a file instead.`
             : dirty
-              ? 'Unsaved changes. Most servers read configuration files on restart.'
+              ? replacedOnStart
+                ? 'Unsaved changes.'
+                : 'Unsaved changes. Most servers read configuration files on restart.'
               : conflict
                 ? 'Reload from server to see the current file.'
-                : 'Saved. Changes usually take effect after a restart.'));
+                : replacedOnStart
+                  ? 'Saved.'
+                  : 'Saved. Changes usually take effect after a restart.'));
 
   return (
     <section
@@ -328,6 +350,21 @@ function EditorSession({ serverId, path, onClose, canWrite, className }: FileEdi
         }
       }}
     >
+      {replacedOnStart && base ? (
+        <Alert variant="warning" role="note" className="wrap-anywhere px-[min(0.875rem,4vw)] py-2">
+          <AlertDescription className="flex flex-row flex-wrap items-center gap-x-4 gap-y-1 text-subhead text-label">
+            <span id="editor-overwrite">{replacementWarning}</span>
+            {canEditSettings ? (
+              <Link
+                to={`/servers/${serverId}/settings`}
+                className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
+              >
+                Open Settings
+              </Link>
+            ) : null}
+          </AlertDescription>
+        </Alert>
+      ) : null}
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h3 className="font-sans text-title-3 font-semibold text-label wrap-anywhere">
@@ -471,9 +508,9 @@ function EditorSession({ serverId, path, onClose, canWrite, className }: FileEdi
           if (!open) dismiss();
         }}
       >
-        <AlertDialogContent size="sm">
+        <AlertDialogContent size="sm" className="[--space:min(1.5rem,5vw)]">
           <AlertDialogBody
-            className="flex flex-col gap-3 text-subhead text-label-secondary wrap-anywhere"
+            className="flex flex-col gap-1 text-subhead text-label-secondary wrap-anywhere"
             tabIndex={0}
             aria-label="Unsaved changes"
             role="region"
@@ -485,7 +522,9 @@ function EditorSession({ serverId, path, onClose, canWrite, className }: FileEdi
                   ? 'Reloading file…'
                   : reloadPrompt
                     ? 'Reload from server?'
-                    : `Leave ${fileName} without saving?`}
+                    : replacedOnStart && canSave
+                      ? 'Save edits?'
+                      : `Leave ${fileName} without saving?`}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {write.isPending
@@ -494,10 +533,12 @@ function EditorSession({ serverId, path, onClose, canWrite, className }: FileEdi
                   ? 'Choose Keep editing to cancel the reload and keep your draft.'
                   : reloadPrompt
                     ? 'Reloading replaces your unsaved changes with the current server file.'
-                    : 'Leaving discards your unsaved changes.'}
+                    : replacedOnStart && canSave
+                      ? `${replacementWarning} Discarding loses your draft.`
+                      : 'Leaving discards your unsaved changes.'}
             </AlertDialogDescription>
           </AlertDialogBody>
-          <AlertDialogFooter>
+          <AlertDialogFooter className="py-2 [&>button]:px-2">
             <AlertDialogCancel ref={keepEditing} className={ACTION}>
               Keep editing
             </AlertDialogCancel>

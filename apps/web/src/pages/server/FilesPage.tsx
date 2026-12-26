@@ -91,6 +91,13 @@ export function FilesPage() {
         >
           <FileEditor
             canWrite={canWrite}
+            canEditSettings={!frozen && server.permissions.includes('server.update')}
+            replacedOnStart={
+              blueprint?.key === server.blueprintKey &&
+              blueprint.files.some(
+                (file) => file.overwrite && file.path.replace(/\/{2,}/g, '/') === editing,
+              )
+            }
             key={editing}
             onClose={closeEditor}
             path={editing}
