@@ -141,6 +141,89 @@ it('requires fresh metadata and a deliberate transfer, even for readers without 
   expect(screen.queryByText('Review change')).toBeNull();
 });
 
+const bootAttempt = {
+  state: 'attempted',
+  attemptedAt: '2026-02-03T08:58:00Z',
+  readyAt: null,
+  settingsChanged: false,
+  loader: 'unavailable',
+} as const;
+const bootReady = { ...bootAttempt, state: 'ready', readyAt: '2026-02-03T08:59:00Z' } as const;
+const noBoot = {
+  ...bootAttempt,
+  state: 'unknown',
+  attemptedAt: null,
+  settingsChanged: null,
+} as const;
+
+it.each([
+  [{ ...noBoot, state: 'staged' }, 'Version saved.'],
+  [noBoot, 'No startup record'],
+  [bootAttempt, 'No readiness signal was recorded.'],
+  [{ ...bootReady, loader: 'same' }, 'The running Minecraft and loader versions matched'],
+  [{ ...bootReady, loader: 'different' }, 'differs from the pack.'],
+  [bootReady, 'Couldn’t verify the running loader version.'],
+  [{ ...bootAttempt, settingsChanged: true }, 'Java or memory settings have changed'],
+] as const)('announces current and historical startup details for %s', async (boot, note) => {
+  const { user, lookup, post } = setup({
+    ...server,
+    permissions: ['server.view', 'files.read', 'console.read'],
+  });
+  post.mockResolvedValueOnce({
+    ...clean,
+    boot: { ...boot, raw: 'PRIVATE-DATA' },
+    installerRecord: 'different',
+  });
+  await lookup();
+  start().focus();
+  await user.keyboard('{Enter}');
+  const message = await screen.findByText(/The installer record lists a different/);
+  const report = message.closest('[role=status]');
+  expect(report).toHaveTextContent(note);
+  expect(report).toHaveTextContent(/eligible JARs matched/);
+  expect(report).not.toHaveTextContent(/PRIVATE-DATA/);
+  if (boot.state === 'ready')
+    expect(report?.querySelector('time[datetime="2026-02-03T08:59:00Z"]')).not.toBeNull();
+  if (boot.state === 'attempted')
+    expect(report?.querySelector('time[datetime="2026-02-03T08:58:00Z"]')).not.toBeNull();
+  expect(button('Check again')).toHaveFocus();
+  expect(screen.getByText(/readiness signal cannot tell you/)).toBeVisible();
+});
+
+it('discards loader details and previous file data on loss of console access or a new boot', async () => {
+  const access = {
+    permissions: ['server.view', 'files.read', 'console.read'] as Server['permissions'],
+  };
+  const { user, post, lookup, update } = setup({ ...server, ...access });
+  post.mockResolvedValue({ ...clean, boot: { ...bootReady, loader: 'different' } });
+  await lookup();
+  await user.click(start());
+  await screen.findByText(/differs from the pack/);
+  update({});
+  expect(screen.queryByText(/differs from the pack/)).toBeNull();
+  expect(screen.queryByText(/eligible JARs matched/)).toBeNull();
+  await user.click(start());
+  await screen.findByText(/Minecraft reported ready/);
+  expect(screen.queryByText(/differs from the pack/)).toBeNull();
+  update({ ...access, startedAt: '2026-02-03T09:58:00Z' });
+  expect(screen.queryByText(/eligible JARs matched/)).toBeNull();
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  { ...noBoot, loader: 'same' },
+  { ...bootAttempt, readyAt: bootReady.readyAt },
+  { ...bootReady, readyAt: null },
+  { ...bootReady, readyAt: '2026-01-01T00:00:00Z' },
+])('rejects contradictory boot evidence %s', async (boot) => {
+  const { post, user, lookup } = setup();
+  post.mockResolvedValueOnce({ ...clean, boot });
+  await lookup();
+  await user.click(start());
+  await screen.findByText(/Could not verify server mods/);
+  expect(screen.queryByText(/eligible JARs matched/)).toBeNull();
+});
+
 it.each([
   ['different', 'The installer record lists a different release.'],
   ['missing', 'No installer record found. This can happen before the first start.'],

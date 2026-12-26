@@ -6,6 +6,7 @@ import {
   MAX_PACK_COMPARISON_BYTES,
   modpackFileCheckSchema,
   type CheckModpackFilesRequest,
+  type ModpackBoot,
   type ModpackFileCheck,
   type ModpackVersion,
   type Server,
@@ -25,7 +26,7 @@ export function PackFileCheck({
   projectId,
   returnFocus,
 }: {
-  server: Pick<Server, 'id' | 'status' | 'variables' | 'permissions'>;
+  server: Server;
   current: ModpackVersion | null;
   projectId: string;
   returnFocus: Trigger;
@@ -66,10 +67,22 @@ export function PackFileCheck({
   if (current.fileChecksAvailable === false)
     return <p className="max-w-prose text-subhead text-label-secondary">{missingFileMetadata}</p>;
 
-  // Do not retain results across servers, restarts, permission changes or a new lookup.
+  // A disabled query can still return cached data on mount. Give it the
+  // same boundaries as the visible report, including loss of console access.
+  const context = JSON.stringify([
+    server.status,
+    server.startedAt,
+    server.containerId,
+    server.permissions.includes('console.read'),
+    server.limits.memoryMb,
+    server.variables.JAVA_VERSION,
+    server.variables.MEMORY,
+  ]);
   return (
     <Check
-      key={JSON.stringify([server.id, server.status, input.data])}
+      key={JSON.stringify([server.id, context, input.data])}
+      context={context}
+      compareLoader={server.status === 'running' && server.permissions.includes('console.read')}
       serverId={server.id}
       input={input.data}
       returnFocus={returnFocus}
@@ -83,6 +96,49 @@ const installerNotes = {
   missing: 'No installer record found. This can happen before the first start.',
   unavailable: 'Couldn’t read the installer record.',
 } satisfies Record<NonNullable<ModpackFileCheck['installerRecord']>, string>;
+
+function BootNote({ boot, compareLoader }: { boot: ModpackBoot; compareLoader: boolean }) {
+  const when = (time: string | null) =>
+    time ? <time dateTime={time}>{new Date(time).toLocaleString()}</time> : null;
+  return (
+    <span className="mt-1 block">
+      {boot.state === 'staged' ? (
+        <>Version saved. Platter has not tried to start it since you saved it.</>
+      ) : boot.state === 'attempted' ? (
+        <>
+          Platter tried to start this version at {when(boot.attemptedAt)}. No readiness signal was
+          recorded. Check the startup log.
+        </>
+      ) : boot.state === 'ready' ? (
+        <>
+          Minecraft reported ready at {when(boot.readyAt)} on the last recorded start for this
+          version.
+        </>
+      ) : (
+        <>No startup record for this version. Check the latest startup log.</>
+      )}
+      {boot.settingsChanged ? (
+        <span className="block font-medium">
+          Java or memory settings have changed since that attempt. Review them before restarting.
+        </span>
+      ) : null}
+      {boot.state === 'ready' && compareLoader ? (
+        boot.loader === 'different' ? (
+          <span className="block font-medium text-danger">
+            The running Minecraft or loader version differs from the pack. Check the startup log and
+            pack requirements before players join.
+          </span>
+        ) : boot.loader === 'same' ? (
+          <span className="block">
+            The running Minecraft and loader versions matched the pack at this check.
+          </span>
+        ) : (
+          <span className="block">Couldn’t verify the running loader version.</span>
+        )
+      ) : null}
+    </span>
+  );
+}
 
 function summary(data: ModpackFileCheck) {
   if (!data.expected) return 'No eligible JARs to check.';
@@ -149,14 +205,18 @@ function problem(error: unknown) {
 function Check({
   serverId,
   input,
+  context,
+  compareLoader,
   returnFocus,
 }: {
   serverId: string;
+  context: string;
+  compareLoader: boolean;
   input: CheckModpackFilesRequest;
   returnFocus: Trigger;
 }) {
   const client = useQueryClient();
-  const key = [...queryKeys.servers.modpack(serverId), 'check-files', input] as const;
+  const key = [...queryKeys.servers.modpack(serverId), 'check-files', input, context] as const;
   // Explicit POST only. Never poll, auto-retry or retain disk paths after leaving.
   const check = useQuery({
     queryKey: key,
@@ -255,6 +315,7 @@ function Check({
                 <time className="text-label-secondary" dateTime={data.checkedAt}>
                   Checked {new Date(data.checkedAt).toLocaleString()}.
                 </time>
+                {data.boot ? <BootNote boot={data.boot} compareLoader={compareLoader} /> : null}
               </>
             ) : null}
           </p>
@@ -289,8 +350,10 @@ function Check({
             {data.installerRecord === 'same' || data.installerRecord === 'different'
               ? 'The record can be edited without changing any JARs. '
               : null}
-            The server image may skip incompatible mods. This check cannot confirm that the pack
-            installed or started.
+            The server image may skip incompatible mods.{' '}
+            {data.boot
+              ? 'A readiness signal cannot tell you which mods loaded.'
+              : 'This check cannot confirm that the pack installed or started.'}
           </p>
           <Report data={data} />
         </>

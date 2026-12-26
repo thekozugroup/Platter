@@ -274,14 +274,27 @@ export const excludedModpackFilesSchema = z.object({
 
 /** The most recent panel boot recorded for this pin. Only the loader
  * comparison refers to the currently running game. */
-export const modpackBootSchema = z.object({
-  state: z.enum(['staged', 'attempted', 'ready', 'unknown']),
-  attemptedAt: isoDateSchema.nullable(),
-  readyAt: isoDateSchema.nullable(),
-  /** Compared with the attempted Java choice, heap override and memory limit. */
-  settingsChanged: z.boolean().nullable(),
-  loader: z.enum(['same', 'different', 'unavailable']),
-});
+export const modpackBootSchema = z
+  .object({
+    state: z.enum(['staged', 'attempted', 'ready', 'unknown']),
+    attemptedAt: isoDateSchema.nullable(),
+    readyAt: isoDateSchema.nullable(),
+    /** Compared with the attempted Java choice, heap override and memory limit. */
+    settingsChanged: z.boolean().nullable(),
+    loader: z.enum(['same', 'different', 'unavailable']),
+  })
+  .refine((boot) => {
+    if (boot.state === 'staged' || boot.state === 'unknown')
+      return (
+        boot.attemptedAt === null &&
+        boot.readyAt === null &&
+        boot.settingsChanged === null &&
+        boot.loader === 'unavailable'
+      );
+    if (!boot.attemptedAt || boot.settingsChanged === null) return false;
+    if (boot.state === 'attempted') return boot.readyAt === null && boot.loader === 'unavailable';
+    return !!boot.readyAt && Date.parse(boot.readyAt) >= Date.parse(boot.attemptedAt);
+  }, 'Inconsistent startup record.');
 export type ModpackBoot = z.infer<typeof modpackBootSchema>;
 
 export const modpackFileCheckSchema = z.object({

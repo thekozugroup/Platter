@@ -220,6 +220,25 @@ configuration. An absent record is common before the first install. The
 record can change independently of the files and cannot confirm a successful
 start.
 
+**Read the startup record separately.** A matching installer record shows
+which release the installer wrote down. A startup record shows what Platter
+observed the last time it tried to run that pin.
+
+| Report                   | What to check                                                                                                                  |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| Version saved            | Platter has not tried this pin since you saved it. Check your backup before starting.                                          |
+| Tried to start           | The start request was recorded. Look for a startup error or an unfinished install in the console.                              |
+| Minecraft reported ready | A startup message or Minecraft health probe indicated readiness at the time shown. Check the current server status separately. |
+| No startup record        | An older version of Platter, a restore or a reinstall can leave no usable record. Check the startup log.                       |
+
+When the report says the Java or memory settings changed, compare your Java
+choice, heap override and server memory limit before restarting. With
+`console.read`, you may also see whether Minecraft and the loader match
+the pack on the same running boot. If they differ, check the pack’s
+requirements before players join. An unavailable check means that Platter
+couldn’t confirm a version from that boot. Some launchers omit this information.
+Readiness alone cannot confirm which mods actually loaded.
+
 Platter downloads the configured `.mrpack` archive and compares the required
 server JARs in its index with files directly inside `mods/`. The report shows
 how many matched, when Platter checked them and up to 30 paths per issue.
@@ -352,6 +371,14 @@ installer's recorded release ID with the saved pin. Platter reads at most
 1 MiB of installer metadata and returns no contents from the record. A
 read error or a change during the scan leaves this field unavailable. An
 empty JAR plan still has `complete: false`.
+
+`boot` is optional for older panels. Its `state` is `staged`, `attempted`,
+`ready` or `unknown`. `attemptedAt` and `readyAt` are UTC timestamps when
+Platter recorded those events. `settingsChanged` compares Java and memory
+settings against that attempt. Missing timestamps and comparisons are
+`null`. The `loader` comparison is `same`, `different` or `unavailable`.
+Platter checks console permissions again after inspecting the live container.
+The response includes no raw log text or container IDs.
 
 Staging checks the expected previous version, current settings and actual
 container state. Platter rechecks the account and server grants in the
