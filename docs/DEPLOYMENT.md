@@ -60,6 +60,14 @@ address advertised to **players** on the initial node. Forward the allocated gam
 ports separately. For an existing node, edit its saved host and port range in the
 panel. Keep registration closed unless you intend to allow new accounts.
 
+### Install a published image
+
+For a published release, use the two commands in that release's **Fresh
+installation** section. Each new release pairs `install.sh` from the verified
+commit with the tested image by its `sha256` digest. Keep them together when
+installing an older release or a prerelease. A digest stays fixed when a tag
+moves. The script still needs Docker and access to the host's data directory.
+
 ### Check the installation
 
 From the directory containing the **generated** Compose file, run the following.
@@ -76,6 +84,23 @@ Wait for `"ok":true`. A slow Docker daemon can still be checking the data mount
 when the API begins answering requests. A failed or pending check keeps the node
 out of service until it succeeds. If a game sees a different world, stop and
 verify the mounts before editing files, updating a pack or making further backups.
+
+### How the installer identifies your data
+
+The installer records `PLATTER_STORAGE_ID` in `.env` and a matching hidden
+`.platter-store.*` file in the data directory. On every managed startup,
+including after a host reboot, the container checks that marker and the database
+**before** running migrations. A custom `DATABASE_URL` must be a plain, absolute
+`file:` path inside the same data directory. Avoid symlinks, URL escapes,
+query strings and fragments. Manual Compose installations without a storage ID
+retain their own initialization procedure.
+
+Use an empty data directory on first install. If preparation stops before
+writing `.env`, running the same command again can resume an untouched private
+marker and an empty database. If verification fails, stop and check the mount,
+the original `.env` and the database together. Restore the whole set from a
+consistent copy if necessary. Creating a new marker or an empty database can
+hide the installation you meant to recover.
 
 ## Install with Docker Compose
 
@@ -404,6 +429,12 @@ installer from the same checkout, with the same `--dir` if you specified one.
 git pull --ff-only
 sh ./install.sh --build --yes
 ```
+
+For an installer-managed release image, first set `PLATTER_IMAGE` in the
+installation's `.env` to the new digest from the release notes. Run the matching
+installer with the original `--dir`. Passing `--image` alone leaves the existing
+image selection in place. Older images may lack the required storage checks.
+Keep the previous installer with its image and data snapshot for rollback.
 
 The installer keeps existing settings. Review local changes to generated Compose
 files before upgrading. For a manual build, run `docker compose up -d --build`

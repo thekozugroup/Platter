@@ -17,13 +17,22 @@ and start the game.
    `https://modrinth.com/modpack/<project>/version/<version>` opens that release
    when it can be identified unambiguously.
 4. Review the Minecraft version, loader, release channel and Java requirement.
-   Open the Modrinth listing to review the author, dependencies and instructions.
+   Check the **Java heap** against the author's server instructions. Platter
+   reserves room for threads, native buffers and the rest of the JVM. For
+   example, a 4 GiB container gets a 3,276 MiB heap by default. A pack that
+   needs a 4 GiB _heap_ will need a larger container. To override automatic
+   sizing, enter a whole number with `K`, `M` or `G`, such as `3G`. Choose
+   more than 2 MiB and less than the container limit. Java can round the heap
+   up, so leave space for native allocations too. Legacy values without a unit
+   count as bytes. They stay unchanged when you edit unrelated settings.
    Choose **Stable** unless you explicitly want a beta or alpha.
 5. Read the [Minecraft EULA](https://aka.ms/MinecraftEULA). If you agree, check the
    box yourself. Review the remaining settings, then select **Create server**.
 6. Watch **Console** during the first start. The game image downloads the pack
    and its dependencies. Once the game finishes starting, join with a client on
-   the same pack release.
+   the same pack release. A long download can keep the server in **Starting**.
+   After five minutes Platter logs a reminder and continues to watch for
+   Minecraft's ready message or a successful Minecraft health check.
 
 The server stores Modrinth's project and version IDs. A later Modrinth release
 does not silently replace that pin. The game image installs the pack from its
@@ -42,8 +51,10 @@ selection. It cannot guarantee the contents or safety of third-party code.
 - Platter matches Java to the pack's Minecraft version. The defaults are Java 8
   through Minecraft 1.16, Java 16 for 1.17, Java 17 for 1.18 through 1.20.4,
   Java 21 for 1.20.5 through 1.21, and Java 25 from 26.1. For releases that
-  allow a choice, follow the pack author's recommendation. Java 16 is no longer
-  receiving security updates.
+  allow a choice, follow the pack author's recommendation. The
+  [bundled Java 8 build](https://github.com/itzg/docker-minecraft-server/blob/2026.8.0/.github/workflows/build.yml#L91-L117)
+  lacks recent security fixes. Java 16 no longer receives updates. Prefer a
+  newer Minecraft release when the pack supports one.
 - Weekly snapshots such as `24w14a` lack a reliable Java mapping. The pack
   picker supports numbered releases and their numbered `-pre` and `-rc` builds.
 - The selector lists up to 200 compatible builds. An exact version link can reach
@@ -74,15 +85,31 @@ before allowing the pin. Creating a backup never approves a version change.
 
 ## Recover from a broken update
 
-Stop the server. Preserve the current files before attempting recovery. Restore a
-known-good backup, then select the previous pack release in **Mods** and pin it
-before starting again. A server backup contains files. The panel stores its
-configured pack version separately in SQLite.
+1. **Stop the server and back up its current files.** Keep a separate copy of
+   any new worlds or player progress. Check free space for the staged restore.
+2. In **Backups**, match the archive name, date and **Configured at backup**
+   IDs. These are the settings at backup time. If the server had not started
+   since a previous pin, its files could still belong to an older release.
+3. Select **Restore** and choose how to handle files added after the backup.
+   The default merge keeps those files. It can leave two versions of a mod
+   together. For an exact rollback, select **Replace all server files**, then
+   **Replace files and restore**. This deletes everything outside the archive,
+   including files excluded by backup rules.
+4. Check **Last restored** on that archive. This records confirmed file
+   restores, including after you leave the page. Older restores may have no
+   timestamp. The server stays stopped and keeps its current pack setting.
+5. If the old pin differs, follow **Review pack version** on the archive and
+   select **Check backup version**. Compare the exact release, loader and
+   Minecraft version. Select **Review change**, then **Pin version**. Platter
+   never substitutes a newer release for the archived ID.
+6. Check the files, start the server and read the console. Join with a
+   matching client before inviting players back.
 
-The default restore keeps unrelated files added after the backup. If the new pack
-added incompatible mods, you may need **Replace all server files** to return to the
-exact archived tree. This removes files absent from the backup, including new
-worlds. Verify the selected backup and available disk space first.
+The shortcut requires the same pack project, a completed backup, a different
+saved pin and permission to read and restore backups and to change the pack.
+If the archive predates pack tracking, use **Mods → Find a specific version**
+with a known release ID. If that release is no longer available, keep the
+server stopped while you check the author's recovery instructions.
 
 For a change of loader, game version or pack project, create a separate server,
 test a copy of the world there and follow the pack author's migration instructions.

@@ -76,7 +76,20 @@ header followed by raw file bytes. Uploads use length-prefixed chunks of up
 to 1 MiB. The API sends a final zero-length marker only after a complete
 transfer. The Rust worker requires the marker and end of input before publishing
 the staged file. Slow transfers have their own limits, separate from the jobs
-that prepare configuration files at startup.
+that prepare configuration files at startup. Mod installations use separate
+bounded queues so a slow browser download cannot block recovery of a JAR.
+
+The editor submits the SHA-256 revision it originally read. A conditional
+save rechecks the bytes and the original file identity before publication.
+The browser keeps an unsaved draft until the operator explicitly reloads.
+The text limit is 5 MiB in UTF-8, with smaller conditional limits for
+`server.properties` (256 KiB) and `.platter/mods.json` (2 MiB).
+Multipart uploads have a separate size limit.
+
+For Minecraft, a roster request reads only the files needed by the current
+view. Rust projects role and ban information from bounded JSON arrays. A
+missing file before first boot means no entries. An unreadable or malformed
+file fails the view so stale privileges are never inferred from an empty list.
 
 ### Publication and recovery
 
@@ -86,7 +99,9 @@ that prepare configuration files at startup.
 - A restore checks the recorded digest before stopping a live game. The worker
   checks the archive again as it stages files beside the server directory.
   It publishes a completed tree with a same-filesystem exchange on supported
-  systems. A failed preflight leaves the original tree in place.
+  systems. A failed preflight leaves the original tree in place. On confirmed
+  publication, Platter records the archive's last restore time. An older
+  archive can also carry a project and release pin for a separate review.
 - Manual extraction rejects links and existing destination files. A new folder
   can be published with a single rename. An existing directory may require
   several moves. A crash can interrupt that merge.

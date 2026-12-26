@@ -394,32 +394,54 @@ Of those three identities, the key is the one you can revoke.
 
 ## The mod supply chain
 
-A mod jar is arbitrary code the game will execute with the container's privileges. Platter treats
-the download path as a supply-chain boundary rather than a file copy.
+A mod JAR executes with the game container's privileges. A checksum
+identifies downloaded bytes. It cannot establish that a mod is safe. Review
+the author and dependencies before approving a change.
 
-### Before a byte is written
+### Individual mods and plugins
 
-From [`mods/install.ts`](../apps/api/src/mods/install.ts):
+The [installer](../apps/api/src/mods/install.ts) checks HTTPS, credentials,
+port and host on the first URL and every redirect. Modrinth files must come
+from `cdn.modrinth.com`. CurseForge downloads use `edge.forgecdn.net`,
+`mediafilez.forgecdn.net` or `media.forgecdn.net`.
 
-1. **HTTPS only, from an allowlist of hosts per source.** Modrinth downloads must come from
-   `cdn.modrinth.com`; CurseForge from `edge.forgecdn.net`, `mediafilez.forgecdn.net` or
-   `media.forgecdn.net`. This is the control that makes the rest meaningful — without it the
-   installer fetches whatever host the API response names, and the API response is exactly what an
-   attacker upstream or on the network path would forge.
-2. **A published checksum is required.** No checksum, no install:
-   ```
-   modrinth did not publish a checksum for some-mod-1.0.jar, so Platter cannot verify it.
-   ```
-   Refusing is the only honest option. Nothing to verify against means nothing to trust.
-3. **The body is hashed while it streams** and compared against the published digest **before**
-   the file moves into place. An unverified jar never exists at a path the game will scan.
-4. **The staging file lives in the destination directory**, so the final step is a rename on the
-   same filesystem — atomic. The game never sees a half-written jar.
-5. **The transfer is capped** at 256 MiB, so a hostile `Content-Length` (or none at all) cannot
-   fill the node's disk.
-6. **The filename is validated, not sanitised.** A name from a third-party API that is not a plain
-   basename is rejected outright — quietly rewriting `../../etc/cron.d/x` into something safe would
-   hide the fact that a provider handed you a traversal.
+The [Rust worker](../crates/platter-storage/src/storage/jar.rs) accepts
+plain JAR filenames directly under `mods` or `plugins`. It stages files
+outside the game's bind mount, limits each to 256 MiB, matches a declared
+positive size and checks every supplied digest before publication. A missing
+size is allowed. A missing checksum is refused. SHA-1 support is for legacy
+provider metadata. Prefer a release with a published SHA-512 digest.
+
+Platter records each installation in `.platter/mods.json`. A retry verifies
+existing dependencies against the provider, the manifest and the actual files.
+An update or removal stops if a local edit changed a tracked JAR. If you edit
+the manifest by hand, preserve its structure and ensure each project and path
+has a single owner. Take a backup first.
+
+### Recovering an interrupted change
+
+A JAR and its manifest are separate files. On a confirmed manifest failure,
+Platter tries to undo the JAR change without replacing newer edits. If it
+cannot confirm which write succeeded, it keeps the recovery files and
+reports the problem. A sudden shutdown can also leave temporary directories.
+
+1. Keep the affected game stopped. Save an independent copy of the game files,
+   the manifest and any retained directories in the parent `servers` folder.
+2. In a `.platter-jar-*` folder, `operation.json` identifies the server,
+   relative filenames and expected digests when available. A staged
+   `mods/` or `plugins/` copy may contain the previous JAR. A worker
+   interrupted during removal may instead leave a single file named `file`.
+3. Compare checksums with the manifest and a known backup. A
+   `.platter-write-*` folder can contain unfinished data or a displaced file.
+   Directory names alone do not establish which version to use.
+4. Restore a consistent set of files before startup. Check for duplicate
+   versions of the same project. Only discard retained copies after a
+   successful recovery.
+
+A **Modrinth modpack** follows a separate path. Platter verifies the selected
+release metadata and pins its ID. The Minecraft image downloads and installs
+the pack on start. See [pack recovery](MODRINTH.md#recover-from-a-broken-update)
+for the difference between a file restore and a version change.
 
 ### The human approval gate
 
