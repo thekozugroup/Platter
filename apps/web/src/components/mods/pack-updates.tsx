@@ -23,7 +23,14 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
-import { useModpackVersions, usePinModpack, useServerModpack } from '@/hooks';
+import {
+  isBackupActive,
+  useBackups,
+  useCreateBackup,
+  useModpackVersions,
+  usePinModpack,
+  useServerModpack,
+} from '@/hooks';
 import { errorMessage } from '@/lib/api-client';
 
 function comparison(detail: ModpackDetail, pinned: boolean) {
@@ -37,13 +44,73 @@ function comparison(detail: ModpackDetail, pinned: boolean) {
   return 'No newer stable release matches this Minecraft version and loader.';
 }
 
+/** Only a backup requested in this review can count as its completed backup. */
+function useReviewBackup(server: Server, reviewing: boolean) {
+  const permitted =
+    server.permissions.includes('backups.create') && server.permissions.includes('backups.read');
+  const list = useBackups(server.id, { enabled: reviewing && permitted, pollActive: true });
+  const create = useCreateBackup(server.id);
+  const rows = list.data?.data ?? [];
+  const requested = create.data && rows.find((row) => row.id === create.data.id);
+  const active = rows.find(isBackupActive);
+  const busy = create.isPending || !!active;
+  const failed =
+    create.isError || requested?.status === 'failed' || (create.isSuccess && !requested);
+  const completed = requested?.status === 'completed';
+  const blocked = permitted
+    ? busy || (!create.isIdle && (!completed || list.isError)) || list.isPending
+    : !create.isIdle;
+
+  function takeBackup() {
+    if (!permitted || !list.isSuccess || list.isFetching || busy || completed) return;
+    create.mutate({ name: 'Before a Modrinth pack change', locked: false, ignore: [] });
+  }
+
+  let message = '';
+  if (!permitted) {
+    if (blocked) message = 'Ask an operator with backup access to verify the backup.';
+  } else if (list.isError) message = 'Could not check the backup status.';
+  else if (list.isPending) message = 'Checking backups…';
+  else if (busy)
+    message =
+      active?.status === 'restoring'
+        ? 'A restore is in progress. Wait until it finishes.'
+        : 'A backup is in progress. Wait until it finishes.';
+  else if (create.isError) message = `Could not start the backup. ${errorMessage(create.error)}`;
+  else if (failed)
+    message = requested
+      ? 'The backup failed. Try taking another backup.'
+      : 'The requested backup is missing. Take another backup.';
+  else if (completed)
+    message = `Backup completed ${new Date(requested.completedAt ?? requested.createdAt).toLocaleString()}.`;
+
+  return {
+    blocked,
+    starting: create.isPending,
+    message,
+    takeBackup,
+    failed,
+    list,
+    showAction: permitted && (!completed || list.isError),
+    disabled: !list.isSuccess || list.isFetching || busy || completed,
+    reset: create.reset,
+  };
+}
+
 export function PackUpdates({ server }: { server: Server }) {
   const artwork = useServerModpack(server.id);
   const check = useModpackVersions(server);
   const pin = usePinModpack(server);
   const [targetId, setTargetId] = useState<string | null>(null);
   const [review, setReview] = useState(false);
+  const backup = useReviewBackup(server, review);
   const checkButton = useRef<HTMLButtonElement>(null);
+  const backupStatus = useRef<HTMLParagraphElement>(null);
+  // Focus after the mutation has rendered its status and disabled the launch button.
+  useEffect(() => {
+    if (backup.starting) backupStatus.current?.focus();
+  }, [backup.starting]);
+
   const { MODRINTH_MODPACK, MODRINTH_VERSION, VERSION, MODRINTH_LOADER } = server.variables;
   const detail = check.isSuccess && !check.isFetching ? check.data : null;
   const project = detail?.project ?? artwork.data?.modpack;
@@ -93,11 +160,15 @@ export function PackUpdates({ server }: { server: Server }) {
   }
 
   function save() {
-    if (!detail || !version || !loader || blocker || !canPin || pin.isPending) return;
+    if (!detail || !version || !loader || blocker || backup.blocked || !canPin || pin.isPending)
+      return;
     pin.mutate(
       { projectId: detail.project.id, versionId: version.id, gameVersion, loader },
       {
-        onSuccess: () => setTargetId(null),
+        onSuccess: () => {
+          setTargetId(null);
+          backup.reset();
+        },
         onSettled: () => {
           setReview(false);
           requestAnimationFrame(() => checkButton.current?.focus());
@@ -196,7 +267,9 @@ export function PackUpdates({ server }: { server: Server }) {
                 <AlertDialog
                   open={review}
                   onOpenChange={({ open }) => {
-                    if (!pin.isPending) setReview(open);
+                    if (pin.isPending) return;
+                    if (!open && backup.failed) backup.reset();
+                    setReview(open);
                   }}
                 >
                   <AlertDialogTrigger asChild>
@@ -249,6 +322,42 @@ export function PackUpdates({ server }: { server: Server }) {
                             {requiresJava25(gameVersion) ? ' · Java 25 required' : ''}
                           </p>
                         </div>
+                        <div className="flex flex-col items-start gap-2">
+                          <p>
+                            Backups save files only. To roll back, restore the backup and pin the
+                            previous pack version before starting the server.
+                          </p>
+                          <p
+                            id="backup-status"
+                            role="status"
+                            ref={backupStatus}
+                            tabIndex={-1}
+                            className="empty:hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                          >
+                            {backup.message}
+                          </p>
+                          {backup.showAction ? (
+                            backup.list.isError ? (
+                              <PageAction
+                                className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
+                                variant="outline"
+                                disabled={backup.list.isFetching}
+                                onClick={() => void backup.list.refetch()}
+                              >
+                                Check backup status
+                              </PageAction>
+                            ) : (
+                              <PageAction
+                                className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
+                                variant="outline"
+                                disabled={!!blocker || pin.isPending || backup.disabled}
+                                onClick={backup.takeBackup}
+                              >
+                                {backup.failed ? 'Retry backup' : 'Take a backup'}
+                              </PageAction>
+                            )
+                          ) : null}
+                        </div>
                         {blocker ? <p role="alert">{blocker}</p> : null}
                       </div>
                     </AlertDialogBody>
@@ -258,7 +367,8 @@ export function PackUpdates({ server }: { server: Server }) {
                       </AlertDialogCancel>
                       <AlertDialogAction
                         className={pageActionClass}
-                        disabled={!!blocker || pin.isPending}
+                        disabled={!!blocker || backup.blocked || pin.isPending}
+                        aria-describedby={backup.blocked ? 'backup-status' : undefined}
                         isLoading={pin.isPending}
                         onClick={save}
                       >

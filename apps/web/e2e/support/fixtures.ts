@@ -1,4 +1,5 @@
-import type { Server } from '@platter/shared';
+import { createHash } from 'node:crypto';
+import type { Backup, Server } from '@platter/shared';
 import {
   expect,
   request as playwrightRequest,
@@ -161,6 +162,39 @@ export class PlatterApi {
       throw new Error(`create server failed: ${response.status()} ${await response.text()}`);
     }
     return ((await response.json()) as { id: string }).id;
+  }
+
+  async writeNote(serverId: string, content: string) {
+    const response = await this.http.put(`/api/v1/servers/${serverId}/files/content`, {
+      headers: this.headers,
+      data: { path: 'travel-notes.txt', content },
+    });
+    expect(response.ok(), 'write a small world note').toBe(true);
+  }
+
+  async readNote(serverId: string) {
+    const response = await this.http.get(`/api/v1/servers/${serverId}/files/content`, {
+      headers: this.headers,
+      params: { path: 'travel-notes.txt' },
+    });
+    expect(response.ok(), 'read the restored note').toBe(true);
+    return ((await response.json()) as { content: string }).content;
+  }
+
+  async verifySingleBackup(serverId: string) {
+    const path = `/api/v1/servers/${serverId}/backups`;
+    const list = await this.http.get(path, { headers: this.headers });
+    expect(list.ok()).toBe(true);
+    const { data } = (await list.json()) as { data: Backup[] };
+    expect(data).toHaveLength(1);
+    const backup = data[0]!;
+    expect(backup.status).toBe('completed');
+    const archive = await this.http.get(`${path}/${backup.id}/download`, { headers: this.headers });
+    expect(archive.ok()).toBe(true);
+    const bytes = await archive.body();
+    expect(bytes.length).toBe(backup.sizeBytes);
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(backup.checksum);
+    return backup.id;
   }
 
   /** A separate authenticated request proves a staged pin reached storage. */

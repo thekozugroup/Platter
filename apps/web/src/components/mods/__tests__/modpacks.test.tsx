@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ModpackDetail, ModpackVersion, Server } from '@platter/shared';
+import type { Backup, ModpackDetail, ModpackVersion, Server } from '@platter/shared';
 import { PackPicker, type PackChoice } from '@/components/mods/pack-picker';
 import { PackUpdates } from '@/components/mods/pack-updates';
 import { api, ApiError } from '@/lib/api-client';
@@ -86,10 +86,10 @@ function Picker() {
 }
 
 // Follow the same cache key as the server page after the API stages a pin.
-function LiveReview() {
+function LiveReview({ initial = server }: { initial?: Server }) {
   const { data } = useQuery({
     queryKey: queryKeys.servers.detail(server.id),
-    initialData: server,
+    initialData: initial,
     enabled: false,
   });
   return <PackUpdates server={data} />;
@@ -382,5 +382,180 @@ describe('Modrinth version review', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('The pin changed.');
     expect(screen.queryByText(/Version pinned/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Review update' })).toBeNull();
+  });
+});
+
+describe('Backups during a pack review', () => {
+  const owner = {
+    ...server,
+    permissions: [...server.permissions, 'backups.read', 'backups.create'],
+  } satisfies Server;
+  const archive = {
+    id: 'bkp_1',
+    serverId: server.id,
+    name: 'Before a Modrinth pack change',
+    status: 'pending',
+    sizeBytes: null,
+    checksum: null,
+    automatic: false,
+    locked: false,
+    error: null,
+    createdById: null,
+    createdAt: current.datePublished,
+    completedAt: null,
+  } satisfies Backup;
+  const route = '/servers/srv_1/backups';
+  const review = () => screen.findByRole('button', { name: 'Review update' });
+  const take = () => screen.findByRole('button', { name: 'Take a backup' });
+  const pin = () => screen.getByRole('button', { name: 'Pin version' });
+  const key = queryKeys.backups.all(server.id);
+  const setup = async (actor: Server = owner, existing: Backup[] = []) => {
+    const result = renderWithApi(<LiveReview initial={actor} />);
+    const { user, get, post } = result;
+    const rows = [...existing];
+    get.mockImplementation(async (path) => (path === route ? { data: [...rows] } : detail));
+    post.mockImplementation(async (path) => {
+      if (path !== route)
+        return { ...server, variables: { ...server.variables, MODRINTH_VERSION: update.id } };
+      const backup = { ...archive, id: 'bkp_' + (rows.length + 1) };
+      rows.unshift(backup);
+      return backup;
+    });
+    await user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+    const trigger = await review();
+    expect(get.mock.calls.some(([path]) => path === route)).toBe(false);
+    await user.click(trigger);
+    await screen.findByRole('alertdialog');
+    expect(post).not.toHaveBeenCalled();
+    return { ...result, rows };
+  };
+
+  it.each(['backups.read', 'backups.create'] as const)(
+    'does not load or offer backups with only %s',
+    async (grant) => {
+      const { get } = await setup({ ...server, permissions: [...server.permissions, grant] });
+      expect(get.mock.calls.some(([path]) => path === route)).toBe(false);
+      expect(screen.queryByRole('button', { name: 'Take a backup' })).toBeNull();
+      expect(pin()).toBeEnabled();
+    },
+  );
+
+  it('does not require an optional backup or start one on pin', async () => {
+    const { user, post } = await setup();
+    expect(await take()).toBeEnabled();
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(/pin the previous pack version/);
+    await user.click(pin());
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/servers/srv_1/modpack/version',
+      expect.objectContaining({ versionId: update.id }),
+    );
+  });
+
+  it('moves keyboard focus to the status while the request is pending', async () => {
+    const { user, post, rows } = await setup();
+    let finish!: (backup: Backup) => void;
+    post.mockReturnValueOnce(
+      new Promise<Backup>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    (await take()).focus();
+    await user.keyboard('{Enter}{Enter}');
+    expect(await screen.findByText(/backup is in progress/)).toHaveFocus();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(pin()).toBeDisabled();
+    const completed = {
+      ...archive,
+      status: 'completed',
+      completedAt: update.datePublished,
+    } as const;
+    rows.push(completed);
+    finish(completed);
+    expect(await screen.findByText(/Backup completed/)).toHaveFocus();
+  });
+
+  it('keeps one pending backup across Cancel and checks its own ID before letting the user pin', async () => {
+    const { user, post, get, rows, client } = await setup(owner, [
+      { ...archive, id: 'bkp_existing', status: 'completed' },
+    ]);
+    await user.dblClick(await take());
+    expect(post).toHaveBeenCalledExactlyOnceWith(route, {
+      name: archive.name,
+      ignore: [],
+      locked: false,
+    });
+    expect(pin()).toBeDisabled();
+    expect(await take()).toBeDisabled();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    const calls = get.mock.calls.length;
+    await client.invalidateQueries({ queryKey: key });
+    expect(get).toHaveBeenCalledTimes(calls);
+    await user.click(await review());
+    expect(await take()).toBeDisabled();
+    expect(pin()).toBeDisabled();
+    rows[0] = { ...rows[0]!, status: 'completed', completedAt: update.datePublished };
+    await client.invalidateQueries({ queryKey: key });
+    expect(await screen.findByText(/Backup completed/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Take a backup' })).toBeNull();
+    expect(pin()).toBeEnabled();
+    expect(post).toHaveBeenCalledTimes(1);
+    await user.click(pin());
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks pinning on backup failure until an explicit retry completes', async () => {
+    const { user, post, rows, client } = await setup();
+    await user.click(await take());
+    rows[0] = { ...rows[0]!, status: 'failed' };
+    await client.invalidateQueries({ queryKey: key });
+    const retry = await screen.findByRole('button', { name: 'Retry backup' });
+    expect(pin()).toBeDisabled();
+    expect(post).toHaveBeenCalledTimes(1);
+    await user.click(retry);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(pin()).toBeDisabled();
+    rows[0] = { ...rows[0]!, status: 'completed', completedAt: update.datePublished };
+    await client.invalidateQueries({ queryKey: key });
+    expect(await screen.findByText(/Backup completed/)).toBeInTheDocument();
+    expect(pin()).toBeEnabled();
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses to start a second archive while another backup is running', async () => {
+    const { post } = await setup(owner, [{ ...archive, status: 'running' }]);
+    expect(await take()).toBeDisabled();
+    expect(pin()).toBeDisabled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('stops polling and keeps the pin blocked if backup access is revoked mid-archive', async () => {
+    const { user, client, get, post } = await setup();
+    await user.click(await take());
+    await screen.findByText(/backup is in progress/);
+    client.setQueryData(queryKeys.servers.detail(server.id), server);
+    expect(await screen.findByText(/operator with backup access/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Take a backup' })).toBeNull();
+    expect(pin()).toBeDisabled();
+    const requests = get.mock.calls.length;
+    await client.invalidateQueries({ queryKey: key });
+    expect(get).toHaveBeenCalledTimes(requests);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not report an archive as ready on a failed or missing status check', async () => {
+    const { user, rows, client, get, post } = await setup();
+    await user.click(await take());
+    await screen.findByText(/backup is in progress/);
+    get.mockRejectedValueOnce(new Error('Status unavailable'));
+    await client.invalidateQueries({ queryKey: key });
+    const recheck = await screen.findByRole('button', { name: 'Check backup status' });
+    expect(pin()).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Retry backup' })).toBeNull();
+    rows.length = 0;
+    await user.click(recheck);
+    expect(await screen.findByText(/backup is missing/)).toBeInTheDocument();
+    expect(pin()).toBeDisabled();
+    expect(post).toHaveBeenCalledTimes(1);
   });
 });

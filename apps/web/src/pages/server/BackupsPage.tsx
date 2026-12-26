@@ -159,8 +159,8 @@ export function BackupsPage() {
         <div className="flex flex-col gap-1">
           <h2 className={SECTION_HEADING}>Backups</h2>
           <p className="max-w-prose text-subhead text-label-secondary">
-            A backup is a compressed archive of the whole data volume, taken while the server keeps
-            running. Restoring one stops the server first.
+            Backups include game files. Stop the server for the most consistent copy. Restoring
+            files leaves the configured pack version and panel settings unchanged.
           </p>
         </div>
 
@@ -313,16 +313,19 @@ export function BackupsPage() {
                 setRestoring(null);
                 toast.create({
                   title: `Restored ${restoring.name}`,
-                  description: result.stoppedServer
-                    ? 'The server was stopped for the restore. Start it again manually.'
-                    : 'The server was already stopped, so nothing was interrupted.',
-                  type: 'success',
+                  description:
+                    result.warning ??
+                    (result.stoppedServer
+                      ? 'The server was stopped for the restore. Start it again manually.'
+                      : 'Check the restored files before starting the server.'),
+                  type: result.warning ? 'warning' : 'success',
                 });
               },
               onError: (cause: unknown) =>
                 toast.create({
-                  title: 'The restore did not run',
-                  description: errorMessage(cause),
+                  title: 'Could not confirm the restore',
+                  description:
+                    errorMessage(cause) + ' Check the server and backup status before retrying.',
                   type: 'error',
                 }),
             },
@@ -456,7 +459,7 @@ function BackupRow({
           </div>
         ) : null}
 
-        {backup.status === 'failed' && backup.error ? (
+        {backup.error ? (
           <p className="max-w-prose text-caption text-danger">{backup.error}</p>
         ) : null}
 
@@ -595,13 +598,13 @@ function RestoreDialog({
               running. Players are disconnected without warning.
             </li>
             <li>
-              The archive is checksum-verified, then unpacked over the data volume. Every file in
-              the archive <strong className="font-medium text-label">overwrites</strong> the copy on
-              disk.
+              Platter verifies the archive and prepares the restored files in a separate directory.
+              It needs enough free space for this copy. Files with matching paths are replaced when
+              the restore finishes.
             </li>
             <li>
-              The server stays stopped afterwards. Nothing starts it for you, so you can look before
-              you go live.
+              The server stays stopped. Check the files and the configured pack version before
+              starting it. Restoring files leaves the version pin unchanged.
             </li>
           </ol>
 
@@ -616,12 +619,12 @@ function RestoreDialog({
               />
               <div className="flex flex-col gap-1">
                 <label className="text-subhead font-medium text-label" htmlFor="restore-truncate">
-                  Wipe the volume first
+                  Replace all server files
                 </label>
                 <p className="text-caption text-label-secondary" id="restore-truncate-help">
                   {truncate
-                    ? 'Everything currently on the volume is deleted before the archive is unpacked. Files added since this backup — new mods, new worlds, new logs — are deleted.'
-                    : 'When off, the archive is merged: files it contains are overwritten and files added since the backup are kept. This is the default.'}
+                    ? 'Use only the files in this backup.'
+                    : 'By default, the restore keeps files added since this backup.'}
                 </p>
               </div>
             </div>
@@ -632,8 +635,8 @@ function RestoreDialog({
               className="rounded-sm border border-danger/25 bg-danger-subtle px-3 py-2 text-subhead text-danger"
               role="alert"
             >
-              With the wipe on, anything on this volume that is not in {backup?.name} is permanently
-              deleted. There is no second copy.
+              Replacing all files removes worlds, mods and settings added since {backup?.name}. Take
+              a new backup first if you may need them.
             </p>
           ) : null}
         </AlertDialogBody>
@@ -646,7 +649,7 @@ function RestoreDialog({
             onClick={() => onConfirm(truncate)}
             variant="destructive"
           >
-            {truncate ? 'Wipe and restore' : 'Stop the server and restore'}
+            {truncate ? 'Replace files and restore' : 'Stop the server and restore'}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

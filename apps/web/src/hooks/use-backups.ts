@@ -13,9 +13,21 @@ import { fetchAuthenticatedBlob, saveBlob } from './use-files.js';
 /** `restoreBackupRequestSchema` has no exported named type; inferred rather than hand-typed. */
 type RestoreBackupRequest = z.infer<typeof restoreBackupRequestSchema>;
 
-export function useBackups(serverId: string): UseQueryResult<{ data: Backup[] }> {
-  return useQuery({
+export function isBackupActive(backup: Backup): boolean {
+  return ['pending', 'running', 'restoring'].includes(backup.status);
+}
+
+export function useBackups(
+  serverId: string,
+  options: { enabled?: boolean; pollActive?: boolean } = {},
+): UseQueryResult<{ data: Backup[] }> {
+  return useQuery<{ data: Backup[] }>({
     queryKey: queryKeys.backups.all(serverId),
+    enabled: options.enabled ?? true,
+    ...(options.pollActive && {
+      staleTime: 0,
+      refetchInterval: (query) => (query.state.data?.data.some(isBackupActive) ? 3000 : false),
+    }),
     queryFn: () => api.get<{ data: Backup[] }>(`/servers/${serverId}/backups`),
   });
 }
@@ -101,6 +113,7 @@ export function useDeleteBackup(serverId: string): UseMutationResult<{ ok: true 
 export interface RestoreBackupResult {
   ok: true;
   stoppedServer: boolean;
+  warning?: string;
 }
 
 /** Never optimistic: restoring stops the server, overwrites its data volume and can take a
