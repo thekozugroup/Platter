@@ -808,8 +808,12 @@ before a single backup exists.
 - Add the _recommended_ figures, not the minimums, then add ~1 GB for Platter and whatever the
   host OS needs. The minimum column is what will boot; the recommended column is what will not
   stutter.
-- Memory is not overcommitted by default. The node carries an `overcommitRatio` of 1, so
-  allocations are checked against real capacity and creation is refused when a node is full.
+- Platter checks the sum of configured memory and disk limits when you create
+  or resize a server, including stopped servers. With automatic placement it
+  picks the node with the most memory left among nodes that can fit both.
+  `overcommitRatio` defaults to 1 and applies only to memory. You can still
+  lower a limit on a full node. Check free space on the actual volume as well.
+  Backup archives and other host files can consume space outside those limits.
 - Backups double your disk requirement, roughly. A world compresses, but retention keeps several
   copies. Point `BACKUP_DIR` at a different filesystem if you can.
 - Default port range (`25000`–`25999`) is 1000 ports, so it is not the constraint — but a
@@ -923,6 +927,20 @@ The other signatures Platter recognises from log output, each with the evidence 
 `port_in_use`, `jvm_out_of_memory`, `unsupported_java_version`, `corrupt_world`,
 `exception_thrown`. These are _readings_, not diagnoses — each one carries the log line it came
 from so you can disagree with it.
+
+### A pack keeps running out of memory during startup
+
+Check the console and the container's memory limit. A Java heap needs room
+for the JVM, native libraries and other processes in the container. Reduce
+the heap or remove heavy mods before raising the container limit. Check the
+host has RAM to spare first.
+
+Platter pauses automatic restarts after three consecutive memory kills
+confirmed by Docker, even when each boot takes longer than a minute.
+Exit code 137 alone can have other causes. Starting the server yourself
+or observing three minutes of continuous running resets the memory count.
+The ordinary cutoff of three crashes in one minute still applies. The
+panel keeps these counters in memory, so an API restart clears them.
 
 ### `Address already in use` in a game server's log
 

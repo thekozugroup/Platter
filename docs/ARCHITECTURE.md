@@ -39,6 +39,14 @@ file-edit guard prevents changes during a snapshot and prevents a restore from
 replacing files while an upload is in flight. These locks are local to a single
 API process. Run one API process per installation.
 
+Creation probes candidate ports before opening a short SQLite transaction.
+The transaction rechecks memory and disk reservations, creates the server and
+claims every port or rolls back all three steps. A provisional port belongs
+to its caller for up to 30 seconds before another request can reuse it. Both
+the claim and failed-create cleanup check the lease and exact binding so a
+late caller cannot clear its successor's reservation. Resizes use the same
+capacity check in their write transaction, excluding the server's old limits.
+
 ## 2. Rust workers
 
 The [Cargo workspace](../Cargo.toml) builds two standalone executables with

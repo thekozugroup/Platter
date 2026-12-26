@@ -56,6 +56,11 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Check disk and memory limits again when creating or resizing a server.
+  Concurrent creates can no longer claim the same capacity or reuse a port
+  that another server just reserved.
+- Pause automatic restarts after three consecutive Docker memory kills, even
+  when a large pack takes several minutes to boot.
 - Match the Java runtime to the selected pack, including Java 25 for Minecraft
   26.1. Check the live container before a version change.
 - Wait for Minecraft readiness on long pack downloads. Ignore late crash
