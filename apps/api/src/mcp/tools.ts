@@ -2383,7 +2383,7 @@ const listPlayersTool = defineTool({
   name: 'list_players',
   title: 'List players',
   description:
-    'Who is on the server now, and everyone it has ever seen, with playtime, session count, and ' +
+    'Requires players.read. Who is on the server now, and everyone it has ever seen, with playtime, session count, and ' +
     'operator / whitelist / ban flags. History comes back even when the server is off — that is the ' +
     'point of persisting it — so this never fails just because nothing is running.\n' +
     '`source` says where the live list came from: `rcon` and `query` are the running server; `logs` ' +
@@ -2422,7 +2422,7 @@ const listPlayersTool = defineTool({
     openWorldHint: false,
   },
   handler: async (args, context) => {
-    const server = await authorizeServer(context.principal, args.serverId, 'server.view');
+    const server = await authorizeServer(context.principal, args.serverId, 'players.read');
     const roster = await getPlayerRoster(server.id);
     const kept = roster.players.slice(0, CAPS.players);
 

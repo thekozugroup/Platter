@@ -14,6 +14,7 @@ import {
   serverModpackSchema,
   serverSummarySchema,
   updateServerRequestSchema,
+  updateSubuserRequestSchema,
   upsertSubuserRequestSchema,
   POWER_ACTION_PERMISSION,
   type ServerPermission,
@@ -442,7 +443,10 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: z.array(serverSubuserSchema) },
       },
     },
-    async (request) => listSubusers(requireCollaboratorAdmin(request).id, request.log),
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return listSubusers(requireCollaboratorAdmin(request), actor(request).id, request.log);
+    },
   );
 
   app.post(
@@ -461,6 +465,7 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
       const server = requireCollaboratorAdmin(request);
       const subuser = await addSubuser(
         server,
+        actor(request).id,
         request.body.email,
         request.body.permissions,
         request.log,
@@ -484,16 +489,17 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
         tags: ['servers'],
         summary: "Change a collaborator's permissions",
         params: subuserParamSchema,
-        body: upsertSubuserRequestSchema.pick({ permissions: true }),
+        body: updateSubuserRequestSchema,
         response: { 200: serverSubuserSchema },
       },
     },
     async (request) => {
       const server = requireCollaboratorAdmin(request);
       const subuser = await updateSubuser(
-        server.id,
+        server,
+        actor(request).id,
         request.params.subuserId,
-        request.body.permissions,
+        request.body,
         request.log,
       );
       await recordAuditFromRequest(request, {
@@ -520,7 +526,7 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
     },
     async (request) => {
       const server = requireCollaboratorAdmin(request);
-      const removed = await removeSubuser(server.id, request.params.subuserId);
+      const removed = await removeSubuser(server, actor(request).id, request.params.subuserId);
       await recordAuditFromRequest(request, {
         action: 'server.subuser_removed',
         targetType: 'server',

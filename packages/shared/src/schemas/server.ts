@@ -217,3 +217,11 @@ export const upsertSubuserRequestSchema = z.object({
   email: z.string().email(),
   permissions: z.array(z.enum(SERVER_PERMISSIONS)).min(1),
 });
+
+export const updateSubuserRequestSchema = upsertSubuserRequestSchema
+  .pick({ permissions: true })
+  .extend({
+    // Omitted by older clients. An explicit [] is a check against an empty grant.
+    expectedPermissions: z.array(z.enum(SERVER_PERMISSIONS)).optional(),
+  });
+export type UpdateSubuserRequest = z.infer<typeof updateSubuserRequestSchema>;

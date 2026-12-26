@@ -748,15 +748,19 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
         where: { userId: user.id },
         orderBy: { id: 'desc' },
       });
-      return keys.map((key) => ({
-        id: key.id,
-        name: key.name,
-        prefix: key.prefix,
-        scopes: [...(parseScopes(key.scopes) ?? [])],
-        lastUsedAt: key.lastUsedAt?.toISOString() ?? null,
-        expiresAt: key.expiresAt?.toISOString() ?? null,
-        createdAt: key.createdAt.toISOString(),
-      }));
+      return keys.map((key) => {
+        const scopes = parseScopes(key.scopes);
+        return {
+          id: key.id,
+          name: key.name,
+          prefix: key.prefix,
+          scopes: [...(scopes ?? [])],
+          unrestricted: scopes === null,
+          lastUsedAt: key.lastUsedAt?.toISOString() ?? null,
+          expiresAt: key.expiresAt?.toISOString() ?? null,
+          createdAt: key.createdAt.toISOString(),
+        };
+      });
     },
   );
 
@@ -809,6 +813,7 @@ const authRoutes: FastifyPluginAsync<{ revokeDownloads?: (owner: string) => void
         name: created.name,
         prefix: created.prefix,
         scopes: granted,
+        unrestricted: granted.length === 0,
         lastUsedAt: null,
         expiresAt: created.expiresAt?.toISOString() ?? null,
         createdAt: created.createdAt.toISOString(),

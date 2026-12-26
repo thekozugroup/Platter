@@ -21,10 +21,8 @@ import { requireServer } from '../plugins/auth.js';
 /**
  * Player administration over HTTP.
  *
- * Two permissions carry this whole surface:
- *
- * - Reads use `server.view`. Who is playing is not privileged information to anyone who
- *   can already see the server.
+ * - Health uses server.view. History and access lists can include identifiers,
+ *   activity, IP addresses and ban reasons. They require players.read.
  * - Every mutation uses `console.write`, because that is literally what it is: each one
  *   sends a console command the holder of that grant could type by hand. Inventing a
  *   narrower permission would be a fiction — `op` is reachable from the console either
@@ -153,7 +151,7 @@ const playerRoutes: FastifyPluginAsync = async (fastify) => {
   app.get(
     '/',
     {
-      preHandler: app.requireServerAccess('server.view'),
+      preHandler: app.requireServerAccess('players.read'),
       schema: {
         tags: ['players'],
         summary: 'Who is online now, and everyone this server has ever seen',
@@ -161,7 +159,10 @@ const playerRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: rosterResponseSchema },
       },
     },
-    async (request) => getPlayerRoster(request.params.serverId),
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return getPlayerRoster(request.params.serverId);
+    },
   );
 
   app.get(
@@ -185,7 +186,7 @@ const playerRoutes: FastifyPluginAsync = async (fastify) => {
   app.get(
     '/whitelist',
     {
-      preHandler: app.requireServerAccess('server.view'),
+      preHandler: app.requireServerAccess('players.read'),
       schema: {
         tags: ['players'],
         summary: 'The whitelist, from the running server or from whitelist.json',
@@ -193,7 +194,10 @@ const playerRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: whitelistResponseSchema },
       },
     },
-    async (request) => getWhitelist(request.params.serverId),
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return getWhitelist(request.params.serverId);
+    },
   );
 
   app.put(
@@ -266,7 +270,7 @@ const playerRoutes: FastifyPluginAsync = async (fastify) => {
   app.get(
     '/bans',
     {
-      preHandler: app.requireServerAccess('server.view'),
+      preHandler: app.requireServerAccess('players.read'),
       schema: {
         tags: ['players'],
         summary: 'Banned players and banned addresses',
@@ -274,7 +278,10 @@ const playerRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: bansResponseSchema },
       },
     },
-    async (request) => getBans(request.params.serverId),
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return getBans(request.params.serverId);
+    },
   );
 
   app.post(

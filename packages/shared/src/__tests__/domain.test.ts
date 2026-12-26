@@ -8,6 +8,7 @@ import {
   isTransitional,
   roleAtLeast,
   DEFAULT_SUBUSER_PERMISSIONS,
+  RUN_SUBUSER_PERMISSIONS,
   isApiKeyScope,
   type PowerAction,
   type ServerStatus,
@@ -117,6 +118,15 @@ describe('roles and scopes', () => {
     expect(roleAtLeast('admin', 'owner')).toBe(false);
     expect(roleAtLeast('member', 'member')).toBe(true);
     expect(roleAtLeast('member', 'admin')).toBe(false);
+  });
+
+  it('uses a view-only starting grant and keeps operational access opt-in', () => {
+    expect(DEFAULT_SUBUSER_PERMISSIONS).toEqual(['server.view']);
+    expect(isApiKeyScope('players.read')).toBe(true);
+    expect(RUN_SUBUSER_PERMISSIONS).toEqual(
+      expect.arrayContaining(['players.read', 'console.write', 'files.read', 'backups.read']),
+    );
+    for (const permission of RUN_SUBUSER_PERMISSIONS) expect(isApiKeyScope(permission)).toBe(true);
   });
 
   it('keeps destructive permissions out of the default collaborator grant', () => {

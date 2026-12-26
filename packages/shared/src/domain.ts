@@ -151,6 +151,7 @@ export const SERVER_PERMISSIONS = [
   'server.update',
   'server.delete',
   ...POWER_PERMISSIONS,
+  'players.read',
   'console.read',
   'console.write',
   'files.read',
@@ -188,9 +189,13 @@ export function isApiKeyScope(value: unknown): value is ApiKeyScope {
   return typeof value === 'string' && (API_KEY_SCOPES as readonly string[]).includes(value);
 }
 
-/** Sensible default grant for an invited collaborator: run it, don't destroy it. */
-export const DEFAULT_SUBUSER_PERMISSIONS: readonly ServerPermission[] = [
+/** New invitations start with the server overview. Existing grants are stored explicitly. */
+export const DEFAULT_SUBUSER_PERMISSIONS: readonly ServerPermission[] = ['server.view'];
+
+/** Opt-in operational access, including moderation lists, file and backup downloads. */
+export const RUN_SUBUSER_PERMISSIONS: readonly ServerPermission[] = [
   'server.view',
+  'players.read',
   'power.start',
   'power.stop',
   'power.restart',

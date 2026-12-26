@@ -99,8 +99,9 @@ export const apiKeySchema = z.object({
   id: idSchema,
   name: z.string(),
   prefix: z.string(),
-  /** Empty means unrestricted — the key can do whatever its owner can. */
+  /** An empty list can also mean that no stored permission could be understood. */
   scopes: z.array(z.enum(API_KEY_SCOPES)),
+  unrestricted: z.boolean().optional(),
   lastUsedAt: isoDateSchema.nullable(),
   expiresAt: isoDateSchema.nullable(),
   createdAt: isoDateSchema,

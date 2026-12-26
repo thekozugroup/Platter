@@ -26,6 +26,7 @@ import {
   type ServerStats,
   type ServerStatus,
   type ServerSubuser,
+  type UpdateSubuserRequest,
   type ServerSummary,
   type UpdateServerRequest,
   type UserRole,
@@ -1288,16 +1289,53 @@ function toSubuser(row: SubuserRowWithUser, log?: FastifyBaseLogger): ServerSubu
   };
 }
 
+// Scope checks happen at the route. Sample ownership and account state
+// with the grant itself, so a change of owner cannot leave an in-flight
+// edit authorized by the previous owner.
+type ManagedServer = Pick<ServerRecord, 'id' | 'ownerId'>;
+
+async function withCollaboratorAdmin<T>(
+  server: ManagedServer,
+  actorId: string,
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    const current = await tx.server.findUnique({
+      where: { id: server.id },
+      select: { ownerId: true },
+    });
+    if (!current) throw notFound('server');
+    if (current.ownerId !== server.ownerId)
+      throw conflict('Server ownership changed. Refresh access and try again.');
+    const actor = await tx.user.findUnique({
+      where: { id: actorId },
+      select: { role: true, suspended: true },
+    });
+    const role = USER_ROLES.find((value) => value === actor?.role);
+    if (
+      !actor ||
+      actor.suspended ||
+      !role ||
+      (actorId !== current.ownerId && !roleAtLeast(role, 'admin'))
+    )
+      throw forbidden('Only the server owner or an administrator can manage access.');
+    return work(tx);
+  });
+}
+
 export async function listSubusers(
-  serverId: string,
+  server: ManagedServer,
+  actorId: string,
   log?: FastifyBaseLogger,
 ): Promise<ServerSubuser[]> {
-  const rows = await prisma.serverSubuser.findMany({
-    where: { serverId },
-    include: SUBUSER_INCLUDE,
-    orderBy: { createdAt: 'asc' },
+  return withCollaboratorAdmin(server, actorId, async (tx) => {
+    const rows = await tx.serverSubuser.findMany({
+      where: { serverId: server.id },
+      include: SUBUSER_INCLUDE,
+      orderBy: { createdAt: 'asc' },
+    });
+    return rows.map((row) => toSubuser(row, log));
   });
-  return rows.map((row) => toSubuser(row, log));
 }
 
 /** De-duplicated and ordered like `SERVER_PERMISSIONS`, so stored grants compare equal. */
@@ -1307,70 +1345,95 @@ function normalisePermissions(permissions: readonly ServerPermission[]): ServerP
 }
 
 export async function addSubuser(
-  server: ServerRecord,
+  server: ManagedServer,
+  actorId: string,
   email: string,
   permissions: readonly ServerPermission[],
   log?: FastifyBaseLogger,
 ): Promise<ServerSubuser> {
-  const user = await prisma.user.findUnique({
-    where: { email },
-    select: { id: true, suspended: true },
+  return withCollaboratorAdmin(server, actorId, async (tx) => {
+    const user = await tx.user.findUnique({
+      where: { email },
+      select: { id: true, suspended: true },
+    });
+    if (!user) throw validationFailed({ email: ['No Platter account uses that email.'] });
+    if (user.suspended) throw validationFailed({ email: ['That account is suspended.'] });
+    if (user.id === server.ownerId)
+      throw badRequest('The owner already has full access to this server.');
+
+    try {
+      const row = await tx.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: server.id,
+          userId: user.id,
+          permissions: JSON.stringify(normalisePermissions(permissions)),
+        },
+        include: SUBUSER_INCLUDE,
+      });
+      return toSubuser(row, log);
+    } catch (error) {
+      if (isPrismaKnownError(error) && error.code === 'P2002') throw alreadyExists('collaborator');
+      throw error;
+    }
   });
-  if (!user) throw validationFailed({ email: ['No Platter account uses that email.'] });
-  if (user.suspended) throw validationFailed({ email: ['That account is suspended.'] });
-  if (user.id === server.ownerId) {
-    throw badRequest('The owner already has full access to this server.');
+}
+
+// Unlike a display projection, a replacement must account for every stored
+// grant. Unknown values might belong to a newer version of the panel.
+function confirmPermissions(raw: string, expected: UpdateSubuserRequest['expectedPermissions']) {
+  let current: unknown;
+  try {
+    current = JSON.parse(raw);
+  } catch {
+    current = null;
   }
-
-  const existing = await prisma.serverSubuser.findUnique({
-    where: { serverId_userId: { serverId: server.id, userId: user.id } },
-    select: { id: true },
-  });
-  if (existing) throw alreadyExists('collaborator');
-
-  const row = await prisma.serverSubuser.create({
-    data: {
-      id: newId('sub'),
-      serverId: server.id,
-      userId: user.id,
-      permissions: JSON.stringify(normalisePermissions(permissions)),
-    },
-    include: SUBUSER_INCLUDE,
-  });
-  return toSubuser(row, log);
+  if (!Array.isArray(current) || !current.every(isServerPermission)) {
+    throw conflict(
+      'This panel cannot read every saved permission. Check the panel version or remove access to revoke all permissions.',
+    );
+  }
+  if (expected === undefined) return;
+  const held = new Set(current);
+  const wanted = new Set(expected);
+  if (held.size !== wanted.size || expected.some((value) => !held.has(value))) {
+    throw conflict(
+      'Access changed since you opened this form. Reload access and review the current permissions.',
+    );
+  }
 }
 
 export async function updateSubuser(
-  serverId: string,
+  server: ManagedServer,
+  actorId: string,
   subuserId: string,
-  permissions: readonly ServerPermission[],
+  input: UpdateSubuserRequest,
   log?: FastifyBaseLogger,
 ): Promise<ServerSubuser> {
-  // Scoped by serverId as well as id: a subuser id from another server must not resolve.
-  const existing = await prisma.serverSubuser.findFirst({
-    where: { id: subuserId, serverId },
-    select: { id: true },
+  return withCollaboratorAdmin(server, actorId, async (tx) => {
+    const where = { id: subuserId, serverId: server.id };
+    const existing = await tx.serverSubuser.findUnique({ where, select: { permissions: true } });
+    if (!existing) throw notFound('collaborator');
+    confirmPermissions(existing.permissions, input.expectedPermissions);
+    const row = await tx.serverSubuser.update({
+      where,
+      data: { permissions: JSON.stringify(normalisePermissions(input.permissions)) },
+      include: SUBUSER_INCLUDE,
+    });
+    return toSubuser(row, log);
   });
-  if (!existing) throw notFound('collaborator');
-
-  const row = await prisma.serverSubuser.update({
-    where: { id: existing.id },
-    data: { permissions: JSON.stringify(normalisePermissions(permissions)) },
-    include: SUBUSER_INCLUDE,
-  });
-  return toSubuser(row, log);
 }
 
 export async function removeSubuser(
-  serverId: string,
+  server: ManagedServer,
+  actorId: string,
   subuserId: string,
 ): Promise<{ userId: string; email: string }> {
-  const existing = await prisma.serverSubuser.findFirst({
-    where: { id: subuserId, serverId },
-    include: SUBUSER_INCLUDE,
+  return withCollaboratorAdmin(server, actorId, async (tx) => {
+    const where = { id: subuserId, serverId: server.id };
+    const existing = await tx.serverSubuser.findUnique({ where, include: SUBUSER_INCLUDE });
+    if (!existing) throw notFound('collaborator');
+    await tx.serverSubuser.delete({ where });
+    return { userId: existing.user.id, email: existing.user.email };
   });
-  if (!existing) throw notFound('collaborator');
-
-  await prisma.serverSubuser.delete({ where: { id: existing.id } });
-  return { userId: existing.user.id, email: existing.user.email };
 }

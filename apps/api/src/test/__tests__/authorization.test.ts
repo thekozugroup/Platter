@@ -213,6 +213,28 @@ describe('API key scopes on REST', () => {
 });
 
 describe('minting a scoped key', () => {
+  it('distinguishes unrestricted keys from unreadable stored scopes without returning secrets', async () => {
+    const owner = await createTestUser('owner');
+    const secrets = await Promise.all(
+      [[], ['future.permission'], ['players.read']].map((grants) => issueKey(owner.id, grants)),
+    );
+    const result = await app.inject({
+      method: 'GET',
+      url: `${BASE}/auth/keys`,
+      headers: authHeaders(owner),
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.json()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ scopes: [], unrestricted: true }),
+        expect.objectContaining({ scopes: [], unrestricted: false }),
+        expect.objectContaining({ scopes: ['players.read'], unrestricted: false }),
+      ]),
+    );
+    for (const secret of secrets) expect(result.body).not.toContain(secret);
+    expect(result.body).not.toContain('tokenHash');
+  });
+
   it('persists the scopes the request asked for', async () => {
     const owner = await createTestUser('owner');
     const created = await app.inject({
@@ -223,6 +245,7 @@ describe('minting a scoped key', () => {
     });
     expect(created.statusCode).toBe(201);
     expect(created.json().scopes).toEqual(['server.view']);
+    expect(created.json().unrestricted).toBe(false);
 
     const row = await prisma.apiKey.findUnique({ where: { id: created.json().id as string } });
     expect(row?.scopes).toBe(JSON.stringify(['server.view']));
@@ -248,6 +271,7 @@ describe('minting a scoped key', () => {
     });
     expect(created.statusCode).toBe(201);
     expect(created.json().scopes).toEqual([]);
+    expect(created.json().unrestricted).toBe(true);
   });
 
   it('rejects a scope that is not in the vocabulary', async () => {
@@ -829,6 +853,132 @@ describe('a schedule costs what its action costs', () => {
       },
     });
     expect(response.statusCode).toBe(403);
+  });
+});
+
+describe('player privacy and access revisions', () => {
+  it.each(['', '/whitelist', '/bans'])(
+    'requires the player grant for GET players%s for members and keys',
+    async (suffix) => {
+      const owner = await createTestUser('owner');
+      const serverId = await createServer(owner);
+      const viewer = await addCollaborator(serverId, ['server.view']);
+      const reader = await addCollaborator(serverId, ['server.view', 'players.read']);
+      const read = (headers: Record<string, string>) =>
+        app.inject({
+          method: 'GET',
+          url: `${BASE}/servers/${serverId}/players${suffix}`,
+          headers,
+        });
+      const serverView = await issueKey(owner.id, ['server.view']);
+      const playerKey = await issueKey(owner.id, ['players.read']);
+      const ungranted = await issueKey(viewer.id, ['players.read']);
+      for (const headers of [
+        authHeaders(viewer),
+        apiKeyHeaders(serverView),
+        apiKeyHeaders(ungranted),
+      ]) {
+        const result = await read(headers);
+        expect(result.statusCode).toBe(403);
+        expect(result.body).not.toMatch(/banReason|whitelistEnabled|"ips"/);
+      }
+      for (const headers of [authHeaders(owner), authHeaders(reader), apiKeyHeaders(playerKey)]) {
+        const result = await read(headers);
+        expect(result.statusCode).toBe(200);
+        expect(result.headers['cache-control']).toContain('no-store');
+      }
+    },
+  );
+
+  it('keeps health available for viewers without granting player operations', async () => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    const member = await addCollaborator(serverId, ['server.view', 'players.read']);
+    const url = `${BASE}/servers/${serverId}/players`;
+    const read = await app.inject({
+      method: 'GET',
+      url: url + '/health',
+      headers: apiKeyHeaders(await issueKey(owner.id, ['server.view'])),
+    });
+    expect(read.statusCode).toBe(200);
+    expect(read.body).not.toContain('"players"');
+    const denied = await app.inject({
+      method: 'PUT',
+      url: url + '/whitelist',
+      payload: { enabled: true },
+      headers: authHeaders(member),
+    });
+    expect(denied.statusCode).toBe(403);
+  });
+
+  it('compares grants as sets and rejects a stale edit without granting access or auditing a change', async () => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    const member = await addCollaborator(serverId, ['console.read', 'server.view']);
+    const row = await prisma.serverSubuser.findUniqueOrThrow({
+      where: { serverId_userId: { serverId, userId: member.id } },
+    });
+    const edit = (permissions: string[], expectedPermissions?: string[]) =>
+      app.inject({
+        method: 'PATCH',
+        url: `${BASE}/servers/${serverId}/subusers/${row.id}`,
+        headers: authHeaders(owner),
+        payload: { permissions, expectedPermissions },
+      });
+    const first = await edit(['server.view'], ['server.view', 'console.read']);
+    expect(first.statusCode).toBe(200);
+    const old = await edit(['server.view', 'backups.read'], ['console.read', 'server.view']);
+    expect(old.statusCode).toBe(409);
+    expect(
+      (await prisma.serverSubuser.findUniqueOrThrow({ where: { id: row.id } })).permissions,
+    ).toBe('["server.view"]');
+    expect(await prisma.auditLog.count({ where: { action: 'server.subuser_updated' } })).toBe(1);
+    // Older clients still supply the complete new set without an expectation.
+    expect((await edit(['server.view', 'players.read'])).statusCode).toBe(200);
+  });
+
+  it('accepts at most one simultaneous change from the same grants', async () => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    await addCollaborator(serverId, ['server.view']);
+    const row = await prisma.serverSubuser.findFirstOrThrow({ where: { serverId } });
+    const results = await Promise.all(
+      ['files.read', 'backups.read'].map((permission) =>
+        app.inject({
+          method: 'PATCH',
+          url: `${BASE}/servers/${serverId}/subusers/${row.id}`,
+          headers: authHeaders(owner),
+          payload: {
+            permissions: ['server.view', permission],
+            expectedPermissions: ['server.view'],
+          },
+        }),
+      ),
+    );
+    expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+    expect(await prisma.auditLog.count({ where: { action: 'server.subuser_updated' } })).toBe(1);
+  });
+
+  it('keeps an unknown stored grant intact until explicitly revoked', async () => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    await addCollaborator(serverId, ['server.view', 'future.access']);
+    const row = await prisma.serverSubuser.findFirstOrThrow({ where: { serverId } });
+    const url = `${BASE}/servers/${serverId}/subusers/${row.id}`;
+    const headers = authHeaders(owner);
+    for (const expectedPermissions of [undefined, ['server.view']]) {
+      const result = await app.inject({
+        method: 'PATCH',
+        url,
+        headers,
+        payload: { permissions: ['server.view', 'backups.read'], expectedPermissions },
+      });
+      expect(result.statusCode).toBe(409);
+    }
+    expect(
+      (await prisma.serverSubuser.findUniqueOrThrow({ where: { id: row.id } })).permissions,
+    ).toBe(row.permissions);
+    expect((await app.inject({ method: 'DELETE', url, headers })).statusCode).toBe(200);
   });
 });
 

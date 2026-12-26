@@ -384,6 +384,25 @@ describe('authorisation', () => {
     }
   });
 
+  it('requires the player grant before returning player history from MCP', async () => {
+    const scoped = await seedKey('playerroster', OWNER_ID, ['players.read']);
+    for (const [key, allowed] of [
+      [viewOnlyKey, false],
+      [scoped, true],
+      [fullKey, true],
+    ] as const) {
+      const session = await connect(key.token);
+      try {
+        const result = await call(session.client, 'list_players', { serverId: SERVER_ID });
+        expect(result.isError).toBe(!allowed);
+        if (allowed) expect(result.structured).toHaveProperty('players');
+        else expect(result.text).toContain('players.read');
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
   it('rejects an under-privileged key on a tool outside its scopes', async () => {
     const session = await connect(viewOnlyKey.token);
     try {
