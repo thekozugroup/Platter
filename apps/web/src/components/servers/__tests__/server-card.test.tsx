@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Blueprint, BlueprintSummary, Node, ServerSummary } from '@platter/shared';
 import { PowerControls, powerBlockedReason } from '@/components/servers/power-controls';
+import { toast } from '@/components/ui/toast';
 import { ServerCard, blueprintSubtitle } from '@/components/servers/server-card';
 import {
   VariableFields,
@@ -192,6 +193,7 @@ function serverFixture(overrides: Partial<ServerSummary> = {}): ServerSummary {
     status: 'running',
     nodeId: 'nod_1',
     primaryAddress: 'play.example.com:25565',
+    powerPermissions: ['power.start', 'power.stop', 'power.restart'],
     memoryMb: 4096,
     cpuCores: 2,
     playersOnline: 3,
@@ -394,10 +396,99 @@ describe('powerBlockedReason', () => {
 });
 
 describe('PowerControls', () => {
-  it('offers only the legal actions and explains the rest', () => {
+  it('offers only granted quick actions and never guesses older summary grants', () => {
     renderComponent(
-      <PowerControls server={{ id: 'srv_1', name: 'Survival SMP', status: 'running' }} />,
+      <>
+        <PowerControls
+          dense
+          showKill={false}
+          server={serverFixture({ powerPermissions: ['power.restart'] })}
+        />
+        <PowerControls
+          dense
+          showKill={false}
+          server={{ id: 'old', name: 'Unknown', status: 'running' }}
+        />
+        <PowerControls dense server={{ ...serverFixture(), permissions: ['server.view'] }} />
+      </>,
     );
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Restart Survival SMP' })).toBeEnabled();
+    expect(screen.getByText(/Ask the server owner/)).toBeVisible();
+  });
+
+  it.each(['offline', 'crashed', 'install_failed'] as const)(
+    'keeps the %s recovery hint within the caller’s access',
+    (status) => {
+      renderComponent(
+        <PowerControls
+          dense
+          showKill={false}
+          server={serverFixture({ status, powerPermissions: ['power.restart'] })}
+        />,
+      );
+      expect(
+        screen.getByRole('button', { name: /Restart — unavailable.*Ask the server owner/i }),
+      ).toHaveAttribute('aria-disabled', 'true');
+    },
+  );
+
+  it('requires server.view on details and grants kill only with stop', () => {
+    renderComponent(
+      <>
+        <PowerControls dense server={{ ...serverFixture(), permissions: ['power.restart'] }} />
+        <PowerControls
+          dense
+          server={{ ...serverFixture(), permissions: ['server.view', 'power.stop'] }}
+        />
+      </>,
+    );
+    expect(screen.getAllByRole('button')).toHaveLength(2);
+    expect(screen.getByRole('button', { name: 'Kill Survival SMP' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Stop Survival SMP' })).toBeEnabled();
+  });
+
+  it('dismisses a stale kill safely and restores focus when permission is withdrawn', async () => {
+    const user = userEvent.setup();
+    const http = vi.fn();
+    vi.stubGlobal('fetch', http);
+    const client = createQueryClient();
+    function controls(granted: boolean) {
+      return (
+        <QueryClientProvider client={client}>
+          <PowerControls
+            server={serverFixture({ powerPermissions: granted ? ['power.stop'] : [] })}
+          />
+        </QueryClientProvider>
+      );
+    }
+    const { rerender } = render(controls(true));
+    await user.click(screen.getByRole('button', { name: 'Kill' }));
+    const dialog = await screen.findByRole('alertdialog');
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    rerender(controls(false));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    await waitFor(() =>
+      expect(screen.getByRole('group', { name: 'Power controls for Survival SMP' })).toHaveFocus(),
+    );
+    rerender(controls(true));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it('sends only one allowed request while a power action is pending', async () => {
+    const http = vi.fn(() => new Promise(() => {}));
+    vi.stubGlobal('fetch', http);
+    renderComponent(<PowerControls server={serverFixture()} />);
+    const stop = screen.getByRole('button', { name: 'Stop' });
+    stop.click();
+    stop.click();
+    screen.getByRole('button', { name: 'Restart' }).click();
+    await waitFor(() => expect(http).toHaveBeenCalledTimes(1));
+  });
+
+  it('offers only the legal actions and explains the rest', () => {
+    renderComponent(<PowerControls server={serverFixture()} />);
 
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Restart' })).toBeEnabled();
@@ -415,9 +506,7 @@ describe('PowerControls', () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
 
-    renderComponent(
-      <PowerControls server={{ id: 'srv_1', name: 'Survival SMP', status: 'running' }} />,
-    );
+    renderComponent(<PowerControls server={serverFixture()} />);
 
     await user.click(screen.getByRole('button', { name: 'Kill' }));
 
@@ -427,6 +516,26 @@ describe('PowerControls', () => {
     // Nothing has been sent yet — the confirmation is a real gate, not a formality.
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    'after Kill, suggests the console only with read access (%s)',
+    async (read) => {
+      const user = userEvent.setup();
+      const notify = vi.spyOn(toast, 'create');
+      const permissions = read
+        ? ['server.view', 'power.stop', 'console.read']
+        : ['server.view', 'power.stop'];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => json({ ...serverFixture({ status: 'offline' }), permissions })),
+      );
+      renderComponent(<PowerControls server={serverFixture()} />);
+      await user.click(screen.getByRole('button', { name: 'Kill' }));
+      await user.click(await screen.findByRole('button', { name: 'Kill the process' }));
+      await waitFor(() => expect(notify).toHaveBeenCalledOnce());
+      expect(String(notify.mock.calls[0]?.[0].description).includes('console')).toBe(read);
+    },
+  );
 
   it('sends the power action and shows the status the API actually returned', async () => {
     const user = userEvent.setup();
@@ -458,9 +567,7 @@ describe('PowerControls', () => {
       ),
     );
 
-    renderComponent(
-      <PowerControls server={{ id: 'srv_1', name: 'Survival SMP', status: 'running' }} />,
-    );
+    renderComponent(<PowerControls server={serverFixture()} />);
 
     await user.click(screen.getByRole('button', { name: 'Stop' }));
 

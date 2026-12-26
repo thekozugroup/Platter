@@ -46,7 +46,7 @@ const SERVER_STATUS_TONES: Record<ServerStatus, StatusTone> = {
 export const SERVER_STATUS_HINTS: Record<ServerStatus, string> = {
   provisioning: 'Creating the container and its volume.',
   installing: "Running the blueprint's install script.",
-  install_failed: 'The install script exited non-zero. Reinstall to try again.',
+  install_failed: 'The install script failed before the server started.',
   offline: 'The container exists but is not running.',
   starting: 'Starting. Marked running once the ready line appears in the log.',
   running: 'Up and accepting players.',

@@ -1,11 +1,13 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   ALLOWED_POWER_ACTIONS,
+  POWER_ACTION_PERMISSION,
   isTransitional,
   type PowerAction,
   type Server,
   type ServerStatus,
+  type ServerSummary,
 } from '@platter/shared';
 import { Close } from 'pixelarticons/react/Close.js';
 import { Play } from 'pixelarticons/react/Play.js';
@@ -24,13 +26,12 @@ import {
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogFooter,
-  AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { toast } from '@/components/ui/toast';
-import { api, errorMessage } from '@/lib/api-client.js';
+import { api, ApiError, errorMessage } from '@/lib/api-client.js';
 import { queryKeys } from '@/lib/query.js';
 import { cn } from '@/lib/utils';
 
@@ -74,7 +75,11 @@ const ACTIONS: readonly ActionSpec[] = [
  * Returns `null` when the action is legal. Every branch names the real mechanic — the status,
  * the process, the install — rather than "unavailable".
  */
-export function powerBlockedReason(status: ServerStatus, action: PowerAction): string | null {
+export function powerBlockedReason(
+  status: ServerStatus,
+  action: PowerAction,
+  canStart = true,
+): string | null {
   if (ALLOWED_POWER_ACTIONS[status].includes(action)) return null;
 
   if (status === 'suspended') {
@@ -83,7 +88,9 @@ export function powerBlockedReason(status: ServerStatus, action: PowerAction): s
   if (status === 'install_failed') {
     // Start *is* the retry — the shared table allows it, and install is idempotent — so this
     // branch is only ever reached by stop/restart/kill, none of which have a process to act on.
-    return 'The install did not finish, so nothing is running. Start it to try the install again.';
+    return canStart
+      ? 'The install did not finish, so nothing is running. Start it to try the install again.'
+      : 'The install did not finish. Ask the server owner to retry it.';
   }
   if (status === 'deleting') {
     return 'This server is being deleted. Its container and volume are being removed.';
@@ -101,7 +108,9 @@ export function powerBlockedReason(status: ServerStatus, action: PowerAction): s
       return 'No running process to stop.';
     case 'restart':
       return status === 'offline' || status === 'crashed'
-        ? 'Restart needs a running server. Start it instead.'
+        ? canStart
+          ? 'Restart needs a running server. Start it instead.'
+          : 'Restart needs a running server. Ask the server owner to start it.'
         : `Not while it is ${SERVER_STATUS_LABELS[status].toLowerCase()}. Wait for it to settle.`;
     case 'kill':
       return 'No running process to kill.';
@@ -143,14 +152,17 @@ function BlockedAction({
           </span>
         </span>
       </TooltipTrigger>
-      <TooltipContent className="max-w-64 text-pretty">{reason}</TooltipContent>
+      <TooltipContent className="max-w-[min(16rem,calc(100vw-1rem))] text-pretty wrap-anywhere">
+        {reason}
+      </TooltipContent>
     </Tooltip>
   );
 }
 
 export interface PowerControlsProps {
-  /** Anything carrying an id, a name and a status — `Server` or `ServerSummary` both fit. */
-  server: { id: string; name: string; status: ServerStatus };
+  server: Pick<Server, 'id' | 'name' | 'status'> &
+    Partial<Pick<Server, 'permissions'>> &
+    Pick<ServerSummary, 'powerPermissions'>;
   /** Icon-only buttons for dense rows. Still 44px, still labelled. */
   dense?: boolean;
   /** Renders the live status pill beside the buttons. Use on a page watching one server. */
@@ -168,7 +180,26 @@ export function PowerControls({
   className,
 }: PowerControlsProps) {
   const queryClient = useQueryClient();
-  const [confirmingKill, setConfirmingKill] = useState(false);
+  const [killTarget, setKillTarget] = useState<string | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const killButton = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const sending = useRef(false);
+  // Server details carry all grants. Older summaries have no power hints.
+  const grants = server.permissions
+    ? server.permissions.includes('server.view')
+      ? server.permissions
+      : []
+    : server.powerPermissions;
+  function allowed(action: PowerAction) {
+    return !!grants?.includes(POWER_ACTION_PERMISSION[action]) && (showKill || action !== 'kill');
+  }
+  const visible = ACTIONS.filter(({ action }) => allowed(action));
+  const canKill = allowed('kill') && !powerBlockedReason(server.status, 'kill');
+  const confirmingKill = killTarget === server.id && canKill;
+  useEffect(() => {
+    if (!confirmingKill) setKillTarget(null);
+  }, [confirmingKill]);
   const hintId = useId();
 
   const power = useMutation({
@@ -188,12 +219,19 @@ export function PowerControls({
         title: `${server.name} is ${SERVER_STATUS_LABELS[updated.status].toLowerCase()}`,
         description:
           action === 'kill'
-            ? 'The process was killed. Check the console for an unclean shutdown.'
+            ? updated.permissions.includes('console.read')
+              ? 'The process was killed. Check the console for an unclean shutdown.'
+              : 'The process was killed. Unsaved progress may be lost.'
             : SERVER_STATUS_HINTS[updated.status],
         type: updated.status === 'crashed' ? 'error' : 'info',
       });
     },
+    onSettled: () => {
+      sending.current = false;
+    },
     onError: (error: unknown, action) => {
+      if (error instanceof ApiError && [403, 404].includes(error.status))
+        void queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
       toast.create({
         title: `Couldn’t ${action} ${server.name}`,
         description: errorMessage(error),
@@ -203,11 +241,25 @@ export function PowerControls({
   });
 
   const busy = power.isPending;
-  const visible = showKill ? ACTIONS : ACTIONS.filter((spec) => spec.action !== 'kill');
+  function send(action: PowerAction) {
+    if (sending.current || busy || !allowed(action) || powerBlockedReason(server.status, action))
+      return;
+    sending.current = true;
+    power.mutate(action);
+  }
+
+  if (!visible.length && !showStatus && !showKill) return null;
 
   return (
     <div
-      className={cn('flex flex-wrap items-center gap-2', className)}
+      ref={root}
+      onFocus={({ currentTarget, target }) => {
+        if (target === currentTarget) currentTarget.scrollIntoView?.({ block: 'center' });
+      }}
+      role="group"
+      aria-label={`Power controls for ${server.name}`}
+      tabIndex={-1}
+      className={cn('flex min-w-0 flex-wrap items-center gap-2 rounded-button', className)}
       {...(showStatus && isTransitional(server.status) ? { 'aria-describedby': hintId } : {})}
     >
       {showStatus ? (
@@ -221,9 +273,14 @@ export function PowerControls({
         </div>
       ) : null}
 
+      {visible.length === 0 && showKill ? (
+        <span className="text-caption text-label-secondary wrap-anywhere">
+          Ask the server owner for power access.
+        </span>
+      ) : null}
       {visible.map((spec) => {
         const Icon = spec.icon;
-        const reason = powerBlockedReason(server.status, spec.action);
+        const reason = powerBlockedReason(server.status, spec.action, allowed('start'));
         const isThisPending = busy && power.variables === spec.action;
         const destructive = spec.action === 'kill';
 
@@ -251,16 +308,18 @@ export function PowerControls({
           <Tooltip key={spec.action}>
             <TooltipTrigger asChild>
               <Button
+                ref={destructive ? killButton : undefined}
                 {...(dense ? { 'aria-label': `${spec.label} ${server.name}` } : {})}
                 className={shared}
                 // Loading keeps the button's width — the row must not reflow mid-request.
                 isLoading={isThisPending}
                 onClick={() => {
+                  if (sending.current || busy) return;
                   if (destructive) {
-                    setConfirmingKill(true);
+                    setKillTarget(server.id);
                     return;
                   }
-                  power.mutate(spec.action);
+                  send(spec.action);
                 }}
                 size="lg"
                 variant="outline"
@@ -269,7 +328,7 @@ export function PowerControls({
                 {dense ? null : spec.label}
               </Button>
             </TooltipTrigger>
-            <TooltipContent>
+            <TooltipContent className="max-w-[calc(100vw-1rem)] wrap-anywhere">
               {destructive ? 'Kill the process immediately' : `${spec.label} ${server.name}`}
             </TooltipContent>
           </Tooltip>
@@ -281,31 +340,46 @@ export function PowerControls({
         asking "are you sure". Escape closes it and focus returns to the trigger — Ark's dialog
         handles both.
       */}
-      <AlertDialog onOpenChange={({ open }) => setConfirmingKill(open)} open={confirmingKill}>
-        <AlertDialogContent size="sm">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="font-sans text-title-3 font-semibold">
+      <AlertDialog
+        initialFocusEl={() => cancel.current}
+        finalFocusEl={() => killButton.current ?? root.current}
+        onOpenChange={({ open }) => {
+          if (!open) setKillTarget(null);
+        }}
+        open={confirmingKill}
+      >
+        <AlertDialogContent size="sm" className="[--space:min(1.5rem,5vw)]">
+          <AlertDialogBody
+            role="region"
+            tabIndex={0}
+            aria-label="Consequences of killing the process"
+            className="flex flex-col gap-3 text-subhead text-label-secondary wrap-anywhere focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
+          >
+            <AlertDialogTitle className="font-sans text-title-3 font-semibold text-label">
               Kill {server.name}?
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              This sends SIGKILL. The game gets no chance to save, so anything since the last
-              autosave is lost and a world killed mid-write can come back corrupt. Use Stop unless
-              the server is already wedged.
+            <AlertDialogDescription className="text-subhead text-label">
+              Unsaved progress will be lost. A forced stop can corrupt the world.
             </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogBody className="text-subhead text-label-secondary">
-            Its container stops immediately. Backups and files on the volume are untouched.
+            <p>
+              Use Stop first. Kill sends SIGKILL immediately, without giving the game time to save.
+              Existing backups are unaffected.
+            </p>
           </AlertDialogBody>
           <AlertDialogFooter>
-            <AlertDialogCancel className="h-11 rounded-button px-5 text-subhead font-medium">
+            <AlertDialogCancel
+              ref={cancel}
+              className="h-auto min-h-11 max-w-full rounded-button px-2 py-2 text-subhead font-medium whitespace-normal"
+            >
               Keep it running
             </AlertDialogCancel>
             <AlertDialogAction
-              className="h-11 rounded-button px-5 text-subhead font-medium"
+              className="h-auto min-h-11 max-w-full rounded-button px-2 py-2 text-subhead font-medium whitespace-normal"
               isLoading={busy && power.variables === 'kill'}
               onClick={() => {
-                setConfirmingKill(false);
-                power.mutate('kill');
+                if (!confirmingKill) return;
+                setKillTarget(null);
+                send('kill');
               }}
               variant="destructive"
             >
