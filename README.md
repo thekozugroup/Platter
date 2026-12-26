@@ -65,8 +65,9 @@ servers** may keep saves in a separate Docker volume. [Check the worlds first](d
   Compare mod lists, loader versions and bundled server settings while
   players are online. [Check local configuration](docs/MODRINTH.md#check-local-configuration)
   to spot edits a pack update could overwrite.
-- **Review before changing a world.** Stop the server, take a backup from the
-  review, pin the new version and start when your players are ready. Then
+- **Review before changing a world.** Stop the server and
+  [check which Minecraft release saved it](docs/DEPLOYMENT.md#check-a-minecraft-java-save).
+  Take a backup from the review, pin the new version and start when your players are ready. Then
   [check required mods on disk](docs/MODRINTH.md#check-the-mods-on-disk) and
   [look for extra JARs](docs/MODRINTH.md#look-for-extra-jars) left after an update.
 - **Individual mods and plugins.** Browse compatible files and verify downloads

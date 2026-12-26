@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { minecraftSave } from '../../../../scripts/fixtures/minecraft-save.mjs';
 import type { Backup, Server, ServerPermission } from '@platter/shared';
 import {
   expect,
@@ -328,6 +329,27 @@ export class PlatterApi {
     });
     expect(response.ok(), 'read the restored note').toBe(true);
     return ((await response.json()) as { content: string }).content;
+  }
+
+  async uploadSaveRecord(serverId: string, label: string) {
+    const files = '/api/v1/servers/' + serverId + '/files';
+    const folder = await this.http.post(files + '/directories', {
+      headers: this.headers,
+      data: { path: 'world' },
+    });
+    expect(folder.ok(), 'create a synthetic primary world').toBe(true);
+    const result = await this.http.post(files + '/upload', {
+      headers: this.headers,
+      params: { path: 'world', createOnly: 'true' },
+      multipart: {
+        file: {
+          name: 'level.dat',
+          mimeType: 'application/octet-stream',
+          buffer: minecraftSave(label),
+        },
+      },
+    });
+    expect(result.status()).toBe(201);
   }
 
   async editPackConfig(serverId: string) {

@@ -41,6 +41,9 @@ change behaviour — the entry will say so.
 
 ### Added
 
+- [Check the saved Minecraft version](docs/DEPLOYMENT.md#check-a-minecraft-java-save)
+  in Backups or a Modrinth review. A stopped Java server can warn you if
+  its primary save is newer than the configured game.
 - [Check recent logs](docs/DEPLOYMENT.md#check-recent-logs) from Console.
   The report lists common startup and runtime messages. Docker memory
   kills and exit 137 are reported separately. The MCP `diagnose_crash`

@@ -128,6 +128,9 @@ fresh check. An unknown current version needs a separate review on the server.
    pack files** to see which server files changed. Record the previous
    pack version and its ID.
 3. Tell players, then stop the game. Select **Review update** or **Review change**.
+   If you can read files, [check the saved Minecraft version](DEPLOYMENT.md#check-a-minecraft-java-save).
+   A newer save is a reason to pause, especially after importing a world.
+   This compares the primary save with the configured game version.
 4. If you have backup access, **Take a backup** in the review and wait for
    completion. Alternatively, use **Backups** and verify a recent copy. Keep an
    independent copy off the game host when the world is important.

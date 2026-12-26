@@ -647,6 +647,15 @@ checking its type. Uploads and blueprint files use a private staging directory
 beside the server tree. An incomplete or oversized upload cannot publish.
 Creating a file refuses to overwrite a name claimed by another writer.
 
+**Java save metadata.** `GET /servers/:id/world-version` accepts no file
+path. It requires both `server.view` and `files.read`. Platter checks access
+and stopped state on both sides of the read and discards the report if
+the server changed. The Rust worker checks directory and file identity,
+refuses links and nested mounts, and reads at most 256 KiB of server
+properties and 2 MiB of compressed save metadata. Expansion stops at 8 MiB
+with limits on nesting and tag count. Only version numbers and read
+status leave the worker. Treat them as untrusted hints.
+
 **Browser downloads.** A signed-in user can request one download for a
 specific file or archive. The API ties the grant to the sign-in, server and
 target. It stores a digest of the proof and limits its lifetime to 30

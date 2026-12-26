@@ -12,6 +12,7 @@ import {
 } from '@platter/shared';
 import { Field, FieldLabel, FieldHelper, FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import { WorldVersionCheck } from '@/components/servers/world-version';
 import { backupPin, backupReview } from '@/components/servers/backup-pack';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction, pageActionClass } from '@/components/layout/page-header';
@@ -268,6 +269,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
   const waitingForBackup = !!recovery && !archiveVerified;
   const checkButton = useRef<HTMLButtonElement>(null);
   const lookupStatus = useRef<HTMLDivElement>(null);
+  const reviewBody = useRef<HTMLDivElement>(null);
   const backupStatus = useRef<HTMLParagraphElement>(null);
   // Focus after the mutation has rendered its status and disabled the launch button.
   useEffect(() => {
@@ -669,6 +671,7 @@ function ServerPackUpdates({ server }: { server: Server }) {
                       </AlertDialogTitle>
                     </AlertDialogHeader>
                     <AlertDialogBody
+                      ref={reviewBody}
                       tabIndex={0}
                       role="region"
                       aria-label="Version change details"
@@ -723,6 +726,14 @@ function ServerPackUpdates({ server }: { server: Server }) {
                           ) : null}
                           {runtime.warning ? <p>{runtime.warning}</p> : null}
                         </div>
+                        {review && !pin.isPending ? (
+                          <WorldVersionCheck
+                            server={server}
+                            backups={backup.list.data?.data}
+                            reviewVersion={gameVersion}
+                            fallback={reviewBody}
+                          />
+                        ) : null}
                         <div className="flex flex-col items-start gap-2">
                           <p>
                             {recovery

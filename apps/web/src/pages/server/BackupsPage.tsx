@@ -9,6 +9,7 @@ import { Shield } from 'pixelarticons/react/Shield.js';
 import { Reload } from 'pixelarticons/react/Reload.js';
 import { Unlock } from 'pixelarticons/react/Unlock.js';
 import { BackupStorageCheck } from '@/components/servers/backup-storage';
+import { WorldVersionCheck } from '@/components/servers/world-version';
 import { BackupPack, backupPin } from '@/components/servers/backup-pack';
 import { EmptyState } from '@/components/common/empty-state';
 import { ErrorState } from '@/components/common/error-state';
@@ -321,6 +322,15 @@ function ServerBackups() {
             serverId={server.id}
             rows={rows}
             busy={busy || restoring || create.isPending || remove.isPending}
+          />
+        ) : null}
+
+        {canRead && backups.isSuccess ? (
+          <WorldVersionCheck
+            server={server}
+            restoring={restore.isPending}
+            backups={rows}
+            fallback={heading}
           />
         ) : null}
 

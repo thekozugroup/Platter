@@ -976,6 +976,35 @@ which edits still apply. Rotating `JWT_SECRET` also invalidates old revisions.
 Requests without a revision remain supported for older clients and can
 overwrite another person's changes.
 
+### Check a Minecraft Java save
+
+Stop the server. In **Backups** or the Modrinth version review, select
+**Check saved version**. You need permission to view the server and read
+its files. The check leaves the server stopped and reads the primary
+world's `level.dat`. It never opens a backup archive.
+
+- **Newer save.** Starting an older version of Minecraft can damage the
+  world. Keep a separate copy. Check which version last ran and restore
+  the matching game and mods before opening it again.
+- **Older save.** The game may upgrade it on first start. Keep a backup
+  you can go back to with the earlier game and mod versions.
+- **Matching versions.** Changing mods can still remove blocks and items.
+- **No comparison.** Check the console from the last good start and the
+  game's version setting. A moving target such as `LATEST`, a snapshot or
+  a custom version label can prevent a comparison.
+
+If Platter cannot find a unique save, check **Settings**, `server.properties`
+and the actual world folder in **Files**. A missing result does not mean
+the world is empty. With property overrides disabled, an explicit
+`level-name` selects the folder. When the next start could change the
+folder, Platter declines to guess. Only single folders under the server
+root are supported. Extra worlds, alternate launchers and `level.dat_old`
+are outside this check.
+
+The label comes from editable save metadata. It cannot prove which game
+will run or that a downgrade is safe. Repeat the check after transferring
+files, restoring a backup or changing the configuration.
+
 ### Minecraft Bedrock worlds and add-ons
 
 Bedrock uses its own world format, behavior packs and resource packs.

@@ -274,12 +274,32 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await activate(power('Stop'));
     await expect(review).toBeEnabled({ timeout: 90_000 });
     await platter.writeNote(id, 'Before the upgrade');
+    await platter.uploadSaveRecord(id, '26.1.2');
     await activate(review);
     const dialog = page.getByRole('alertdialog');
     await expect(dialog).toContainText('Alpine Trails · 1.0.0 → 1.1.0');
     await expect(dialog).toContainText('This change skips 1 stable release.');
     await expect(dialog).toContainText('Make a backup first');
     await expect(dialog).toContainText('Java 25');
+    const inspectSave = async (action: Locator) => {
+      const response = page.waitForResponse((r) =>
+        r.url().endsWith('/servers/' + id + '/world-version'),
+      );
+      await activate(action);
+      const data = await (await response).json();
+      expect(data).toMatchObject({
+        status: 'known',
+        serverId: id,
+        version: '26.1.2',
+        targetVersion: '26.1.1',
+        relation: 'newer',
+      });
+      expect(JSON.stringify(data)).not.toContain('private-world');
+      await expect(page.getByText(/The save is newer than the configured game/i)).toBeVisible();
+    };
+    // A newer synthetic save remains an explicit warning during review
+    // and after restore. This test runs only the mock game.
+    await inspectSave(dialog.getByRole('button', { name: 'Check saved version' }));
     await fits(dialog);
     if (!mobile) {
       await page.keyboard.press('Escape');
@@ -387,6 +407,7 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     const restored = await platter.server(id);
     expect(restored.status).toBe('offline');
     expect(restored.variables).toEqual(beforeRestore);
+    await inspectSave(button('Check saved version'));
 
     // The archive history belongs to the server, not this tab's memory.
     const stamp = page.getByText(/^Last restored /).locator('time');
