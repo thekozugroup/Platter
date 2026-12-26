@@ -44,7 +44,10 @@ export function NetworkPage() {
           <PortTable server={server} />
         </section>
 
-        <section aria-labelledby="network-reachability" className="flex flex-col gap-5">
+        <section
+          aria-labelledby="network-reachability"
+          className="flex min-w-0 flex-col gap-5 wrap-anywhere"
+        >
           <div className="flex flex-col gap-2">
             <h2 className="text-title-2 text-label" id="network-reachability">
               Reachability

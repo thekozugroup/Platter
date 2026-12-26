@@ -135,10 +135,10 @@ export function ModSearch({
   }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
 
   return (
-    <div className={cn('flex flex-col gap-5', className)}>
+    <div className={cn('flex min-w-0 flex-col gap-5 wrap-anywhere', className)}>
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-end gap-3">
-          <Field className="min-w-56 flex-1">
+          <Field className="min-w-[min(100%,14rem)] flex-1">
             <FieldLabel>Search mods</FieldLabel>
             <div className="relative">
               <Search
@@ -159,10 +159,10 @@ export function ModSearch({
           </Field>
 
           {sources.length > 1 ? (
-            <Field className="w-auto">
+            <Field className="w-auto min-w-0 max-w-full">
               <FieldLabel>Registry</FieldLabel>
               <NativeSelect
-                className="[&>select]:h-11"
+                className="max-w-full [&>select]:h-11"
                 name="source"
                 onChange={(event) => setSource(event.target.value as '' | ModSource)}
                 value={source}
@@ -178,10 +178,10 @@ export function ModSearch({
           ) : null}
 
           {categoryOptions.length > 0 ? (
-            <Field className="w-auto">
+            <Field className="w-auto min-w-0 max-w-full">
               <FieldLabel>Category</FieldLabel>
               <NativeSelect
-                className="[&>select]:h-11"
+                className="max-w-full [&>select]:h-11"
                 name="category"
                 onChange={(event) => setCategory(event.target.value)}
                 value={category}
@@ -208,7 +208,7 @@ export function ModSearch({
 
           {gameVersion === null ? null : (
             <Button
-              className="h-11 rounded-button px-4 text-subhead font-medium"
+              className="h-auto min-h-11 max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal"
               onClick={() => setAnyVersion((previous) => !previous)}
               variant="outline"
             >
@@ -238,7 +238,7 @@ export function ModSearch({
 
       <div id={resultsId}>
         {query.isPending ? (
-          <ul className="grid gap-4 sm:grid-cols-2">
+          <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             {[0, 1, 2, 3].map((index) => (
               <li key={index}>
                 <ModCardSkeleton />
@@ -267,7 +267,7 @@ export function ModSearch({
             title={debouncedTerm === '' ? 'Find a mod' : 'No matches'}
           />
         ) : (
-          <ul className="grid gap-4 sm:grid-cols-2">
+          <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             {hits.map((hit) => {
               const match = installedByProject.get(`${hit.source}:${hit.projectId}`);
               return (
@@ -292,7 +292,7 @@ export function ModSearch({
           <div aria-hidden className="h-px w-full" ref={sentinel} />
           {query.hasNextPage ? (
             <Button
-              className="h-11 rounded-button px-5 text-subhead font-medium"
+              className="h-auto min-h-11 max-w-full rounded-button px-5 py-2 text-subhead font-medium whitespace-normal"
               isLoading={query.isFetchingNextPage}
               onClick={() => void query.fetchNextPage()}
               variant="outline"

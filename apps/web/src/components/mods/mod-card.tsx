@@ -196,7 +196,7 @@ export function ModCard({ mod, gameVersion, installedVersion, onOpen, className 
   return (
     <button
       className={cn(
-        'group flex w-full flex-col gap-3 p-4 transition-[translate,opacity] duration-150 ease-standard',
+        'group @container/mod-card flex w-full min-w-0 flex-col gap-3 p-[min(1rem,5vw)] wrap-anywhere transition-[translate,opacity] duration-150 ease-standard',
         modSurface,
         'hover:-translate-y-0.5 hover:after:opacity-100',
         'active:translate-y-0',
@@ -207,25 +207,30 @@ export function ModCard({ mod, gameVersion, installedVersion, onOpen, className 
       type="button"
     >
       <span className="flex w-full items-start gap-3">
-        <ModIcon iconUrl={mod.iconUrl} size="md" title={mod.title} />
+        <ModIcon
+          iconUrl={mod.iconUrl}
+          className="@max-[13rem]/mod-card:hidden"
+          size="md"
+          title={mod.title}
+        />
 
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex min-w-0 items-baseline gap-2">
+          <span className="flex min-w-0 items-baseline gap-2 @max-[13rem]/mod-card:flex-col">
             {/* Sans, not the pixel face: this is a card title, not a page heading. */}
             <span
-              className="min-w-0 flex-1 truncate font-sans text-body font-semibold tracking-title text-label"
+              className="min-w-0 flex-1 truncate @max-[13rem]/mod-card:whitespace-normal font-sans text-body font-semibold tracking-title text-label"
               title={mod.title}
             >
               {mod.title}
             </span>
             {installedVersion ? (
-              <span className="shrink-0 rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption-2 font-medium text-label-secondary">
+              <span className="max-w-full shrink-0 rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption-2 font-medium text-label-secondary">
                 Installed
               </span>
             ) : null}
           </span>
 
-          <span className="mt-0.5 truncate text-footnote text-label-secondary">
+          <span className="mt-0.5 truncate @max-[13rem]/mod-card:whitespace-normal text-footnote text-label-secondary">
             {mod.author ?? 'Author not published'}
             <span aria-hidden> · </span>
             <span
@@ -263,7 +268,7 @@ export function ModCard({ mod, gameVersion, installedVersion, onOpen, className 
         constraint that failed rather than saying "incompatible".
       */}
       {compatibility.reason ? (
-        <span className="flex w-full items-start gap-1.5 rounded-sm bg-warning-subtle px-2.5 py-1.5 text-caption leading-snug text-warning">
+        <span className="flex w-full items-start gap-1.5 @max-[13rem]/mod-card:flex-col rounded-sm bg-warning-subtle px-2.5 py-1.5 text-caption leading-snug text-warning">
           <span className="font-medium">Won’t run here.</span>
           <span className="min-w-0 flex-1">{compatibility.reason}</span>
         </span>

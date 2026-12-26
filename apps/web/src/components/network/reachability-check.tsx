@@ -39,7 +39,7 @@ export function describeReachability(result: ReachabilityResult): ReachabilityVe
     if (result.listening === false) {
       return {
         tone: 'danger',
-        headline: 'Nothing is listening on this port',
+        headline: 'No reply on this port',
         body: result.detail,
         advice:
           'Start the server. If it is already running, check the console for a port conflict or startup error.',
@@ -106,7 +106,7 @@ export function ReachabilityCheck({
   }
 
   return (
-    <div className={cn('flex flex-col gap-5', className)}>
+    <div className={cn('flex min-w-0 flex-col gap-5 wrap-anywhere', className)}>
       <div className="flex flex-wrap items-end gap-3">
         {allocations.length > 1 ? (
           <Field className="w-auto min-w-0 max-w-full">
@@ -127,7 +127,7 @@ export function ReachabilityCheck({
         ) : null}
 
         <Button
-          className="h-11 rounded-button px-5 text-subhead font-medium"
+          className="h-auto min-h-11 max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal"
           isLoading={query.isFetching}
           onClick={() => void query.refetch()}
           variant="outline"
@@ -161,7 +161,7 @@ export function ReachabilityCheck({
                 ? 'Platter could not check the port binding on this node.'
                 : result.listening
                   ? 'Platter could not reserve this port on the node.'
-                  : 'Nothing is bound to the port on the node.'}{' '}
+                  : 'The operating system allowed a local bind on this port.'}{' '}
               Checked{' '}
               <time dateTime={result.checkedAt} title={new Date(result.checkedAt).toLocaleString()}>
                 {new Date(result.checkedAt).toLocaleTimeString()}
@@ -171,7 +171,7 @@ export function ReachabilityCheck({
           </div>
         ) : (
           <p className="text-subhead text-label-secondary">
-            Choose a port to test from Platter. Some UDP servers only answer game traffic.
+            Run a check from Platter. Some UDP servers only answer game traffic.
           </p>
         )}
       </div>

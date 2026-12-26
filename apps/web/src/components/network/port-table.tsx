@@ -7,7 +7,6 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
-  DialogBody,
   DialogClose,
   DialogContent,
   DialogDescription,
@@ -474,7 +473,9 @@ function ChangePortDialog({
       }}
       open={allocation !== null}
     >
-      <DialogContent>
+      {/* Scroll title, form and actions together. At large text sizes a
+          sticky header and footer would leave no height for the input. */}
+      <DialogContent className="overflow-y-auto overscroll-contain wrap-anywhere [--space:min(1.5rem,6vw)]">
         {/*
           Keyed on the allocation, and only mounted while the dialog is open: the draft port,
           the touched flag and the mutation all reset by unmounting rather than by an effect
@@ -552,7 +553,7 @@ function ChangePortForm({
         </DialogDescription>
       </DialogHeader>
 
-      <DialogBody>
+      <div className="shrink-0 px-(--space) pb-(--space)" data-slot="dialog-body">
         {change.isSuccess ? (
           /* Monochrome: this reports what happened, not the state of anything. Status
                colour is reserved for status. */
@@ -625,23 +626,23 @@ function ChangePortForm({
             </p>
           </form>
         )}
-      </DialogBody>
+      </div>
 
       <DialogFooter>
         <DialogClose asChild>
           <Button
             ref={close}
-            className="h-11 rounded-button px-5 text-subhead font-medium"
+            className="h-auto min-h-11 max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal"
             variant="outline"
           >
             {change.isSuccess ? 'Done' : 'Cancel'}
           </Button>
         </DialogClose>
         {change.isSuccess ? null : (
-          <div className="flex flex-col items-end gap-1">
+          <div className="flex min-w-0 flex-col items-stretch gap-1 sm:items-end">
             <Button
               {...(unchanged ? { 'aria-describedby': `${helpId}-same` } : {})}
-              className="h-11 rounded-button px-5 text-subhead font-medium"
+              className="h-auto min-h-11 max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal"
               disabled={unchanged || change.isPending}
               form="change-port-form"
               isLoading={change.isPending}
