@@ -34,6 +34,16 @@ export function formatDuration(seconds: number): string {
   return `${secs}s`;
 }
 
+// A list can format hundreds of timestamps in one render. Reuse the two
+// formatters only until the next microtask, so a later render picks up
+// changes to the system locale and time zone without timers or listeners.
+let relative: Intl.RelativeTimeFormat | undefined;
+let calendar: Intl.DateTimeFormat | undefined;
+function clearTimeFormatters() {
+  relative = undefined;
+  calendar = undefined;
+}
+
 /** `just now`, `4 minutes ago`, `3 days ago`. Falls back to a date past a week. */
 export function formatRelativeTime(input: string | number | Date, now: Date = new Date()): string {
   const then = input instanceof Date ? input : new Date(input);
@@ -43,23 +53,21 @@ export function formatRelativeTime(input: string | number | Date, now: Date = ne
   const abs = Math.abs(deltaSeconds);
   if (abs < 45) return 'just now';
 
-  const formatter = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
-  const divisions: Array<[number, Intl.RelativeTimeFormatUnit]> = [
-    [60, 'second'],
-    [3600, 'minute'],
-    [86400, 'hour'],
-    [604800, 'day'],
-  ];
-
-  for (const [limit, unit] of divisions) {
-    if (abs < limit) {
-      const perUnit =
-        unit === 'second' ? 1 : unit === 'minute' ? 60 : unit === 'hour' ? 3600 : 86400;
-      return formatter.format(Math.round(deltaSeconds / perUnit), unit);
-    }
+  if (!relative && !calendar) void Promise.resolve().then(clearTimeFormatters);
+  if (abs < 604800) {
+    relative ??= new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+    if (abs < 60) return relative.format(deltaSeconds, 'second');
+    if (abs < 3600) return relative.format(Math.round(deltaSeconds / 60), 'minute');
+    if (abs < 86400) return relative.format(Math.round(deltaSeconds / 3600), 'hour');
+    return relative.format(Math.round(deltaSeconds / 86400), 'day');
   }
 
-  return then.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  calendar ??= new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+  return calendar.format(then);
 }
 
 /** `12.4%` — CPU percentages are noisy, so one decimal is the ceiling. */
