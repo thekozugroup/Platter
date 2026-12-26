@@ -338,13 +338,20 @@ function ServerBanner({
     );
   }
 
+  const canReadConsole = server.permissions.includes('console.read');
+  const canEdit = server.permissions.includes('server.update');
   if (status === 'install_failed') {
     return (
       <Alert variant="destructive">
         <AlertTitle className="font-sans">The install script failed</AlertTitle>
         <AlertDescription>
-          {server.name} never finished installing, so there is no game to start. The console below
-          holds the install output. Reinstall from Settings once you have fixed the cause.
+          {server.name} did not finish installing.{' '}
+          {canReadConsole ? 'Check the Console tab for the install output. ' : null}
+          {canEdit
+            ? 'Reinstall from Settings after fixing the cause.'
+            : server.permissions.includes('power.start')
+              ? 'Start the server to retry the install.'
+              : 'Ask the server owner to retry the install.'}
         </AlertDescription>
       </Alert>
     );
@@ -366,7 +373,7 @@ function ServerBanner({
                 Docker reported exit code <code className="font-mono">{code}</code>.
               </>
             )}{' '}
-            The last lines in the console name the cause.
+            {canReadConsole ? 'Check the last lines in the console for clues.' : null}
           </p>
           {explained?.fix ? <p>{explained.fix}</p> : null}
           {/*
@@ -374,18 +381,15 @@ function ServerBanner({
             nowhere to go, so the two things that actually fix a crash are one click away.
           */}
           <p className="flex flex-wrap gap-x-4 gap-y-1">
-            {explained?.outOfMemory ? (
-              <Link className={BANNER_LINK} to={`/servers/${server.id}/settings`}>
-                Give it more memory
-              </Link>
-            ) : (
-              <Link className={BANNER_LINK} to={`/servers/${server.id}/settings`}>
-                Check its settings
-              </Link>
-            )}
-            <Link className={BANNER_LINK} to={`/servers/${server.id}/backups`}>
-              Restore a backup
+            <Link className={BANNER_LINK} to={`/servers/${server.id}/settings`}>
+              {explained?.outOfMemory && canEdit ? 'Give it more memory' : 'Check its settings'}
             </Link>
+            {server.permissions.includes('backups.read') &&
+            server.permissions.includes('backups.restore') ? (
+              <Link className={BANNER_LINK} to={`/servers/${server.id}/backups`}>
+                Restore a backup
+              </Link>
+            ) : null}
           </p>
         </AlertDescription>
       </Alert>

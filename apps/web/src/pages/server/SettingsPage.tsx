@@ -98,7 +98,8 @@ function cpuPhrase(cores: number): string {
 }
 
 const SECTION_TITLE = 'font-sans text-title-3 font-semibold';
-const ACTION = 'h-11 rounded-button px-5 text-subhead font-medium';
+const ACTION =
+  'h-auto min-h-11 max-w-full rounded-button px-[min(1.25rem,5vw)] py-2 text-subhead font-medium whitespace-normal wrap-anywhere';
 const FIELD = 'h-11';
 
 function DisabledHint({ children, id }: { children: React.ReactNode; id: string }) {
@@ -113,9 +114,19 @@ function DisabledHint({ children, id }: { children: React.ReactNode; id: string 
 
 export function SettingsPage() {
   const { server, blueprint } = useServerScope();
+  const { user, isAdmin } = useAuth();
+  const canEdit = server.permissions.includes('server.update');
+  const canManageAccess = isAdmin || user?.id === server.ownerId;
 
   return (
-    <PageBody className="flex flex-col gap-8">
+    <PageBody
+      className={cn(
+        'flex flex-col gap-8 wrap-anywhere',
+        '[&>[data-slot=card]]:[--space:min(1.5rem,7.5vw)]',
+        '@max-[13rem]/field-group:[&_[data-slot=field][data-orientation=horizontal]]:flex-col',
+        '@max-[13rem]/field-group:[&_[data-slot=field][data-orientation=horizontal]]:items-start',
+      )}
+    >
       {/*
         Advanced mode gates *fields*, not whole cards, and these two cards are why.
         
@@ -129,13 +140,19 @@ export function SettingsPage() {
         all. `VariableFields` already sorts its own advanced fields, which is the right
         granularity; the card belongs in both modes.
       */}
-      <IdentityCard />
-      <StartupCard />
-      <LimitsCard />
-      {blueprint && blueprint.variables.some((variable) => !variable.hidden) ? (
-        <VariablesCard />
-      ) : null}
-      <PeopleCard />
+      {canEdit ? (
+        <>
+          <IdentityCard />
+          <StartupCard />
+          <LimitsCard />
+          {blueprint && blueprint.variables.some((variable) => !variable.hidden) ? (
+            <VariablesCard />
+          ) : null}
+        </>
+      ) : (
+        <ReadOnlySettings />
+      )}
+      {canManageAccess ? <PeopleCard /> : null}
 
       {/*
         Reinstall is normally an advanced tool, but it is also the fix for an install that
@@ -148,16 +165,62 @@ export function SettingsPage() {
         case a reinstall over the existing data directory is *for*, and it is the one where
         somebody is most likely to be staring at a server they cannot fix.
       */}
-      <AdvancedOnly force={server.status === 'install_failed' || server.status === 'crashed'}>
-        <MaintenanceCard />
-      </AdvancedOnly>
+      {canEdit ? (
+        <AdvancedOnly force={server.status === 'install_failed' || server.status === 'crashed'}>
+          <MaintenanceCard />
+        </AdvancedOnly>
+      ) : null}
 
-      <DangerCard key={server.id} />
+      {server.permissions.includes('server.delete') ? <DangerCard key={server.id} /> : null}
     </PageBody>
   );
 }
 
 // =======================================================================================
+
+function ReadOnlySettings() {
+  const { server, blueprint } = useServerScope();
+  const visible = blueprint?.variables.filter(
+    (variable) =>
+      !variable.hidden &&
+      variable.type !== 'password' &&
+      !server.redactedVariables.includes(variable.key) &&
+      server.variables[variable.key],
+  );
+  return (
+    <section aria-label="Current settings" className="flex flex-col gap-4 wrap-anywhere">
+      <div className="flex flex-col gap-2">
+        <h2 className={SECTION_TITLE}>Current settings</h2>
+        <p className="max-w-prose text-subhead text-label-secondary">
+          Ask the server owner for Edit access to change these settings.
+        </p>
+      </div>
+      {server.description ? <p>{server.description}</p> : null}
+      <p>
+        {formatMegabytes(server.limits.memoryMb)} memory · {cpuPhrase(server.limits.cpuCores)} ·{' '}
+        {formatMegabytes(server.limits.diskMb)} disk
+      </p>
+      <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div>
+          <dt className="text-subhead text-label-secondary">Start with Platter</dt>
+          <dd>{server.autoStart ? 'On' : 'Off'}</dd>
+        </div>
+        <div>
+          <dt className="text-subhead text-label-secondary">Restart after a crash</dt>
+          <dd>{server.autoRestart ? 'On' : 'Off'}</dd>
+        </div>
+        {visible?.map(({ key, label }) => (
+          <div key={key}>
+            <dt className="text-subhead text-label-secondary">{label}</dt>
+            <dd>
+              <bdi>{server.variables[key]}</bdi>
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
+}
 
 function IdentityCard() {
   const { server } = useServerScope();
@@ -693,7 +756,8 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
       {
         key: 'server.update',
         label: 'Edit',
-        detail: 'Rename the server and edit its description.',
+        detail:
+          'Edit the name, description, startup, limits and game settings. Includes reinstalling the server.',
       },
       {
         key: 'server.delete',
@@ -768,17 +832,17 @@ const PERMISSION_GROUPS: readonly PermissionGroup[] = [
   },
   {
     title: 'Settings',
-    blurb: 'Limits, variables and reinstall.',
+    blurb: 'Network ports and legacy access.',
     permissions: [
       {
         key: 'settings.read',
-        label: 'View',
-        detail: 'See the limits and the blueprint’s variables.',
+        label: 'View settings (legacy)',
+        detail: 'Server View already includes limits and non-secret settings.',
       },
       {
         key: 'settings.write',
-        label: 'Change',
-        detail: 'Edit limits and variables, and reinstall the server.',
+        label: 'Change ports',
+        detail: 'Change network port allocations.',
       },
     ],
   },
