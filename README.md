@@ -58,9 +58,10 @@ then rerun the original command from the updated checkout.
 ### Minecraft Java and Bedrock
 
 - **Modrinth packs for Java.** Search by name or paste a pack or version link.
-  Select a specific release, then check for updates that keep the same Minecraft
-  version and loader. Check the packs on a page of servers together and compare
-  mod lists, loader versions and bundled server settings while players are online.
+  [Preview a release](docs/MODRINTH.md#preview-a-pack) before creating a server.
+  Check a page of servers for updates that keep the same Minecraft version
+  and loader. Compare mod lists, loader versions and bundled server settings
+  while players are online.
 - **Review before changing a world.** Stop the server, take a backup from the
   review, pin the new version and start when your players are ready. Then
   [check required mods on disk](docs/MODRINTH.md#check-the-mods-on-disk).

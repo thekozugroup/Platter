@@ -46,7 +46,32 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
   }
   await expect(versions).toHaveValue('Trail100');
   await expect(picker).toContainText('Java 25');
+  const preview = button('Preview pack files');
+  await expect(preview).toHaveAccessibleDescription(/Optional .* archive download/);
+  const reading = page.waitForResponse((response) =>
+    response.url().endsWith('/modpacks/modrinth/PltrPack/preview'),
+  );
+  await activate(preview);
+  const response = await reading;
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toMatchObject({
+    projectId: 'PltrPack',
+    versionId: 'Trail100',
+    gameVersion: '26.1.1',
+    loaderVersion: '0.16.0',
+    required: { count: 3, bytes: 620015 },
+    optional: { count: 1, bytes: 480000 },
+    clientOnly: 1,
+    overrides: { count: 2, bytes: 12 },
+  });
+  await expect(picker).toContainText(/Pack index . 3 required files.*1 optional.*1 client-only/);
+  await activate(picker.getByText('Required mod JARs (3)', { exact: true }));
+  await expect(picker.getByText('mods/climbing-tools.jar', { exact: true })).toBeVisible();
+  await expect(picker).not.toContainText('summit-shaders');
   await fits(picker);
+  await activate(button('Hide preview'));
+  await expect(picker.getByText('mods/climbing-tools.jar')).toHaveCount(0);
+  await expect(versions).toHaveValue('Trail100');
   await expect(create).toBeDisabled();
   await choose(page.getByRole('checkbox', { name: /Minecraft EULA/i }));
   await activate(create);

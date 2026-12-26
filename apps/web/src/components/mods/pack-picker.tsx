@@ -5,6 +5,7 @@ import { Search } from 'pixelarticons/react/Search.js';
 import { ErrorState } from '@/components/common/error-state';
 import { PageAction } from '@/components/layout/page-header';
 import { ModIcon } from '@/components/mods/mod-card';
+import { PackPreview } from '@/components/mods/pack-preview';
 import { PackVersion, packTarget, type PackTarget } from '@/components/mods/pack-version';
 import { Button } from '@/components/ui/button';
 import { Field, FieldError, FieldHelper, FieldLabel } from '@/components/ui/field';
@@ -158,6 +159,7 @@ export function PackPicker({
               target={target}
               onChange={(next) => onChange({ detail: choice.detail, target: next })}
             />
+            <PackPreview projectId={project.id} target={target} />
             <p className="max-w-prose text-subhead text-label-secondary">
               Players should use the same pack version. The server keeps this version until you
               change it in Mods.

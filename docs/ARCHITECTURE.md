@@ -93,6 +93,12 @@ archive are 256 MiB on disk, 4 MiB for the expanded index, 8,192 index records
 and 4,096 indexed server files. The API caps the report at 512 KiB. A
 disconnect or the three-minute deadline cancels the transfer and worker.
 
+For a single release, `platter-modpacks preview` reuses those archive and
+index checks. The 32 KiB result includes totals, loader version and up to
+30 direct required mod names. A preview shares the two active review slots
+and allows one request per account. It never opens a server directory.
+The API accepts only an exact project ID and checked release metadata.
+
 The [override reader](../crates/platter-modpacks/src/compare/overrides.rs)
 streams up to 4,096 bundled files, 4 MiB of path data and 256 MiB of expanded
 content per archive within an eight-second budget. It counts both copies of

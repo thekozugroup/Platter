@@ -18,6 +18,8 @@ change behaviour — the entry will say so.
   discards a comparison if the configured pin changes during the transfer.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
+- Preview a release before creating a server. Review required mods, optional
+  file sizes and bundled overrides without installing the pack.
 - Compare the configured Modrinth release with required JARs in the server's
   mods directory. Review missing files and checksum differences without
   stopping the game. The installer can omit some mods intentionally.
@@ -69,6 +71,9 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Distinguish a failed schedule from an interrupted run whose outcome is
+  unknown. Ask before repeating the latter. Restrict scheduled command text
+  to users with console write access and omit raw failure details.
 - Count queue time toward the RCON deadline. Flag commands that may have
   run when the connection closed. Avoid suggesting a retry after a lost
   reply, and keep a valid session through a temporary token refresh error.

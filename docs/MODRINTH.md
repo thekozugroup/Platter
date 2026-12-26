@@ -25,7 +25,8 @@ and start the game.
    more than 2 MiB and less than the container limit. Java can round the heap
    up, so leave space for native allocations too. Legacy values without a unit
    count as bytes. They stay unchanged when you edit unrelated settings.
-   Choose **Stable** unless you explicitly want a beta or alpha.
+   Choose **Stable** unless you explicitly want a beta or alpha. Select
+   **Preview pack files** to inspect the release before creating a server.
 5. Read the [Minecraft EULA](https://aka.ms/MinecraftEULA). If you agree, check the
    box yourself. Review the remaining settings, then select **Create server**.
 6. Watch **Console** during the first start. The game image downloads the pack
@@ -38,6 +39,24 @@ The server stores Modrinth's project and version IDs. A later Modrinth release
 does not silently replace that pin. The game image installs the pack from its
 manifest. Platter checks published metadata and compatibility before saving the
 selection. It cannot guarantee the contents or safety of third-party code.
+
+### Preview a pack
+
+After choosing a release, check the size beside **Preview pack files**.
+Selecting it downloads the archive to the panel host. A preview never
+runs the pack, downloads individual mods or creates a server. Use **Cancel
+preview** to stop the transfer. Choosing a different version clears the
+previous result.
+
+- **Pack index** shows published sizes for required and optional server
+  files. Client-only entries have their own count. Expand **Required mod
+  JARs** to see up to 30 direct `mods/*.jar` paths in filename order.
+- **Bundled server overrides** covers files shipped inside the archive.
+  If an override replaces an indexed file, the index still includes that
+  file. The totals cannot predict installed disk usage or memory needs.
+- If the preview is unavailable, check the release on Modrinth. You can
+  continue creating a server without a preview. Before starting a large
+  pack, confirm that the node has space for the game, world and backups.
 
 ### Which builds appear
 
@@ -238,15 +257,22 @@ All paths below are under `/api/v1`. The interactive API reference is served at
 | ------ | ---------------------------------------------------------- | ----------------------------------------------------------------------- |
 | GET    | `/modpacks/modrinth?q=...&offset=0&limit=6`                | Search server-compatible projects.                                      |
 | GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version.         |
+| POST   | `/modpacks/modrinth/:project/preview`                      | Inspect the selected archive before creating a server.                  |
 | GET    | `/servers/:serverId/modpack/update`                        | Get the pack name, configured version and suggested release for a list. |
 | GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.               |
 | POST   | `/servers/:serverId/modpack/compare`                       | Compare indexes, loader versions and bundled server overrides.          |
 | POST   | `/servers/:serverId/modpack/check-files`                   | Compare required JARs with the configured pack.                         |
 | POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                           |
 
+Preview requires a signed-in session with `server.create`. Use the exact
+project ID in the URL and send `versionId`, `gameVersion`, `loader` and
+`size` in bytes from the selected release. A new lookup verifies the
+selection before downloading. Only one preview per account can run at a
+time. The route accepts four requests per minute per source IP.
+
 Version details include `fileChecksAvailable` for direct download and
 checksum availability. Check the size separately. Older panels omit this
-field. The two file check endpoints revalidate the metadata on every request.
+field. The preview, comparison and disk check endpoints revalidate metadata on every request.
 A 503 response can carry a category in `error.details.packCheck[0]`.
 Review `metadata`, `index`, `limits` and `overrides` before requesting
 the same files again. `integrity` and `scratch` indicate a transfer or
