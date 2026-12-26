@@ -1,4 +1,4 @@
-import type { BlueprintDefinition } from './index.js';
+import type { BlueprintDefinition, EnvironmentHook } from './index.js';
 
 /**
  * Rust, on `didstopia/rust-server`.
@@ -92,7 +92,8 @@ export const rustBlueprint: BlueprintDefinition = {
     {
       key: 'RUST_RCON_PASSWORD',
       label: 'RCON password',
-      description: 'Required for the console, scheduled commands and the player list.',
+      description:
+        'Used by the shutdown helper and external RCON tools. Platter does not send console commands to this server.',
       type: 'password',
       default: null,
       required: true,
@@ -136,7 +137,8 @@ export const rustBlueprint: BlueprintDefinition = {
     {
       key: 'RUST_RCON_WEB',
       label: 'Use WebSocket RCON',
-      description: 'Leave on — it is what the Rust+ app and modern RCON tools speak.',
+      description:
+        'Keep this on so the shutdown helper can request a clean exit. Disabling it risks losing recent changes.',
       type: 'boolean',
       default: true,
       advanced: true,
@@ -187,9 +189,7 @@ export const rustBlueprint: BlueprintDefinition = {
     playerLeave: ['/(\\d{17})/(.+?) disconnecting'],
   },
   stop: {
-    // Rust has no stdin console worth using; the process saves the world on SIGTERM. A large
-    // map takes a while to write, and killing it early loses every base built since the last
-    // autosave.
+    // The wrapper traps SIGTERM and requests quit via WebSocket RCON. A save is not confirmed.
     strategy: 'signal',
     command: null,
     signal: 'SIGTERM',
@@ -201,3 +201,12 @@ export const rustBlueprint: BlueprintDefinition = {
   features: { console: false, rcon: true, mods: false, worldUpload: false, playerList: true },
   docsUrl: 'https://github.com/Didstopia/rust-server',
 };
+
+// start_rust.sh compares these flags to the literal "1".
+export const rustEnvironment: EnvironmentHook = ({ values }) =>
+  Object.fromEntries(
+    ['RUST_OXIDE_ENABLED', 'RUST_RCON_WEB', 'RUST_UPDATE_CHECKING'].map((key) => [
+      key,
+      values[key] === 'true' || values[key] === '1' ? '1' : '0',
+    ]),
+  );

@@ -1,14 +1,17 @@
 import type { z } from 'zod';
 import type { blueprintSchema, Blueprint, ServerAllocation } from '@platter/shared';
 import { counterStrike2Blueprint, counterStrike2Environment } from './counter-strike-2.js';
-import { dontStarveTogetherBlueprint } from './dont-starve-together.js';
+import {
+  dontStarveTogetherBlueprint,
+  dontStarveTogetherEnvironment,
+} from './dont-starve-together.js';
 import { enshroudedBlueprint } from './enshrouded.js';
 import { factorioBlueprint } from './factorio.js';
 import { minecraftBedrockBlueprint } from './minecraft-bedrock.js';
 import { minecraftJavaBlueprint, minecraftJavaEnvironment } from './minecraft-java.js';
 import { palworldBlueprint, palworldEnvironment } from './palworld.js';
 import { projectZomboidBlueprint, projectZomboidEnvironment } from './project-zomboid.js';
-import { rustBlueprint } from './rust.js';
+import { rustBlueprint, rustEnvironment } from './rust.js';
 import { satisfactoryBlueprint, satisfactoryEnvironment } from './satisfactory.js';
 import { terrariaBlueprint } from './terraria.js';
 import { valheimBlueprint } from './valheim.js';
@@ -57,12 +60,8 @@ export interface EnvironmentHookContext {
 }
 
 /**
- * Per-blueprint environment that cannot be expressed as static data — anything derived from
- * the container limits or the allocated ports.
- *
- * What a hook returns is merged over the resolved values, so a hook must decide for itself
- * whether the operator has already answered the question. Every hook here returns `{}` when
- * the corresponding variable is set, which keeps "the operator wins" true by construction.
+ * Merge runtime settings and image-specific encodings over the resolved values.
+ * Preserve the operator’s selection when translating it to the image’s vocabulary.
  */
 export type EnvironmentHook = (context: EnvironmentHookContext) => Record<string, string>;
 
@@ -85,9 +84,11 @@ export const BLUEPRINT_DEFINITIONS: readonly BlueprintDefinition[] = [
 /** Keyed by blueprint key; a hook for an unknown key is rejected at load. */
 export const ENVIRONMENT_HOOKS: ReadonlyMap<string, EnvironmentHook> = new Map([
   ['counter-strike-2', counterStrike2Environment],
+  ['dont-starve-together', dontStarveTogetherEnvironment],
   ['minecraft-java', minecraftJavaEnvironment],
   ['project-zomboid', projectZomboidEnvironment],
   ['palworld', palworldEnvironment],
+  ['rust', rustEnvironment],
   ['satisfactory', satisfactoryEnvironment],
 ]);
 

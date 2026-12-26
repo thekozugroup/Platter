@@ -1817,3 +1817,84 @@ describe('setStatus', () => {
     expect(hub.backlog().some((line) => line.content === 'Installing…')).toBe(true);
   });
 });
+
+describe('survival game launchers', () => {
+  const app = Fastify({ logger: false });
+  it('preserves a disabled Valheim update schedule through create, edit and relaunch', async () => {
+    const created = await createServer(
+      createServerRequestSchema.parse({
+        name: 'Valheim',
+        blueprintKey: 'valheim',
+        variables: { SERVER_PASS: 'fixture', UPDATE_CRON: '', RESTART_CRON: '0 5 * * Sun' },
+        autoStart: false,
+        startOnCreate: false,
+      }),
+      { id: OWNER_ID, role: 'owner' },
+      app.log,
+    );
+    expect(created.variables).toMatchObject({ UPDATE_CRON: '', RESTART_CRON: '0 5 * * Sun' });
+    const where = { id: created.id };
+    const first = await prisma.server.findUniqueOrThrow({ where });
+    await expect(
+      updateServer(first, { variables: { UPDATE_CRON: '0 0 * * 7' } }, [], app.log),
+    ).rejects.toMatchObject({ code: 'validation_failed' });
+    const updated = await updateServer(first, { variables: { RESTART_CRON: '' } }, [], app.log);
+    const disabled = { UPDATE_CRON: '', RESTART_CRON: '' };
+    expect(updated.variables).toMatchObject(disabled);
+    const latest = await prisma.server.findUniqueOrThrow({ where });
+    expect(JSON.parse(latest.variables)).toMatchObject(disabled);
+    const driver = await driverFor();
+    const recreate = vi.spyOn(driver, 'recreate');
+    await lifecycle.installServer(created.id);
+    await lifecycle.startServer(created.id);
+    expect(recreate.mock.calls.length).toBeGreaterThan(0);
+    for (const [spec] of recreate.mock.calls) expect(spec.env).toMatchObject(disabled);
+    await lifecycle.stopServer(created.id);
+  });
+
+  it.each([
+    ['valheim', 'Game server connected', 'SIGTERM', 120],
+    ['rust', 'Server startup complete', 'SIGTERM', 180],
+    ['dont-starve-together', 'Telling Client our new session identifier', 'SIGINT', 720],
+  ] as const)(
+    'keeps %s stopping until the wrapper exits',
+    async (blueprintKey, ready, signal, timeoutSeconds) => {
+      await seed({ blueprintKey, autoStart: true });
+      const rust = blueprintKey === 'rust';
+      if (rust)
+        await prisma.server.update({
+          where: { id: SERVER_ID },
+          data: { variables: JSON.stringify({ RUST_RCON_WEB: 'false' }) },
+        });
+      const driver = await driverFor();
+      const hub = getLogHub(SERVER_ID);
+      const notices = vi.spyOn(hub, 'system');
+      const write = vi.spyOn(driver, 'writeStdin');
+      await lifecycle.installServer(SERVER_ID);
+      hub.append({ stream: 'stdout', content: ready });
+      await waitForStatus('running');
+      expect(notices.mock.calls.some(([line]) => line.includes('Confirm a recent save'))).toBe(
+        rust,
+      );
+      const started = new Deferred<void>();
+      const release = new Deferred<void>();
+      const stop = driver.stop.bind(driver);
+      const stopping = vi.spyOn(driver, 'stop').mockImplementationOnce(async (id, opts) => {
+        started.resolve(undefined);
+        await release.promise;
+        return stop(id, opts);
+      });
+      const pending = lifecycle.stopServer(SERVER_ID);
+      await started.promise;
+      try {
+        expect(stopping).toHaveBeenCalledExactlyOnceWith(SERVER_ID, { signal, timeoutSeconds });
+        expect(await statusOf()).toBe('stopping');
+        expect(write).not.toHaveBeenCalled();
+      } finally {
+        release.resolve(undefined);
+        await pending;
+      }
+      expect(await statusOf()).toBe('offline');
+    },
+  );
+});

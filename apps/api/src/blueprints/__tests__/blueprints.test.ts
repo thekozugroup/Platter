@@ -632,3 +632,126 @@ describe('variables easy mode must not hide', () => {
     expect(hidden, 'a required field behind a preference cannot be filled in').toEqual([]);
   });
 });
+
+describe('image settings for survival games', () => {
+  const valheim = getBlueprint('valheim');
+  const settings = { SERVER_PASS: 'fixture' };
+  const defaults = { UPDATE_CRON: '*/15 * * * *', RESTART_CRON: '' };
+  it('distinguishes a disabled Valheim schedule from an omitted setting', () => {
+    expect(validateVariables(valheim, settings).values).toMatchObject(defaults);
+    expect(buildEnvironment(valheim, settings, serverContext())).toMatchObject(defaults);
+    const disabled = { UPDATE_CRON: '', RESTART_CRON: '' };
+    const { ok, values } = validateVariables(valheim, {
+      ...settings,
+      ...disabled,
+      SERVER_ARGS: '',
+      OTHER: '',
+    });
+    expect(ok).toBe(true);
+    expect(values).toMatchObject(disabled);
+    const env = buildEnvironment(valheim, values, serverContext());
+    expect(env).toMatchObject(disabled);
+    expect(buildEnvironment(valheim, { UPDATE_CRON: '  ' }, serverContext())).toMatchObject(
+      disabled,
+    );
+    expect(env).not.toHaveProperty('OTHER');
+    expect(env).not.toHaveProperty('SERVER_ARGS');
+    expect(
+      buildEnvironment({ ...valheim, key: 'another' }, disabled, serverContext()),
+    ).not.toHaveProperty('UPDATE_CRON');
+  });
+
+  it.each([
+    '0 0 1 1 0',
+    '59 23 31 12 6',
+    '*/5 8-17 * Jan,feb Mon-Fri',
+    '0\t4 * * SAT,sun',
+    '0 23-2 * dec-jan fri-mon',
+    '1' + ' '.repeat(56) + '* * * *',
+    '@daily',
+    ' @daily  ',
+    '@midnight',
+    '@weekly',
+    '@monthly',
+    '@yearly',
+    '@annually',
+    '@hourly',
+    '@reboot',
+  ])('keeps BusyBox schedule %s unchanged', (schedule) => {
+    const supplied = { UPDATE_CRON: schedule, RESTART_CRON: schedule };
+    const result = validateVariables(valheim, { ...settings, ...supplied });
+    expect(result.ok).toBe(true);
+    expect(buildEnvironment(valheim, result.values, serverContext())).toMatchObject(supplied);
+  });
+
+  it.each([
+    '60 1 * * *',
+    '1 24 * * *',
+    '0 0 0 * *',
+    '0 0 32 * *',
+    '0 0 1 0 *',
+    '0 0 1 13 *',
+    '0 0 * * 7',
+    '*/0 2 * * *',
+    '*/2147483648 2 * * *',
+    '0 3 * * Fri\n',
+    '* */ * * *',
+    '* *- * * *',
+    '* * * JAN, *',
+    '0 3 * * friday',
+    '0 3 * * Mon-Fry',
+    '* * * ? *',
+    '0 1 * *',
+    '* * * * * *',
+    '@weekly extra',
+    '@sometimes',
+    '@daily\n',
+    '* * * * *\n0 1 * * *',
+    '1' + ' '.repeat(57) + '* * * *',
+  ])('rejects unsupported BusyBox schedule %j on edit and legacy launch', (schedule) => {
+    const supplied = { ...settings, UPDATE_CRON: schedule, RESTART_CRON: schedule };
+    const result = validateVariables(valheim, supplied);
+    expect(result.errors).toMatchObject({
+      'variables.UPDATE_CRON': [expect.stringMatching(/64|cron/)],
+      'variables.RESTART_CRON': [expect.stringMatching(/64|cron/)],
+    });
+    expect(() => buildEnvironment(valheim, supplied, serverContext())).toThrow(/settings/);
+  });
+
+  it('translates Rust flags into literal numeric switches without changing stored values', () => {
+    const rust = getBlueprint('rust');
+    expect(buildEnvironment(rust, {}, serverContext())).toMatchObject({
+      RUST_RCON_WEB: '1',
+      RUST_OXIDE_ENABLED: '0',
+      RUST_UPDATE_CHECKING: '0',
+    });
+    const choices = {
+      RUST_RCON_WEB: 'false',
+      RUST_OXIDE_ENABLED: 'true',
+      RUST_UPDATE_CHECKING: 'true',
+    };
+    const { ok, values } = validateVariables(rust, {
+      ...choices,
+      RUST_RCON_PASSWORD: 'test-fixture',
+    });
+    expect(ok).toBe(true);
+    expect(buildEnvironment(rust, values, serverContext())).toMatchObject({
+      RUST_RCON_WEB: '0',
+      RUST_OXIDE_ENABLED: '1',
+      RUST_UPDATE_CHECKING: '1',
+    });
+    expect(values).toMatchObject(choices);
+  });
+
+  it('maps the existing DST 32-bit choice to x86 and caps supervisor shutdown at 720s', () => {
+    const dst = getBlueprint('dont-starve-together');
+    expect(buildEnvironment(dst, {}, serverContext()).DST_SERVER_ARCH).toBe('amd64');
+    expect(
+      buildEnvironment(dst, { DST_SERVER_ARCH: 'i386' }, serverContext()).DST_SERVER_ARCH,
+    ).toBe('x86');
+    expect(dst.stop.timeoutSeconds).toBe(720);
+    expect(
+      blueprintSchema.safeParse({ ...dst, stop: { ...dst.stop, timeoutSeconds: 721 } }).success,
+    ).toBe(false);
+  });
+});

@@ -32,6 +32,7 @@ import {
 } from '@platter/shared';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
+import { valheimSchedule } from '../blueprints/valheim.js';
 import { serverDataDir } from '../lib/paths.js';
 import {
   alreadyExists,
@@ -624,6 +625,12 @@ export function resolveVariables(
     // Hidden variables are the blueprint's own; a request cannot set them.
     const supplied = variable.hidden ? undefined : provided[variable.key];
     const fallback = variable.default === null ? undefined : String(variable.default);
+    const schedule = valheimSchedule(blueprint.key, variable.key, supplied ?? fallback ?? '');
+    if (schedule) {
+      if (schedule.problem) errors.add(`variables.${variable.key}`, schedule.problem);
+      else values[variable.key] = schedule.value;
+      continue;
+    }
     const raw = supplied !== undefined && supplied !== '' ? supplied : fallback;
 
     if (raw === undefined || raw === '') {

@@ -852,6 +852,11 @@ async function startInternal(serverId: string, message: string): Promise<void> {
   const env = buildEnv(server, blueprint, allocations);
   await writeBlueprintFiles(serverId, blueprint, env);
 
+  if (blueprint.key === 'rust' && env['RUST_RCON_WEB'] === '0') {
+    getLogHub(serverId).system(
+      'WebSocket RCON is disabled. The Rust shutdown helper may be unable to request a clean exit. Confirm a recent save before stopping.',
+    );
+  }
   if (driver.kind === 'docker' && blueprint.key === 'counter-strike-2') {
     const hub = getLogHub(serverId);
     if (config.cs2ImageId) hub.system(`Using local CS2 image ${config.cs2ImageId}.`);

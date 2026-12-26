@@ -150,7 +150,7 @@ export const blueprintSchema = z.object({
     /** Console command for `command` strategy (e.g. `stop`, `quit`). */
     command: z.string().nullable().default(null),
     signal: z.string().default('SIGTERM'),
-    timeoutSeconds: z.number().int().min(1).max(600).default(30),
+    timeoutSeconds: z.number().int().min(1).max(720).default(30),
   }),
   /**
    * How to hold the game still while its files are copied, for a backup.

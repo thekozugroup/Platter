@@ -14,6 +14,7 @@ import {
   type BlueprintDefinition,
   type BlueprintServerContext,
 } from '../blueprints/index.js';
+import { valheimSchedule } from '../blueprints/valheim.js';
 import { internal, invalidState, notFound, zodDetails } from '../lib/errors.js';
 
 /**
@@ -441,6 +442,12 @@ export function validateVariables(
     // rewrite the port the game binds to and leave the published mapping pointing at nothing.
     const supplied = variable.hidden ? undefined : provided[variable.key];
     const fallback = variable.default === null ? undefined : String(variable.default);
+    const schedule = valheimSchedule(blueprint.key, variable.key, supplied ?? fallback ?? '');
+    if (schedule) {
+      if (schedule.problem) addError(errors, variable.key, schedule.problem);
+      else values[variable.key] = schedule.value;
+      continue;
+    }
     const raw = supplied !== undefined && supplied !== '' ? supplied : fallback;
 
     if (raw === undefined || raw === '') {
@@ -558,7 +565,12 @@ export function buildEnvironment(
   for (const variable of blueprint.variables) {
     const fallback = variable.default === null ? '' : String(variable.default);
     const value = variable.hidden ? fallback : (values[variable.key] ?? fallback);
-    if (value.length > 0) environment[variable.key] = value;
+    // Legacy rows predate schedule validation. Refuse invalid crontab input before launch.
+    const schedule = valheimSchedule(blueprint.key, variable.key, value);
+    if (schedule?.problem)
+      throw invalidState(`Fix ${variable.label} in server settings. ${schedule.problem}`);
+    if (schedule) environment[variable.key] = schedule.value;
+    else if (value.length > 0) environment[variable.key] = value;
   }
 
   const hook = ENVIRONMENT_HOOKS.get(blueprint.key);

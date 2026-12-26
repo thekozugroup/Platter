@@ -118,7 +118,7 @@ export const valheimBlueprint: BlueprintDefinition = {
       key: 'UPDATE_CRON',
       label: 'Update check schedule',
       description:
-        'Cron expression for the Valheim update check. Empty disables it and pins the server to the build already installed.',
+        'Use five cron fields or a shortcut like @hourly. Leave empty to disable scheduled update checks.',
       type: 'string',
       default: '*/15 * * * *',
       max: 64,
@@ -135,7 +135,8 @@ export const valheimBlueprint: BlueprintDefinition = {
     {
       key: 'RESTART_CRON',
       label: 'Restart schedule',
-      description: 'Cron expression for the nightly restart. Empty disables it.',
+      description:
+        'Use five cron fields or a shortcut like @daily. Leave empty to disable scheduled restarts.',
       type: 'string',
       default: '',
       max: 64,
@@ -195,3 +196,67 @@ export const valheimBlueprint: BlueprintDefinition = {
   features: { console: false, rcon: false, mods: false, worldUpload: true, playerList: true },
   docsUrl: 'https://github.com/lloesche/valheim-server-docker',
 };
+
+// The wrapper inserts the schedule directly before its command in a BusyBox 1.36
+// crontab. Accept only the time fields the image understands, including named ranges.
+const shortcuts = new Set([
+  '@reboot',
+  '@hourly',
+  '@daily',
+  '@midnight',
+  '@weekly',
+  '@monthly',
+  '@yearly',
+  '@annually',
+]);
+const bounds = [
+  [0, 59],
+  [0, 23],
+  [1, 31],
+  [1, 12],
+  [0, 6],
+] as const;
+const months = 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ');
+const weekdays = 'sun mon tue wed thu fri sat'.split(' ');
+
+function validTimeField(field: string, index: number): boolean {
+  const [min, max] = bounds[index]!;
+  return field.split(',').every((part) => {
+    const [range, step, extra] = part.split('/');
+    if (extra !== undefined || !range) return false;
+    if (
+      step !== undefined &&
+      (!/^\d+$/.test(step) || Number(step) < 1 || Number(step) > 2147483647)
+    )
+      return false;
+    if (range === '*') return true;
+    const ends = range.toLowerCase().split('-');
+    return (
+      ends.length <= 2 &&
+      ends.every((end) => {
+        if (/^\d+$/.test(end)) return Number(end) >= min && Number(end) <= max;
+        return (index === 3 && months.includes(end)) || (index === 4 && weekdays.includes(end));
+      })
+    );
+  });
+}
+
+// Empty disables this schedule. Omitting it silently re-enables the image default.
+export function valheimSchedule(
+  blueprintKey: string,
+  key: string,
+  value: string,
+): { value: string; problem?: string } | undefined {
+  if (blueprintKey !== 'valheim' || (key !== 'UPDATE_CRON' && key !== 'RESTART_CRON'))
+    return undefined;
+  if (value.length > 64) return { value, problem: 'Keep the schedule to 64 characters or fewer.' };
+  const fields = value.split(/[ \t]+/).filter(Boolean);
+  if (fields.length === 0) return { value: '' };
+  if (fields.length === 1 && shortcuts.has(fields[0]!)) return { value };
+  if (fields.length === 5 && fields.every(validTimeField)) return { value };
+  return {
+    value,
+    problem:
+      'Use five cron fields (weekdays 0–6 or Sun–Sat), a shortcut like @daily, or leave empty to disable.',
+  };
+}

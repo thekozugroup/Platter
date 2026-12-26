@@ -61,6 +61,10 @@ change behaviour — the entry will say so.
 
 ### Changed
 
+- Review [Valheim schedules, Rust updates and Don't Starve Together shutdown](docs/DEPLOYMENT.md#game-container-settings)
+  before the next start. Valheim keeps disabled schedules empty. Rust uses
+  the launcher's numeric flags and Don't Starve Together has up to 12
+  minutes to shut down.
 - Schedules now show backups in progress and report the outcome when the
   job ends. After a restart, check any run with an unknown outcome before
   retrying it. Failed automatic backups have a separate retention limit.

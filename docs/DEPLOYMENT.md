@@ -906,6 +906,42 @@ status query for supported query ports. Other UDP ports return `null`.
 
 ---
 
+## Game container settings
+
+### Valheim schedules
+
+In **Settings**, use five cron fields for **Update check schedule** or
+**Restart schedule**. For example, `0 5 * * Sun` runs at 05:00 on Sundays
+in the container's time zone. Weekdays run from 0 (Sunday) to 6 (Saturday).
+The [image](https://github.com/community-valheim-tools/valheim-server-docker/blob/732221f4d5b50e69e1bb15ad65052c1fd30a0ec8/defaults#L66-L74)
+also accepts shortcuts such as `@daily`.
+
+**Clear a schedule to disable it.** If you cleared it in an older panel,
+check the saved value. Some versions saved the 15-minute default instead.
+Clear it again, save and restart when ready. These are the game's own
+scheduled tasks. Review Platter's **Schedules** separately.
+
+### Rust updates and shutdown
+
+Review your automatic update and Oxide choices before starting a Rust server
+after a panel upgrade. Platter now passes numeric flags to the
+[game launcher](https://github.com/Didstopia/rust-server/blob/2082811c8327062e71b8e99a6b881fb995c2425d/start_rust.sh#L100-L145),
+so a previously ignored choice can take effect. Keep WebSocket RCON enabled
+and private. Choose a long random password using letters, digits, underscores
+and hyphens. Whitespace or URL delimiters can interfere with the launcher or
+[shutdown helper](https://github.com/Didstopia/rust-server/blob/2082811c8327062e71b8e99a6b881fb995c2425d/shutdown_app/app.js#L9-L23).
+Confirm a recent save before stopping.
+
+### Don't Starve Together shutdown
+
+Allow up to 12 minutes for the
+[server supervisor](https://github.com/Jamesits/docker-dst-server/blob/503f0fee89ea076241cfa044de28caad75c33b6c/supervisor/supervisor.conf#L16-L44)
+to stop the Master and Caves processes. Set proxy read and idle timeouts
+above 720 seconds for stop requests. Keep the panel running until the
+server is offline. If the browser disconnects, check the server status and
+console before sending another command. Platter maps the saved `i386` choice
+to the image's `x86` launcher at startup.
+
 ### Counter-Strike 2 with a dedicated panel user
 
 The [stock CS2 image](https://github.com/joedwards32/CS2/blob/v4.0.1/README.md#L27-L32)

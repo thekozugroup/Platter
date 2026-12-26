@@ -1,4 +1,4 @@
-import type { BlueprintDefinition } from './index.js';
+import type { BlueprintDefinition, EnvironmentHook } from './index.js';
 
 /**
  * Don't Starve Together, on `jamesits/dst-server`.
@@ -22,8 +22,8 @@ export const dontStarveTogetherBlueprint: BlueprintDefinition = {
     'shard is a directory with its own `server.ini` under the cluster folder, alongside the',
     "shared `cluster.ini`. Edit those in Platter's file editor after the first start.",
     '',
-    'Shutting down takes a while — Klei saves the whole world on exit and it can take minutes.',
-    'Interrupting that is how people lose worlds, so the stop timeout here is deliberately long.',
+    'Allow up to 12 minutes for both shards to stop and save.',
+    'Forcing a shutdown can lose recent progress.',
   ].join(' '),
   category: 'survival',
   // Digest-pinned: the publisher ships only rolling tags. The image is a SteamCMD wrapper, so
@@ -86,15 +86,20 @@ export const dontStarveTogetherBlueprint: BlueprintDefinition = {
     playerLeave: ['\\[Leave Announcement\\] (.+)'],
   },
   stop: {
-    // SIGINT, not SIGTERM: the image's supervisor forwards an interrupt to the server, which is
-    // what triggers Klei's save-and-exit. A world save can genuinely take minutes on a long
-    // running cluster, and cutting it short is how a world is lost.
+    // Request shutdown via SIGINT. Allow the supervisor its full stopwaitsecs window
+    // for the Master and Caves shards before Docker escalates.
     strategy: 'signal',
     command: null,
     signal: 'SIGINT',
-    timeoutSeconds: 300,
+    timeoutSeconds: 720,
   },
   dataPath: '/data',
   features: { console: false, rcon: false, mods: false, worldUpload: true, playerList: true },
   docsUrl: 'https://github.com/Jamesits/docker-dst-server',
 };
+
+// Existing settings use i386. The launch script accepts x86 for the 32-bit server.
+export const dontStarveTogetherEnvironment: EnvironmentHook = ({
+  values,
+}): Record<string, string> =>
+  values['DST_SERVER_ARCH'] === 'i386' ? { DST_SERVER_ARCH: 'x86' } : {};
