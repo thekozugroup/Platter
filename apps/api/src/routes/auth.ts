@@ -46,7 +46,9 @@ import {
 import {
   AUTH_USER_SELECT,
   REFRESH_COOKIE_NAME,
-  activeFamily,
+  freshInteractiveAuthWhere,
+  liveActor,
+  assertScope,
   generateApiKey,
   refreshCookieOptions,
   toAuthenticatedUser,
@@ -61,18 +63,8 @@ import {
   SENSITIVE_RATE_LIMIT,
   protectRefresh,
 } from '../plugins/security.js';
+import { pickAvatarColor } from '../lib/avatar.js';
 import { recordAudit, recordAuditFromRequest } from '../services/audit.js';
-
-/** Palette used for generated avatars — picked to stay legible on both themes. */
-const AVATAR_COLORS = ['#5b8def', '#e0654f', '#3fa66a', '#c07ad6', '#d99b3a', '#3fa8b8'] as const;
-
-function pickAvatarColor(seed: string): string {
-  let hash = 0;
-  for (let index = 0; index < seed.length; index += 1) {
-    hash = (hash * 31 + seed.charCodeAt(index)) >>> 0;
-  }
-  return AVATAR_COLORS[hash % AVATAR_COLORS.length] ?? AVATAR_COLORS[0];
-}
 
 function toSessionUser(user: AuthenticatedUser): SessionUser {
   return {
@@ -110,9 +102,7 @@ function requireInteractiveSession(request: FastifyRequest): BrowserAuth {
 // A concurrent logout or password reset can win after the request guard
 // ran. Test the login again in the credential write.
 function currentAccount(request: FastifyRequest) {
-  const session = requireInteractiveSession(request);
-  if (session.validUntil <= Date.now()) throw tokenExpired();
-  return { id: session.user.id, suspended: false, ...activeFamily(session.familyId) };
+  return freshInteractiveAuthWhere(requireInteractiveSession(request));
 }
 
 function requestMeta(request: FastifyRequest): { userAgent: string | null; ip: string } {
@@ -487,25 +477,30 @@ const authRoutes: FastifyPluginAsync<{
       },
     },
     async (request) => {
-      const { user } = requireAuth(request);
+      const auth = requireAuth(request);
+      const { user } = auth;
       const { displayName, email, avatarColor } = request.body;
-
-      if (email !== undefined && email !== user.email) {
-        const taken = await prisma.user.findUnique({ where: { email }, select: { id: true } });
-        if (taken) throw alreadyExists('email');
-      }
-
-      const updated = toAuthenticatedUser(
-        await prisma.user.update({
-          where: { id: user.id },
-          data: {
-            ...(displayName !== undefined ? { displayName } : {}),
-            ...(email !== undefined ? { email } : {}),
-            ...(avatarColor !== undefined ? { avatarColor } : {}),
-          },
-          select: AUTH_USER_SELECT,
-        }),
-      );
+      if (email !== undefined && email !== user.email) requireInteractiveSession(request);
+      const updated = await writeTransaction(async (tx) => {
+        const active = await liveActor(tx, auth);
+        assertScope(active, null);
+        if (email !== undefined && email !== active.user.email) {
+          requireInteractiveSession(request);
+          const taken = await tx.user.findUnique({ where: { email }, select: { id: true } });
+          if (taken) throw alreadyExists('email');
+        }
+        return toAuthenticatedUser(
+          await tx.user.update({
+            where: { id: active.user.id },
+            data: {
+              ...(displayName !== undefined ? { displayName } : {}),
+              ...(email !== undefined ? { email } : {}),
+              ...(avatarColor !== undefined ? { avatarColor } : {}),
+            },
+            select: AUTH_USER_SELECT,
+          }),
+        );
+      });
 
       await recordAuditFromRequest(request, {
         action: 'user.updated',

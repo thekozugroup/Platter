@@ -11,14 +11,15 @@ import {
   userSchema,
   USER_ROLES,
 } from '@platter/shared';
-import { unauthenticated } from '../lib/errors.js';
-import type { AuthContext } from '../plugins/auth.js';
+import { forbidden, unauthenticated } from '../lib/errors.js';
+import type { BrowserAuth } from '../plugins/auth.js';
 import { createUser, deleteUser, getUser, listUsers, updateUser } from '../services/users.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 
-/** `requireRole('admin')` already guarantees this; narrows the type for the handler body. */
-function requireAuth(request: FastifyRequest): AuthContext {
+/** A key allowed to create accounts could keep access after revocation. */
+function requireAdminSession(request: FastifyRequest): BrowserAuth {
   if (!request.auth) throw unauthenticated();
+  if (request.auth.via !== 'jwt') throw forbidden('Sign in with your password to manage accounts.');
   return request.auth;
 }
 
@@ -32,7 +33,7 @@ function requireAuth(request: FastifyRequest): AuthContext {
 const listUsersQuerySchema = paginationQuerySchema.extend({
   search: z.string().trim().min(1).max(120).optional(),
   role: z.enum(USER_ROLES).optional(),
-  suspended: z.coerce.boolean().optional(),
+  suspended: z.enum(['true', 'false']).optional(),
 });
 
 const deleteUserQuerySchema = z.object({
@@ -56,7 +57,13 @@ const userRoutes: FastifyPluginAsync = async (fastify) => {
     },
     async (request) => {
       const { page, perPage, search, role, suspended } = request.query;
-      return listUsers({ page, perPage, search, role, suspended });
+      return listUsers({
+        page,
+        perPage,
+        search,
+        role,
+        suspended: suspended === undefined ? undefined : suspended === 'true',
+      });
     },
   );
 
@@ -80,7 +87,7 @@ const userRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireRole('admin'),
       schema: {
         tags: ['users'],
-        summary: 'Create an account',
+        summary: 'Create an account in a signed-in administrator session',
         description:
           'Only an owner may set `role: "owner"` here — an admin creating an owner ' +
           'account would be a self-service escalation with an extra step.',
@@ -89,8 +96,7 @@ const userRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      const { user: actor } = requireAuth(request);
-      const created = await createUser(request.body, actor);
+      const created = await createUser(request.body, requireAdminSession(request));
 
       await recordAuditFromRequest(request, {
         action: 'user.created',
@@ -110,21 +116,25 @@ const userRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireRole('admin'),
       schema: {
         tags: ['users'],
-        summary: 'Update an account',
+        summary: 'Update an account in a signed-in administrator session',
         description:
-          'Changing `password` revokes every session and API key the account holds. Setting ' +
-          '`suspended: true` also suspends every server it owns.',
+          'Use /auth/password for your own password. Resetting another password revokes all its sessions and keys. ' +
+          'Suspending an account ends its sign-ins and suspends all its servers.',
         params: z.object({ id: idSchema }),
         body: updateUserRequestSchema,
         response: { 200: userSchema },
       },
     },
     async (request) => {
-      const { user: actor } = requireAuth(request);
-      const updated = await updateUser(request.params.id, request.body, actor, {
-        logger: request.log,
-        onAccessChange: (id) => app.consoleGrants.changed(id),
-      });
+      const updated = await updateUser(
+        request.params.id,
+        request.body,
+        requireAdminSession(request),
+        {
+          logger: request.log,
+          onAccessChange: (id) => app.consoleGrants.changed(id),
+        },
+      );
 
       const fields = Object.keys(request.body);
       if (request.body.suspended === true) {
@@ -155,7 +165,7 @@ const userRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireRole('admin'),
       schema: {
         tags: ['users'],
-        summary: 'Delete an account',
+        summary: 'Delete an account in a signed-in administrator session',
         description:
           'Refused with `conflict` if the account owns any servers, unless `transferTo` names ' +
           'another account to reassign them to.',
@@ -165,7 +175,7 @@ const userRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request) => {
-      const { user: actor } = requireAuth(request);
+      const actor = requireAdminSession(request);
       const target = await getUser(request.params.id);
 
       await deleteUser(request.params.id, actor, { transferTo: request.query.transferTo ?? null });

@@ -4,6 +4,7 @@ import {
   ROLE_RANK,
   SERVER_STATUSES,
   canPerformPowerAction,
+  roleAtLeast,
   type Paginated,
   type PowerAction,
   type ServerStatus,
@@ -14,29 +15,9 @@ import { prisma, writeTransaction } from '../db.js';
 import { alreadyExists, badRequest, conflict, forbidden, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { hashPassword } from '../lib/password.js';
-import type { AuthenticatedUser } from '../plugins/auth.js';
+import { liveActor, type AuthenticatedUser, type BrowserAuth } from '../plugins/auth.js';
+import { pickAvatarColor } from '../lib/avatar.js';
 import { performPowerAction } from './lifecycle.js';
-
-/**
- * Admin-facing user management. Everything here assumes its caller already passed
- * `requireRole('admin')` — this module enforces the *relative* rules a route-level role
- * check cannot (rank-vs-rank, the last-owner invariant), not "is this caller an admin".
- */
-
-/**
- * Same palette and hash as `routes/auth.ts`'s `pickAvatarColor`, kept as its own copy: that
- * function is not exported (auth.ts is frozen), and an admin creating an account should get
- * the same deterministic-by-username look a self-registered one would.
- */
-const AVATAR_COLORS = ['#5b8def', '#e0654f', '#3fa66a', '#c07ad6', '#d99b3a', '#3fa8b8'] as const;
-
-function pickAvatarColor(seed: string): string {
-  let hash = 0;
-  for (let index = 0; index < seed.length; index += 1) {
-    hash = (hash * 31 + seed.charCodeAt(index)) >>> 0;
-  }
-  return AVATAR_COLORS[hash % AVATAR_COLORS.length] ?? AVATAR_COLORS[0];
-}
 
 function isServerStatus(value: string): value is ServerStatus {
   return (SERVER_STATUSES as readonly string[]).includes(value);
@@ -60,6 +41,23 @@ function toUserDto(row: UserRow, serverCount: number): User {
 
 async function serverCountOf(userId: string): Promise<number> {
   return prisma.server.count({ where: { ownerId: userId } });
+}
+
+async function currentAdmin(tx: Prisma.TransactionClient, session: BrowserAuth) {
+  const { user } = await liveActor(tx, session);
+  if (!roleAtLeast(user.role, 'admin')) throw forbidden('You can no longer manage accounts.');
+  return user;
+}
+
+// A suspended owner cannot sign in to unlock the panel. Count the other
+// active owners under the same write lock as a removal or role change.
+async function requireAnotherOwner(tx: Prisma.TransactionClient, target: UserRow) {
+  if (target.role !== 'owner' || target.suspended) return;
+  const other = await tx.user.findFirst({
+    where: { role: 'owner', suspended: false, id: { not: target.id } },
+    select: { id: true },
+  });
+  if (!other) throw conflict('At least one active owner is required. Promote another user first.');
 }
 
 /** Nobody may act on an account that currently outranks them — not just "not escalate". */
@@ -150,37 +148,36 @@ export interface CreateUserInput {
   role: UserRole;
 }
 
-export async function createUser(input: CreateUserInput, actor: AuthenticatedUser): Promise<User> {
-  // Rank protection at creation time too: an admin minting a fresh owner account is the
-  // same escalation as promoting an existing one, just via a different door.
-  if (input.role === 'owner' && actor.role !== 'owner') {
+export async function createUser(input: CreateUserInput, session: BrowserAuth): Promise<User> {
+  if (input.role === 'owner' && session.user.role !== 'owner') {
     throw forbidden('Only an owner can grant the owner role.');
   }
 
-  const clash = await prisma.user.findFirst({
-    where: { OR: [{ email: input.email }, { username: input.username }] },
-    select: { email: true },
+  // Hash outside the writer, then check the current role before committing.
+  const passwordHash = await hashPassword(input.password);
+  const created = await writeTransaction(async (tx) => {
+    const actor = await currentAdmin(tx, session);
+    if (input.role === 'owner' && actor.role !== 'owner')
+      throw forbidden('Only an owner can grant the owner role.');
+    const clash = await tx.user.findFirst({
+      where: { OR: [{ email: input.email }, { username: input.username }] },
+      select: { email: true },
+    });
+    if (clash) throw alreadyExists(clash.email === input.email ? 'email' : 'username');
+    return tx.user.create({
+      data: {
+        id: newId('usr'),
+        email: input.email,
+        username: input.username,
+        displayName: input.displayName,
+        passwordHash,
+        role: input.role,
+        avatarColor: pickAvatarColor(input.username),
+      },
+    });
   });
-  if (clash) throw alreadyExists(clash.email === input.email ? 'email' : 'username');
-
-  const created = await prisma.user.create({
-    data: {
-      id: newId('usr'),
-      email: input.email,
-      username: input.username,
-      displayName: input.displayName,
-      passwordHash: await hashPassword(input.password),
-      role: input.role,
-      avatarColor: pickAvatarColor(input.username),
-    },
-  });
-
   return toUserDto(created, 0);
 }
-
-// ---------------------------------------------------------------------------
-// Update
-// ---------------------------------------------------------------------------
 
 export interface UpdateUserInput {
   email?: string;
@@ -206,15 +203,19 @@ export interface UpdateUserOptions {
 export async function updateUser(
   id: string,
   input: UpdateUserInput,
-  actor: AuthenticatedUser,
+  session: BrowserAuth,
   options: UpdateUserOptions = {},
 ): Promise<User> {
+  if (id === session.user.id && input.password !== undefined) {
+    throw forbidden('Change your own password in Account using your current password.');
+  }
   // Hashed outside the transaction: argon2 is deliberately slow, and holding SQLite's
   // write lock for that long would serialise every other write behind it.
   const passwordHash =
     input.password !== undefined ? await hashPassword(input.password) : undefined;
 
   const { updated, wasSuspended } = await writeTransaction(async (tx) => {
+    const actor = await currentAdmin(tx, session);
     const target = await tx.user.findUnique({ where: { id } });
     if (!target) throw notFound('user');
     assertCanAct(actor, target);
@@ -223,16 +224,11 @@ export async function updateUser(
       throw forbidden('Only an owner can grant the owner role.');
     }
 
-    const nextRole = input.role ?? target.role;
-    const nextSuspended = input.suspended ?? target.suspended;
-    const wouldLoseOwner =
-      target.role === 'owner' && (nextRole !== 'owner' || (nextSuspended && !target.suspended));
-    if (wouldLoseOwner) {
-      const ownerCount = await tx.user.count({ where: { role: 'owner' } });
-      if (ownerCount <= 1) {
-        throw conflict('At least one owner is required. Promote another user first.');
-      }
+    if ((input.role !== undefined && input.role !== 'owner') || input.suspended) {
+      await requireAnotherOwner(tx, target);
     }
+    if (input.suspended && id === actor.id)
+      throw conflict('Ask another administrator to suspend your account.');
 
     if (input.email !== undefined && input.email !== target.email) {
       if (await tx.user.findUnique({ where: { email: input.email }, select: { id: true } })) {
@@ -255,13 +251,13 @@ export async function updateUser(
 
     const updatedRow = await tx.user.update({ where: { id }, data });
     // A credential reset and revocation either both commit or both roll back.
-    if (passwordHash !== undefined) {
+    if (passwordHash !== undefined || input.suspended === true) {
       await tx.session.updateMany({
         where: { userId: id, revokedAt: null },
         data: { revokedAt: new Date() },
       });
-      await tx.apiKey.deleteMany({ where: { userId: id } });
     }
+    if (passwordHash !== undefined) await tx.apiKey.deleteMany({ where: { userId: id } });
     return { updated: updatedRow, wasSuspended: target.suspended };
   });
 
@@ -270,7 +266,7 @@ export async function updateUser(
   }
   // Stop games after releasing the write lock.
   if (input.suspended === true && !wasSuspended) {
-    await suspendUserServers(updated.id, actor.id, options.logger);
+    await suspendUserServers(updated.id, session.user.id, options.logger);
   }
 
   return toUserDto(updated, await serverCountOf(updated.id));
@@ -337,20 +333,17 @@ export interface DeleteUserOptions {
 
 export async function deleteUser(
   id: string,
-  actor: AuthenticatedUser,
+  session: BrowserAuth,
   options: DeleteUserOptions = {},
 ): Promise<void> {
   await writeTransaction(async (tx) => {
+    const actor = await currentAdmin(tx, session);
     const target = await tx.user.findUnique({ where: { id } });
     if (!target) throw notFound('user');
     assertCanAct(actor, target);
 
-    if (target.role === 'owner') {
-      const ownerCount = await tx.user.count({ where: { role: 'owner' } });
-      if (ownerCount <= 1) {
-        throw conflict('At least one owner is required. Promote another user first.');
-      }
-    }
+    await requireAnotherOwner(tx, target);
+    if (id === actor.id) throw conflict('Ask another administrator to delete your account.');
 
     const serverCount = await tx.server.count({ where: { ownerId: id } });
     if (serverCount > 0) {

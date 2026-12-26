@@ -226,6 +226,42 @@ export function activeFamily(familyId: string) {
   return { sessions: { some: { familyId, revokedAt: null, expiresAt: { gt: new Date() } } } };
 }
 
+export function freshInteractiveAuthWhere(session: BrowserAuth) {
+  if (session.validUntil <= Date.now()) throw tokenExpired();
+  return { id: session.user.id, suspended: false, ...activeFamily(session.familyId) };
+}
+
+/** Recheck credentials inside a delayed write. Grants and role decisions
+ * must then use this snapshot and the rows read in the same transaction. */
+export async function liveActor(
+  db: Prisma.TransactionClient,
+  auth: AuthContext,
+): Promise<AuthContext> {
+  if (auth.via === 'jwt') {
+    const user = await db.user.findUnique({
+      where: freshInteractiveAuthWhere(auth),
+      select: AUTH_USER_SELECT,
+    });
+    if (!user) throw tokenExpired();
+    return { ...auth, user: toAuthenticatedUser(user) };
+  }
+  const key = await db.apiKey.findUnique({
+    where: { id: auth.apiKeyId, userId: auth.user.id },
+    select: { scopes: true, expiresAt: true, user: { select: AUTH_USER_SELECT } },
+  });
+  if (!key) throw unauthenticated('That API key is not valid.');
+  if (key.expiresAt && key.expiresAt.getTime() <= Date.now())
+    throw tokenExpired('That API key has expired.');
+  if (key.user.suspended) throw forbidden('This account is suspended.');
+  const stored = parseScopes(key.scopes);
+  // A changed scope cannot widen the request that is already in progress.
+  const scopes =
+    stored && auth.scopes
+      ? new Set([...auth.scopes].filter((value) => stored.has(value)))
+      : (stored ?? auth.scopes);
+  return { ...auth, user: toAuthenticatedUser(key.user), scopes };
+}
+
 export async function loadAuthUser(
   userId: string,
   familyId: string,

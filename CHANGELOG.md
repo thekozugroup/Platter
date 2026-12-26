@@ -32,6 +32,13 @@ change behaviour — the entry will say so.
 > to new sign-ups. Existing accounts keep their roles. Reload open tabs
 > after the update to use the new [session checks](docs/SECURITY.md#sessions).
 
+> [!IMPORTANT]
+> [Review unrestricted administrator keys](docs/SECURITY.md#api-keys).
+> Older versions allowed them to create accounts and reset passwords.
+> The Users API now requires an administrator session for writes.
+> Sign in to change your email, too. Check scripts that send these
+> requests. At least one unsuspended owner must remain.
+
 ### Added
 
 - Choose a [local Counter-Strike 2 image](docs/DEPLOYMENT.md#counter-strike-2-with-a-dedicated-panel-user)

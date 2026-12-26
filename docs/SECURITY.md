@@ -287,20 +287,21 @@ Format: `plt_xxxxxxxx.<secret>` — a public prefix and a 256-bit secret.
   `unauthenticated`, so a client can tell "rotate me" from "you are wrong".
 - `lastUsedAt` is updated at most once per key per minute, off the request path.
 
-Two things a key deliberately cannot do:
+Even an **unrestricted key** cannot create or revoke keys, change a
+sign-in email, reset a password, change two-factor authentication or
+write to `/api/v1/users`. These operations require a signed-in person.
+An unrestricted administrator key can still list and read accounts.
+Such keys can also control servers, read game files and change node
+or runtime settings. Limit each key to the permissions its client uses.
 
-1. **Mint or revoke a key, or change account security settings.** Those routes require an
-   interactive session (`via === 'jwt'`); a key gets `Sign in with your password to change account
-security settings.` A stolen key therefore cannot bootstrap itself into a wider one.
-2. **Act on anything the vocabulary cannot name.** Role-gated routes — user administration, node
-   administration, runtime settings, the Prometheus scrape — call `assertScope(auth, null)`, which
-   refuses any _restricted_ key outright:
-   ```
-   $ curl -s localhost:8080/api/v1/system/metrics -H "X-API-Key: <scoped key>"
-   {"error":{"code":"forbidden","message":"This API key is not allowed to act on the account itself."}}
-   ```
-   An unrestricted key (created with an empty scope list) does the same thing its owner can. If
-   that is not what you want, do not create unrestricted keys.
+A scoped key cannot call routes that require a role alone. For example,
+the Prometheus scrape returns `403` for a scoped key. Mod approvals and
+Modrinth installation have additional sign-in requirements.
+
+If you used an unrestricted administrator key on an older release, review
+the **Users** list and audit log for new accounts, password resets and
+changed roles. Retire keys you no longer recognise. Revoking one key
+does not remove accounts that were created with it.
 
 ---
 
@@ -314,6 +315,16 @@ server. A member sees only servers they own or have been invited to.
 Roles are stored as strings because SQLite has no enums. On the way out, a row whose role is not
 in the union throws rather than degrading to `member` — an unrecognised value must not silently
 grant _something_.
+
+Admins cannot edit owners or grant the owner role. At least one owner must
+remain able to sign in. A suspended owner does not count. A second
+administrator must handle an account's deletion or suspension. To change
+your own password, use **Account** and enter the current password.
+
+Suspension revokes sign-ins and blocks API keys. Reactivating an account
+makes its unexpired keys usable again. A password reset revokes those
+keys and sign-ins together. Servers suspended with the account stay
+suspended until an administrator reviews them.
 
 ### Per-server permissions
 
