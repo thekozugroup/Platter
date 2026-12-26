@@ -1,23 +1,77 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
-import { formatCount, type ModpackUpdateSummary, type ServerSummary } from '@platter/shared';
+import {
+  formatCount,
+  modpackUpdateBatchRequestSchema,
+  modpackUpdateBatchResponseSchema,
+  modpackUpdateSummarySchema,
+  type ModpackUpdateSummary,
+  type ServerSummary,
+} from '@platter/shared';
 import { PageAction } from '@/components/layout/page-header';
-import { api, ApiError, errorMessage } from '@/lib/api-client';
+import { api, ApiError } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
 
-type Check = {
-  index: number;
-  server: ServerSummary;
+type Target = { index: number; server: ServerSummary };
+type Check = Target & {
   result: ModpackUpdateSummary | null;
+  issue?: 'incompatible' | 'unavailable';
   error?: string;
 };
+
+function groupsFor(packs: ServerSummary[]) {
+  // Group numbers are local to this page. Zero denotes a real group.
+  const groups = new Map<number | string, Target[]>();
+  packs.forEach((server, index) => {
+    const key = server.modpackGroup ?? server.id;
+    const row = { index, server };
+    const members = groups.get(key);
+    if (members) members.push(row);
+    else groups.set(key, [row]);
+  });
+  return [...groups.values()];
+}
+
+async function checkGroup(group: Target[], signal: AbortSignal): Promise<Check[]> {
+  if (group.length === 1) {
+    const row = group[0]!;
+    const data = await api.get<unknown>(`/servers/${row.server.id}/modpack/update`, { signal });
+    return [{ ...row, result: modpackUpdateSummarySchema.parse(data) }];
+  }
+
+  const body = modpackUpdateBatchRequestSchema.parse({
+    serverIds: group.map(({ server }) => server.id),
+  });
+  const response = await api.post<unknown>('/modpacks/updates', body, { signal });
+  const { results } = modpackUpdateBatchResponseSchema.parse(response);
+  // Never match by response order or present a partial/misdirected batch.
+  const byId = new Map(results.map((item) => [item.serverId, item]));
+  if (byId.size !== group.length || results.length !== group.length)
+    throw new Error('Unexpected batch size.');
+  return group.map((row) => {
+    const item = byId.get(row.server.id);
+    if (!item) throw new Error('Unexpected server in batch.');
+    if (item.status === 'incompatible' || item.status === 'unavailable')
+      return { ...row, result: null, issue: item.status };
+    return { ...row, result: item.summary };
+  });
+}
+
+function failure(error: unknown) {
+  if (error instanceof ApiError) {
+    if (error.status === 403) return 'You don’t have permission to check this pack.';
+    if (error.status === 429) return 'Too many checks. Wait a minute before retrying.';
+    if (error.status === 409) return 'The pack changed. Refresh the server list.';
+  }
+  return 'Could not check this pack. Try again.';
+}
 
 function hasUpdate({ result }: Check) {
   return !!(result?.current && result.update);
 }
 
 function CheckRow({ check, name }: { check: Check; name: string }) {
-  const { server, result, error } = check;
+  const { server, result, issue, error } = check;
   const { project, current, update } = result ?? {};
   const duplicate = current && update && current.versionNumber === update.versionNumber;
   const linkClass =
@@ -31,11 +85,17 @@ function CheckRow({ check, name }: { check: Check; name: string }) {
         {project ? <p className="text-footnote">{project.title}</p> : null}
       </div>
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4">
-        {!project ? (
-          <p className="text-danger">{error}</p>
-        ) : !current ? (
+        {error || issue === 'unavailable' ? (
+          <p className="text-danger">
+            {error ?? 'Pack check unavailable. Refresh the server list.'}
+          </p>
+        ) : !project || !current ? (
           <>
-            <p>Configured version unknown</p>
+            <p>
+              {issue === 'incompatible'
+                ? 'Pack version incompatible with this Minecraft version or loader'
+                : 'Configured version unknown'}
+            </p>
             <Link className={linkClass} to={to} aria-label={`Open Mods for ${name}`}>
               Open Mods
             </Link>
@@ -86,7 +146,13 @@ export function PackChecks({ servers }: { servers: readonly ServerSummary[] }) {
   // Polls can replace the row objects without changing either the page or its pack settings.
   const scope = JSON.stringify([
     servers.map(({ id }) => id),
-    packs.map(({ id, updatedAt }) => [id, updatedAt]),
+    packs.map(({ id, updatedAt, modpackGroup, name, primaryAddress }) => [
+      id,
+      updatedAt,
+      modpackGroup,
+      name,
+      primaryAddress,
+    ]),
   ]);
   return <PageChecks scope={scope} packs={packs} />;
 }
@@ -103,16 +169,26 @@ function PageChecks({ packs, scope }: { packs: ServerSummary[]; scope: string })
 
   // Clear changed revisions before paint. Keep the trigger mounted, including
   // when a poll invalidates the result that currently has keyboard focus.
+  const session = api.sessionSignal;
   useLayoutEffect(() => {
-    const action = trigger.current;
-    if (action?.closest('section')?.contains(document.activeElement)) action.focus();
-    setResults([]);
-    setPhase('idle');
-    return () => {
+    const cancel = () => {
       active.current?.abort();
       active.current = null;
     };
-  }, [scope]);
+    const reset = () => {
+      cancel();
+      const action = trigger.current;
+      if (action?.closest('section')?.contains(document.activeElement)) action.focus();
+      setResults([]);
+      setPhase('idle');
+    };
+    reset();
+    session.addEventListener('abort', reset);
+    return () => {
+      session.removeEventListener('abort', reset);
+      cancel();
+    };
+  }, [scope, session]);
 
   function toggle() {
     if (active.current) {
@@ -129,31 +205,19 @@ function PageChecks({ packs, scope }: { packs: ServerSummary[]; scope: string })
     setExpanded(true);
     setPhase('checking');
 
+    const groups = groupsFor(packs);
     let next = 0;
     async function worker() {
       while (!signal.aborted) {
-        const index = next++;
-        const server = packs[index];
-        if (!server) return;
-        let check: Check;
+        const group = groups[next++];
+        if (!group) return;
+        let checked: Check[];
         try {
-          const result = await api.get<ModpackUpdateSummary>(
-            `/servers/${server.id}/modpack/update`,
-            { signal },
-          );
-          check = { index, server, result };
+          checked = await checkGroup(group, signal);
         } catch (error) {
-          check = {
-            index,
-            server,
-            result: null,
-            error:
-              error instanceof ApiError && error.status === 403
-                ? 'You don’t have permission to check this pack.'
-                : errorMessage(error),
-          };
+          checked = group.map((row) => ({ ...row, result: null, error: failure(error) }));
         }
-        if (!signal.aborted) setResults((rows) => [...rows, check]);
+        if (!signal.aborted) setResults((rows) => [...rows, ...checked]);
       }
     }
     void Promise.all([worker(), worker()]).then(() => {
@@ -166,19 +230,33 @@ function PageChecks({ packs, scope }: { packs: ServerSummary[]; scope: string })
   const showResults = !checking && results.length > 0;
   const updates = results.filter(hasUpdate).length;
   const unknown = results.filter(({ result }) => result && !result.current).length;
-  const failed = results.filter(({ result }) => !result).length;
+  const incompatible = results.filter(({ issue }) => issue === 'incompatible').length;
+  const unavailable = results.filter(({ issue }) => issue === 'unavailable').length;
+  const failed = results.filter(({ error }) => error).length;
+  const allKnown =
+    results.length === packs.length && results.every(({ result }) => result?.current);
   const progress = `${results.length} of ${packs.length} checked`;
   const summary = [
     progress,
-    (updates || (!unknown && !failed)) && formatCount(updates, 'update'),
+    (updates || allKnown) && formatCount(updates, 'update'),
     unknown && `${unknown} unknown`,
+    incompatible && `${incompatible} incompatible`,
+    unavailable && `${unavailable} unavailable`,
     failed && `${failed} failed`,
   ]
     .filter(Boolean)
     .join(' · ');
   const scroll = results.length > 2;
   const names = new Map<string, number>();
-  for (const { name } of packs) names.set(name, (names.get(name) ?? 0) + 1);
+  const addresses = new Map<string, number>();
+  for (const { name, primaryAddress } of packs) {
+    names.set(name, (names.get(name) ?? 0) + 1);
+    if (primaryAddress) addresses.set(primaryAddress, (addresses.get(primaryAddress) ?? 0) + 1);
+  }
+  function label({ name, primaryAddress, id }: ServerSummary) {
+    if (names.get(name) === 1) return name;
+    return `${name} (${primaryAddress && addresses.get(primaryAddress) === 1 ? primaryAddress : id})`;
+  }
 
   return (
     <section
@@ -232,15 +310,7 @@ function PageChecks({ packs, scope }: { packs: ServerSummary[]; scope: string })
             .slice()
             .sort((a, b) => Number(hasUpdate(b)) - Number(hasUpdate(a)) || a.index - b.index)
             .map((check) => (
-              <CheckRow
-                key={check.server.id}
-                check={check}
-                name={
-                  names.get(check.server.name) === 1
-                    ? check.server.name
-                    : `${check.server.name} (${check.server.primaryAddress || check.server.id})`
-                }
-              />
+              <CheckRow key={check.server.id} check={check} name={label(check.server)} />
             ))}
         </ul>
       ) : null}

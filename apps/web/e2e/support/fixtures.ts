@@ -193,6 +193,32 @@ export class PlatterApi {
     return ((await response.json()) as { id: string }).id;
   }
 
+  async createPackServer(name: string, version: 'Trail100' | 'Trail105' | 'Trail110') {
+    const response = await this.http.post('/api/v1/servers', {
+      headers: this.headers,
+      data: {
+        name,
+        blueprintKey: 'minecraft-java',
+        limits: { memoryMb: 4096, cpuCores: 2, diskMb: 10_240 },
+        variables: {
+          TYPE: 'MODRINTH',
+          EULA: 'true',
+          MODRINTH_MODPACK: 'PltrPack',
+          MODRINTH_VERSION: version,
+          MODRINTH_LOADER: 'fabric',
+          VERSION: '26.1.1',
+          JAVA_VERSION: '25',
+        },
+        autoStart: false,
+        autoRestart: false,
+        startOnCreate: false,
+      },
+    });
+    if (!response.ok())
+      throw new Error(`create pack failed: ${response.status()} ${await response.text()}`);
+    return ((await response.json()) as { id: string }).id;
+  }
+
   async createMember() {
     const username = 'player' + randomUUID().slice(0, 8);
     const email = username + '@platter.test';

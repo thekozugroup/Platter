@@ -59,8 +59,9 @@ change behaviour — the entry will say so.
   helper connects inside the local game container's network namespace.
 - Search Modrinth for Minecraft Java modpacks, paste an exact version link,
   review compatible releases and stage a pin while the server is stopped.
-  Check for updates across a page of servers. Compare indexed files, loader
-  versions and bundled server overrides while the game is running. Platter
+  [Check a page of servers](docs/MODRINTH.md#check-several-servers) with
+  one catalog lookup per project, even when versions differ. Compare indexed
+  files, loader versions and bundled overrides while players are online. Platter
   discards a comparison if the configured pin changes during the transfer.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
@@ -126,8 +127,8 @@ change behaviour — the entry will say so.
   have the same length.
 - MCP log searches run regular expressions in isolated workers with a time
   limit. Large results report when a scan or response was cut short.
-- Rust workers handle pack metadata, file transfers, disk usage, backups and
-  staged restores. A source build now needs Rust 1.88 or newer and Node.js
+- Rust workers handle pack metadata, log checks, Minecraft Query, file
+  transfers, disk usage, backups and staged restores. A source build now needs Rust 1.88 or newer and Node.js
   22.13 or newer. The Docker build includes both toolchains.
 - Fresh installations bind the panel to loopback. The installer checks Docker
   socket access and shared storage before reporting readiness. Upgrades verify

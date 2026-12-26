@@ -92,18 +92,25 @@ previous result.
 
 ## Check several servers
 
-On **Servers**, filter the list to the games you want to review. **Check pack
-updates** checks the Modrinth servers on the current page, two at a time.
-Platter does not install anything or download a pack archive. You can cancel
-a check and keep the completed results. Changing pages or editing a listed
-pack clears the previous results.
+On **Servers**, filter the list to the games you want to review. Select
+**Check pack updates** to check the Modrinth servers on the current page.
+Platter requests public metadata from Modrinth for up to two projects at
+a time. You can cancel the check and keep completed results. Changing
+pages, changing accounts or editing a listed pack clears the results.
 
-Servers on the same pack, release, loader and Minecraft version can share
-a public lookup for up to ten seconds. Rechecking the same server refreshes
-its result. Each request still checks access to that server. The update
-summary endpoint allows 48 checks per minute per source IP, enough for
-two full pages. Opening a release for review, comparing files and saving
-a pin each fetch fresh metadata.
+Servers with the same project reference share one lookup, even when
+they use different releases, Minecraft versions or loaders. Each server
+gets its own compatibility check. Platter verifies your access and the
+saved settings before returning the result. A server you can no longer
+read appears as unavailable.
+
+The grouped endpoint accepts 2–24 distinct server IDs from one project.
+It allows 24 requests per minute per source IP. Single servers use the
+individual endpoint, which allows 48 requests per minute. For up to ten
+seconds, identical individual checks on different servers can share a
+public result. Checking again on the same server refreshes it. Review,
+comparison and pinning always use fresh metadata. A list check never
+downloads an archive or changes a game.
 
 Select **Review update** beside a server to open **Mods**. Platter checks
 the current pin and suggested release again. If either has changed, run a
@@ -369,16 +376,17 @@ Keep the original server and backups until you have verified the migration.
 All paths below are under `/api/v1`. The interactive API reference is served at
 `/docs`. Catalog reads require `server.create`. Server reads require `server.view`.
 
-| Method | Path                                                       | Purpose                                                                 |
-| ------ | ---------------------------------------------------------- | ----------------------------------------------------------------------- |
-| GET    | `/modpacks/modrinth?q=...&offset=0&limit=6`                | Search server-compatible projects.                                      |
-| GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version.         |
-| POST   | `/modpacks/modrinth/:project/preview`                      | Inspect the selected archive before creating a server.                  |
-| GET    | `/servers/:serverId/modpack/update`                        | Get the pack name, configured version and suggested release for a list. |
-| GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.               |
-| POST   | `/servers/:serverId/modpack/compare`                       | Compare indexes, loader versions and bundled server overrides.          |
-| POST   | `/servers/:serverId/modpack/check-files`                   | Compare required JARs with the configured pack.                         |
-| POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                           |
+| Method | Path                                                       | Purpose                                                                                     |
+| ------ | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| GET    | `/modpacks/modrinth?q=...&offset=0&limit=6`                | Search server-compatible projects.                                                          |
+| GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version.                             |
+| POST   | `/modpacks/modrinth/:project/preview`                      | Inspect the selected archive before creating a server.                                      |
+| POST   | `/modpacks/updates`                                        | Check a group with `{"serverIds":["srv_A","srv_B"]}`. Responses follow the requested order. |
+| GET    | `/servers/:serverId/modpack/update`                        | Get the pack name, configured version and suggested release for a list.                     |
+| GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.                                   |
+| POST   | `/servers/:serverId/modpack/compare`                       | Compare indexes, loader versions and bundled server overrides.                              |
+| POST   | `/servers/:serverId/modpack/check-files`                   | Compare required JARs with the configured pack.                                             |
+| POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                                               |
 
 Add `includeReleaseNotes=true` to the server's `/modpack/versions` request
 for optional `releaseNotes` rows. Each `id` matches the same position in
