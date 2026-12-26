@@ -58,6 +58,7 @@ const RATE_LIMIT_RESERVE = 5;
 const MAX_RATE_LIMIT_WAIT_MS = 65_000;
 
 const MAX_SEARCH_LIMIT = 100;
+const MAX_SEARCH_BYTES = 2 * 1024 * 1024;
 const MAX_VERSIONS = 200;
 const MODRINTH_ID = /^[A-Za-z0-9]{8}$/;
 
@@ -82,6 +83,12 @@ const projectTypeSchema = z
   .enum(['mod', 'modpack', 'resourcepack', 'shader', 'datapack', 'plugin', 'world', 'other'])
   .catch('other');
 
+// z.array(...).max() validates every child before checking cardinality.
+// Reject oversized search pages and tag lists before creating those objects.
+const searchList = (limit: number) =>
+  z.custom<unknown[]>((items) => Array.isArray(items) && items.length <= limit);
+const searchTags = searchList(4096).pipe(z.array(z.string())).default([]);
+
 const searchHitSchema = z.object({
   project_id: z.string(),
   project_type: projectTypeSchema,
@@ -89,9 +96,9 @@ const searchHitSchema = z.object({
   title: z.string(),
   description: z.string().default(''),
   author: z.string().nullish(),
-  categories: z.array(z.string()).default([]),
-  display_categories: z.array(z.string()).default([]),
-  versions: z.array(z.string()).default([]),
+  categories: searchTags,
+  display_categories: searchTags,
+  versions: searchTags,
   downloads: z.number().default(0),
   follows: z.number().default(0),
   icon_url: z.string().nullish(),
@@ -101,12 +108,13 @@ const searchHitSchema = z.object({
   server_side: sideSchema.default('unknown'),
 });
 
-const searchResponseSchema = z.object({
-  hits: z.array(searchHitSchema).default([]),
-  offset: z.number().default(0),
-  limit: z.number().default(0),
-  total_hits: z.number().default(0),
-});
+const searchResponseSchema = (limit: number) =>
+  z.object({
+    hits: searchList(limit).pipe(z.array(searchHitSchema)).default([]),
+    offset: z.number().default(0),
+    limit: z.number().default(0),
+    total_hits: z.number().default(0),
+  });
 
 const projectSchema = z.object({
   id: z.string(),
@@ -398,9 +406,10 @@ export class ModrinthClient {
     params: URLSearchParams | null,
     schema: z.ZodType<T>,
     signal?: AbortSignal,
+    maxBytes = 16 * 1024 * 1024,
   ): Promise<T> {
     return withModrinthCatalog(async () => {
-      const bytes = await this.getBytes(path, params, 16 * 1024 * 1024, signal);
+      const bytes = await this.getBytes(path, params, maxBytes, signal);
       let body: unknown;
       try {
         body = JSON.parse(bytes.toString('utf8'));
@@ -564,10 +573,17 @@ export function createModrinthProvider(options?: ModrinthOptions): ModProvider {
       if (query.query) params.set('query', query.query);
       const facets = buildFacets(query);
       if (facets.length > 0) params.set('facets', JSON.stringify(facets));
-      params.set('limit', String(Math.min(query.limit, MAX_SEARCH_LIMIT)));
+      const limit = Math.min(query.limit, MAX_SEARCH_LIMIT);
+      params.set('limit', String(limit));
       params.set('offset', String(query.offset));
 
-      const response = await client.get('/search', params, searchResponseSchema, signal);
+      const response = await client.get(
+        '/search',
+        params,
+        searchResponseSchema(limit),
+        signal,
+        MAX_SEARCH_BYTES,
+      );
       return {
         hits: response.hits.map(toSummary),
         total: Math.max(0, Math.trunc(response.total_hits)),

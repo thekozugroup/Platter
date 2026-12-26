@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { ModrinthClient } from '../modrinth.js';
+import { createModrinthProvider, ModrinthClient } from '../modrinth.js';
 
 function streamResponse(parts: string[], headers?: HeadersInit) {
   const cancel = vi.fn();
@@ -151,5 +151,83 @@ describe('Modrinth transport', () => {
       new ModrinthClient({ fetch }).get('/search', null, z.object({})),
     ).rejects.toMatchObject({ code: 'service_unavailable', retryable: false });
     expect(fetch).toHaveBeenCalledOnce();
+  });
+});
+
+describe('Modrinth search bounds', () => {
+  const query = {
+    query: 'sample',
+    gameVersion: null,
+    projectType: null,
+    serverSideOnly: true,
+    loaders: [],
+    categories: [],
+    limit: 2,
+    offset: 0,
+  };
+  const hit = {
+    project_id: 'Mod00001',
+    slug: 'fixture',
+    title: 'Fixture',
+    project_type: 'mod',
+    versions: ['1.21.1'],
+    display_categories: ['technology'],
+  };
+
+  it('preserves a full legitimate page, including a much larger total', async () => {
+    const fetch = vi.fn(async () =>
+      Response.json({ hits: [hit, { ...hit, project_id: 'Mod00002' }], total_hits: 9102 }),
+    );
+    const provider = createModrinthProvider({ fetch });
+    await expect(provider.search(query)).resolves.toMatchObject({
+      hits: [
+        {
+          projectId: hit.project_id,
+          gameVersions: hit.versions,
+          categories: hit.display_categories,
+        },
+        { projectId: 'Mod00002' },
+      ],
+      total: 9102,
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('rejects pages larger than requested even if the provider reports a different limit', async () => {
+    for (const [limit, count] of [
+      [2, 3],
+      [150, 101],
+    ] as const) {
+      const fetch = vi.fn(async () =>
+        Response.json({ hits: Array(count).fill(hit), limit: count }),
+      );
+      const provider = createModrinthProvider({ fetch });
+      await expect(provider.search({ ...query, limit })).rejects.toMatchObject({
+        code: 'service_unavailable',
+        retryable: false,
+      });
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('bounds per-hit lists before element validation', async () => {
+    for (const key of ['categories', 'display_categories', 'versions']) {
+      const provider = createModrinthProvider({
+        fetch: async () => Response.json({ hits: [{ ...hit, [key]: Array(4097).fill('entry') }] }),
+      });
+      await expect(provider.search(query)).rejects.toMatchObject({ code: 'service_unavailable' });
+    }
+  });
+
+  it('cancels a search response over 2 MiB even without a length header', async () => {
+    const { response, cancel } = streamResponse([
+      '{"hits":[],"extra":"',
+      'a'.repeat(2 * 1024 * 1024),
+      '"}',
+      ' ',
+    ]);
+    const provider = createModrinthProvider({ fetch: async () => response });
+    await expect(provider.search(query)).rejects.toMatchObject({ code: 'service_unavailable' });
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });

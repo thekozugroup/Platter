@@ -242,7 +242,11 @@ const MAX_LIST_ENTRIES = 256;
 const TRUNCATION_NOTE = '\n\n…truncated by Platter.';
 
 function clampText(value: string, max: number): string {
-  return value.length <= max ? value : value.slice(0, max) + TRUNCATION_NOTE;
+  if (value.length <= max) return value;
+  // V8 can keep the entire provider body alive behind a cached substring.
+  // Copy only the retained UTF-16 code units, including at a split surrogate.
+  const prefix = Buffer.from(value.slice(0, max), 'utf16le').toString('utf16le');
+  return prefix + TRUNCATION_NOTE;
 }
 
 function clampList<T>(values: T[], max: number): T[] {
