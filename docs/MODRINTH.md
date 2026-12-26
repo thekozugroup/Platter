@@ -61,6 +61,18 @@ selection. It cannot guarantee the contents or safety of third-party code.
   an older release beyond that list. If a release label matches more than one build,
   use its unique Modrinth version ID.
 
+## Check several servers
+
+On **Servers**, filter the list to the games you want to review. **Check pack
+updates** checks the Modrinth servers on the current page, two at a time.
+Platter does not install anything or download a pack archive. You can cancel
+a check and keep the completed results. Changing pages or editing a listed
+pack clears the previous results.
+
+Select **Review update** beside a server to open **Mods**. Platter checks
+the current pin and suggested release again. If either has changed, run a
+fresh check. An unknown current version needs a separate review on the server.
+
 ## Update an existing pack
 
 1. Open the server's **Mods** tab and select **Check for pack updates**. Platter
@@ -160,13 +172,14 @@ Keep the original server and backups until you have verified the migration.
 All paths below are under `/api/v1`. The interactive API reference is served at
 `/docs`. Catalog reads require `server.create`. Server reads require `server.view`.
 
-| Method | Path                                                       | Purpose                                                         |
-| ------ | ---------------------------------------------------------- | --------------------------------------------------------------- |
-| GET    | `/modpacks/modrinth?q=...&offset=0&limit=6`                | Search server-compatible projects.                              |
-| GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version. |
-| GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.       |
-| POST   | `/servers/:serverId/modpack/compare`                       | Compare the file indexes without changing the server.           |
-| POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                   |
+| Method | Path                                                       | Purpose                                                                 |
+| ------ | ---------------------------------------------------------- | ----------------------------------------------------------------------- |
+| GET    | `/modpacks/modrinth?q=...&offset=0&limit=6`                | Search server-compatible projects.                                      |
+| GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version.         |
+| GET    | `/servers/:serverId/modpack/update`                        | Get the pack name, configured version and suggested release for a list. |
+| GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.               |
+| POST   | `/servers/:serverId/modpack/compare`                       | Compare the file indexes without changing the server.                   |
+| POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                           |
 
 Comparing and staging require a signed-in user session with `server.view`,
 `server.update` and `files.write`. For a comparison, send `projectId`, the

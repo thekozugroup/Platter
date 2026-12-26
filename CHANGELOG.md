@@ -13,8 +13,9 @@ change behaviour — the entry will say so.
 
 - Search Modrinth for Minecraft Java modpacks, paste an exact version link,
   review compatible releases and stage a pin while the server is stopped.
-  Compare indexed files before stopping the server. The comparison reports
-  added, removed and changed paths without touching live server files.
+  Check for updates across a page of servers and compare indexed files before
+  stopping a game. The comparison reports added, removed and changed paths
+  without touching live server files.
   Backups record the configured pack version. Review it after restoring files
   and see the last confirmed restore time on each archive.
 - Prepare files before a server's first start. Search and page large directories,
