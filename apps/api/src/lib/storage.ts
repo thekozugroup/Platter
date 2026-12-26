@@ -1,4 +1,4 @@
-import { PlatterError, serverPathSchema } from '@platter/shared';
+import { PlatterError, backupStorageSchema, serverPathSchema } from '@platter/shared';
 import { writtenSchema } from './file-stream.js';
 import { z } from 'zod';
 import { workerPool } from './worker-pool.js';
@@ -103,6 +103,20 @@ export const withArchiveSlot = workerPool(
   32,
   'Too many archive, backup and restore jobs are pending. Try again later.',
 );
+
+export function inspectBackupStorage(
+  root: string,
+  serverId: string,
+  records: { id: string; completed: boolean; sizeBytes: number | null }[],
+  signal: AbortSignal,
+) {
+  return runNative(
+    'platter-storage',
+    [JSON.stringify({ op: 'inventory', root, serverId, records })],
+    backupStorageSchema.omit({ checkedAt: true }),
+    { timeoutMs: 10_000, signal, maxBuffer: 64 * 1024 },
+  );
+}
 
 // Deletion already holds the lifecycle lock. It must never queue behind
 // an archive job waiting for that lock. Keep the worker through process exit.

@@ -158,6 +158,213 @@ const tick = (ms = 60): Promise<void> => new Promise((resolve) => setTimeout(res
 
 // =======================================================================================
 
+describe('read-only backup inventory', () => {
+  const directory = serverBackupDir(SERVER_ID);
+  const inspect = backups.checkBackupStorage;
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await backups.drainBackupJobs();
+    await backups.recoverInterruptedBackups({ warn: vi.fn() });
+  });
+
+  it('keeps a failed publication visible after metadata rotation and never authorizes cleanup', async () => {
+    await seedServer();
+    await mkdir(directory, { recursive: true });
+    const bytes = 'publication contents';
+    const id = 'bak_leftover';
+    const file = path.join(directory, id + '.tar.gz');
+    await writeFile(file, bytes);
+    await writeFile(file + '.part', 'staging');
+    await prisma.backup.createMany({
+      data: Array.from({ length: 11 }, (_, i) => ({
+        id: i === 0 ? id : 'bak_new' + i,
+        name: 'failed',
+        serverId: SERVER_ID,
+        status: 'failed',
+        automatic: true,
+        createdAt: new Date(1_700_000_000_000 + i),
+      })),
+    });
+    const before = await inspect(SERVER_ID);
+    expect(before).toMatchObject({ complete: true, recognizedFiles: 2, checkedBackups: 0 });
+    expect(before.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          backupId: id,
+          file: 'archive',
+          reason: 'unconfirmed',
+          sizeBytes: bytes.length,
+        }),
+        expect.objectContaining({ backupId: id, file: 'partial', reason: 'partial', sizeBytes: 7 }),
+      ]),
+    );
+    const result = await backups.createScheduledBackup(SERVER_ID, null, false);
+    expect(result.error).toBeNull();
+    expect(await prisma.backup.findUnique({ where: { id } })).toBeNull();
+    const after = await inspect(SERVER_ID);
+    expect(after).toMatchObject({ complete: true, recognizedFiles: 3, checkedBackups: 1 });
+    expect(after.issues).toContainEqual(
+      expect.objectContaining({ backupId: id, reason: 'untracked' }),
+    );
+    expect(await readFile(file, 'utf8')).toBe(bytes);
+    expect(await readFile(file + '.part', 'utf8')).toBe('staging');
+  });
+
+  it.each(['backup', 'restore', 'delete'])(
+    'gives a %s priority even if it finishes during the check',
+    async (action) => {
+      await seedServer();
+      const { backupId: id } = await backups.createScheduledBackup(SERVER_ID, null, false);
+      const entered = gate(),
+        wait = gate();
+      const real = storage.inspectBackupStorage;
+      vi.spyOn(storage, 'inspectBackupStorage').mockImplementationOnce(async (...args) => {
+        // Hold a complete worker result through the entire mutation. A
+        // completed restore in particular does not change any checked fields.
+        const before = await real(...args);
+        entered.open();
+        await wait.promise;
+        return before;
+      });
+      const scan = inspect(SERVER_ID);
+      try {
+        await Promise.race([entered.promise, scan]);
+        await expect(inspect(SERVER_ID)).rejects.toMatchObject({ code: 'conflict' });
+        expect(backups.backupInProgress(SERVER_ID)).toBe(false);
+        if (action === 'backup')
+          expect((await backups.createScheduledBackup(SERVER_ID, null, false)).error).toBeNull();
+        if (action === 'restore') await backups.restoreBackup(id);
+        if (action === 'delete') await backups.deleteBackup(id);
+      } finally {
+        wait.open();
+      }
+      await expect(scan).rejects.toMatchObject({ code: 'conflict' });
+      expect((await inspect(SERVER_ID)).complete).toBe(true);
+    },
+  );
+
+  it('does not lock game files, verification or power during a storage check', async () => {
+    await seedServer();
+    const { backupId: id } = await backups.createScheduledBackup(SERVER_ID, null, false);
+    const entered = gate(),
+      wait = gate();
+    const real = storage.inspectBackupStorage;
+    vi.spyOn(storage, 'inspectBackupStorage').mockImplementationOnce(async (...args) => {
+      entered.open();
+      await wait.promise;
+      return real(...args);
+    });
+    const scan = inspect(SERVER_ID);
+    try {
+      await Promise.race([entered.promise, scan]);
+      await withDataEdit(SERVER_ID, async () => undefined);
+      await lifecycle.withIdleServerLock(SERVER_ID, async () => undefined);
+      await backups.verifyBackup(SERVER_ID, id);
+    } finally {
+      wait.open();
+    }
+    expect((await scan).issues).toEqual([]);
+  });
+
+  it('drops a completed worker response if server deletion began while it was reading', async () => {
+    await seedServer();
+    const real = storage.inspectBackupStorage;
+    vi.spyOn(storage, 'inspectBackupStorage').mockImplementationOnce(async (...args) => {
+      const before = await real(...args);
+      await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'deleting' } });
+      return before;
+    });
+    await expect(inspect(SERVER_ID)).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('refuses scans during backup preflight, file deletion and restore claims', async () => {
+    await seedServer();
+    const creating = backups.createScheduledBackup(SERVER_ID, null, false);
+    await expect(inspect(SERVER_ID)).rejects.toMatchObject({ code: 'conflict' });
+    const { backupId: id } = await creating;
+    await prisma.backup.update({ where: { id }, data: { status: 'restoring' } });
+    await expect(inspect(SERVER_ID)).rejects.toMatchObject({ code: 'conflict' });
+    await prisma.backup.update({ where: { id }, data: { status: 'completed' } });
+    const entered = gate(),
+      wait = gate();
+    const remove = storage.removeBackupArchive;
+    vi.spyOn(storage, 'removeBackupArchive').mockImplementationOnce(async (...args) => {
+      entered.open();
+      await wait.promise;
+      return remove(...args);
+    });
+    const deleting = backups.deleteBackup(id);
+    try {
+      await Promise.race([entered.promise, deleting]);
+      await expect(inspect(SERVER_ID)).rejects.toMatchObject({ code: 'conflict' });
+    } finally {
+      wait.open();
+      await deleting;
+    }
+    expect((await inspect(SERVER_ID)).recognizedFiles).toBe(0);
+  });
+
+  it('discards a result if the recorded size changed during inspection', async () => {
+    await seedServer();
+    const { backupId: id } = await backups.createScheduledBackup(SERVER_ID, null, false);
+    const real = storage.inspectBackupStorage;
+    vi.spyOn(storage, 'inspectBackupStorage').mockImplementationOnce(async (...args) => {
+      const report = await real(...args);
+      await prisma.backup.update({ where: { id }, data: { sizeBytes: 3n } });
+      return report;
+    });
+    await expect(inspect(SERVER_ID)).rejects.toMatchObject({ code: 'conflict' });
+    expect((await inspect(SERVER_ID)).issues).toContainEqual(
+      expect.objectContaining({ backupId: id, reason: 'size_mismatch', expectedSizeBytes: 3 }),
+    );
+  });
+
+  it('cannot label archives untracked from an incomplete database listing', async () => {
+    await seedServer();
+    await prisma.backup.createMany({
+      data: Array.from({ length: 257 }, (_, i) => ({
+        id: 'bak_old' + i,
+        name: 'old',
+        serverId: SERVER_ID,
+        status: 'completed',
+      })),
+    });
+    const worker = vi.spyOn(storage, 'inspectBackupStorage');
+    expect(await inspect(SERVER_ID)).toMatchObject({
+      complete: false,
+      checkedBackups: 0,
+      recognizedFiles: 0,
+      issues: [],
+    });
+    expect(worker).not.toHaveBeenCalled();
+  });
+
+  it.each(['client', 'shutdown'])('cancels the worker on %s and releases storage', async (kind) => {
+    await seedServer();
+    const client = new AbortController();
+    const entered = gate();
+    vi.spyOn(storage, 'inspectBackupStorage').mockImplementationOnce(
+      (_root, _id, _rows, signal) =>
+        new Promise((_resolve, reject) => {
+          entered.open();
+          signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+        }),
+    );
+    const scan = inspect(SERVER_ID, client.signal);
+    await Promise.race([entered.promise, scan]);
+    if (kind === 'client') {
+      client.abort();
+      await expect(scan).rejects.toMatchObject({ name: 'AbortError' });
+    } else {
+      const drain = backups.drainBackupJobs();
+      await expect(scan).rejects.toMatchObject({ code: 'invalid_state' });
+      await drain;
+      await backups.recoverInterruptedBackups({ warn: vi.fn() });
+    }
+    expect((await inspect(SERVER_ID)).complete).toBe(true);
+  });
+});
+
 describe('read-only backup checks', () => {
   async function archived() {
     await seedServer();

@@ -6,13 +6,16 @@ import {
   BACKUP_STATUSES,
   PlatterError,
   backupModpackSchema,
+  backupStorageIdSchema,
   modpackVersionSchema,
   type Backup,
   type BackupStatus,
+  type BackupStorage,
   type BackupVerification,
 } from '@platter/shared';
 import { config } from '../config.js';
 import { prisma } from '../db.js';
+import { workerPool } from '../lib/worker-pool.js';
 import { Deferred } from '../lib/async.js';
 import { conflict, internal, invalidState, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
@@ -21,6 +24,7 @@ import {
   createServerArchive,
   finishServerArchive,
   removeBackupArchive,
+  inspectBackupStorage,
   withArchiveSlot,
   restoreServerFiles,
   verifyServerArchive,
@@ -65,6 +69,8 @@ let shuttingDown = false;
 const backupsInFlight = new Map<string, Promise<void>>();
 const restoresInFlight = new Set<Promise<RestoreResult>>();
 const verifications = new Map<string, Promise<BackupVerification>>();
+const inventories = new Map<string, { controller: AbortController; job: Promise<BackupStorage> }>();
+const archiveChanges = new Map<string, number>();
 let stopVerifications = new AbortController();
 function checkShutdown() {
   if (shuttingDown) throw invalidState('Platter is shutting down. Try again after it restarts.');
@@ -171,6 +177,7 @@ async function beginBackup(
   claim?: ScheduleClaim,
 ) {
   checkShutdown();
+  cancelInventory(serverId);
   if (backupsInFlight.has(serverId)) {
     throw conflict('A backup is already running for this server.');
   }
@@ -376,6 +383,7 @@ export async function drainBackupJobs(): Promise<void> {
     ...backupsInFlight.values(),
     ...restoresInFlight,
     ...verifications.values(),
+    ...[...inventories.values()].map((scan) => scan.job),
   ]);
 }
 
@@ -660,6 +668,140 @@ export function toBackupWire(row: BackupRow): Backup {
 }
 
 // ---------------------------------------------------------------------------
+// Backup storage inventory
+
+// Independent, bounded read capacity. A scan never occupies a writer slot.
+const inspectSlot = workerPool(
+  2,
+  0,
+  'Other backup storage checks are in progress. Try again shortly.',
+);
+const RECORD_LIMIT = 256;
+
+// Readers cannot defer a scheduled backup or a manual change. A write can
+// start and finish during a single worker call, so invalidate the exact
+// in-flight scan even when the final records would look unchanged.
+function cancelInventory(serverId: string) {
+  inventories
+    .get(serverId)
+    ?.controller.abort(
+      conflict(
+        'Backup storage changed during the check. Check again when the current operation finishes.',
+      ),
+    );
+}
+
+async function withArchiveChange<T>(serverId: string, work: () => Promise<T>): Promise<T> {
+  cancelInventory(serverId);
+  archiveChanges.set(serverId, (archiveChanges.get(serverId) ?? 0) + 1);
+  try {
+    return await work();
+  } finally {
+    const count = (archiveChanges.get(serverId) ?? 1) - 1;
+    if (count) archiveChanges.set(serverId, count);
+    else archiveChanges.delete(serverId);
+  }
+}
+
+async function inventoryRows(serverId: string) {
+  const server = await prisma.server.findUnique({
+    where: { id: serverId },
+    select: {
+      status: true,
+      backups: {
+        orderBy: { id: 'asc' },
+        take: RECORD_LIMIT + 1,
+        select: { id: true, status: true, sizeBytes: true },
+      },
+    },
+  });
+  // Server removal sets deleting before touching the archive directory
+  // and leaves it set on failure. Success removes the server entirely.
+  if (
+    !server ||
+    server.status === 'deleting' ||
+    server.backups.some((row) => ['pending', 'running', 'restoring'].includes(row.status))
+  ) {
+    throw conflict('The backup store is busy. Wait for the current operation to finish.');
+  }
+  return server.backups;
+}
+
+async function inspectStorage(serverId: string, signal: AbortSignal): Promise<BackupStorage> {
+  signal.throwIfAborted();
+  const rows = await inventoryRows(serverId);
+  signal.throwIfAborted();
+  // A truncated list would make legitimate archives appear untracked.
+  if (
+    rows.length > RECORD_LIMIT ||
+    rows.some(
+      (row) =>
+        !backupStorageIdSchema.safeParse(row.id).success ||
+        (row.status !== 'completed' && row.status !== 'failed') ||
+        (row.sizeBytes !== null &&
+          (row.sizeBytes < 0n || row.sizeBytes > BigInt(Number.MAX_SAFE_INTEGER))),
+    )
+  ) {
+    return {
+      checkedAt: new Date().toISOString(),
+      complete: false,
+      recognizedFiles: 0,
+      checkedBackups: 0,
+      issues: [],
+    };
+  }
+  const records = rows.map((row) => ({
+    id: row.id,
+    completed: row.status === 'completed',
+    sizeBytes: row.sizeBytes === null ? null : Number(row.sizeBytes),
+  }));
+  const report = await inspectBackupStorage(config.backupDir, serverId, records, signal);
+  signal.throwIfAborted();
+  const current = await inventoryRows(serverId);
+  signal.throwIfAborted();
+  if (
+    rows.length !== current.length ||
+    rows.some(
+      (row, i) =>
+        row.id !== current[i]?.id ||
+        row.status !== current[i]?.status ||
+        row.sizeBytes !== current[i]?.sizeBytes,
+    )
+  ) {
+    throw conflict('Backup records changed during the storage check. Check again.');
+  }
+  return { ...report, checkedAt: new Date().toISOString() };
+}
+
+export async function checkBackupStorage(
+  serverId: string,
+  client?: AbortSignal,
+): Promise<BackupStorage> {
+  checkShutdown();
+  if (inventories.has(serverId) || backupsInFlight.has(serverId) || archiveChanges.has(serverId)) {
+    throw conflict('A backup operation is in progress. Check storage again when it finishes.');
+  }
+  const controller = new AbortController();
+  const signal = AbortSignal.any([
+    controller.signal,
+    stopVerifications.signal,
+    ...(client ? [client] : []),
+  ]);
+  const job = inspectSlot(() => inspectStorage(serverId, signal), signal);
+  inventories.set(serverId, { controller, job });
+  try {
+    const report = await job;
+    signal.throwIfAborted();
+    return report;
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    inventories.delete(serverId);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Lock / delete
 // ---------------------------------------------------------------------------
 
@@ -699,7 +841,9 @@ export async function deleteBackup(id: string, actorId: string | null = null): P
     throw invalidState('This backup is busy and cannot be deleted right now.');
   }
 
-  if (!(await removeArchive(row.serverId, row.id, row.status))) {
+  if (
+    !(await withArchiveChange(row.serverId, () => removeArchive(row.serverId, row.id, row.status)))
+  ) {
     throw conflict('That backup is now locked or busy. Refresh the list before deleting.');
   }
   await recordAudit({
@@ -887,7 +1031,7 @@ export async function restoreBackup(
   options: RestoreOptions = {},
 ): Promise<RestoreResult> {
   checkShutdown();
-  const job = claimAndRestore(backupId, options);
+  const job = restoreWithGuard(backupId, options);
   restoresInFlight.add(job);
   try {
     return await job;
@@ -896,12 +1040,26 @@ export async function restoreBackup(
   }
 }
 
-async function claimAndRestore(backupId: string, options: RestoreOptions): Promise<RestoreResult> {
+async function restoreWithGuard(backupId: string, options: RestoreOptions): Promise<RestoreResult> {
+  const row = await prisma.backup.findUnique({
+    where: { id: backupId },
+    select: { serverId: true },
+  });
+  if (!row) throw notFound('backup');
+  checkShutdown();
+  return withArchiveChange(row.serverId, () => claimAndRestore(row.serverId, backupId, options));
+}
+
+async function claimAndRestore(
+  serverId: string,
+  backupId: string,
+  options: RestoreOptions,
+): Promise<RestoreResult> {
   // Claims the row atomically: only a `completed` backup can move to `restoring`, so two
   // concurrent restores of the same backup — or a restore racing its own deletion — see
   // exactly one winner. A server already marked for deletion rejects the claim.
   const claimed = await prisma.backup.updateMany({
-    where: { id: backupId, status: 'completed', server: { status: { not: 'deleting' } } },
+    where: { id: backupId, serverId, status: 'completed', server: { status: { not: 'deleting' } } },
     data: { status: 'restoring' },
   });
   if (claimed.count === 0) {

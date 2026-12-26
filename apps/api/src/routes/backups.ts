@@ -3,6 +3,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
   backupSchema,
+  backupStorageSchema,
   backupVerificationSchema,
   createBackupRequestSchema,
   idSchema,
@@ -14,6 +15,7 @@ import { notFound } from '../lib/errors.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
 import { attachment, sendAttachment } from './downloads.js';
 import {
+  checkBackupStorage,
   createBackup,
   deleteBackup,
   getBackup,
@@ -66,6 +68,25 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request) => ({ data: (await listBackups(request.params.serverId)).map(toBackupWire) }),
+  );
+
+  app.get(
+    '/storage',
+    {
+      config: { rateLimit: { max: 6, timeWindow: '1 minute' } },
+      preHandler: app.requireServerAccess('backups.read'),
+      schema: {
+        tags: ['backups'],
+        summary:
+          'Compare archive names and sizes with backup records without reading file contents',
+        params: serverIdParamSchema,
+        response: { 200: backupStorageSchema },
+      },
+    },
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return checkBackupStorage(requireServer(request).id, clientAbortSignal(reply));
+    },
   );
 
   app.post(

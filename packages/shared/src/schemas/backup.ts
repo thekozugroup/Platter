@@ -39,6 +39,39 @@ export const backupVerificationSchema = z.object({
 });
 export type BackupVerification = z.infer<typeof backupVerificationSchema>;
 
+// Directory metadata only. A successful check does not verify contents or
+// establish ownership of an archive the panel did not record.
+export const backupStorageIdSchema = z.string().regex(/^bak_[a-zA-Z0-9_-]{1,60}$/);
+const storageBytes = z.number().int().nonnegative().safe().nullable();
+export const backupStorageSchema = z.object({
+  checkedAt: isoDateSchema,
+  /** False if the scan or report reached a bound or storage changed during inspection. */
+  complete: z.boolean(),
+  /** Number of completed backup records checked for a published archive. */
+  checkedBackups: z.number().int().nonnegative().safe(),
+  /** Recognized regular files, including staged files. A lower bound if incomplete. */
+  recognizedFiles: z.number().int().nonnegative().safe(),
+  issues: z
+    .array(
+      z.object({
+        backupId: backupStorageIdSchema,
+        file: z.enum(['archive', 'partial']),
+        reason: z.enum([
+          'missing',
+          'size_mismatch',
+          'unsafe',
+          'partial',
+          'unconfirmed',
+          'untracked',
+        ]),
+        sizeBytes: storageBytes,
+        expectedSizeBytes: storageBytes,
+      }),
+    )
+    .max(128),
+});
+export type BackupStorage = z.infer<typeof backupStorageSchema>;
+
 export const createBackupRequestSchema = z.object({
   name: z.string().min(1).max(80).optional(),
   /** Glob patterns excluded from the archive, on top of the blueprint's defaults. */
