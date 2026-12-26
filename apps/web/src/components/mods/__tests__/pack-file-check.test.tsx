@@ -116,7 +116,9 @@ it('requires fresh metadata and a deliberate transfer, even for readers without 
   expect(screen.queryByText('Check server mods')).toBeNull();
   await lookup();
   const trigger = await screen.findByRole('button', { name: 'Check server mods' });
-  expect(trigger).toHaveAccessibleDescription(/Downloads .*old00001.*without uploading or running/);
+  expect(trigger).toHaveAccessibleDescription(
+    /Downloads .*old00001.*installer record.*without uploading or running/,
+  );
   expect(post).not.toHaveBeenCalled();
   await user.click(trigger);
   expect(await screen.findByText(/2 of 2 eligible JARs matched/)).toBeVisible();
@@ -133,14 +135,58 @@ it('requires fresh metadata and a deliberate transfer, even for readers without 
     expect.objectContaining({ signal: expect.any(AbortSignal) }),
   );
   expect(button('Check again')).toHaveFocus();
+  // A previous panel version has no installer metadata.
+  expect(screen.getByText(/2 of 2 eligible/)).not.toHaveTextContent(/installer record/i);
   expect(screen.getByText(/skip incompatible mods/)).toBeVisible();
   expect(screen.queryByText('Review change')).toBeNull();
+});
+
+it.each([
+  ['different', 'The installer record lists a different release.'],
+  ['missing', 'No installer record found. This can happen before the first start.'],
+  ['unavailable', 'Couldn’t read the installer record.'],
+] as const)(
+  'announces a %s installer record even if all eligible JARs match',
+  async (installerRecord, note) => {
+    const { user, lookup, post, update } = setup();
+    post.mockResolvedValueOnce({ ...clean, installerRecord, recordedVersion: 'DO-NOT-SHOW' });
+    await lookup();
+    start().focus();
+    await user.keyboard('{Enter}');
+    const message = await screen.findByText(note);
+    expect(message).toBeVisible();
+    expect(message.closest('[role=status]')).toHaveTextContent(/2 of 2 eligible JARs matched/);
+    expect(screen.getByText(/cannot confirm that the pack installed or started/)).toBeVisible();
+    expect(screen.queryByText(/DO-NOT-SHOW/)).toBeNull();
+    if (installerRecord === 'different') {
+      expect(message.closest('[role=status]')).toHaveTextContent(
+        /check again after the next start/,
+      );
+      expect(screen.getByText(/record can be edited/)).toBeVisible();
+    }
+    expect(post).toHaveBeenCalledOnce();
+    expect(button('Check again')).toHaveFocus();
+    update({ permissions: ['server.view'] });
+    expect(message).not.toBeInTheDocument();
+    expect(metadata()).toHaveFocus();
+  },
+);
+
+it('rejects arbitrary installer record values without rendering their contents', async () => {
+  const { user, lookup, post } = setup();
+  post.mockResolvedValueOnce({ ...clean, installerRecord: 'DO-NOT-SHOW' });
+  await lookup();
+  await user.click(start());
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Could not verify/);
+  expect(screen.queryByText(/DO-NOT-SHOW|2 of 2 eligible/)).toBeNull();
+  expect(post).toHaveBeenCalledOnce();
 });
 
 it('separates missing, changed, unsafe and unfinished checks from exclusions, including bounded path samples', async () => {
   const { user, post, lookup } = setup({ ...server, status: 'install_failed' });
   post.mockResolvedValueOnce({
     ...clean,
+    installerRecord: 'same',
     expected: 38,
     matched: 2,
     complete: false,
@@ -155,6 +201,8 @@ it('separates missing, changed, unsafe and unfinished checks from exclusions, in
   expect(await screen.findByText(/2 of 38 eligible JARs matched/)).toHaveTextContent(
     /33 missing from disk, 1 changed, 1 unsafe, 1 unchecked/,
   );
+  expect(screen.getByText(/installer record lists the configured release/)).toBeVisible();
+  expect(screen.getByText(/record can be edited/)).toBeVisible();
   expect(screen.getByText(/3 optional/)).toHaveTextContent(
     /4 client-only.*2 unverifiable.*7 overridden/,
   );
@@ -178,6 +226,8 @@ it('distinguishes zero eligible files from a successful match and discards a sta
   post
     .mockResolvedValueOnce({
       ...clean,
+      complete: false,
+      installerRecord: 'different',
       expected: 0,
       matched: 0,
       hashedBytes: 0,
@@ -187,10 +237,13 @@ it('distinguishes zero eligible files from a successful match and discards a sta
   await lookup();
   await user.click(start());
   expect(await screen.findByText(/No eligible JARs/)).toBeVisible();
+  expect(screen.getByText(/installer record lists a different release/)).toBeVisible();
   expect(screen.getByText(/5 client-only/)).toBeVisible();
   await user.click(button('Check again'));
   expect(await screen.findByRole('alert')).toHaveTextContent(/Check for pack updates again/);
-  expect(screen.queryByText(/No eligible JARs|SECRET|5 client-only/)).toBeNull();
+  expect(
+    screen.queryByText(/No eligible JARs|SECRET|5 client-only|lists a different release/),
+  ).toBeNull();
   expect(post).toHaveBeenCalledTimes(2);
 });
 

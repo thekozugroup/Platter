@@ -41,6 +41,8 @@ change behaviour — the entry will say so.
 - Compare the configured Modrinth release with required JARs in the server's
   mods directory. Review missing files and checksum differences without
   stopping the game. The installer can omit some mods intentionally.
+  A separate [installer record check](docs/MODRINTH.md#check-the-mods-on-disk)
+  can flag a different release even when every required JAR matches.
 - Use **Check storage** in Backups to find missing or unfinished files,
   archives without records and size mismatches. It works with the game online.
 - Choose **Verify archive** in Backups to check a copy without stopping
@@ -89,6 +91,9 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Recheck account access and grants after Modrinth downloads and storage
+  checks. A collaborator who loses access during a lookup can no longer
+  save a new pin or receive a private file report.
 - Read-only game consoles now show logs without offering commands. Scheduled
   commands, MCP and WebSocket input respect the same game capabilities.
 - Require a confirmed game exit before replacing a container. Satisfactory

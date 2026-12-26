@@ -476,6 +476,11 @@ release. It also requires `files.read`. The worker accepts direct JAR paths
 under `mods/`, rejects links and limits total expected bytes. On Linux it
 also checks mount boundaries. The report covers indexed files that Platter
 could check. A missing file may reflect the image's exclusion rules.
+
+The worker also reads the installer's `.modrinth-modpack-manifest.json`
+under the server root. The worker treats it as untrusted, reads up to 1 MiB,
+ignores any paths inside it and reports only whether the release ID matches,
+differs, is missing or is unavailable. That record can be stale or edited.
 Read [Check the mods on disk](MODRINTH.md#check-the-mods-on-disk) before
 deciding whether to change anything.
 

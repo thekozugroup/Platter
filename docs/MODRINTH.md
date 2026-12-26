@@ -211,6 +211,15 @@ updates**, then **Check server mods**. You can run the check even when the
 pack has no update. Confirm the configured version first. If you just
 changed the pin, the files may still belong to the previous release.
 
+The check also reads the [Minecraft installer's](https://github.com/itzg/mc-image-helper)
+local `.modrinth-modpack-manifest.json` record. If it lists a different
+release, check whether you have started the server since saving the pin or
+restored an older backup. Check the latest startup log before changing files.
+Two releases can share every required JAR and still differ in loader or
+configuration. An absent record is common before the first install. The
+record can change independently of the files and cannot confirm a successful
+start.
+
 Platter downloads the configured `.mrpack` archive and compares the required
 server JARs in its index with files directly inside `mods/`. The report shows
 how many matched, when Platter checked them and up to 30 paths per issue.
@@ -337,7 +346,17 @@ the check was unavailable. If you omit the option, Platter compares just the
 two archives and omits `localConfig`. The endpoint accepts no local paths,
 file contents or hashes.
 
+The `check-files` response can include `installerRecord` with `same`,
+`different`, `missing` or `unavailable`. This field compares only the
+installer's recorded release ID with the saved pin. Platter reads at most
+1 MiB of installer metadata and returns no contents from the record. A
+read error or a change during the scan leaves this field unavailable. An
+empty JAR plan still has `complete: false`.
+
 Staging checks the expected previous version, current settings and actual
-container state. Use the web interface for pack creation, file comparison and
+container state. Platter rechecks the account and server grants in the
+transaction that saves the pin. File checks verify access after inspecting
+the data mount and before returning results. Use the web interface for
+pack creation, file comparison and
 version changes. API keys and MCP tools cannot authorize those actions.
 Individual mod proposals have a separate [human approval flow](MCP.md).

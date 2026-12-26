@@ -77,6 +77,13 @@ export function PackFileCheck({
   );
 }
 
+const installerNotes = {
+  same: 'The installer record lists the configured release.',
+  different: 'The installer record lists a different release.',
+  missing: 'No installer record found. This can happen before the first start.',
+  unavailable: 'Couldn’t read the installer record.',
+} satisfies Record<NonNullable<ModpackFileCheck['installerRecord']>, string>;
+
 function summary(data: ModpackFileCheck) {
   if (!data.expected) return 'No eligible JARs to check.';
   const counts = [
@@ -238,7 +245,13 @@ function Check({
               'File check cancelled.'
             ) : data ? (
               <>
+                {data.installerRecord ? (
+                  <span className="block font-medium">{installerNotes[data.installerRecord]} </span>
+                ) : null}
                 {summary(data)}{' '}
+                {data.installerRecord === 'different'
+                  ? 'For a new pin, check again after the next start. '
+                  : null}
                 <time className="text-label-secondary" dateTime={data.checkedAt}>
                   Checked {new Date(data.checkedAt).toLocaleString()}.
                 </time>
@@ -259,8 +272,8 @@ function Check({
             className={pending || cancelled || settled ? 'sr-only' : undefined}
           >
             Downloads {formatBytes(input.currentSize)} for the configured release (ID{' '}
-            <bdi>{input.expectedVersion}</bdi>). Checks required <code>mods/*.jar</code> files
-            without uploading or running them.
+            <bdi>{input.expectedVersion}</bdi>). Reads the installer record and checks required{' '}
+            <code>mods/*.jar</code> files without uploading or running them.
           </p>
         </div>
       </div>
@@ -273,6 +286,9 @@ function Check({
       {data ? (
         <>
           <p className="max-w-prose">
+            {data.installerRecord === 'same' || data.installerRecord === 'different'
+              ? 'The record can be edited without changing any JARs. '
+              : null}
             The server image may skip incompatible mods. This check cannot confirm that the pack
             installed or started.
           </p>
