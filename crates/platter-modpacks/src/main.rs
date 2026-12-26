@@ -8,7 +8,10 @@
 //! the installed line independently and never selects a substitute on error.
 //! Pin requires an exact ID. Only legacy creation may opt into release numbers
 //! or leave the selection blank to resolve a stable release.
+//! Only the internal pin response includes the optional archive descriptor.
+//! The separate compare subcommand accepts two binary archives (see compare).
 mod catalog;
+mod compare;
 mod selection;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -141,7 +144,14 @@ fn run(input: impl Read) -> Result<Vec<u8>> {
 
 fn main() -> io::Result<()> {
     let mut output = io::stdout().lock();
-    match run(io::stdin().lock()) {
+    let mut args = std::env::args_os().skip(1);
+    let input = io::stdin().lock();
+    let reply = match args.next() {
+        None => run(input),
+        Some(cmd) if cmd == "compare" && args.next().is_none() => compare::run(input),
+        _ => Err(Error::INVALID),
+    };
+    match reply {
         Ok(bytes) => output.write_all(&bytes),
         Err(error) => Ok(serde_json::to_writer(&mut output, &error)?),
     }

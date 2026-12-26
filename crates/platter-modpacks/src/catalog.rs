@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 
 // A byte limit alone would allow millions of small objects. Enforce cardinality
 // while parsing, before allocating a Vec for the entire response.
-struct List<T, const MAX: usize>(Vec<T>);
+pub(crate) struct List<T, const MAX: usize>(pub(crate) Vec<T>);
 
 impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for List<T, MAX> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
@@ -247,7 +247,17 @@ pub fn search(raw: &RawValue) -> Result<Results> {
     })
 }
 
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+pub(crate) fn valid_digest(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Serialize)]
+pub struct Archive {
+    url: String,
+    sha512: String,
+}
 
 #[derive(Deserialize)]
 struct File {
@@ -256,6 +266,33 @@ struct File {
     primary: bool,
     size: u64,
     url: String,
+    hashes: Option<Box<RawValue>>,
+}
+
+impl File {
+    // Hash metadata is optional for installation. A malformed digest can
+    // only disable comparison, never invalidate an existing pin.
+    fn archive(&self) -> Option<Archive> {
+        #[derive(Deserialize)]
+        struct Hashes {
+            sha512: String,
+        }
+        let hashes = upstream::<Hashes>(self.hashes.as_deref()).ok()?;
+        let path = self
+            .url
+            .strip_prefix("https://cdn.modrinth.com/")?
+            .split('?')
+            .next()?;
+        if !valid_digest(&hashes.sha512, 128)
+            || path.split('/').any(|p| matches!(p, "" | "." | ".."))
+        {
+            return None;
+        }
+        Some(Archive {
+            url: self.url.clone(),
+            sha512: hashes.sha512.to_ascii_lowercase(),
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -293,6 +330,8 @@ pub struct Version {
     pub game_versions: [String; 1],
     pub loaders: [String; 1],
     size: u64,
+    #[serde(skip)]
+    pub archive: Option<Archive>,
 }
 
 impl Release {
@@ -347,6 +386,7 @@ impl Release {
             game_versions,
             loaders,
             size: file.size,
+            archive: file.archive(),
         })
     }
 }

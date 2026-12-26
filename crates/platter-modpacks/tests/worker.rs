@@ -458,3 +458,43 @@ fn malformed_registry_frames_are_upstream_failures() {
     r["versions"] = json!([{"invalid":"row"}]);
     fails(&r, "service_unavailable");
 }
+
+#[test]
+fn only_pin_returns_the_exact_selected_archives_metadata() {
+    let mut request = request("pin");
+    request["versionId"] = json!("Newer123");
+    let mut primary = request["versions"][1]["files"][0].clone();
+    primary["hashes"] = json!({"sha512":"AB".repeat(64)});
+    let mut secondary = primary.clone();
+    secondary["primary"] = json!(false);
+    secondary["url"] = json!("https://cdn.modrinth.com/data/other.mrpack");
+    secondary["hashes"]["sha512"] = json!("fe".repeat(64));
+    request["versions"][1]["files"] = json!([secondary, primary]);
+    let pin = data(&request);
+    assert_eq!(
+        pin["archive"],
+        json!({"url":primary["url"],"sha512":"ab".repeat(64)})
+    );
+    assert!(!pin["version"].to_string().contains(".mrpack"));
+    request["op"] = json!("detail");
+    request["currentVersion"] = request["versionId"].take();
+    let detail = data(&request).to_string();
+    for private in ["archive", "sha512", ".mrpack"] {
+        assert!(!detail.contains(private));
+    }
+    request["op"] = json!("pin");
+    request["versionId"] = request["currentVersion"].take();
+    for hashes in [
+        json!(null),
+        json!([]),
+        json!("invalid"),
+        json!({"sha512":42}),
+        json!({"sha512":"A".repeat(129)}),
+        json!({"sha512":"x".repeat(128)}),
+        json!({"sha512":"0".repeat(127)}),
+        json!({"sha1":"f".repeat(40)}),
+    ] {
+        request["versions"][1]["files"][1]["hashes"] = hashes;
+        assert_eq!(data(&request).get("archive"), Some(&Value::Null));
+    }
+}

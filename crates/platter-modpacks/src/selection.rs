@@ -144,6 +144,7 @@ struct Variables<'a> {
 struct Pin<'a> {
     project: &'a Pack,
     version: &'a Version,
+    archive: Option<&'a catalog::Archive>,
     variables: Variables<'a>,
 }
 
@@ -170,6 +171,7 @@ fn pin(project: &Pack, versions: &Versions, filter: &Filter, request: &Request) 
     success(Pin {
         project,
         version,
+        archive: version.archive.as_ref(),
         variables: Variables {
             server_type: "MODRINTH",
             modrinth_modpack: &project.id,
