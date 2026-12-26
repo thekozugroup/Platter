@@ -5,12 +5,25 @@ set -euo pipefail
 unset DEFAULT_NODE_DRIVER JWT_SECRET DATABASE_URL PLATTER_BIND PLATTER_DATA_DIR
 umask 077
 work=$(mktemp -d "${RUNNER_TEMP:?}/platter-ci-XXXXXXXX")
+fixture=$(openssl rand -hex 8)
+fixture_image="platter:smoke-$fixture"
 export COMPOSE_PROJECT_NAME="platterci${GITHUB_RUN_ID:?}"
 compose() (cd "$work" && docker compose --env-file .env -f docker-compose.yml "$@")
 
 cleanup() {
   local status=$?
   set +e
+  # Cover a failed seed, a driver assertion and an interrupted docker exec.
+  local leftovers
+  leftovers=$(docker ps -aq --filter "label=sh.platter.smoke=$fixture") || status=1
+  if [[ -n "$leftovers" ]]; then
+    while read -r id; do
+      docker rm -fv "$id" >/dev/null 2>&1 || status=1
+    done <<< "$leftovers"
+  fi
+  if docker image inspect "$fixture_image" >/dev/null 2>&1; then
+    docker image rm "$fixture_image" >/dev/null 2>&1 || status=1
+  fi
   if [[ -f "$work/docker-compose.yml" && -f "$work/.env" ]]; then
     compose down --volumes >/dev/null 2>&1 || status=1
   fi
@@ -115,6 +128,17 @@ NODE
 }
 
 install_panel fresh 'migration(s) have been applied'
+
+# Derive only the fixture's entrypoint from an unstarted, unconfigured
+# container. No build context, registry, panel environment or game image.
+echo 'Checking a disposable console process through the real Docker driver'
+seed=$(docker create --pull=never --network none --no-healthcheck --entrypoint node \
+  --label "sh.platter.smoke=$fixture" platter:ci --version)
+docker commit --pause=false "$seed" "$fixture_image" >/dev/null
+docker rm -v "$seed" >/dev/null
+timeout -k 5s 100s docker exec -i -w /app/apps/api "$cid" node --input-type=module - "$fixture" \
+  <docker/smoke-driver.mjs 2>/dev/null
+
 settings=$(sha256sum "$work/.env")
 echo 'Checking graceful shutdown and replacement'
 started=$SECONDS
