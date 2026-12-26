@@ -415,10 +415,10 @@ function PortRows({
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 basis-36 [overflow-wrap:anywhere]">
-                    <h3 className="font-sans text-subhead font-semibold text-label">
+                    <h3 className="flex flex-wrap items-center gap-x-2 gap-y-1 font-sans text-subhead font-semibold text-label">
                       {purpose.label}
                       {allocation.primary ? (
-                        <span className="ms-2 rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption-2 font-medium text-label-secondary">
+                        <span className="rounded-pill border border-pill-border bg-pill px-2 py-0.5 text-caption-2 font-medium text-label-secondary">
                           Primary
                         </span>
                       ) : null}
