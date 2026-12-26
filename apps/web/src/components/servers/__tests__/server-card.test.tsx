@@ -716,6 +716,38 @@ describe('CreateServerPage', () => {
     },
   );
 
+  it('waits for explicit creation and only allows a retry after failure', async () => {
+    const user = userEvent.setup();
+    mockApi(serverFixture());
+    renderScreen(<CreateServerPage />);
+    await user.click(await screen.findByRole('radio', { name: /Minecraft/ }));
+    await next(user);
+    await next(user);
+    await next(user);
+    await user.click(screen.getByRole('checkbox', { name: 'I accept the Minecraft EULA' }));
+    const post = vi
+      .spyOn(api, 'post')
+      .mockRejectedValueOnce(new Error('Could not create the server'))
+      .mockReturnValue(new Promise<never>(() => {}));
+
+    // Returning to a valid final step must not promote the Next click into a submit.
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    await next(user);
+    screen.getByRole('textbox', { name: 'Server description' }).focus();
+    await user.keyboard('{Enter}');
+    expect(post).not.toHaveBeenCalled();
+
+    const create = screen.getByRole('button', { name: 'Create server' });
+    create.focus();
+    await user.keyboard('{Enter}');
+    await screen.findByRole('alert');
+    expect(post).toHaveBeenCalledOnce();
+    create.click();
+    create.click();
+    await waitFor(() => expect(create).toHaveAttribute('aria-busy', 'true'));
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
   it('requires deferred start only when Factorio needs an uploaded save and retains a deliberate deferral', async () => {
     const user = userEvent.setup();
     mockApi(serverFixture(), {
@@ -740,6 +772,14 @@ describe('CreateServerPage', () => {
     await next(user);
     await next(user);
     expect(start()).toBeChecked();
+    const progress = screen.getByRole('list', { name: 'Server setup' });
+    expect(within(progress).getByRole('listitem', { current: 'step' })).toHaveTextContent(
+      'Settings',
+    );
+    expect(progress).not.toHaveAttribute('aria-orientation');
+    expect(progress).not.toHaveAttribute('aria-owns');
+    expect(within(progress).queryByRole('tab')).toBeNull();
+    expect(screen.getByRole('heading', { level: 2, name: 'Settings' })).toHaveFocus();
     const generate = screen.getByLabelText('Generate a save if none exists');
     await user.click(generate);
     expect(start()).not.toBeChecked();

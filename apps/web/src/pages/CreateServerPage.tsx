@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import {
   LIMITS,
@@ -50,7 +50,6 @@ import {
   StepsList,
   StepsSeparator,
   StepsTitle,
-  StepsTrigger,
 } from '@/components/ui/steps';
 import { Textarea } from '@/components/ui/textarea';
 import { toast } from '@/components/ui/toast';
@@ -120,6 +119,20 @@ function pickCapacity(nodes: readonly Node[]): ResourceCapacity | null {
 }
 
 // ---------------------------------------------------------------------------------------
+
+// Linear mode only advances via Back and Next. Keep Ark's state and styling,
+// but expose progress instead of inert tabs and drop the tablist-only attributes.
+function SetupProgress(props: ComponentProps<'ol'>) {
+  return (
+    <ol
+      {...props}
+      role="list"
+      aria-label="Server setup"
+      aria-owns={undefined}
+      aria-orientation={undefined}
+    />
+  );
+}
 
 export function CreateServerPage() {
   const navigate = useNavigate();
@@ -536,16 +549,20 @@ export function CreateServerPage() {
               The full rail needs room for four labels. Below 640px it becomes one line of text,
               which is all a phone has space for and all the information the rail was carrying.
             */}
-            <StepsList className="hidden sm:flex">
-              {steps.map((step, index) => (
-                <StepsItem index={index} key={step.key}>
-                  <StepsTrigger className="min-h-11 pe-2">
-                    <StepsIndicator>{index + 1}</StepsIndicator>
-                    <StepsTitle className="text-subhead text-label">{step.title}</StepsTitle>
-                  </StepsTrigger>
-                  <StepsSeparator />
-                </StepsItem>
-              ))}
+            <StepsList asChild className="hidden sm:flex">
+              <SetupProgress>
+                {steps.map((step, index) => (
+                  <StepsItem asChild index={index} key={step.key}>
+                    <li>
+                      <div className="inline-flex min-h-11 items-center gap-3 pe-2">
+                        <StepsIndicator aria-hidden>{index + 1}</StepsIndicator>
+                        <StepsTitle className="text-subhead text-label">{step.title}</StepsTitle>
+                      </div>
+                      <StepsSeparator aria-hidden />
+                    </li>
+                  </StepsItem>
+                ))}
+              </SetupProgress>
             </StepsList>
 
             <p
@@ -557,11 +574,19 @@ export function CreateServerPage() {
             </p>
 
             {steps.map((step, index) => (
-              <StepsContent className="pt-4" index={index} key={step.key}>
+              <StepsContent
+                className="pt-4"
+                index={index}
+                key={step.key}
+                role="group"
+                aria-labelledby={`step-${step.key}`}
+                tabIndex={-1}
+              >
                 <section className="flex flex-col gap-6">
                   <div className="flex flex-col gap-1">
                     <h2
                       className="scroll-mt-6 text-title-2 text-label"
+                      id={`step-${step.key}`}
                       ref={index === stepIndex ? stepHeading : null}
                       tabIndex={-1}
                     >
