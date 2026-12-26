@@ -19,6 +19,25 @@ export function jvmHeapMb(containerMemoryMb: number): number {
   return Math.max(MIN_HEAP_MB, containerMemoryMb - reserve);
 }
 
+function heapBytes(value: string, allowBytes: boolean): number | null {
+  const match = /^(\d{1,15})([KMG])$/i.exec(value);
+  if (!match) return allowBytes && /^\d{1,16}$/.test(value) ? Number(value) : null;
+  const unit = match[2]!.toUpperCase();
+  return Number(match[1]) * (unit === 'K' ? 1024 : unit === 'M' ? 1024 ** 2 : 1024 ** 3);
+}
+
+/** Leave the choice to the operator when the requested heap fits but reduces the automatic reserve. */
+export function minecraftHeapWarning(
+  value: string | undefined,
+  memoryMb: number | undefined,
+): string | undefined {
+  if (!value || memoryMb === undefined) return;
+  const bytes = heapBytes(value, true);
+  const automatic = jvmHeapMb(memoryMb);
+  if (bytes === null || bytes <= automatic * 1024 ** 2 || bytes >= memoryMb * 1024 ** 2) return;
+  return `Java can round the heap up. This leaves less room for threads and native memory than the automatic ${automatic} MiB heap. Clear the override to use automatic sizing.`;
+}
+
 /**
  * The image passes MEMORY directly to -Xms and -Xmx. A unitless value
  * means bytes, including on an existing server that deliberately uses it.
@@ -33,14 +52,8 @@ export function minecraftHeapProblem(
   const unchanged = value === previous?.value;
   if (unchanged && memoryMb === previous.memoryMb) return null;
 
-  const match = /^(\d{1,15})([KMG])$/i.exec(value);
-  let bytes: number;
-  if (match) {
-    const unit = match[2]!.toUpperCase();
-    bytes = Number(match[1]) * (unit === 'K' ? 1024 : unit === 'M' ? 1024 ** 2 : 1024 ** 3);
-  } else if (unchanged && /^\d{1,16}$/.test(value)) {
-    bytes = Number(value);
-  } else {
+  const bytes = heapBytes(value, unchanged);
+  if (bytes === null) {
     return 'Enter a whole number with K, M or G, such as 768M, or leave the Java heap blank for automatic sizing.';
   }
   if (!unchanged && bytes <= 2 * 1024 ** 2)

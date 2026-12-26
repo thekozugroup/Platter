@@ -1,4 +1,4 @@
-import { packRuntime } from '@/components/mods/pack-runtime';
+import { heapGuidance, packRuntime } from '@/components/mods/pack-runtime';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import type { ServerPermission, ServerSubuser } from '@platter/shared';
@@ -10,6 +10,7 @@ import {
   formatMegabytes,
   formatRelativeTime,
   minecraftHeapProblem,
+  minecraftHeapWarning,
 } from '@platter/shared';
 import { Reload } from 'pixelarticons/react/Reload.js';
 import { Trash } from 'pixelarticons/react/Trash.js';
@@ -430,6 +431,11 @@ function LimitsCard() {
           blueprint={blueprint}
           capacity={capacity}
           errors={{ memoryMb: heapError ?? undefined }}
+          memoryHint={
+            server.blueprintKey === 'minecraft-java'
+              ? minecraftHeapWarning(server.variables.MEMORY, value.memoryMb)
+              : undefined
+          }
           onChange={(next) => setValue(clampResources(next, bounds))}
           value={value}
         />
@@ -537,6 +543,10 @@ function VariablesCard() {
   useEffect(() => setValues({ ...server.variables }), [server.variables]);
 
   const localErrors = variableErrors(variables, values);
+  const heapWarning =
+    server.blueprintKey === 'minecraft-java'
+      ? minecraftHeapWarning(values.MEMORY, server.limits.memoryMb)
+      : undefined;
   if (server.blueprintKey === 'minecraft-java') {
     const problem = minecraftHeapProblem(values.MEMORY, server.limits.memoryMb, {
       value: server.variables.MEMORY,
@@ -598,7 +608,7 @@ function VariablesCard() {
             });
           }}
           values={values}
-          variables={variables}
+          variables={heapGuidance(variables, heapWarning)}
         />
 
         <div className="flex flex-wrap items-center gap-3">

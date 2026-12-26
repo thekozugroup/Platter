@@ -2,6 +2,7 @@ import {
   formatMegabytes,
   jvmHeapMb,
   minecraftHeapProblem,
+  minecraftHeapWarning,
   modpackJavaVersions,
   type BlueprintVariable,
 } from '@platter/shared';
@@ -31,6 +32,14 @@ export function packRuntime(gameVersion: string, preferred?: string) {
   };
 }
 
+/** The advanced input's description stays associated with the control via aria-describedby. */
+export function heapGuidance(variables: readonly BlueprintVariable[], warning: string | undefined) {
+  if (!warning) return variables;
+  return variables.map((variable) =>
+    variable.key === 'MEMORY' ? { ...variable, description: warning } : variable,
+  );
+}
+
 /** Pack requirements vary. Report Platter's settings without guessing what the pack needs. */
 export function packMemoryHint(
   memoryMb: number,
@@ -42,6 +51,8 @@ export function packMemoryHint(
       return `Custom Java heap. Unitless values are bytes. Use K, M or G when editing the heap and keep it below the ${limit} limit.`;
     const problem = minecraftHeapProblem(variables.MEMORY, memoryMb);
     if (problem) return 'Custom Java heap. ' + problem;
+    const warning = minecraftHeapWarning(variables.MEMORY, memoryMb);
+    if (warning) return 'Custom Java heap. ' + warning;
   }
   // The image accepts either one heap size, separate sizes or explicit JVM flags.
   const custom =

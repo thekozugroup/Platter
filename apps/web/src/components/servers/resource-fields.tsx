@@ -226,6 +226,7 @@ export interface ResourceFieldsProps {
   /** `null` when the node's figures are not readable by this account. */
   capacity: ResourceCapacity | null;
   errors?: ResourceErrors | undefined;
+  memoryHint?: string | undefined;
   className?: string;
 }
 
@@ -235,6 +236,7 @@ export function ResourceFields({
   onChange,
   capacity,
   errors,
+  memoryHint,
   className,
 }: ResourceFieldsProps) {
   const bounds = resourceBounds(blueprint, capacity);
@@ -255,7 +257,10 @@ export function ResourceFields({
         display={formatMegabytes(value.memoryMb)}
         error={errors?.memoryMb}
         frozen={memoryFrozen}
-        help={`${blueprint.name} needs at least ${formatMegabytes(blueprint.minMemoryMb)} and runs comfortably on ${formatMegabytes(blueprint.recommendedMemoryMb)}.`}
+        help={
+          memoryHint ??
+          `${blueprint.name} needs at least ${formatMegabytes(blueprint.minMemoryMb)} and runs comfortably on ${formatMegabytes(blueprint.recommendedMemoryMb)}.`
+        }
         label="Memory"
         maxLabel={formatMegabytes(bounds.memory.max)}
         minLabel={formatMegabytes(bounds.memory.min)}

@@ -7,7 +7,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import {
   Field,
   FieldContent,
-  FieldDescription,
+  FieldHelper,
   FieldError,
   FieldGroup,
   FieldLabel,
@@ -200,9 +200,7 @@ function VariableField({
             {variable.label}
             {variable.required ? <FieldRequiredIndicator /> : null}
           </FieldLabel>
-          {variable.description ? (
-            <FieldDescription>{variable.description}</FieldDescription>
-          ) : null}
+          {variable.description ? <FieldHelper>{variable.description}</FieldHelper> : null}
           <FieldError>{error}</FieldError>
         </FieldContent>
         {/*
@@ -241,7 +239,7 @@ function VariableField({
             </NativeSelectOption>
           ))}
         </NativeSelect>
-        {variable.description ? <FieldDescription>{variable.description}</FieldDescription> : null}
+        {variable.description ? <FieldHelper>{variable.description}</FieldHelper> : null}
         <FieldError>{error}</FieldError>
       </Field>
     );
@@ -264,7 +262,7 @@ function VariableField({
             <PasswordInputTrigger aria-label={`Show ${variable.label.toLowerCase()}`} />
           </PasswordInputGroup>
         </PasswordInput>
-        {variable.description ? <FieldDescription>{variable.description}</FieldDescription> : null}
+        {variable.description ? <FieldHelper>{variable.description}</FieldHelper> : null}
         <FieldError>{error}</FieldError>
       </Field>
     );
@@ -293,7 +291,7 @@ function VariableField({
         onChange={(event) => onChange(event.target.value)}
         value={value}
       />
-      {variable.description ? <FieldDescription>{variable.description}</FieldDescription> : null}
+      {variable.description ? <FieldHelper>{variable.description}</FieldHelper> : null}
       <FieldError>{error}</FieldError>
     </Field>
   );

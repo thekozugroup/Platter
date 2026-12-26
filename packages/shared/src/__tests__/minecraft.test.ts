@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { minecraftHeapProblem } from '../minecraft.js';
+import { minecraftHeapProblem, minecraftHeapWarning } from '../minecraft.js';
 
 describe('Minecraft Java heap overrides', () => {
   it('accepts automatic sizing and valid explicit heaps below the container limit', () => {
     for (const value of [undefined, '', '2049k', '3072K', '256M', '768m', '1g', '2G', '4194303K'])
       expect(minecraftHeapProblem(value, 4096)).toBeNull();
+  });
+
+  it('warns when overriding the non-heap reserve, including just below a JVM rounding boundary', () => {
+    for (const value of ['3277M', '4194303K', '4294967295'])
+      expect(minecraftHeapWarning(value, 4096)).toContain('automatic 3276 MiB');
+    for (const value of [undefined, '', 'bad', '3G', '3276m', '4G'])
+      expect(minecraftHeapWarning(value, 4096)).toBeUndefined();
+    expect(minecraftHeapWarning('14G', 16384)).toBeUndefined();
   });
 
   it('requires an explicit whole size larger than 2 MiB', () => {

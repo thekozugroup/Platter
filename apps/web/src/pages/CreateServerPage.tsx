@@ -5,6 +5,7 @@ import {
   LIMITS,
   formatMegabytes,
   minecraftHeapProblem,
+  minecraftHeapWarning,
   type Blueprint,
   type Node,
   type Server,
@@ -12,7 +13,7 @@ import {
 import { GameIcon } from '@/components/common/game-icon';
 import { ErrorState } from '@/components/common/error-state';
 import { PageBody, PageHeader } from '@/components/layout/page-header';
-import { packMemoryHint, packRuntime } from '@/components/mods/pack-runtime';
+import { heapGuidance, packMemoryHint, packRuntime } from '@/components/mods/pack-runtime';
 import { PackPicker, type PackChoice } from '@/components/mods/pack-picker';
 import { BlueprintPicker, useBlueprint } from '@/components/servers/blueprint-picker';
 import {
@@ -232,6 +233,10 @@ export function CreateServerPage() {
     () => (runtime ? { ...variables, JAVA_VERSION: runtime.selected } : variables),
     [variables, runtime],
   );
+  const heapWarning =
+    blueprintKey === 'minecraft-java'
+      ? minecraftHeapWarning(settingsValues.MEMORY, limits?.memoryMb)
+      : undefined;
   const fixedJava = choosingPack && (!runtime || runtime.locked);
   const omitKeys = useMemo(() => {
     if (!showTypeStep) return [];
@@ -609,6 +614,7 @@ export function CreateServerPage() {
                           blueprint={blueprint}
                           capacity={capacity}
                           errors={resourceErrors}
+                          memoryHint={heapWarning}
                           onChange={(next) => {
                             setLimits(bounds ? clampResources(next, bounds) : next);
                             if (next.memoryMb !== limits.memoryMb) {
@@ -647,7 +653,10 @@ export function CreateServerPage() {
                       onChange={setVariable}
                       promoteKeys={promoteKeys}
                       values={settingsValues}
-                      variables={settingsVariables ?? blueprint.variables}
+                      variables={heapGuidance(
+                        settingsVariables ?? blueprint.variables,
+                        heapWarning,
+                      )}
                     />
                   ) : null}
                 </section>
