@@ -67,9 +67,9 @@ const listboxItemVariants = tv({
     variant: {
       default: [
         "text-popover-foreground",
-        "data-[state=checked]:bg-accent data-[state=checked]:text-accent-foreground",
-        "hover:bg-accent hover:text-accent-foreground",
-        "data-highlighted:bg-accent data-highlighted:text-accent-foreground",
+        "data-[state=checked]:bg-surface-hover data-[state=checked]:text-accent-foreground",
+        "hover:bg-surface-hover hover:text-accent-foreground",
+        "data-highlighted:bg-surface-hover data-highlighted:text-accent-foreground data-highlighted:inset-ring-2 data-highlighted:inset-ring-ring/72",
       ],
       destructive: [
         "text-destructive dark:text-destructive-foreground",

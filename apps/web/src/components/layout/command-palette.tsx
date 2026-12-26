@@ -172,6 +172,7 @@ function CommandPalette() {
         render: () => (
           <>
             <GameIcon
+              className="@max-[18rem]:hidden"
               blueprintKey={server.blueprintKey}
               glyph={icon?.glyph}
               hue={icon?.hue}
@@ -179,7 +180,9 @@ function CommandPalette() {
               name={server.name}
               size="sm"
             />
-            <span className="min-w-0 flex-1 truncate">{server.name}</span>
+            <span className="min-w-0 flex-1 truncate @max-[18rem]:basis-full @max-[18rem]:whitespace-normal @max-[18rem]:wrap-anywhere">
+              {server.name}
+            </span>
             {address ? (
               <span className="hidden truncate font-mono text-caption text-label-tertiary sm:inline">
                 {address}
@@ -266,11 +269,13 @@ function CommandPalette() {
         title="Search Platter"
       >
         <Command
+          className="@container"
           collection={collection}
           inputValue={query}
           onInputValueChange={({ inputValue }) => setQuery(inputValue)}
           onSelect={({ itemValue }) => run(itemValue)}
         >
+          <ArkCombobox.Label className="sr-only">Search servers and pages</ArkCombobox.Label>
           <ComboboxControl className="mb-2">
             <InputGroup className="h-11 rounded-md" size="lg">
               <InputGroupAddon>
@@ -280,23 +285,32 @@ function CommandPalette() {
                 <InputGroupInput
                   aria-label="Search servers and pages"
                   autoFocus
-                  className="h-11 text-body"
+                  className="h-11 text-body placeholder:text-label-secondary"
                   placeholder="Search servers and pages…"
                 />
               </ArkCombobox.Input>
             </InputGroup>
           </ComboboxControl>
 
+          <span role="status" className="sr-only">
+            {filtered.length === 0 ? 'No matching servers or pages.' : null}
+          </span>
           <CommandContent>
             <CommandList>
               <CommandEmpty>
-                Nothing matches “{query}”. Try a server name, or “new server”.
+                <span role="option" aria-disabled="true" aria-selected="false">
+                  Nothing matches. Try another server name or page.
+                </span>
               </CommandEmpty>
 
               {servers.length > 0 ? (
                 <CommandGroup heading="Servers">
                   {servers.map((entry) => (
-                    <CommandItem className="h-11 gap-3 px-2" item={entry} key={entry.id}>
+                    <CommandItem
+                      className="min-h-11 gap-3 px-2 @max-[18rem]:flex-wrap @max-[18rem]:gap-1"
+                      item={entry}
+                      key={entry.id}
+                    >
                       {entry.render()}
                     </CommandItem>
                   ))}
@@ -315,7 +329,7 @@ function CommandPalette() {
             </CommandList>
           </CommandContent>
 
-          <CommandFooter>
+          <CommandFooter className="hidden @min-[20rem]:flex">
             <KbdGroup>
               <Kbd variant="outline">↑</Kbd>
               <Kbd variant="outline">↓</Kbd>

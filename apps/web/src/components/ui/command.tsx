@@ -1,6 +1,7 @@
 "use client";
 
 import { Portal } from "@ark-ui/react";
+import { ark } from "@ark-ui/react/factory";
 import { Combobox as ArkCombobox } from "@ark-ui/react/combobox";
 import { Dialog as ArkDialog } from "@ark-ui/react/dialog";
 import { SearchIcon } from "@/components/common/icons";
@@ -13,7 +14,6 @@ import {
   ComboboxGroup,
   ComboboxGroupLabel,
   type ComboboxItem,
-  ComboboxList,
   comboboxItemVariants,
 } from "@/components/ui/combobox";
 import {
@@ -70,7 +70,7 @@ export const CommandDialogContent = (props: CommandDialogContentProps) => {
     <Portal>
       <DialogOverlay />
 
-      <DialogPositioner>
+      <DialogPositioner className="max-sm:grid-rows-[auto_1fr]">
         <ArkDialog.Content
           className={cn(
             "max-sm:row-start-1",
@@ -174,15 +174,16 @@ export const CommandInput = (props: CommandInputProps) => {
   );
 };
 
-interface CommandListProps extends React.ComponentProps<typeof ComboboxList> {}
+interface CommandListProps extends React.ComponentProps<typeof ark.div> {}
 
 export const CommandList = (props: CommandListProps) => {
   const { className, ...rest } = props;
 
   return (
+    // CommandContent already owns the listbox and its label. Keep the scroll wrapper presentational.
     <div className="max-h-72 min-h-0 flex-1">
-      <ComboboxList
-        className={cn("flex-1 pr-2.5", className)}
+      <ark.div
+        className={cn("flex flex-1 flex-col pr-2.5", className)}
         data-slot="command-list"
         {...rest}
       />

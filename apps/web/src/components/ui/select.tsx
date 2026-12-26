@@ -210,7 +210,7 @@ export const SelectItem = (
         "cursor-default",
         "outline-hidden",
         "in-[[data-slot=select-content]:has([data-slot=select-group-label])]:ps-4",
-        "data-highlighted:bg-accent data-highlighted:text-accent-foreground",
+        "data-highlighted:bg-surface-hover data-highlighted:text-accent-foreground data-highlighted:inset-ring-2 data-highlighted:inset-ring-ring/72",
         "data-disabled:pointer-events-none data-disabled:opacity-64",
         "[&_svg]:pointer-events-none [&_svg]:shrink-0",
         "[&_svg:not([class*='size-'])]:size-4 [&_svg]:text-muted-foreground",
