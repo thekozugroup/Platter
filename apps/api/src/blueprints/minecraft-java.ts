@@ -1209,8 +1209,8 @@ export const minecraftJavaBlueprint: BlueprintDefinition = {
     // Large modded worlds genuinely take a minute or more to flush.
     timeoutSeconds: 120,
   },
-  // `save-all flush` blocks until the chunks are on disk, so the archive that follows sees
-  // a consistent world rather than one mid-write.
+  // Minecraft flushes chunks when it processes this command. A successful stdin write
+  // only confirms delivery. Stop the game before backing up for a version change.
   saveCommands: { flush: ['save-off', 'save-all flush'], resume: ['save-on'] },
   dataPath: '/data',
   // itzg/minecraft-server chowns its data directory to UID/GID and drops to that user.

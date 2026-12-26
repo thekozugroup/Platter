@@ -47,6 +47,7 @@ const MAX_BACKUPS_PER_SERVER = 50;
 // Claim the server synchronously, before looking up the node or creating a row.
 let shuttingDown = false;
 const backupsInFlight = new Map<string, Promise<void>>();
+const restoresInFlight = new Set<Promise<RestoreResult>>();
 function checkShutdown() {
   if (shuttingDown) throw invalidState('Platter is shutting down. Try again after it restarts.');
 }
@@ -191,7 +192,23 @@ export async function recoverInterruptedBackups(
 
 export async function drainBackupJobs(): Promise<void> {
   shuttingDown = true;
-  await Promise.allSettled(backupsInFlight.values());
+  await Promise.allSettled([...backupsInFlight.values(), ...restoresInFlight]);
+}
+
+function unconfirmedArchive(
+  row: BackupRow,
+  checksum: string,
+  cause: unknown,
+  warning?: string | null,
+) {
+  // Never remove a published archive on an ambiguous database or fsync failure.
+  // An administrator can identify and verify the exact file from the operator log.
+  const message =
+    'The archive was written but Platter could not confirm it was saved and recorded. Ask an administrator to preserve and verify the archive before cleanup.';
+  process.stderr.write(
+    `Backup ${row.id} on server ${row.serverId}: ${message} Expected SHA-256 ${checksum}. ${String(cause)}\n`,
+  );
+  return internal([message, warning].filter(Boolean).join(' '), cause);
 }
 
 async function publishArchive(row: BackupRow, maxBytes: number, ignore: readonly string[]) {
@@ -210,17 +227,24 @@ async function publishArchive(row: BackupRow, maxBytes: number, ignore: readonly
   try {
     // link is atomic and cannot replace an existing destination.
     await link(temp, archive);
-  } finally {
+  } catch (error) {
+    // Only this worker's successfully published temporary name belongs to us.
     await unlink(temp);
+    throw error;
   }
-  const parent = await open(
-    directory,
-    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-  );
   try {
-    await parent.sync();
-  } finally {
-    await parent.close();
+    await unlink(temp);
+    const parent = await open(
+      directory,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    try {
+      await parent.sync();
+    } finally {
+      await parent.close();
+    }
+  } catch (error) {
+    throw unconfirmedArchive(row, result.checksum, error);
   }
   return result;
 }
@@ -239,6 +263,11 @@ async function takeSnapshot(row: BackupRow, ignore: readonly string[]): Promise<
   let warning: string | null = null;
   checkShutdown();
   try {
+    if (server.status === 'running') {
+      getLogHub(row.serverId).system(
+        'This backup is running while the game is live. Platter cannot confirm all writes have finished. Stop the server and make a fresh backup before upgrading.',
+      );
+    }
     if (commands) {
       try {
         for (const command of commands.flush) await sendCommand(row.serverId, command);
@@ -258,16 +287,20 @@ async function takeSnapshot(row: BackupRow, ignore: readonly string[]): Promise<
       cause: failure,
     });
   }
-  await prisma.backup.update({
-    where: { id: row.id },
-    data: {
-      status: 'completed',
-      sizeBytes: BigInt(result.bytes),
-      checksum: result.checksum,
-      completedAt: new Date(),
-      error: warning,
-    },
-  });
+  try {
+    await prisma.backup.update({
+      where: { id: row.id },
+      data: {
+        status: 'completed',
+        sizeBytes: BigInt(result.bytes),
+        checksum: result.checksum,
+        completedAt: new Date(),
+        error: warning,
+      },
+    });
+  } catch (error) {
+    throw unconfirmedArchive(row, result.checksum, error, warning);
+  }
 }
 
 // Keep filesystem diagnostics (including private host paths) out of the API.
@@ -465,8 +498,10 @@ async function verifyBeforeStop(filePath: string, expected: string): Promise<voi
   try {
     if (!(await file.stat()).isFile()) throw conflict('That backup archive is not a regular file.');
     const hash = createHash('sha256');
-    for await (const chunk of file.createReadStream({ autoClose: false }))
+    for await (const chunk of file.createReadStream({ autoClose: false })) {
+      checkShutdown();
       hash.update(chunk as Buffer);
+    }
     if (hash.digest('hex') !== expected)
       throw conflict('That backup archive failed its checksum check and will not be restored.');
   } finally {
@@ -478,6 +513,7 @@ const RESTORE_STOPS: readonly string[] = ['starting', 'running', 'restarting'];
 const RESTORE_READY: readonly string[] = ['offline', 'crashed', 'install_failed'];
 
 async function performRestore(row: BackupRow, options: RestoreOptions): Promise<RestoreResult> {
+  checkShutdown(); // The archive slot may have been queued.
   if (row.checksum === null) {
     throw internal('That backup has no recorded checksum and cannot be safely restored.');
   }
@@ -488,6 +524,7 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
   // always finishes under the lock, even after an HTTP disconnect.
   return withServerLock(row.serverId, () =>
     withSnapshotGuard(row.serverId, async () => {
+      checkShutdown(); // The lifecycle lock may also have been queued.
       const server = await prisma.server.findUnique({ where: { id: row.serverId } });
       if (!server) throw notFound('server');
 
@@ -503,6 +540,7 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
       let stoppedServer = false;
       if (RESTORE_STOPS.includes(server.status)) {
         await verifyBeforeStop(archive, checksum);
+        checkShutdown();
         getLogHub(row.serverId).system(`Stopping ${server.name} to restore backup "${row.name}"…`);
         // The held-lock form: `stopServer` would queue behind the lock we are holding.
         await stopServerHeldLock(row.serverId, options.actorId ?? null);
@@ -522,6 +560,9 @@ async function performRestore(row: BackupRow, options: RestoreOptions): Promise<
 
       const root = serverDataDir(row.serverId);
       await mkdir(root, { recursive: true });
+      // After dispatch the worker owns the exchange. Wait for its result even
+      // if shutdown starts between staging the last file and publishing it.
+      checkShutdown();
       const restored = await restoreServerFiles({
         root,
         archive,
@@ -544,6 +585,17 @@ export async function restoreBackup(
   backupId: string,
   options: RestoreOptions = {},
 ): Promise<RestoreResult> {
+  checkShutdown();
+  const job = claimAndRestore(backupId, options);
+  restoresInFlight.add(job);
+  try {
+    return await job;
+  } finally {
+    restoresInFlight.delete(job);
+  }
+}
+
+async function claimAndRestore(backupId: string, options: RestoreOptions): Promise<RestoreResult> {
   // Claims the row atomically: only a `completed` backup can move to `restoring`, so two
   // concurrent restores of the same backup — or a restore racing its own deletion — see
   // exactly one winner.
@@ -557,9 +609,12 @@ export async function restoreBackup(
     throw invalidState('That backup is not ready to be restored.');
   }
 
-  const row = await prisma.backup.findUniqueOrThrow({ where: { id: backupId } });
+  let result: RestoreResult | undefined;
   try {
-    const result = await withArchiveSlot(() => performRestore(row, options));
+    checkShutdown();
+    const row = await prisma.backup.findUniqueOrThrow({ where: { id: backupId } });
+    checkShutdown();
+    result = await withArchiveSlot(() => performRestore(row, options));
     await recordAudit({
       action: 'backup.restored',
       targetType: 'backup',
@@ -572,13 +627,25 @@ export async function restoreBackup(
         stoppedServer: result.stoppedServer,
       },
     });
-    return result;
   } finally {
     // `restoring` is a transient busy-state on the row, not a statement about the
     // archive: whether the restore succeeded or failed, the backup itself is still the
     // same valid archive it was before, so it always goes back to `completed`.
-    await prisma.backup
-      .update({ where: { id: backupId }, data: { status: 'completed' } })
-      .catch(() => undefined);
+    try {
+      await prisma.backup.update({
+        where: { id: backupId, status: 'restoring' },
+        data: { status: 'completed' },
+      });
+    } catch (error) {
+      const warning =
+        'The backup may still appear busy. Restart Platter to release interrupted restore claims. Check the server files before retrying.';
+      process.stderr.write(
+        `Could not release restore claim for ${backupId}. ${warning} ${String(error)}\n`,
+      );
+      // Preserve an earlier failure, or surface both warnings after a successful
+      // exchange. A bookkeeping failure must never invite another restore.
+      if (result) result.warning = [result.warning, warning].filter(Boolean).join(' ');
+    }
   }
+  return result;
 }

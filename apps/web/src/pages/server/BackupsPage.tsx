@@ -69,9 +69,12 @@ const ACTIVE_POLL_MS = 3000;
 const IN_FLIGHT: readonly BackupStatus[] = ['pending', 'running', 'restoring'];
 
 const STATUS_COPY: Record<BackupStatus, { label: string; hint: string }> = {
-  pending: { label: 'Queued', hint: 'Waiting for a slot. Only one backup runs at a time.' },
+  pending: { label: 'Queued', hint: 'Waiting for a backup slot.' },
   running: { label: 'Archiving', hint: 'Reading the volume and writing a compressed archive.' },
-  completed: { label: 'Ready', hint: 'Verified and ready to restore or download.' },
+  completed: {
+    label: 'Ready',
+    hint: 'Ready to download. Platter checks the archive again before restoring.',
+  },
   failed: { label: 'Failed', hint: 'The archive was not written. Nothing on the volume changed.' },
   restoring: { label: 'Restoring', hint: 'Unpacking this archive back onto the volume.' },
 };
@@ -159,8 +162,10 @@ export function BackupsPage() {
         <div className="flex flex-col gap-1">
           <h2 className={SECTION_HEADING}>Backups</h2>
           <p className="max-w-prose text-subhead text-label-secondary">
-            Backups include game files. Stop the server for the most consistent copy. Restoring
-            files leaves the configured pack version and panel settings unchanged.
+            {server.status === 'running'
+              ? 'The server is running. A live backup may miss recent saves. Stop the server before backing up for an update.'
+              : 'Back up the world, mods and settings before you update.'}{' '}
+            Restoring files leaves the configured pack version and panel settings unchanged.
           </p>
         </div>
 
@@ -460,7 +465,10 @@ function BackupRow({
         ) : null}
 
         {backup.error ? (
-          <p className="max-w-prose text-caption text-danger">{backup.error}</p>
+          <p className="max-w-prose text-caption text-danger">
+            {backup.status === 'completed' ? 'Backup saved with a warning. ' : ''}
+            {backup.error}
+          </p>
         ) : null}
 
         {/*

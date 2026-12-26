@@ -24,8 +24,9 @@ vi.mock('../blueprints.js', async (importOriginal) => {
 
 const { prisma } = await import('../../db.js');
 const { getDriver, resetDrivers } = await import('../../orchestration/registry.js');
-const { resetLogHubs } = await import('../../orchestration/log-buffer.js');
+const { getLogHub, resetLogHubs } = await import('../../orchestration/log-buffer.js');
 const { serverBackupDir, serverDataDir } = await import('../../lib/paths.js');
+const storage = await import('../../lib/storage.js');
 const backups = await import('../backups.js');
 const lifecycle = await import('../lifecycle.js');
 
@@ -498,6 +499,152 @@ describe('restoring a backup', () => {
   });
 });
 
+describe('restore shutdown and claim recovery', () => {
+  async function prepared() {
+    await seedServer();
+    const { id } = await backups.createBackup(SERVER_ID);
+    expect(await settle(id)).toBe('completed');
+    const live = path.join(serverDataDir(SERVER_ID), 'world', 'level.dat');
+    await writeFile(live, 'changed');
+    return { id, live };
+  }
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await backups.drainBackupJobs();
+    await backups.recoverInterruptedBackups({ warn: vi.fn() });
+  });
+
+  it.each(['archive slot', 'server lock'] as const)(
+    'cancels a restore queued for a %s without touching the game',
+    async (queue) => {
+      const { id, live } = await prepared();
+      const gatekeeper = gate();
+      const holders =
+        queue === 'archive slot'
+          ? [
+              storage.withArchiveSlot(() => gatekeeper.promise),
+              storage.withArchiveSlot(() => gatekeeper.promise),
+            ]
+          : [lifecycle.withServerLock(SERVER_ID, () => gatekeeper.promise)];
+      const queued =
+        queue === 'archive slot'
+          ? vi.spyOn(storage, 'withArchiveSlot')
+          : vi.spyOn(lifecycle, 'withServerLock');
+      const mount = vi.spyOn(MockDriver.prototype, 'assertDataMount');
+      const restore = backups.restoreBackup(id);
+      try {
+        await vi.waitFor(() => expect(queued).toHaveBeenCalledOnce(), { timeout: 10_000 });
+        const shutdown = backups.drainBackupJobs();
+        await expect(backups.restoreBackup('bak_missing')).rejects.toMatchObject({
+          code: 'invalid_state',
+        });
+        gatekeeper.open();
+        await expect(restore).rejects.toMatchObject({ code: 'invalid_state' });
+        await shutdown;
+        expect(mount).not.toHaveBeenCalled();
+        expect((await backups.getBackup(id)).status).toBe('completed');
+        expect(await readFile(live, 'utf8')).toBe('changed');
+      } finally {
+        gatekeeper.open();
+        await Promise.allSettled([...holders, restore]);
+      }
+    },
+  );
+
+  it('does not stop a running game if shutdown starts during the restore preflight', async () => {
+    const { id, live } = await prepared();
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { status: 'running' } });
+    const stop = vi.spyOn(lifecycle, 'stopServerHeldLock');
+    const entered = gate();
+    const hold = gate();
+    vi.spyOn(MockDriver.prototype, 'assertDataMount').mockImplementationOnce(async () => {
+      entered.open();
+      await hold.promise;
+    });
+    const restore = backups.restoreBackup(id);
+    try {
+      await entered.promise;
+      const shutdown = backups.drainBackupJobs();
+      hold.open();
+      await expect(restore).rejects.toMatchObject({ code: 'invalid_state' });
+      await shutdown;
+      expect(stop).not.toHaveBeenCalled();
+      expect(await readFile(live, 'utf8')).toBe('changed');
+      expect((await backups.getBackup(id)).status).toBe('completed');
+    } finally {
+      hold.open();
+      await Promise.allSettled([restore]);
+    }
+  });
+
+  it('drains a dispatched restore through publication and final claim release', async () => {
+    const { id, live } = await prepared();
+    const entered = gate();
+    const publish = gate();
+    const releasing = gate();
+    const release = gate();
+    const run = storage.restoreServerFiles;
+    vi.spyOn(storage, 'restoreServerFiles').mockImplementationOnce(async (input) => {
+      entered.open();
+      await publish.promise;
+      return run(input);
+    });
+    const update = prisma.backup.update.bind(prisma.backup);
+    vi.spyOn(prisma.backup, 'update').mockImplementationOnce(async (args) => {
+      releasing.open();
+      await release.promise;
+      return update(args);
+    });
+    const restore = backups.restoreBackup(id);
+    try {
+      await entered.promise;
+      const drained = vi.fn();
+      const shutdown = backups.drainBackupJobs().then(drained);
+      publish.open();
+      await Promise.race([releasing.promise, restore]);
+      expect(drained).not.toHaveBeenCalled();
+      expect((await backups.getBackup(id)).status).toBe('restoring');
+      expect(await readFile(live, 'utf8')).toBe('a world');
+      release.open();
+      await shutdown;
+      expect(drained).toHaveBeenCalledOnce();
+      expect((await backups.getBackup(id)).status).toBe('completed');
+      await expect(restore).resolves.toEqual({ stoppedServer: false });
+    } finally {
+      publish.open();
+      release.open();
+      await Promise.allSettled([restore]);
+    }
+  });
+
+  it('releases a claim even if reading the claimed row fails', async () => {
+    const { id, live } = await prepared();
+    vi.spyOn(prisma.backup, 'findUniqueOrThrow').mockRejectedValueOnce(new Error('lookup failed'));
+    await expect(backups.restoreBackup(id)).rejects.toThrow('lookup failed');
+    expect((await backups.getBackup(id)).status).toBe('completed');
+    expect(await readFile(live, 'utf8')).toBe('changed');
+  });
+
+  it('reports both warnings when a committed restore cannot release its claim', async () => {
+    const { id, live } = await prepared();
+    const run = storage.restoreServerFiles;
+    vi.spyOn(storage, 'restoreServerFiles').mockImplementationOnce(async (input) => ({
+      ...(await run(input)),
+      warning: 'Previous world retained.',
+    }));
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    vi.spyOn(prisma.backup, 'update').mockRejectedValueOnce(new Error('private diagnostics'));
+    const result = await backups.restoreBackup(id);
+    expect(result.warning).toContain('Previous world retained.');
+    expect(result.warning).toContain('Restart Platter');
+    expect(result.warning).not.toContain('private diagnostics');
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`release restore claim for ${id}`));
+    expect((await backups.getBackup(id)).status).toBe('restoring');
+    expect(await readFile(live, 'utf8')).toBe('a world');
+  });
+});
+
 describe('snapshot integrity and interruption recovery', () => {
   async function activeGame() {
     await seedServer('running');
@@ -527,6 +674,11 @@ describe('snapshot integrity and interruption recovery', () => {
         'save-all flush',
         'save-on',
       ]);
+      expect(
+        getLogHub(SERVER_ID)
+          .backlog()
+          .some((line) => line.content.includes('fresh backup before upgrading')),
+      ).toBe(true);
       expect((await backups.getBackup(row.id)).status).toBe('running');
       await expect(withDataEdit(SERVER_ID, async () => undefined)).rejects.toMatchObject({
         code: 'invalid_state',
@@ -604,6 +756,31 @@ describe('snapshot integrity and interruption recovery', () => {
     const row = await backups.createBackup(SERVER_ID);
     expect(await settle(row.id)).toBe('completed');
     expect((await backups.getBackup(row.id)).error).toMatch(/resume saving/i);
+  });
+
+  it('preserves a published archive and both warnings when the final database update fails', async () => {
+    const commands = await activeGame();
+    commands
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('resume failed'));
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const update = prisma.backup.update.bind(prisma.backup);
+    vi.spyOn(prisma.backup, 'update')
+      .mockImplementationOnce(update)
+      .mockRejectedValueOnce(new Error('private diagnostics'));
+    const { id } = await backups.createBackup(SERVER_ID);
+    expect(await settle(id)).toBe('failed');
+    const archive = path.join(serverBackupDir(SERVER_ID), id + '.tar.gz');
+    const bytes = await readFile(archive);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const error = (await backups.getBackup(id)).error;
+    expect(error).toContain('preserve and verify');
+    expect(error).toContain('resume saving');
+    expect(error).not.toContain('private diagnostics');
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining(hash));
+    await backups.deleteBackup(id);
+    expect(await readFile(archive)).toEqual(bytes);
   });
 
   it('recovers only interrupted jobs, resumes the game once, and never replays the backup', async () => {
