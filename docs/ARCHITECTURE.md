@@ -106,7 +106,12 @@ For [server mod checks](MODRINTH.md#check-the-mods-on-disk),
 a list of up to 2,048 direct, required JARs and their SHA-512 digests. The API
 limits the private response to 2 MiB and rechecks server access and the pin.
 [The storage worker](../crates/platter-storage/src/storage/packjars.rs)
-hashes local files with a 25-second scan budget, then rechecks metadata.
+sets the hashing budget to one second per 48 MiB in the validated plan,
+rounded up, with a 23-second minimum and an 86-second maximum. It reserves
+two more seconds to recheck metadata. The API allows ten additional seconds
+for worker startup and shutdown. The entire review, including the archive
+transfer, has a three-minute deadline. A cancelled check retains its slot
+until the worker exits.
 The public response omits hashes and unrelated file names. Comparisons and
 file checks share two slots, with one review per server.
 

@@ -55,7 +55,7 @@ pub(crate) struct Report {
 
 // The provider worker filters for required server items. Keep this boundary
 // independent: never allow a modpack name to select a world or plugin file.
-fn validate(entries: &[Entry]) -> Result<Vec<&str>> {
+fn validate(entries: &[Entry]) -> Result<(Vec<&str>, u64)> {
     if entries.is_empty() {
         return Err(Error::REQUEST);
     }
@@ -90,7 +90,15 @@ fn validate(entries: &[Entry]) -> Result<Vec<&str>> {
         bytes += expected.size_bytes;
         names.push(name);
     }
-    Ok(names)
+    Ok((names, bytes))
+}
+
+// Keep routine checks short. Larger packs need time proportional to the
+// verified plan to avoid skipping the same suffix on every retry. The API
+// mirrors this rate for its hard timeout (apps/api/src/mods/pack-files.ts).
+fn hash_budget(bytes: u64) -> Duration {
+    let seconds = bytes.min(MAX_TOTAL).div_ceil(48 * 1024 * 1024);
+    Duration::from_secs(seconds.max(23))
 }
 
 // Only the configured servers directory may be a mount. Open its direct
@@ -158,16 +166,18 @@ fn hash(
 
 pub(crate) fn read(root: &Path, entries: &[Entry]) -> Result<Report> {
     let start = Instant::now();
-    check(
-        root,
-        entries,
-        start + Duration::from_secs(23),
-        start + Duration::from_secs(25),
-    )
+    let (names, total) = validate(entries)?;
+    let until = start + hash_budget(total);
+    check(root, entries, &names, until, until + Duration::from_secs(2))
 }
 
-fn check(root: &Path, entries: &[Entry], until: Instant, deadline: Instant) -> Result<Report> {
-    let names = validate(entries)?;
+fn check(
+    root: &Path,
+    entries: &[Entry],
+    names: &[&str],
+    until: Instant,
+    deadline: Instant,
+) -> Result<Report> {
     caller_connected()?;
     let server = server_dir(root)?;
     let directory = observation::folder(&server.file, "mods")?;
@@ -287,6 +297,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_read_budget_scales_only_for_large_plans_and_remains_bounded() {
+        const RATE: u64 = 48 * 1024 * 1024;
+        for (bytes, seconds) in [
+            (1, 23),
+            (23 * RATE, 23),
+            (23 * RATE + 1, 24),
+            (MAX_TOTAL, 86),
+            (u64::MAX, 86),
+        ] {
+            assert_eq!(hash_budget(bytes), Duration::from_secs(seconds));
+        }
+    }
+
+    #[test]
     fn deadlines_never_claim_unverified_matches() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("mods")).unwrap();
@@ -298,9 +322,10 @@ mod tests {
                 sha512: format!("{:x}", Sha512::digest(b"abc")),
             },
         }];
+        let (names, _) = validate(&entries).unwrap_or_else(|e| panic!("{}", e.message));
         let now = Instant::now();
         for (work, verify, bytes) in [(now, now, 0), (now + Duration::from_secs(10), now, 3)] {
-            let r = check(temp.path(), &entries, work, verify)
+            let r = check(temp.path(), &entries, &names, work, verify)
                 .unwrap_or_else(|err| panic!("{}", err.message));
             assert_eq!(r.hashed_bytes, bytes);
             assert!(!r.complete);

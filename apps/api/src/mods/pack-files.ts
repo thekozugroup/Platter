@@ -76,7 +76,9 @@ async function scan(serverId: string, plan: Plan, signal: AbortSignal) {
   if (Buffer.byteLength(request) > 2 * 1024 ** 2) throw nativeUnavailable();
   const result = await runNative('platter-storage', [request], scanSchema, {
     signal,
-    timeoutMs: 35_000,
+    // Match packjars.rs. Reserve two seconds for rechecks plus ten for
+    // process startup and shutdown. The outer 180s review deadline still wins.
+    timeoutMs: 12_000 + 1_000 * Math.max(23, Math.ceil(plan.bytes / (48 * 1024 ** 2))),
     maxBuffer: 128 * 1024,
   });
   if (result.results.length !== plan.entries.length || result.hashedBytes > plan.bytes)

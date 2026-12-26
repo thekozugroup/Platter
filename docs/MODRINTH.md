@@ -171,8 +171,9 @@ the time of the check. It cannot tell you whether the loader used the mod,
 whether the world opened or whether a mod is safe to run.
 
 The check reads up to 2,048 JARs totaling 4 GiB, with a limit of 256 MiB
-per file. On a busy host this can compete with game saves. Cancel a check
-to stop the work. The panel never uploads local files or installs missing mods.
+per file. Large checks can take over a minute and compete with game saves.
+Cancel a check to stop the work. If a result includes unchecked files, run
+it again when the host is quieter. The panel never uploads local files or installs missing mods.
 
 If the index or bundled files are ambiguous, or the pack exceeds the check
 limit, use **Dismiss** to close the message without another download.

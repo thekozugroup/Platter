@@ -828,6 +828,32 @@ describe('Modrinth file comparison', () => {
       expect(downloads).toHaveLength(0);
     });
 
+    it('scales the worker timeout to the verified plan and keeps ordinary requests short', async () => {
+      const { id } = await server();
+      const worker = vi.spyOn(await import('../../lib/native.js'), 'runNative');
+      try {
+        for (const [count, size, timeoutMs] of [
+          [1, 1, 35_000],
+          [1, 256 * 1024 ** 2, 35_000],
+          [16, 256 * 1024 ** 2, 98_000],
+        ] as const) {
+          const bytes = indexArchive(
+            Array.from({ length: count }, (_, i) => ({ ...row('large-' + i), fileSize: size })),
+          );
+          rows = [published(old, bytes), published(next, proposed)];
+          fetchFile = () => file(bytes);
+          const result = await verify(id, { currentSize: bytes.length });
+          expect(result.statusCode, result.body).toBe(200);
+          expect(result.json().missing.count).toBe(count);
+          const call = worker.mock.calls.find(([kind]) => kind === 'platter-storage');
+          expect(call?.[3].timeoutMs).toBe(timeoutMs);
+          worker.mockClear();
+        }
+      } finally {
+        worker.mockRestore();
+      }
+    });
+
     it('distinguishes limits, ambiguous contents and a digest failure without exposing the index', async () => {
       const { id } = await server();
       const huge = indexArchive(
