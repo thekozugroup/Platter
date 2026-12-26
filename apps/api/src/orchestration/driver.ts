@@ -70,7 +70,7 @@ export interface ContainerState {
   finishedAt: string | null;
   /** True when the runtime restarted it under its own restart policy. */
   restarting: boolean;
-  /** OOM kill is worth surfacing distinctly — it means "give it more memory". */
+  /** The runtime reported an out-of-memory kill. Exit 137 alone is inconclusive. */
   oomKilled: boolean;
 }
 
@@ -125,6 +125,8 @@ export interface DriverLogLine {
   boot?: LogBoot;
   /** A fragment of an overlong line can be displayed but cannot prove a game event. */
   wrapped?: true;
+  /** Docker supplied no valid timestamp or no line terminator. Display only. */
+  incomplete?: true;
   stream: 'stdout' | 'stderr';
   content: string;
   timestamp: Date;
@@ -178,7 +180,7 @@ export interface OrchestrationDriver {
   /** Remove the container. The data volume is untouched unless `removeVolume` is set. */
   remove(serverId: string, options?: { removeVolume?: boolean }): Promise<void>;
 
-  inspect(serverId: string): Promise<ContainerState>;
+  inspect(serverId: string, signal?: AbortSignal): Promise<ContainerState>;
 
   /** An authenticated transport is established by the caller over this private byte stream. */
   openRcon?(serverId: string, containerId: string, signal: AbortSignal): Promise<Duplex>;

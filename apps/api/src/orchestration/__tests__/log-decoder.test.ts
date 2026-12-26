@@ -33,8 +33,18 @@ describe('Docker output', () => {
     const lines = decode(Array.from(data, (byte) => Buffer.from([byte])));
     expect(lines).toEqual([
       { stream: 'stdout', content: '🌲', timestamp: new Date('2026-12-11T16:22:33.987Z') },
-      { stream: 'stderr', content: 'Début 界', timestamp: expect.any(Date) },
+      { stream: 'stderr', content: 'Début 界', timestamp: expect.any(Date), incomplete: true },
     ]);
+  });
+
+  it('keeps incomplete lines for display and marks them unsafe for log checks', () => {
+    const text = 'java.lang.OutOfMemoryError: Java heap space';
+    const [first, second, third] = decode([
+      frame(1, text + '\n' + stamp + text + '\n' + stamp + text),
+    ]);
+    expect(first?.incomplete).toBe(true);
+    expect(second?.incomplete).toBeUndefined();
+    expect(third?.incomplete).toBe(true);
   });
 
   it('preserves plain dates, numbers, blank lines, CRLF and multibyte TTY tails at every split', () => {

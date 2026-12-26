@@ -96,6 +96,7 @@ class TextChannel {
   private *split(text: string, complete: boolean, terminated = true): Generator<DriverLogLine> {
     const stream = this.stream;
     let boot: LogBoot | undefined;
+    let incomplete = !terminated;
     if (!this.timestamp) {
       // Date.parse also accepts plain numbers and English words. Only
       // Docker's complete RFC3339 prefix belongs to the transport.
@@ -109,6 +110,7 @@ class TextChannel {
         text = text.slice(match[0].length);
       } else {
         this.timestamp = new Date();
+        incomplete = true;
       }
     }
     const timestamp = this.timestamp;
@@ -126,6 +128,7 @@ class TextChannel {
     this.partial = text.slice(start);
     if (complete) {
       const line: DriverLogLine = { stream, content: this.partial, timestamp };
+      if (incomplete) line.incomplete = true;
       if (this.wrapped) line.wrapped = true;
       else if (boot) line.boot = boot;
       yield line;

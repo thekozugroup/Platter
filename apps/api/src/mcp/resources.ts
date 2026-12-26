@@ -10,7 +10,7 @@ import { prisma } from '../db.js';
 import { getBlueprint, hasBlueprint, listBlueprintSummaries } from '../services/blueprints.js';
 import { listServers, loadServerDto, presentStatus } from '../services/servers.js';
 import { assertScope, authorizeServer, grantedServerPermissions } from './auth.js';
-import { readRecentLines, toLogEntries, type ToolContext } from './tools.js';
+import { confirmLogAccess, readRecentLines, toLogEntries, type ToolContext } from './tools.js';
 
 /**
  * Read-only views an MCP client can subscribe to instead of calling a tool.
@@ -231,6 +231,7 @@ async function readServerLogs(serverId: string, context: ToolContext): Promise<R
   const uri = serverLogsUri(serverId);
   const row = await authorizeServer(context.principal, serverId, 'console.read');
   const read = await readRecentLines(row, RESOURCE_LOG_LINES, context.signal);
+  await confirmLogAccess(row, context);
 
   if (read.unavailable !== null && read.lines.length === 0) {
     return text(uri, `# ${row.name} (${presentStatus(row)})\n# ${read.unavailable}\n`);

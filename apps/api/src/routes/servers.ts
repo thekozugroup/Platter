@@ -9,6 +9,7 @@ import {
   paginatedSchema,
   powerRequestSchema,
   serverSchema,
+  serverDiagnosticsSchema,
   serverStatsSchema,
   serverSubuserSchema,
   serverModpackSchema,
@@ -31,6 +32,7 @@ import {
   type ServerRecord,
 } from '../plugins/auth.js';
 import { proxiedIconUrl } from '../mods/icon-proxy.js';
+import { getServerDiagnostics } from '../services/diagnostics.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
 import { resolveNewPack } from '../services/modpack-versions.js';
@@ -379,6 +381,29 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
         metadata: { action, force },
       });
       return loadServerDto(server.id, await callerPermissions(request, server), request.log);
+    },
+  );
+
+  app.get(
+    '/:serverId/diagnostics',
+    {
+      preHandler: app.requireServerAccess('console.read'),
+      config: { rateLimit: { max: 12, timeWindow: '1 minute' } },
+      schema: {
+        tags: ['servers'],
+        summary: 'Check recent console lines from one container run',
+        params: serverIdParamSchema,
+        response: { 200: serverDiagnosticsSchema },
+      },
+    },
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return getServerDiagnostics(
+        requireServer(request),
+        request.auth,
+        request.log,
+        clientAbortSignal(reply),
+      );
     },
   );
 

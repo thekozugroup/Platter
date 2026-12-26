@@ -1259,6 +1259,85 @@ describe('bounded reads', () => {
     }
   });
 
+  it('checks complete lines once and presents evidence without inferring world damage or a Docker memory kill', async () => {
+    const { getDriver } = await import('../../orchestration/registry.js');
+    await prisma.server.update({ where: { id: SERVER_ID }, data: { lastExitCode: 137 } });
+    const session = await connect(fullKey.token);
+    const logs = vi
+      .spyOn(await getDriver(NODE_ID), 'streamLogs')
+      .mockImplementation(async function* () {
+        const timestamp = new Date();
+        yield { content: 'Failed to load plugin Test.jar', stream: 'stderr', timestamp };
+        yield {
+          content: '<Player> java.lang.OutOfMemoryError: Java heap space',
+          stream: 'stdout',
+          timestamp,
+        };
+        yield {
+          content: 'java.lang.OutOfMemoryError: Java heap space',
+          wrapped: true,
+          stream: 'stdout',
+          timestamp,
+        };
+        yield {
+          content: 'java.lang.UnsupportedClassVersionError: Test (class file version 69.0)',
+          stream: 'stderr',
+          timestamp,
+        };
+      });
+    try {
+      const result = await call(session.client, 'diagnose_crash', { serverId: SERVER_ID });
+      expect(result.isError).toBe(false);
+      expect(logs).toHaveBeenCalledWith(SERVER_ID, expect.objectContaining({ follow: false }));
+      const observations = result.structured['observations'] as { code: string }[];
+      expect(observations).toContainEqual({
+        code: 'unsupported_java_version',
+        detail: expect.stringContaining('Java 25'),
+        evidence: 'java.lang.UnsupportedClassVersionError: Test (class file version 69.0)',
+      });
+      const codes = observations.map(({ code }) => code);
+      expect(codes).toContain('sigkill_exit');
+      expect(codes).toContain('log_sample_incomplete');
+      for (const code of [
+        'corrupt_world',
+        'world_read_failed',
+        'oom_killed',
+        'jvm_out_of_memory',
+      ]) {
+        expect(codes).not.toContain(code);
+      }
+    } finally {
+      logs.mockRestore();
+      await session.close();
+    }
+  });
+
+  it.each(['get_logs', 'search_logs', 'diagnose_crash'])(
+    'withholds %s after the client key is revoked mid-read',
+    async (name) => {
+      const { getDriver } = await import('../../orchestration/registry.js');
+      const session = await connect(fullKey.token);
+      const logs = vi
+        .spyOn(await getDriver(NODE_ID), 'streamLogs')
+        .mockImplementation(async function* () {
+          await prisma.apiKey.delete({ where: { id: fullKey.id } });
+          yield { content: 'secret console line', stream: 'stdout', timestamp: new Date() };
+        });
+      try {
+        const result = await call(session.client, name, {
+          serverId: SERVER_ID,
+          ...(name === 'search_logs' && { pattern: 'line' }),
+        });
+        expect(logs).toHaveBeenCalledOnce();
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result)).not.toContain('secret console line');
+      } finally {
+        logs.mockRestore();
+        await session.close();
+      }
+    },
+  );
+
   it('assembles crash evidence without a container to inspect', async () => {
     await prisma.server.update({
       where: { id: SERVER_ID },
@@ -1450,20 +1529,37 @@ describe('java version diagnosis', () => {
    * a real server, where WorldEdit 7.4.5 needed Java 25 on an image running Java 21.
    */
   it('translates a class-file version into the Java release a human can act on', async () => {
-    const { diagnoseJavaVersion } = await import('../tools.js');
+    const { analyzeLogs } = await import('../../services/log-analysis.js');
     const evidence =
       'org.bukkit.plugin.InvalidPluginException: java.lang.UnsupportedClassVersionError: ' +
       'com/sk89q/worldedit/bukkit/WorldEditPlugin has been compiled by a more recent version ' +
       'of the Java Runtime (class file version 69.0), this version of the Java Runtime only ' +
       'recognizes class file versions up to 65.0';
 
-    const explained = diagnoseJavaVersion(evidence);
+    const { findings } = await analyzeLogs(
+      'minecraft-java',
+      [{ content: evidence, stream: 'stderr', timestamp: new Date() }],
+      new AbortController().signal,
+    );
+    const explained = findings[0]?.detail;
     // 69 - 44 = Java 25. Reporting "major version 69" would be useless to an operator.
     expect(explained).toContain('Java 25');
   });
 
   it('says nothing rather than guessing when the line carries no version', async () => {
-    const { diagnoseJavaVersion } = await import('../tools.js');
-    expect(diagnoseJavaVersion('UnsupportedClassVersionError: something opaque')).toBeNull();
+    const { analyzeLogs } = await import('../../services/log-analysis.js');
+    const { findings } = await analyzeLogs(
+      'minecraft-java',
+      [
+        {
+          content: 'java.lang.UnsupportedClassVersionError: something opaque',
+          stream: 'stderr',
+          timestamp: new Date(),
+        },
+      ],
+      new AbortController().signal,
+    );
+    expect(findings[0]?.code).toBe('unsupported_java_version');
+    expect(findings[0]?.detail).not.toMatch(/Java \d+/);
   });
 });

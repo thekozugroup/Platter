@@ -475,9 +475,12 @@ export class DockerDriver implements OrchestrationDriver {
     this.idCache.delete(serverId);
   }
 
-  async inspect(serverId: string): Promise<ContainerState> {
-    const info = await this.withContainer(serverId, 'inspect', async (container) =>
-      container.inspect(),
+  async inspect(serverId: string, signal?: AbortSignal): Promise<ContainerState> {
+    const info = await this.withContainer(
+      serverId,
+      'inspect',
+      (container) => (signal ? container.inspect({ abortSignal: signal }) : container.inspect()),
+      signal,
     );
     if (!info) {
       return {
