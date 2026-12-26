@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Schedule as ScheduleRow } from '@prisma/client';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
@@ -35,6 +36,18 @@ import {
 
 const serverIdParamSchema = z.object({ serverId: z.string().min(1).max(64) });
 const scheduleIdParamSchema = z.object({ serverId: z.string().min(1).max(64), id: idSchema });
+// Optional for older API clients. The panel sends the revision it actually
+// displayed, including for destructive and immediate actions.
+const revisionHeader = 'x-platter-schedule-revision';
+const mutationHeaders = z
+  .object({
+    [revisionHeader]: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+  })
+  .passthrough();
+
 const listSchedulesResponseSchema = z.object({
   data: z.array(scheduleSchema),
   serverTime: z.string().datetime(),
@@ -51,8 +64,15 @@ function toLastRunStatus(value: string | null): Schedule['lastRunStatus'] {
   return value === 'success' || value === 'failed' || value === 'skipped' ? value : null;
 }
 
+function revisionOf(row: ScheduleRow) {
+  return createHash('sha256')
+    .update(JSON.stringify(scheduleDefinition(row)))
+    .digest('hex');
+}
+
 function toScheduleWire(row: ScheduleRow): Schedule {
   return {
+    revision: revisionOf(row),
     id: row.id,
     serverId: row.serverId,
     name: row.name,
@@ -77,9 +97,15 @@ async function singleSchedule(row: ScheduleRow): Promise<Schedule> {
 
 /** Every handler re-checks this: a schedule id alone would let one server's schedule be
  * read or acted on through a different server's URL, since ids are globally unique. */
-async function loadOwnedSchedule(serverId: string, id: string): Promise<ScheduleRow> {
+async function loadOwnedSchedule(
+  serverId: string,
+  id: string,
+  revision?: string,
+): Promise<ScheduleRow> {
   const row = await prisma.schedule.findUnique({ where: { id } });
   if (!row || row.serverId !== serverId) throw notFound('schedule');
+  if (revision !== undefined && revision !== revisionOf(row))
+    throw conflict('This schedule changed. Refresh it before trying again.');
   return row;
 }
 
@@ -200,13 +226,18 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       schema: {
         tags: ['schedules'],
         summary: 'Update a schedule',
+        headers: mutationHeaders,
         params: scheduleIdParamSchema,
         body: updateScheduleRequestSchema,
         response: { 200: scheduleSchema },
       },
     },
     async (request) => {
-      const existing = await loadOwnedSchedule(request.params.serverId, request.params.id);
+      const existing = await loadOwnedSchedule(
+        request.params.serverId,
+        request.params.id,
+        request.headers[revisionHeader],
+      );
       const patch = request.body;
 
       const merged = {
@@ -274,13 +305,20 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       schema: {
         tags: ['schedules'],
         summary: 'Delete a schedule',
+        headers: mutationHeaders,
         params: scheduleIdParamSchema,
         response: { 200: okSchema },
       },
     },
     async (request) => {
-      const existing = await loadOwnedSchedule(request.params.serverId, request.params.id);
-      await prisma.schedule.delete({ where: { id: existing.id } });
+      const existing = await loadOwnedSchedule(
+        request.params.serverId,
+        request.params.id,
+        request.headers[revisionHeader],
+      );
+      const removed = await prisma.schedule.deleteMany({ where: scheduleDefinition(existing) });
+      if (removed.count !== 1)
+        throw conflict('This schedule changed. Refresh it before trying again.');
       await recordAuditFromRequest(request, {
         action: 'schedule.deleted',
         targetType: 'schedule',
@@ -299,12 +337,17 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       schema: {
         tags: ['schedules'],
         summary: 'Run a schedule now, independent of its cron (does not move its next run)',
+        headers: mutationHeaders,
         params: scheduleIdParamSchema,
         response: { 202: okSchema },
       },
     },
     async (request, reply) => {
-      const existing = await loadOwnedSchedule(request.params.serverId, request.params.id);
+      const existing = await loadOwnedSchedule(
+        request.params.serverId,
+        request.params.id,
+        request.headers[revisionHeader],
+      );
       // The synchronous escalation primitive, if this is missing: no cron wait between
       // storing an action and having it performed.
       await assertMayScheduleAction(request, toScheduleAction(existing.action));

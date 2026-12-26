@@ -31,10 +31,13 @@ vi.mock('@/lib/advanced-mode', () => ({ useAdvancedMode: () => ({ advanced: fals
 const read = 'schedules.read',
   write = 'schedules.write';
 const grants = [read, write, 'power.restart', 'backups.create'];
+const revision = 'c'.repeat(64);
+const condition = { headers: { 'X-Platter-Schedule-Revision': revision } };
 const moment = '2026-03-08T07:00:00.000Z';
 function job(patch: Partial<Schedule> = {}): Schedule {
   return {
     id: 'sch_1',
+    revision,
     serverId: 'srv_a',
     name: 'Nightly restart',
     cron: '0 4 * * *',
@@ -157,7 +160,7 @@ it('treats 202 as accepted, blocks duplicate submissions until the first read, t
   fireEvent.click(run);
   fireEvent.click(run);
   await waitFor(() => expect(post).toHaveBeenCalledOnce());
-  expect(post).toHaveBeenCalledWith('/servers/srv_a/schedules/sch_1/run');
+  expect(post).toHaveBeenCalledWith('/servers/srv_a/schedules/sch_1/run', undefined, condition);
   expect(await screen.findByText('Starting…')).toBeVisible();
   expect(screen.queryByText('Run completed')).toBeNull();
   accept({ ok: true });
@@ -236,13 +239,21 @@ it('allows future runs to pause and explains editing or deleting during a run', 
   });
   await user.click(control);
   await waitFor(() =>
-    expect(patch).toHaveBeenCalledWith('/servers/srv_a/schedules/sch_1', { enabled: false }),
+    expect(patch).toHaveBeenCalledWith(
+      '/servers/srv_a/schedules/sch_1',
+      { enabled: false },
+      condition,
+    ),
   );
   expect(await screen.findByText('Future runs paused')).toBeVisible();
   await user.click(trigger);
   await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
   const dialog = await screen.findByRole('dialog');
   expect(dialog).toHaveTextContent('The current run will continue');
+  expect(within(dialog).getByRole('checkbox', { name: 'Enabled' })).not.toBeChecked();
+  expect(
+    within(dialog).getByRole('checkbox', { name: 'Skip when the server is offline' }),
+  ).toBeChecked();
   await user.keyboard('{Escape}');
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   await user.click(trigger);
@@ -313,19 +324,41 @@ it('allows permitted creation without fetching or exposing a schedule list', asy
   await user.click(screen.getByRole('button', { name: 'New schedule' }));
   expect(screen.queryByRole('button', { name: /Nightly restart/ })).toBeNull();
   await user.type(screen.getByLabelText(/Name/), 'Daily');
+  const skip = screen.getByRole('checkbox', { name: 'Skip when the server is offline' });
+  const enabled = screen.getByRole('checkbox', { name: 'Enabled' });
+  expect(skip).toBeChecked();
+  expect(enabled).toBeChecked();
+  expect(skip).toHaveAccessibleDescription('Turn this off to back up a stopped server.');
+  expect(screen.queryByLabelText('Cron expression')).toBeNull();
+  skip.focus();
+  await user.keyboard(' ');
+  await user.tab();
+  expect(enabled).toHaveFocus();
+  await user.keyboard(' ');
+  expect(skip).not.toBeChecked();
+  expect(enabled).not.toBeChecked();
+  expect(enabled).toHaveAccessibleDescription('Paused. Manual runs are still allowed.');
   await user.click(screen.getByRole('button', { name: 'Create schedule' }));
   await waitFor(() =>
     expect(post).toHaveBeenCalledWith(
       '/servers/srv_a/schedules',
-      expect.objectContaining({ name: 'Daily', action: 'backup' }),
+      expect.objectContaining({
+        name: 'Daily',
+        action: 'backup',
+        enabled: false,
+        onlyWhenOnline: false,
+      }),
     ),
   );
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Create schedule' })).toBeNull());
+  expect(screen.getByRole('button', { name: 'New schedule' })).toHaveFocus();
   expect(screen.queryByText('Backup complete')).toBeNull();
   expect(get).not.toHaveBeenCalled();
 });
 it('handles a rejected manual run without displaying raw runtime details or a success toast', async () => {
-  const { user, post, get } = setup([job({ lastRunStatus: null, lastRunAt: null })]);
+  const { user, post, get } = setup([
+    job({ revision: undefined, lastRunStatus: null, lastRunAt: null }),
+  ]);
   post.mockRejectedValueOnce(new ApiError({ status: 409, code: 'conflict', message: 'SECRET' }));
   await user.click(await actions());
   await user.click(await screen.findByRole('menuitem', { name: 'Run it now' }));
@@ -336,5 +369,91 @@ it('handles a rejected manual run without displaying raw runtime details or a su
     ),
   );
   expect(JSON.stringify(vi.mocked(toast.create).mock.calls)).not.toContain('SECRET');
+  expect(post).toHaveBeenCalledWith('/servers/srv_a/schedules/sch_1/run', undefined, undefined);
   expect(screen.queryByText('Running')).toBeNull();
+});
+
+it('allows a saved last-day cron to survive an edit, rejects overlong paste and sends the displayed revision', async () => {
+  const cron = '0 0 L * *';
+  const { user, patch } = setup([job({ cron })]);
+  await user.click(await actions());
+  await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
+  const dialog = within(await screen.findByRole('dialog'));
+  expect(await dialog.findByText(/preserve the saved timing/)).toBeVisible();
+  const save = dialog.getByRole('button', { name: 'Save changes' });
+  expect(save).toBeEnabled();
+  await user.click(dialog.getByRole('button', { name: 'Edit the timing' }));
+  const field = dialog.getByLabelText('Cron expression');
+  fireEvent.change(field, { target: { value: '0 '.repeat(61) } });
+  expect(dialog.getByText(/at most 120/)).toBeVisible();
+  expect(save).toBeDisabled();
+  fireEvent.change(field, { target: { value: '0 1 L * *' } });
+  expect(save).toBeDisabled();
+  fireEvent.change(field, { target: { value: cron } });
+  fireEvent.change(dialog.getByLabelText('Name'), { target: { value: 'Monthly' } });
+  await user.click(save);
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith(
+      '/servers/srv_a/schedules/sch_1',
+      expect.objectContaining({ name: 'Monthly', cron }),
+      condition,
+    ),
+  );
+});
+it('refuses a second delete after a revision conflict and refreshes the list', async () => {
+  const { user, get, remove } = setup();
+  await user.click(await actions());
+  await user.click(await screen.findByRole('menuitem', { name: 'Delete schedule' }));
+  const confirm = within(await screen.findByRole('alertdialog')).getByRole('button', {
+    name: 'Delete schedule',
+  });
+  get.mockResolvedValueOnce({ data: [job({ revision: 'd'.repeat(64) })] });
+  remove.mockRejectedValueOnce(
+    new ApiError({
+      status: 409,
+      code: 'conflict',
+      message: 'This schedule changed. Refresh it before trying again.',
+    }),
+  );
+  await user.click(confirm);
+  await waitFor(() =>
+    expect(remove).toHaveBeenCalledWith('/servers/srv_a/schedules/sch_1', condition),
+  );
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(screen.getByText(/Close this dialog and refresh/)).toHaveFocus());
+  await user.click(confirm);
+  expect(remove).toHaveBeenCalledOnce();
+});
+
+it('omits the offline rule for Start even when the timing editor is open', async () => {
+  const { user } = setup([job()], [read, write, 'power.start']);
+  await actions();
+  await user.click(screen.getByRole('button', { name: 'New schedule' }));
+  expect(screen.getByRole('checkbox', { name: 'Enabled' })).toBeChecked();
+  expect(screen.queryByRole('checkbox', { name: /Skip when/ })).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Edit the timing' }));
+  expect(screen.queryByRole('checkbox', { name: /Skip when/ })).toBeNull();
+});
+
+it('brings a conflicting edit back to its warning while retaining the draft', async () => {
+  const { user, get, patch } = setup();
+  await user.click(await actions());
+  await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
+  const dialog = within(await screen.findByRole('dialog'));
+  const name = dialog.getByLabelText('Name');
+  fireEvent.change(name, { target: { value: 'Keep this draft' } });
+  get.mockResolvedValueOnce({ data: [job({ revision: 'd'.repeat(64) })] });
+  patch.mockRejectedValueOnce(
+    new ApiError({
+      status: 409,
+      code: 'conflict',
+      message: 'This schedule changed. Refresh it before trying again.',
+    }),
+  );
+  const save = dialog.getByRole('button', { name: 'Save changes' });
+  await user.click(save);
+  await waitFor(() => expect(dialog.getByText(/Close this dialog and refresh/)).toHaveFocus());
+  expect(save).toBeDisabled();
+  expect(name).toHaveValue('Keep this draft');
+  expect(patch).toHaveBeenCalledOnce();
 });

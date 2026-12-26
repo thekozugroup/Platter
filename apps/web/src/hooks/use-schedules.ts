@@ -79,8 +79,18 @@ export function useCreateSchedule(
   });
 }
 
-export interface UpdateScheduleInput {
+// Capture the displayed definition at activation. A background refresh must
+// never substitute a newer revision for an already confirmed action.
+export interface ScheduleTarget {
   scheduleId: string;
+  revision?: string;
+}
+
+function condition(revision?: string) {
+  return revision ? { headers: { 'X-Platter-Schedule-Revision': revision } } : undefined;
+}
+
+export interface UpdateScheduleInput extends ScheduleTarget {
   patch: UpdateScheduleRequest;
 }
 
@@ -92,8 +102,12 @@ export function useUpdateSchedule(
 ): UseMutationResult<Schedule, Error, UpdateScheduleInput> {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ scheduleId, patch }: UpdateScheduleInput) =>
-      api.patch<Schedule>(`/servers/${serverId}/schedules/${scheduleId}`, patch),
+    mutationFn: ({ scheduleId, revision, patch }: UpdateScheduleInput) =>
+      api.patch<Schedule>(
+        `/servers/${serverId}/schedules/${scheduleId}`,
+        patch,
+        condition(revision),
+      ),
     onSuccess: (schedule) => {
       queryClient.setQueryData<{ data: Schedule[] }>(
         queryKeys.schedules.all(serverId),
@@ -103,13 +117,11 @@ export function useUpdateSchedule(
             : previous,
       );
     },
-    onSettled: () =>
-      void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all(serverId) }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all(serverId) }),
   });
 }
 
-export interface ToggleScheduleInput {
-  scheduleId: string;
+export interface ToggleScheduleInput extends ScheduleTarget {
   enabled: boolean;
 }
 
@@ -120,28 +132,31 @@ export function useToggleSchedule(
 ): UseMutationResult<Schedule, Error, ToggleScheduleInput> {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ scheduleId, enabled }: ToggleScheduleInput) =>
-      api.patch<Schedule>(`/servers/${serverId}/schedules/${scheduleId}`, { enabled }),
+    mutationFn: ({ scheduleId, revision, enabled }: ToggleScheduleInput) =>
+      api.patch<Schedule>(
+        `/servers/${serverId}/schedules/${scheduleId}`,
+        { enabled },
+        condition(revision),
+      ),
     onSettled: () => queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all(serverId) }),
   });
 }
 
 export function useDeleteSchedule(
   serverId: string,
-): UseMutationResult<{ ok: true }, Error, string> {
+): UseMutationResult<{ ok: true }, Error, ScheduleTarget> {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (scheduleId: string) =>
-      api.delete<{ ok: true }>(`/servers/${serverId}/schedules/${scheduleId}`),
-    onSuccess: (_result, scheduleId) => {
+    mutationFn: ({ scheduleId, revision }: ScheduleTarget) =>
+      api.delete<{ ok: true }>(`/servers/${serverId}/schedules/${scheduleId}`, condition(revision)),
+    onSuccess: (_result, { scheduleId }) => {
       queryClient.setQueryData<{ data: Schedule[] }>(
         queryKeys.schedules.all(serverId),
         (current) =>
           current ? { data: current.data.filter((row) => row.id !== scheduleId) } : current,
       );
     },
-    onSettled: () =>
-      void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all(serverId) }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all(serverId) }),
   });
 }
 
@@ -150,14 +165,18 @@ export function useDeleteSchedule(
 // The job can already have finished by then. Only the GET reports its result.
 export function useRunScheduleNow(
   serverId: string,
-): UseMutationResult<{ ok: true }, Error, string> {
+): UseMutationResult<{ ok: true }, Error, ScheduleTarget> {
   const queryClient = useQueryClient();
   const queryKey = queryKeys.schedules.all(serverId);
   return useMutation({
     mutationKey: [...queryKey, 'run'],
-    mutationFn: (scheduleId: string) =>
-      api.post<{ ok: true }>(`/servers/${serverId}/schedules/${scheduleId}/run`),
-    onSuccess: async (_, scheduleId) => {
+    mutationFn: ({ scheduleId, revision }: ScheduleTarget) =>
+      api.post<{ ok: true }>(
+        `/servers/${serverId}/schedules/${scheduleId}/run`,
+        undefined,
+        condition(revision),
+      ),
+    onSuccess: async (_, { scheduleId }) => {
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData<{ data: Schedule[] }>(queryKey, (current) =>
         current

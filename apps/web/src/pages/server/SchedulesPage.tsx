@@ -3,7 +3,11 @@ import { useMutationState } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/query';
 import { StatusCapsule } from '@/components/common/status-pill';
 import type { CreateScheduleRequest, Schedule, ScheduleAction } from '@platter/shared';
-import { SCHEDULE_ACTION_PERMISSION, type ServerPermission } from '@platter/shared';
+import {
+  cronExpressionSchema,
+  SCHEDULE_ACTION_PERMISSION,
+  type ServerPermission,
+} from '@platter/shared';
 import { Calendar } from 'pixelarticons/react/Calendar.js';
 import { ChevronDown } from 'pixelarticons/react/ChevronDown.js';
 import { Clock } from 'pixelarticons/react/Clock.js';
@@ -38,6 +42,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
 import { toast } from '@/components/ui/toast';
 import {
+  type ScheduleTarget,
   useCreateSchedule,
   useDeleteSchedule,
   useRunScheduleNow,
@@ -69,6 +74,7 @@ import { cn } from '@/lib/utils';
 const ACTION =
   'h-auto min-h-11 max-w-full rounded-button px-4 text-subhead font-medium whitespace-normal wrap-anywhere';
 const FIELD = 'h-11';
+const MAX_CRON_LENGTH = cronExpressionSchema.maxLength ?? 120;
 
 // =======================================================================================
 // Cron
@@ -148,6 +154,7 @@ function parseField(raw: string, min: number, max: number): ParsedField | null {
 }
 
 export function parseCron(expression: string): CronPlan | null {
+  if (expression.length > MAX_CRON_LENGTH) return null;
   const fields = expression.trim().split(/\s+/);
   if (fields.length !== 5) return null;
 
@@ -517,10 +524,15 @@ function failureHint(cause: unknown) {
   return 'Refresh to check the latest status before trying again.';
 }
 
+function target({ id, revision }: Schedule): ScheduleTarget {
+  return { scheduleId: id, revision };
+}
+
 function unchanged(saved: Schedule, row: Schedule | undefined) {
   return (
     row &&
     saved.id === row.id &&
+    saved.revision === row.revision &&
     saved.name === row.name &&
     saved.enabled === row.enabled &&
     saved.action === row.action &&
@@ -583,13 +595,19 @@ function formFrom(schedule: Schedule): FormState {
   };
 }
 
-function formErrors(form: FormState): Record<string, string> {
+function formErrors(form: FormState, savedCron?: string): Record<string, string> {
   const errors: Record<string, string> = {};
   if (form.name.trim().length === 0) errors.name = 'Enter a name.';
-  if (form.cron.trim().split(/\s+/).length !== 5) {
-    errors.cron = 'A cron expression has five fields: minute, hour, day, month, weekday.';
-  } else if (!parseCron(form.cron)) {
-    errors.cron = 'Platter cannot read that expression. Check each field is in range.';
+  if (form.cron.length > MAX_CRON_LENGTH) {
+    errors.cron = `Use at most ${MAX_CRON_LENGTH} characters.`;
+  } else if (form.cron.trim().split(/\s+/).length !== 5) {
+    errors.cron =
+      'A cron expression has five fields. Enter the minute, hour, day, month and weekday.';
+  } else if (
+    !cronExpressionSchema.safeParse(form.cron.trim()).success ||
+    (form.cron !== savedCron && !parseCron(form.cron))
+  ) {
+    errors.cron = 'Check the timing. Use numbers, asterisks, lists, ranges or steps.';
   }
   if (form.action === 'command' && form.payload.trim().length === 0) {
     errors.payload = 'Enter the command to run.';
@@ -652,7 +670,7 @@ const ScheduleBoard = memo(function ScheduleBoard({
   );
   const pending = useMutationState({
     filters: { mutationKey: [...queryKeys.schedules.all(serverId), 'run'], status: 'pending' },
-    select: (m) => m.state.variables,
+    select: (m) => (m.state.variables as ScheduleTarget).scheduleId,
   });
   const stale =
     canRead && (schedules.isError || schedules.isPaused || !schedules.isFetchedAfterMount);
@@ -661,6 +679,8 @@ const ScheduleBoard = memo(function ScheduleBoard({
     schedules.error instanceof ApiError &&
     [401, 403, 404].includes(schedules.error.status);
   const newButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
+  const deleteNotice = useRef<HTMLDivElement>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   const keep = useRef<HTMLButtonElement>(null);
   const [form, setForm] = useState<FormState>(emptyForm);
@@ -682,12 +702,22 @@ const ScheduleBoard = memo(function ScheduleBoard({
   const deleteRow = rows.find((row) => row.id === deleting?.id);
   const editStale = stale || Boolean(editing && !unchanged(editing, editRow));
   const deleteStale = stale || Boolean(deleting && !unchanged(deleting, deleteRow));
+  useEffect(() => {
+    if (deleting && deleteStale) deleteNotice.current?.focus();
+  }, [deleting, deleteStale]);
+
   function closeForm() {
+    restoreFocus.current = true;
     setShowForm(false);
-    requestAnimationFrame(() => newButton.current?.focus());
   }
+  // The button remounts when the form closes. Wait for that commit, including
+  // after an asynchronous save, before attempting to restore keyboard focus.
   useEffect(() => {
     if (showForm) nameInput.current?.focus();
+    else if (restoreFocus.current) {
+      restoreFocus.current = false;
+      newButton.current?.focus();
+    }
   }, [showForm]);
   const errors = formErrors(form);
   const valid = Object.keys(errors).length === 0;
@@ -884,14 +914,16 @@ const ScheduleBoard = memo(function ScheduleBoard({
 
       <EditDialog
         allowed={allowed}
-        active={editRow?.lastRunStatus === 'running' || pending.includes(editRow?.id)}
+        active={
+          editRow?.lastRunStatus === 'running' || Boolean(editRow && pending.includes(editRow.id))
+        }
         stale={editStale}
         isPending={update.isPending}
         onClose={() => setEditing(null)}
         onSave={(next) => {
           if (!editing || editStale || update.isPending || !allowed.includes(next.action)) return;
           update.mutate(
-            { scheduleId: editing.id, patch: toRequest(next) },
+            { ...target(editing), patch: toRequest(next) },
             {
               onSuccess: () => {
                 setEditing(null);
@@ -924,7 +956,11 @@ const ScheduleBoard = memo(function ScheduleBoard({
             <AlertDialogTitle className="font-sans text-title-3 font-semibold text-label">
               Delete schedule?
             </AlertDialogTitle>
-            <AlertDialogDescription className="text-subhead text-label-secondary">
+            <AlertDialogDescription
+              ref={deleteNotice}
+              tabIndex={-1}
+              className="text-subhead text-label-secondary"
+            >
               {deleteStale
                 ? 'This schedule may have changed. Close this dialog and refresh.'
                 : 'This removes future runs and keeps existing backups. A run already in progress will continue.'}
@@ -948,7 +984,7 @@ const ScheduleBoard = memo(function ScheduleBoard({
               isLoading={remove.isPending}
               onClick={() => {
                 if (!deleting || deleteStale || remove.isPending) return;
-                remove.mutate(deleting.id, {
+                remove.mutate(target(deleting), {
                   onSuccess: () => {
                     setDeleting(null);
                     toast.create({ title: `Deleted ${deleting.name}`, type: 'success' });
@@ -1095,7 +1131,7 @@ function ScheduleFields({
         </Field>
       ) : null}
 
-      <CronPreview cron={value.cron} timezone={value.timezone} />
+      <CronPreview cron={value.cron} timezone={value.timezone} invalid={Boolean(errors.cron)} />
 
       {/*
         The raw expression is the advanced path, not the front door — but it is never hidden
@@ -1122,7 +1158,6 @@ function ScheduleFields({
             <Input
               className={cn(FIELD, 'max-w-xs px-1.5 sm:px-3 font-mono')}
               name="scheduleCron"
-              maxLength={120}
               ref={cron}
               onChange={(event) => onChange({ ...value, cron: event.target.value })}
               placeholder="0 4 * * *"
@@ -1152,46 +1187,63 @@ function ScheduleFields({
             </NativeSelect>
             <FieldHelper>Platter uses this timezone when clocks change.</FieldHelper>
           </Field>
-
-          {value.action !== 'start' ? (
-            <Field orientation="horizontal" className="flex-wrap">
-              <div className="flex min-w-0 flex-1 basis-32 flex-col gap-1">
-                <FieldLabel>Skip when the server is offline</FieldLabel>
-                <FieldHelper>
-                  {value.onlyWhenOnline
-                    ? 'Runs are skipped instead of starting a stopped server.'
-                    : 'Platter will try this task even when the server is off.'}
-                </FieldHelper>
-              </div>
-              <Switch
-                checked={value.onlyWhenOnline}
-                className="hit-target"
-                onCheckedChange={({ checked }) =>
-                  onChange({ ...value, onlyWhenOnline: checked === true })
-                }
-              />
-            </Field>
-          ) : null}
-          <Field orientation="horizontal" className="flex-wrap">
-            <div className="flex min-w-0 flex-1 basis-32 flex-col gap-1">
-              <FieldLabel>Enabled</FieldLabel>
-              <FieldHelper>Turn this off to pause future runs.</FieldHelper>
-            </div>
-            <Switch
-              checked={value.enabled}
-              className="hit-target"
-              onCheckedChange={({ checked }) => onChange({ ...value, enabled: checked === true })}
-            />
-          </Field>
         </div>
       )}
+      <div className="flex max-w-xl flex-col gap-4">
+        {value.action !== 'start' ? (
+          <Field orientation="horizontal" className="min-h-11 flex-wrap gap-x-4">
+            <div className="flex min-w-0 flex-1 basis-32 flex-col gap-1">
+              <FieldLabel>Skip when the server is offline</FieldLabel>
+              <FieldHelper>
+                {value.action === 'backup'
+                  ? value.onlyWhenOnline
+                    ? 'Turn this off to back up a stopped server.'
+                    : 'Backups can run while the server is stopped.'
+                  : value.onlyWhenOnline
+                    ? 'Platter skips this task when the server is off.'
+                    : 'Platter will try this task even when the server is off.'}
+              </FieldHelper>
+            </div>
+            <Switch
+              checked={value.onlyWhenOnline}
+              className="hit-target"
+              onCheckedChange={({ checked }) =>
+                onChange({ ...value, onlyWhenOnline: checked === true })
+              }
+            />
+          </Field>
+        ) : null}
+        <Field orientation="horizontal" className="min-h-11 flex-wrap gap-x-4">
+          <div className="flex min-w-0 flex-1 basis-32 flex-col gap-1">
+            <FieldLabel>Enabled</FieldLabel>
+            <FieldHelper>
+              {value.enabled
+                ? 'Turn this off to pause future runs.'
+                : 'Paused. Manual runs are still allowed.'}
+            </FieldHelper>
+          </div>
+          <Switch
+            checked={value.enabled}
+            className="hit-target"
+            onCheckedChange={({ checked }) => onChange({ ...value, enabled: checked === true })}
+          />
+        </Field>
+      </div>
     </FieldGroup>
   );
 }
 
 /** What the expression means, and when it actually fires. Always visible. */
-function CronPreview({ cron, timezone }: { cron: string; timezone: string }) {
-  const description = describeCron(cron);
+function CronPreview({
+  cron,
+  timezone,
+  invalid,
+}: {
+  cron: string;
+  timezone: string;
+  invalid: boolean;
+}) {
+  const description = invalid ? null : describeCron(cron);
   const runs = useMemo(() => nextCronRuns(cron, timezone, 3), [cron, timezone]);
 
   return (
@@ -1205,8 +1257,14 @@ function CronPreview({ cron, timezone }: { cron: string; timezone: string }) {
       </p>
       {description === null ? (
         <p className="text-caption text-label-secondary">
-          It may still be valid — the API understands a few extras this preview does not. Check the
-          first run after you save.
+          {invalid ? (
+            'Check the cron expression below.'
+          ) : (
+            <>
+              Keep <code>{cron}</code> in {timezone} to preserve the saved timing. The server checks
+              it when you save.
+            </>
+          )}
         </p>
       ) : runs.length > 0 ? (
         <>
@@ -1264,7 +1322,7 @@ function ScheduleRow({
   function start() {
     if (!canRun || blocked || busy || sent.current) return;
     sent.current = true;
-    run.mutate(schedule.id, {
+    run.mutate(target(schedule), {
       onError: (cause) =>
         toast.create({
           title: 'Could not confirm the run',
@@ -1353,7 +1411,7 @@ function ScheduleRow({
                 onCheckedChange={({ checked }) => {
                   if (blocked) return;
                   toggle.mutate(
-                    { scheduleId: schedule.id, enabled: checked === true },
+                    { ...target(schedule), enabled: checked === true },
                     {
                       onError: (cause) =>
                         toast.create({
@@ -1441,7 +1499,12 @@ function EditDialog({
     if (schedule) setForm(formFrom(schedule));
   }, [schedule]);
 
-  const errors = formErrors(form);
+  const editNotice = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (schedule && stale) editNotice.current?.focus();
+  }, [schedule, stale]);
+
+  const errors = formErrors(form, schedule?.cron);
   const valid = !stale && allowed.includes(form.action) && Object.keys(errors).length === 0;
 
   return (
@@ -1461,7 +1524,12 @@ function EditDialog({
               if (valid) onSave(form);
             }}
           >
-            <p role="status" className="mb-3 text-subhead text-label-secondary empty:hidden">
+            <p
+              ref={editNotice}
+              role="status"
+              tabIndex={-1}
+              className="mb-3 text-subhead text-label-secondary empty:hidden"
+            >
               {stale
                 ? 'This schedule may have changed. Close this dialog and refresh.'
                 : active

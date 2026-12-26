@@ -64,6 +64,11 @@ export const cronExpressionSchema = z
   .regex(/^[\d*/,\-\s?LW#]+$/, 'That does not look like a cron expression');
 
 export const scheduleSchema = z.object({
+  /** Definition token for conditional writes. Unchanged by automatic runs. */
+  revision: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   id: idSchema,
   serverId: idSchema,
   name: z.string(),

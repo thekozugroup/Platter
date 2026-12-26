@@ -443,6 +443,75 @@ describe('a schedule costs what its action costs', () => {
     }
   });
 
+  it('rejects stale run, edit and delete requests without confusing run history with edits', async () => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    const headers = authHeaders(owner);
+    const base = `${BASE}/servers/${serverId}/schedules`;
+    const created = await app.inject({
+      method: 'POST',
+      url: base,
+      headers,
+      payload: { name: 'message', cron: '0 4 * * *', action: 'command', payload: 'say first' },
+    });
+    expect(created.statusCode).toBe(201);
+    const { id, revision } = created.json<{ id: string; revision: string }>();
+    expect(revision).toMatch(/^[a-f0-9]{64}$/);
+    const url = `${base}/${id}`;
+    const original = { ...headers, 'X-Platter-Schedule-Revision': revision };
+
+    // A new timer cursor or an older run finishing must not cancel a pending edit.
+    await prisma.schedule.update({
+      where: { id },
+      data: { lastRunAt: new Date(), lastRunStatus: 'success', nextRunAt: new Date() },
+    });
+    const changed = await app.inject({
+      method: 'PATCH',
+      url,
+      headers: original,
+      payload: { payload: 'say second' },
+    });
+    expect(changed.statusCode).toBe(200);
+    const latest = changed.json<{ revision: string }>();
+    expect(latest.revision).not.toBe(revision);
+    expect(changed.json()).toMatchObject({ lastRunAt: null, lastRunStatus: null });
+
+    const dispatch = vi.spyOn(scheduler, 'runScheduleNow');
+    try {
+      expect(
+        (await app.inject({ method: 'POST', url: `${url}/run`, headers: original })).statusCode,
+      ).toBe(409);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(
+        (await app.inject({ method: 'PATCH', url, headers: original, payload: { enabled: false } }))
+          .statusCode,
+      ).toBe(409);
+      expect((await app.inject({ method: 'DELETE', url, headers: original })).statusCode).toBe(409);
+      expect(
+        (
+          await app.inject({
+            method: 'DELETE',
+            url,
+            headers: { ...headers, 'X-Platter-Schedule-Revision': 'bad' },
+          })
+        ).statusCode,
+      ).toBe(422);
+    } finally {
+      dispatch.mockRestore();
+    }
+    const list = await app.inject({ method: 'GET', url: base, headers });
+    expect(list.json()).toMatchObject({
+      data: [{ id, enabled: true, payload: 'say second', revision: latest.revision }],
+    });
+    const removed = await app.inject({
+      method: 'DELETE',
+      url,
+      headers: { ...headers, 'X-Platter-Schedule-Revision': latest.revision },
+    });
+    expect(removed.statusCode).toBe(200);
+    expect(await prisma.schedule.findUnique({ where: { id } })).toBeNull();
+  });
+
   it('anchors the next refresh to the server clock for a read-only collaborator', async () => {
     const owner = await createTestUser('owner');
     const serverId = await createServer(owner);
