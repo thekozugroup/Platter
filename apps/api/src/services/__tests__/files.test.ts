@@ -1,6 +1,7 @@
 import { createWriteStream } from 'node:fs';
 import {
   link,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -15,7 +16,7 @@ import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { create as tarCreate } from 'tar';
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * `services/files.ts` never touches Prisma, so these tests never need a database — just a
@@ -30,7 +31,9 @@ process.env['DATA_DIR'] = path.join(workdir, 'data');
 process.env['DATABASE_URL'] = `file:${path.join(workdir, 'unused.db')}`;
 process.env['JWT_SECRET'] = 'test-secret-that-is-long-enough-to-pass';
 
-const { serverDataDir } = await import('../lifecycle.js');
+const { serverDataDir, withServerLock } = await import('../lifecycle.js');
+const { Deferred } = await import('../../lib/async.js');
+const storage = await import('../../lib/storage.js');
 const files = await import('../files.js');
 const { withDataEdit, withRestoreGuard } = await import('../../lib/restore-guard.js');
 const { parseProperties, writeServerProperties } = await import('../../minecraft/properties.js');
@@ -401,6 +404,134 @@ describe('mutations', () => {
 });
 
 describe('compress / extract', () => {
+  it('refuses competing edits and keeps the lifecycle lock until the native job has finished', async () => {
+    await writeFile(path.join(root(), 'notes'), 'hello');
+    const started = new Deferred<void>();
+    const release = new Deferred<void>();
+    const native = storage.runFileArchive;
+    const worker = vi.spyOn(storage, 'runFileArchive').mockImplementationOnce(async (input) => {
+      started.resolve(undefined);
+      await release.promise;
+      return native(input);
+    });
+    const controller = new AbortController();
+    const job = files.compressServerPaths(SERVER_ID, ['notes'], 'held.gz', {
+      signal: controller.signal,
+    });
+    try {
+      await started.promise;
+      controller.abort();
+      const next = vi.fn(async () => undefined);
+      const lifecycle = withServerLock(SERVER_ID, next);
+      const busy = { code: 'invalid_state', retryable: true };
+      await expect(files.writeServerFile(SERVER_ID, 'notes', 'other')).rejects.toMatchObject(busy);
+      await expect(withRestoreGuard(SERVER_ID, async () => undefined)).rejects.toMatchObject(busy);
+      await expect(
+        files.extractServerArchive(SERVER_ID, 'held.gz', 'target'),
+      ).rejects.toMatchObject(busy);
+      expect(next).not.toHaveBeenCalled();
+      release.resolve(undefined);
+      await expect(job).resolves.toMatchObject({ name: 'held.gz', editable: false });
+      await lifecycle;
+      expect(next).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve(undefined);
+      await Promise.allSettled([job]);
+      worker.mockRestore();
+    }
+  });
+
+  it('lets a queued browser request cancel without claiming files or starting work', async () => {
+    const release = new Deferred<void>();
+    const active = [
+      storage.withArchiveSlot(() => release.promise),
+      storage.withArchiveSlot(() => release.promise),
+    ];
+    try {
+      const controller = new AbortController();
+      const queued = files.compressServerPaths(SERVER_ID, [''], 'queued.gz', {
+        signal: controller.signal,
+      });
+      await files.writeServerFile(SERVER_ID, 'free', 'allowed');
+      controller.abort();
+      await expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      release.resolve(undefined);
+      await Promise.all(active);
+    }
+    expect(await readdir(root())).toEqual(['free']);
+  });
+
+  it('refuses archiving during an upload and enforces the compression budget without partial output', async () => {
+    await writeFile(path.join(root(), 'notes'), 'hello');
+    const save = () =>
+      files.compressServerPaths(SERVER_ID, ['notes'], 'short.gz', { maxTotalBytes: 4 });
+    await withDataEdit(SERVER_ID, async () => {
+      await expect(save()).rejects.toMatchObject({ code: 'invalid_state', retryable: true });
+    });
+    await expect(save()).rejects.toMatchObject({ code: 'insufficient_resources' });
+    expect(await readdir(root())).toEqual(['notes']);
+    await expect(
+      files.compressServerPaths(SERVER_ID, ['notes'], 'short.gz'),
+    ).resolves.toMatchObject({ name: 'short.gz' });
+  });
+
+  it('preserves every live file on a late nested collision and adds only missing files on retry', async () => {
+    await mkdir(path.join(root(), 'world'));
+    await writeFile(path.join(root(), 'world/notes'), 'archived');
+    await writeFile(path.join(root(), 'other'), 'other');
+    await files.compressServerPaths(SERVER_ID, ['other', 'world/notes'], 'manual.gz');
+    await mkdir(path.join(root(), 'existing/world'), { recursive: true });
+    await writeFile(path.join(root(), 'existing/world/notes'), 'current');
+    await writeFile(path.join(root(), 'existing/world/keep'), 'keep');
+    const extract = () => files.extractServerArchive(SERVER_ID, 'manual.gz', 'existing');
+    await expect(extract()).rejects.toMatchObject({
+      code: 'conflict',
+      message: expect.stringContaining('empty folder'),
+    });
+    expect(await readdir(path.join(root(), 'existing'))).toEqual(['world']);
+    expect(await readFile(path.join(root(), 'existing/world/notes'), 'utf8')).toBe('current');
+    await rm(path.join(root(), 'existing/world/notes'));
+    await expect(extract()).resolves.toMatchObject({ path: 'existing', type: 'directory' });
+    expect(await readFile(path.join(root(), 'existing/world/notes'), 'utf8')).toBe('archived');
+    expect(await readFile(path.join(root(), 'existing/world/keep'), 'utf8')).toBe('keep');
+    expect(await readFile(path.join(root(), 'existing/other'), 'utf8')).toBe('other');
+  });
+
+  it('rejects linked sources and destination parents even when they resolve inside the server', async () => {
+    await mkdir(path.join(root(), 'real'));
+    await writeFile(path.join(root(), 'real/file'), 'bytes');
+    await symlink('real', path.join(root(), 'alias'));
+    await files.compressServerPaths(SERVER_ID, ['real/file'], 'safe.gz');
+    await symlink('safe.gz', path.join(root(), 'shortcut'));
+    await link(path.join(root(), 'real/file'), path.join(root(), 'hard'));
+    for (const job of [
+      () => files.compressServerPaths(SERVER_ID, ['alias/file'], 'bad.gz'),
+      () => files.compressServerPaths(SERVER_ID, ['safe.gz'], 'alias/bad.gz'),
+      () => files.compressServerPaths(SERVER_ID, ['hard'], 'bad.gz'),
+      () => files.extractServerArchive(SERVER_ID, 'shortcut', 'out'),
+      () => files.extractServerArchive(SERVER_ID, 'safe.gz', 'alias/out'),
+    ])
+      await expect(job()).rejects.toMatchObject({ code: 'bad_request' });
+    expect(await readdir(path.join(root(), 'real'))).toEqual(['file']);
+    await expect(lstat(path.join(root(), 'out'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('supports plain tar in the server root and invalidates cached disk readings on publication', async () => {
+    const temp = await mkdtemp(path.join(workdir, 'plain-'));
+    await writeFile(path.join(temp, 'plain.txt'), 'hello');
+    const archive = path.join(root(), 'plain.tar');
+    await pipeline(tarCreate({ cwd: temp }, ['plain.txt']), createWriteStream(archive));
+    const before = await storage.measureDiskUsage(root());
+    const inode = (await lstat(root())).ino;
+    await expect(files.extractServerArchive(SERVER_ID, 'plain.tar', '')).resolves.toMatchObject({
+      path: '',
+      type: 'directory',
+    });
+    expect((await lstat(root())).ino).toBe(inode);
+    expect(await storage.measureDiskUsage(root())).toBe(before + 5);
+  });
+
   it('leaves an unrelated .part file alone when creating an archive', async () => {
     const existing = path.join(root(), 'manual.tar.gz.part');
     await writeFile(existing, 'in progress');
@@ -455,7 +586,7 @@ describe('compress / extract', () => {
 
     // "Fails the whole extraction rather than writing anything past it" has to mean the
     // entries before it too, or a refused archive still leaves its payload on disk.
-    expect(await readdir(path.join(root(), 'dest'))).toEqual([]);
+    await expect(lstat(path.join(root(), 'dest'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readdir(root())).not.toContain('evil.txt');
   });
 
@@ -478,7 +609,7 @@ describe('compress / extract', () => {
     ).rejects.toMatchObject({ code: 'payload_too_large' });
 
     // Nothing over budget reaches the disk, and the refusal takes the whole archive with it.
-    expect(await readdir(path.join(root(), 'dest'))).toEqual([]);
+    await expect(lstat(path.join(root(), 'dest'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect((await readdir(root())).every((name) => !name.startsWith('.platter-extract-'))).toBe(
       true,
     );

@@ -164,6 +164,59 @@ describe('blueprints', () => {
 });
 
 describe('file manager over HTTP', () => {
+  it('archives only authorized files and reports conflicts without stopping the game', async () => {
+    const owner = await createTestUser('owner');
+    const headers = authHeaders(owner);
+    const created = await app.inject({
+      method: 'POST',
+      url: BASE + '/servers',
+      headers,
+      payload: paperBody(),
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const id = created.json().id;
+    const lifecycle = await import('../../services/lifecycle.js');
+    await lifecycle.installServer(id);
+    await waitForStatus(owner, id, 'running');
+    const server = BASE + '/servers/' + id;
+    const base = server + '/files';
+    const outsider = authHeaders(await createTestUser('member'));
+    const saved = await app.inject({
+      method: 'PUT',
+      url: base + '/content',
+      headers,
+      payload: { path: 'notes.txt', content: 'original' },
+    });
+    expect(saved.statusCode, saved.body).toBe(200);
+    const compress = (auth = headers) =>
+      app.inject({
+        method: 'POST',
+        url: base + '/compress',
+        headers: auth,
+        payload: { paths: ['notes.txt'], destination: 'notes.tar.gz' },
+      });
+    const extract = (auth = headers) =>
+      app.inject({
+        method: 'POST',
+        url: base + '/extract',
+        headers: auth,
+        payload: { path: 'notes.tar.gz', destination: 'copy' },
+      });
+    expect((await compress(outsider)).statusCode).toBe(404);
+    const archive = await compress();
+    expect(archive.statusCode, archive.body).toBe(201);
+    expect(archive.json()).toMatchObject({ type: 'file', path: 'notes.tar.gz', editable: false });
+    expect((await compress()).statusCode).toBe(409);
+    expect((await extract(outsider)).statusCode).toBe(404);
+    const copy = await extract();
+    expect(copy.statusCode, copy.body).toBe(200);
+    expect(copy.json()).toMatchObject({ type: 'directory', path: 'copy' });
+    expect((await extract()).statusCode).toBe(409);
+    const downloaded = await app.inject({ url: base + '/download?path=copy/notes.txt', headers });
+    expect(downloaded.body).toBe('original');
+    expect((await app.inject({ url: server, headers })).json().status).toBe('running');
+  });
+
   it('paginates filtered results and makes replacement an explicit choice', async () => {
     const user = await createTestUser('owner');
     const headers = authHeaders(user);
@@ -175,10 +228,10 @@ describe('file manager over HTTP', () => {
     });
     expect(server.statusCode).toBe(201);
     const { id } = server.json();
-    const lifecycle = await import('../../services/lifecycle.js');
-    await lifecycle.installServer(id);
-    await waitForStatus(user, id, 'running');
     const base = `${BASE}/servers/${id}/files`;
+    const empty = await app.inject({ url: base + '?limit=10', headers });
+    expect(empty.statusCode, empty.body).toBe(200);
+    expect(empty.json()).toMatchObject({ total: 0, entries: [] });
     const create = (path: string, content: string) =>
       app.inject({
         method: 'PUT',
@@ -230,6 +283,11 @@ describe('file manager over HTTP', () => {
     expect((await read()).body).toBe('original');
     const replacement = await upload('false');
     expect(replacement.statusCode, replacement.body).toBe(201);
+    expect((await read()).body).toBe('new content');
+    // Operator-provided files survive the first install and game boot.
+    const lifecycle = await import('../../services/lifecycle.js');
+    await lifecycle.installServer(id);
+    await waitForStatus(user, id, 'running');
     expect((await read()).body).toBe('new content');
   });
 });

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
+import { constants } from 'node:fs';
 import {
   cp,
   type FileHandle,
@@ -7,27 +7,33 @@ import {
   lstat,
   mkdir,
   open,
-  readdir,
   realpath as fsRealpath,
   rename,
   rm,
 } from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { create as tarCreate, extract as tarExtract } from 'tar';
 import type { z } from 'zod';
-import { listDirectory } from '../lib/storage.js';
+import {
+  type FileArchive,
+  invalidateDiskUsage,
+  listDirectory,
+  runFileArchive,
+  withArchiveSlot,
+} from '../lib/storage.js';
 import {
   LIMITS,
   PlatterError,
+  serverPathSchema,
   type readFileResponseSchema,
   type FileEntry,
   type ListFilesQuery,
   type ListFilesResponse,
 } from '@platter/shared';
 import { serverDataDir } from '../lib/paths.js';
-import { withDataEdit } from '../lib/restore-guard.js';
+import { assertFilesIdle, withDataEdit, withSnapshotGuard } from '../lib/restore-guard.js';
+import { getLogHub } from '../orchestration/log-buffer.js';
+import { withServerLock } from './lifecycle.js';
 import { alreadyExists, badRequest, conflict, internal, notFound } from '../lib/errors.js';
 
 // Not exported by `packages/shared` alongside its schema (unlike `ListFilesResponse`) — the
@@ -42,9 +48,9 @@ type ReadFileResponse = z.infer<typeof readFileResponseSchema>;
  * check on the string a client typed — it says nothing about what is actually on disk. A
  * symlink planted inside the volume (an uploaded mod, a careless plugin, or the game itself
  * writing one) can point anywhere, and every fs call below would happily follow it out of
- * the sandbox. So every operation resolves through `resolveServerPath`, which canonicalises
- * the path with `fs.realpath` and re-checks containment *after* symlinks are resolved, not
- * just on the string before. That check — not the schema — is the actual boundary.
+ * the sandbox. Ordinary operations check containment again through `resolveServerPath`.
+ * Archives keep the original path components so the native worker can reject any link
+ * while opening each directory relative to a verified parent descriptor.
  */
 
 // ---------------------------------------------------------------------------
@@ -299,7 +305,11 @@ function mimeTypeOf(name: string, type: FileEntry['type']): string | null {
   return TEXT_EXTENSIONS[ext] ?? BINARY_EXTENSIONS[ext] ?? null;
 }
 
-async function toFileEntry(absolutePath: string, relativePath: string): Promise<FileEntry> {
+async function toFileEntry(
+  absolutePath: string,
+  relativePath: string,
+  allowEdit = true,
+): Promise<FileEntry> {
   const st = await lstat(absolutePath);
   const name = path.basename(absolutePath);
   const type: FileEntry['type'] = st.isSymbolicLink()
@@ -316,6 +326,7 @@ async function toFileEntry(absolutePath: string, relativePath: string): Promise<
   // extension already says "binary" does not need its bytes read to confirm that. Every
   // other file — including a `.txt` that turns out to be garbage — gets a real look.
   const editable =
+    allowEdit &&
     st.isFile() &&
     st.nlink === 1 &&
     st.size <= LIMITS.maxFileEditBytes &&
@@ -669,147 +680,88 @@ function defaultArchiveName(firstRelative: string): string {
   return posixJoin(dir, `archive-${stamp}.tar.gz`);
 }
 
-export const compressServerPaths = fileEdit(compressPaths);
-async function compressPaths(
+export interface ArchiveOptions {
+  /** Server disk allowance in bytes, applied to the uncompressed data. */
+  maxTotalBytes?: number;
+  /** Cancel queued requests only. Once publishing, the worker must finish. */
+  signal?: AbortSignal;
+}
+
+function archivePath(value: string): string {
+  const result = serverPathSchema.safeParse(value);
+  if (!result.success || result.data.startsWith('/'))
+    throw badRequest('Choose a path inside the server folder.');
+  const normalized = path.posix.normalize(result.data).replace(/\/$/, '');
+  return normalized === '.' ? '' : normalized;
+}
+
+async function fileArchive(
+  serverId: string,
+  job: FileArchive,
+  { maxTotalBytes = LIMITS.maxUploadBytes, signal }: ArchiveOptions,
+): Promise<FileEntry> {
+  assertFilesIdle(serverId);
+  async function publish(): Promise<FileEntry> {
+    signal?.throwIfAborted();
+    const root = await serverRoot(serverId);
+    signal?.throwIfAborted();
+    // Usage is keyed by the configured directory, which can differ from
+    // its canonical pathname (for example, /tmp on macOS).
+    const result = await runFileArchive({ ...job, root, maxBytes: maxTotalBytes }).finally(() =>
+      invalidateDiskUsage(serverDataDir(serverId)),
+    );
+    if (result.warning) getLogHub(serverId).system(result.warning);
+
+    const output = await resolveServerPath(serverId, job.destination);
+    const changed = () =>
+      conflict('The destination changed. Refresh the folder to check the result.');
+    if (!output.exists || output.relative !== job.destination || output.root !== root)
+      throw changed();
+    // Both directories and archives with custom filenames are non-editable.
+    const entry = await toFileEntry(output.absolute, output.relative, false);
+    if (entry.type !== (job.op === 'compress' ? 'file' : 'directory')) throw changed();
+    return entry;
+  }
+
+  // Match backup and restore lock order. A queued job holds no server lock,
+  // and the game can keep running while edits and deletion are excluded.
+  return withArchiveSlot(
+    () => withServerLock(serverId, () => withSnapshotGuard(serverId, publish)),
+    signal,
+  );
+}
+
+export async function compressServerPaths(
   serverId: string,
   relPaths: readonly string[],
   destination?: string,
+  options: ArchiveOptions = {},
 ): Promise<FileEntry> {
-  const root = serverDataDir(serverId);
-  const sources = await Promise.all(
-    relPaths.map((relPath) => resolveServerPath(serverId, relPath)),
-  );
-  for (const source of sources) {
-    if (!source.exists) throw notFound('file or folder');
-  }
-
-  const firstRelative = sources[0]?.relative ?? '';
-  const dst = await resolveServerPath(serverId, destination ?? defaultArchiveName(firstRelative));
-  if (dst.isRoot) throw badRequest('Cannot write the archive onto the server root.');
-  if (dst.exists) throw alreadyExists('file or folder');
-  if (dst.missing.length > 1) throw notFound('destination folder');
-
-  await atomicWrite(
-    dst.absolute,
-    async (file) => {
-      const entries = sources.map((source) => source.relative);
-      const pack = tarCreate({ gzip: true, cwd: root, portable: true }, entries);
-      await file.writeFile(pack);
+  const paths = relPaths.map(archivePath);
+  return fileArchive(
+    serverId,
+    {
+      op: 'compress',
+      paths,
+      destination: archivePath(destination ?? defaultArchiveName(paths[0] ?? '')),
     },
-    true,
-  );
-  return buildEntry(dst);
-}
-
-export interface ExtractOptions {
-  /**
-   * Ceiling on the *uncompressed* bytes an archive may unpack to. The caller passes the
-   * server's own disk allowance, so an extraction can never outgrow the thing it belongs to.
-   */
-  maxTotalBytes?: number;
-}
-
-/**
- * Absolute fallback when a caller does not name a budget, so no code path is uncapped.
- * Matches the upload ceiling: an archive that arrived through the file manager cannot have
- * been larger than this to begin with.
- */
-const DEFAULT_EXTRACT_LIMIT_BYTES = LIMITS.maxUploadBytes;
-
-/** Thrown from the entry filter to tear the read stream down mid-archive. */
-class ArchiveTooLarge extends Error {}
-
-function tooLargeError(maxTotalBytes: number): PlatterError {
-  return new PlatterError(
-    'payload_too_large',
-    `That archive unpacks to more than ${Math.round(maxTotalBytes / 1024 / 1024)} MB, which is more than this server is allowed to use. Nothing was extracted.`,
+    options,
   );
 }
 
-export const extractServerArchive = fileEdit(extractArchive);
-async function extractArchive(
+export async function extractServerArchive(
   serverId: string,
   relPath: string,
   destinationRelPath: string,
-  options: ExtractOptions = {},
+  options: ArchiveOptions = {},
 ): Promise<FileEntry> {
-  const maxTotalBytes = Math.max(1, options.maxTotalBytes ?? DEFAULT_EXTRACT_LIMIT_BYTES);
-  const archive = await resolveServerPath(serverId, relPath);
-  if (!archive.exists) throw notFound('archive');
-  const archiveStat = await lstat(archive.absolute);
-  if (!archiveStat.isFile()) throw badRequest('That is not an archive file.');
-
-  const dest = await resolveServerPath(serverId, destinationRelPath);
-  if (!dest.exists) {
-    if (dest.missing.length > 1) throw notFound('destination folder');
-    try {
-      await mkdir(dest.absolute);
-    } catch (error) {
-      throw translateFsError(error, 'Could not create the extraction folder.');
-    }
-  } else {
-    const destStat = await lstat(dest.absolute);
-    if (!destStat.isDirectory()) throw conflict('The destination is not a folder.');
-  }
-
-  // Staged inside the server root, never straight into the destination.
-  //
-  // `strict: true` turns every warning the parser would otherwise swallow into a thrown
-  // error — including the ones tar raises for an entry that contains `..`, is absolute, or
-  // would resolve through a symlink out of `cwd`. That is the zip-slip defence, and it
-  // holds. But tar streams, so it raises that error partway through: by the time a hostile
-  // member is rejected, every member before it is already on disk. Extracting somewhere
-  // disposable and only merging on success is what makes the refusal mean "nothing was
-  // written" rather than "we stopped halfway".
-  const staging = path.join(serverDataDir(serverId), `.platter-extract-${randomUUID()}`);
-  try {
-    await mkdir(staging, { recursive: true });
-
-    // The size cap.
-    //
-    // node-tar aborts a gzip member past a 1000:1 ratio, which bounds *amplification* but
-    // not the absolute figure: a 100 MB upload sitting just under that ratio still unpacks
-    // to ~100 GB and fills the node's disk for every server co-located on it. The budget is
-    // checked against each member's declared size *before* the member is written — a tar
-    // reader cannot read more bytes for an entry than its header claims — so the run total
-    // is exact and nothing over budget ever reaches the disk. Destroying the source is what
-    // stops us decompressing the rest of a bomb we have already refused.
-    const source = createReadStream(archive.absolute);
-    let extracted = 0;
-    let tooLarge = false;
-    const withinBudget = (_entryPath: string, entry: { size?: number }): boolean => {
-      if (tooLarge) return false;
-      extracted += entry.size ?? 0;
-      if (extracted <= maxTotalBytes) return true;
-      tooLarge = true;
-      source.destroy(new ArchiveTooLarge());
-      return false;
-    };
-
-    try {
-      await pipeline(source, tarExtract({ cwd: staging, strict: true, filter: withinBudget }));
-    } catch (error) {
-      if (tooLarge || error instanceof ArchiveTooLarge) throw tooLargeError(maxTotalBytes);
-      throw badRequest(
-        'That archive could not be extracted. It may be corrupt, or contain paths that escape the destination.',
-      );
-    }
-    // An overflow on the very last member leaves the pipeline resolving normally: the
-    // stream ended before the destroy landed. The flag is what decides, not the throw.
-    if (tooLarge) throw tooLargeError(maxTotalBytes);
-
-    // `force` so an archive may overwrite files that are already there, which is what
-    // extracting over an existing folder has always meant here.
-    for (const name of await readdir(staging)) {
-      await cp(path.join(staging, name), path.join(dest.absolute, name), {
-        recursive: true,
-        force: true,
-      });
-    }
-  } catch (error) {
-    throw translateFsError(error, 'Could not extract that archive.');
-  } finally {
-    await rm(staging, { recursive: true, force: true }).catch(() => undefined);
-  }
-  return buildEntry(dest);
+  return fileArchive(
+    serverId,
+    {
+      op: 'extract',
+      archive: archivePath(relPath),
+      destination: archivePath(destinationRelPath),
+    },
+    options,
+  );
 }

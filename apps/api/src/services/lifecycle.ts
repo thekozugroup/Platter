@@ -749,7 +749,7 @@ export async function startServer(serverId: string, actorId: string | null = nul
 
     const status = statusOf(server);
     if (status === 'provisioning' || status === 'install_failed') {
-      // Created with `startOnCreate: false`: there is no image, no data directory and no
+      // A deferred server may already have operator files. It has no game
       // container yet, so "start" means "install, then boot". `startWhenDone` rather than
       // the row's `autoStart`, because the person pressing start has just said so.
       //

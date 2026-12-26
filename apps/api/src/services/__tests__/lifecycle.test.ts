@@ -352,9 +352,8 @@ describe('power actions', () => {
 
 describe('a server created without starting it', () => {
   it('installs and boots on the first start, rather than being stuck forever', async () => {
-    // `startOnCreate: false` leaves the row at `provisioning` with no image, no data
-    // directory and no container. Start is the only way out of it — reinstall refuses the
-    // status outright — so without this the row is unrecoverable and only delete works.
+    // Also support older provisioning rows that predate creation of a
+    // working directory before the first install.
     await seed({ status: 'provisioning' });
 
     await lifecycle.startServer(SERVER_ID, OWNER_ID);

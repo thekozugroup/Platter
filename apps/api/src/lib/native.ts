@@ -54,7 +54,10 @@ export async function runNative<T>(
         windowsHide: true,
       },
       (error, stdout) => {
-        if (error || inputError) reject(unavailable(error ?? inputError));
+        // The HTTP handler suppresses AbortError only for a disconnected
+        // client. Keep timeouts and genuine worker failures visible.
+        if (options.signal?.aborted && error?.name === 'AbortError') reject(error);
+        else if (error || inputError) reject(unavailable(error ?? inputError));
         else resolve(stdout);
       },
     );

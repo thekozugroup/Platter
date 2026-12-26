@@ -19,11 +19,13 @@ export interface RestoreInput extends ArchivePaths {
   truncate: boolean;
 }
 
+const archiveStatsSchema = statsSchema.extend({ checksum: z.string().regex(/^[a-f0-9]{64}$/) });
+
 export async function createServerArchive(input: ArchivePaths & { ignore: readonly string[] }) {
   return runNative(
     'platter-storage',
     [JSON.stringify({ op: 'backup', ...input })],
-    statsSchema.extend({ checksum: z.string().regex(/^[a-f0-9]{64}$/) }),
+    archiveStatsSchema,
     { timeoutMs: 0 },
   );
 }
@@ -122,8 +124,38 @@ export function listDirectory(
 export const withArchiveSlot = workerPool(
   2,
   32,
-  'Too many backup and restore jobs are pending. Try again later.',
+  'Too many archive, backup and restore jobs are pending. Try again later.',
 );
+
+export type FileArchive = { destination: string } & (
+  { op: 'compress'; paths: readonly string[] } | { op: 'extract'; archive: string }
+);
+
+// Publication can span several exclusive renames. Keep the server locked
+// until the worker exits, even if the browser closes during extraction.
+export async function runFileArchive(input: FileArchive & { root: string; maxBytes: number }) {
+  try {
+    return await runNative(
+      'platter-storage',
+      [JSON.stringify(input)],
+      input.op === 'compress' ? archiveStatsSchema : statsSchema,
+      { timeoutMs: 0 },
+    );
+  } catch (error) {
+    if (
+      input.op === 'extract' &&
+      error instanceof PlatterError &&
+      error.code === 'insufficient_resources'
+    ) {
+      throw new PlatterError(
+        'payload_too_large',
+        'The archive exceeds the extraction limits or the available disk space. Check the server disk allowance and free space.',
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
 
 /** No client abort or hard timeout across the atomic swap. Always wait for exit. */
 export async function restoreServerFiles(input: RestoreInput) {

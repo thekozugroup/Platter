@@ -280,6 +280,10 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         request.params.serverId,
         request.body.paths,
         request.body.destination,
+        {
+          maxTotalBytes: requireServer(request).diskMb * 1024 * 1024,
+          signal: clientAbortSignal(reply),
+        },
       );
       reply.code(201);
       return entry;
@@ -292,18 +296,16 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireServerAccess('files.write'),
       schema: {
         tags: ['files'],
-        summary: 'Extract a .tar/.tar.gz archive',
+        summary: 'Extract a .tar/.tar.gz archive without replacing existing files',
         params: serverIdParamSchema,
         body: extractArchiveRequestSchema,
         response: { 200: fileEntrySchema },
       },
     },
-    async (request) =>
+    async (request, reply) =>
       extractServerArchive(request.params.serverId, request.body.path, request.body.destination, {
-        // The server's own disk allowance is the budget. Without it a `files.write`
-        // collaborator can loop an archive that unpacks a thousand times over and fill the
-        // node for every server sharing it.
         maxTotalBytes: requireServer(request).diskMb * 1024 * 1024,
+        signal: clientAbortSignal(reply),
       }),
   );
 

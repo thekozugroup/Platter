@@ -1,3 +1,4 @@
+import { lstat, mkdir } from 'node:fs/promises';
 import type { Allocation, Node as NodeRow, Prisma } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import {
@@ -26,7 +27,9 @@ import {
   type UpdateServerRequest,
   type UserRole,
 } from '@platter/shared';
+import { config } from '../config.js';
 import { prisma } from '../db.js';
+import { serverDataDir } from '../lib/paths.js';
 import {
   alreadyExists,
   badRequest,
@@ -875,6 +878,9 @@ export async function createServer(
     throw badRequest('Modrinth pack settings require the Modrinth server type.');
   }
   const node = await selectNode(input.nodeId, limits);
+  // Files are available as soon as creation returns, even if the operator
+  // defers installation to prepare an existing world.
+  await (await getDriver(node.id)).assertDataMount();
 
   const allocations = await allocatePorts(node.id, input.ports, blueprint.ports);
 
@@ -923,6 +929,13 @@ export async function createServer(
         ALL_SERVER_PERMISSIONS,
         log,
       );
+      // Create only a fresh leaf after all fallible database work. Never
+      // silently adopt a pre-existing world or a link left at this ID.
+      await mkdir(config.serversDir, { recursive: true });
+      if (!(await lstat(config.serversDir)).isDirectory()) {
+        throw conflict('The server storage root must be a directory. Check the data mount.');
+      }
+      await mkdir(serverDataDir(serverId));
       if (input.startOnCreate) startInstall(serverId, log);
       return dto;
     } catch (error) {
