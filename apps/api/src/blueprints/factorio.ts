@@ -256,6 +256,7 @@ export const factorioBlueprint: BlueprintDefinition = {
     signal: 'SIGTERM',
     timeoutSeconds: 90,
   },
+  runAsEnv: { uid: 'PUID', gid: 'PGID' },
   dataPath: '/factorio',
   // `mods` is off: the flag drives Platter's mod browser, which resolves against the Minecraft
   // registries. Factorio mods go in `mods/` via the file editor and the toggle above.

@@ -516,6 +516,17 @@ describe('renderFileTemplates', () => {
 });
 
 describe('buildEnvironment', () => {
+  it('uses runtime image ownership knobs only where supported', () => {
+    for (const key of ['valheim', 'palworld', 'satisfactory', 'factorio', 'enshrouded']) {
+      const game = getBlueprint(key);
+      expect(game.runAsEnv).toEqual({ uid: 'PUID', gid: 'PGID' });
+      expect(game.variables.some((v) => ['PUID', 'PGID'].includes(v.key))).toBe(false);
+    }
+    expect(getBlueprint('minecraft-java').runAsEnv).toEqual({ uid: 'UID', gid: 'GID' });
+    // CS2 only has build arguments, not runtime ownership settings.
+    expect(getBlueprint('counter-strike-2').runAsEnv).toBeNull();
+  });
+
   it('sizes the Java heap below the container limit', () => {
     const minecraft = getBlueprint('minecraft-java');
     const { values } = validateVariables(minecraft, { EULA: 'true' });

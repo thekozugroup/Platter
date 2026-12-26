@@ -178,6 +178,7 @@ export const satisfactoryBlueprint: BlueprintDefinition = {
     signal: 'SIGTERM',
     timeoutSeconds: 120,
   },
+  runAsEnv: { uid: 'PUID', gid: 'PGID' },
   dataPath: '/config',
   features: { console: false, rcon: false, mods: false, worldUpload: true, playerList: false },
   docsUrl: 'https://github.com/wolveix/satisfactory-server',

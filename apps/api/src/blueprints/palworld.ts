@@ -204,6 +204,7 @@ export const palworldBlueprint: BlueprintDefinition = {
     signal: 'SIGTERM',
     timeoutSeconds: 90,
   },
+  runAsEnv: { uid: 'PUID', gid: 'PGID' },
   dataPath: '/palworld',
   features: { console: false, rcon: true, mods: false, worldUpload: true, playerList: true },
   docsUrl: 'https://palworld-server-docker.loef.dev/',

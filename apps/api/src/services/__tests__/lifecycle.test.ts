@@ -229,6 +229,31 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 
 describe('installServer', () => {
+  it('passes the panel identity to PUID images and never asks them to run as root', async () => {
+    await seed({ blueprintKey: 'palworld' });
+    const driver = await driverFor();
+    const recreate = vi.spyOn(driver, 'recreate');
+    vi.spyOn(driver, 'pullImage').mockResolvedValue(undefined);
+    if (!process.getuid || !process.getgid) {
+      await lifecycle.installServer(SERVER_ID);
+      expect(recreate.mock.calls[0]![0].env).not.toHaveProperty('PUID');
+      return;
+    }
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(1001);
+    const gid = vi.spyOn(process, 'getgid').mockReturnValue(1002);
+    try {
+      await lifecycle.installServer(SERVER_ID);
+      expect(recreate.mock.calls[0]![0].env).toMatchObject({ PUID: '1001', PGID: '1002' });
+      uid.mockReturnValue(0);
+      await lifecycle.installServer(SERVER_ID);
+      expect(recreate.mock.calls[1]![0].env).not.toHaveProperty('PUID');
+      expect(recreate.mock.calls[1]![0].env).not.toHaveProperty('PGID');
+    } finally {
+      uid.mockRestore();
+      gid.mockRestore();
+    }
+  });
+
   it('pulls, renders the blueprint files and leaves the server offline', async () => {
     await seed();
     await lifecycle.installServer(SERVER_ID);

@@ -420,17 +420,6 @@ function toPortBindings(allocations: readonly ServerAllocation[]): PortBinding[]
 }
 
 /**
- * Tells the game image to run as the user Platter runs as, where it knows how to ask.
- *
- * Platter and the game server now write the same directory, so ownership has to agree.
- * itzg's image chowns its data directory to `UID`/`GID` and drops to that user; left at its
- * default of 1000 it takes the shared tree from Platter's 1001, and every config edit,
- * mod install and backup then fails with EACCES on files the panel is showing.
- *
- * An explicit value in the server's own variables always wins — an operator who has set
- * this deliberately knows something Platter does not.
- */
-/**
  * The image this server should run, which is not always the blueprint's default.
  *
  * A choice baked into an image cannot be set with an environment variable, and the Java
@@ -447,6 +436,17 @@ function imageFor(blueprint: Blueprint, env: Record<string, string>): string {
   return choices.images[selected] ?? blueprint.image;
 }
 
+/**
+ * Tells the game image to run as the user Platter runs as, where it knows how to ask.
+ *
+ * Platter and the game server now write the same directory, so ownership has to agree.
+ * itzg's image chowns its data directory to `UID`/`GID` and drops to that user; left at its
+ * default of 1000 it takes the shared tree from Platter's 1001, and every config edit,
+ * mod install and backup then fails with EACCES on files the panel is showing.
+ *
+ * An explicit value in the server's own variables always wins — an operator who has set
+ * this deliberately knows something Platter does not.
+ */
 function withRunAsUser(env: Record<string, string>, blueprint: Blueprint): Record<string, string> {
   const names = blueprint.runAsEnv;
   if (!names) return env;
@@ -455,6 +455,9 @@ function withRunAsUser(env: Record<string, string>, blueprint: Blueprint): Recor
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;
   const gid = typeof process.getgid === 'function' ? process.getgid() : null;
   if (uid === null || gid === null) return env;
+  // The Palworld and Satisfactory launchers reject zero. Never request
+  // root from a PUID/PGID image when running the panel as root.
+  if (names.uid === 'PUID' && (uid === 0 || gid === 0)) return env;
 
   return {
     ...env,

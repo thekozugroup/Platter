@@ -188,6 +188,7 @@ export const valheimBlueprint: BlueprintDefinition = {
     timeoutSeconds: 120,
   },
   // Not /data: this image keeps worlds, lists and backups under /config.
+  runAsEnv: { uid: 'PUID', gid: 'PGID' },
   dataPath: '/config',
   // `mods` stays off even though Valheim is very moddable: the flag lights up Platter's mod
   // browser, which resolves against the Minecraft registries only. BepInEx is a toggle above.

@@ -145,6 +145,7 @@ export const enshroudedBlueprint: BlueprintDefinition = {
     signal: 'SIGTERM',
     timeoutSeconds: 90,
   },
+  runAsEnv: { uid: 'PUID', gid: 'PGID' },
   dataPath: '/opt/enshrouded',
   features: { console: false, rcon: false, mods: false, worldUpload: true, playerList: false },
   docsUrl: 'https://github.com/mornedhels/enshrouded-server',
