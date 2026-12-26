@@ -39,8 +39,13 @@ selection. It cannot guarantee the contents or safety of third-party code.
 - Each build must target one concrete Minecraft version and one supported loader
   (Fabric, Forge, NeoForge or Quilt). A listing that advertises multiple targets
   for the same file can be ambiguous about what the image will install.
-- Minecraft 26.1 and later releases require Java 25. Platter selects the matching
-  image when you pin those releases.
+- Platter matches Java to the pack's Minecraft version. The defaults are Java 8
+  through Minecraft 1.16, Java 16 for 1.17, Java 17 for 1.18 through 1.20.4,
+  Java 21 for 1.20.5 through 1.21, and Java 25 from 26.1. For releases that
+  allow a choice, follow the pack author's recommendation. Java 16 is no longer
+  receiving security updates.
+- Weekly snapshots such as `24w14a` lack a reliable Java mapping. The pack
+  picker supports numbered releases and their numbered `-pre` and `-rc` builds.
 - The selector lists up to 200 compatible builds. An exact version link can reach
   an older release beyond that list. If a release label matches more than one build,
   use its unique Modrinth version ID.
@@ -50,6 +55,8 @@ selection. It cannot guarantee the contents or safety of third-party code.
 1. Open the server's **Mods** tab and select **Check for pack updates**. Platter
    compares publication dates and recommends a newer stable release for the
    configured Minecraft version and loader. You can check while players are online.
+   For a particular build, open **Find a specific version** and enter its ID,
+   version number or Modrinth version link. **Recent versions** resets the list.
 2. Inspect the target release and its notes, especially for removed mods and
    world migrations. Record the previous pack version and its ID.
 3. Tell players, then stop the game. Select **Review update** or **Review change**.
@@ -99,12 +106,12 @@ Keep the original server and backups until you have verified the migration.
 All paths below are under `/api/v1`. The interactive API reference is served at
 `/docs`. Catalog reads require `server.create`. Server reads require `server.view`.
 
-| Method | Path                                               | Purpose                                                         |
-| ------ | -------------------------------------------------- | --------------------------------------------------------------- |
-| GET    | `/modpacks/modrinth?q=...&offset=0&limit=6`        | Search server-compatible projects.                              |
-| GET    | `/modpacks/modrinth/:project?requestedVersion=...` | Inspect a slug or project ID, optionally with an exact version. |
-| GET    | `/servers/:serverId/modpack/versions`              | Read compatible versions and the suggested stable update.       |
-| POST   | `/servers/:serverId/modpack/version`               | Stage a reviewed version on a stopped server.                   |
+| Method | Path                                                       | Purpose                                                         |
+| ------ | ---------------------------------------------------------- | --------------------------------------------------------------- |
+| GET    | `/modpacks/modrinth?q=...&offset=0&limit=6`                | Search server-compatible projects.                              |
+| GET    | `/modpacks/modrinth/:project?requestedVersion=...`         | Inspect a slug or project ID, optionally with an exact version. |
+| GET    | `/servers/:serverId/modpack/versions?requestedVersion=...` | Read compatible versions and the suggested stable update.       |
+| POST   | `/servers/:serverId/modpack/version`                       | Stage a reviewed version on a stopped server.                   |
 
 Staging requires a signed-in user session with `server.view`, `server.update` and
 `files.write`. It checks the expected previous version, current settings and actual

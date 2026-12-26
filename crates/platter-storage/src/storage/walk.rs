@@ -77,7 +77,7 @@ fn walk(
             continue;
         }
         let child = relative.join(OsStr::from_bytes(name.to_bytes()));
-        if !matches!(task, Task::PrepareCleanup) && stats.entries % 4096 == 0 {
+        if !matches!(task, Task::PrepareCleanup) && stats.entries.is_multiple_of(4096) {
             caller_connected()?;
         }
         if let Task::Backup(writer) = task
