@@ -394,6 +394,8 @@ export function CreateServerPage() {
     ? (steps.map((step) => blockerFor(step.key)).find((problem) => problem !== null) ?? null)
     : currentBlocker;
 
+  // A second activation can precede the pending render. Only retry after an error.
+  const creating = useRef(false);
   const create = useMutation({
     mutationFn: (input: {
       name: string;
@@ -434,6 +436,7 @@ export function CreateServerPage() {
       void navigate(`/servers/${created.id}${input.startOnCreate ? '' : '/files'}`);
     },
     onError: (error: unknown) => {
+      creating.current = false;
       const fields = error instanceof ApiError ? error.fieldErrors : {};
       setApiErrors(fields);
       setFormError(errorMessage(error));
@@ -456,7 +459,7 @@ export function CreateServerPage() {
   });
 
   function submit() {
-    if (create.isPending || !blueprintKey || !blueprint || !limits || !bounds) return;
+    if (creating.current || !blueprintKey || !blueprint || !limits || !bounds) return;
 
     const problems = steps
       .map((step) => blockerFor(step.key))
@@ -465,6 +468,7 @@ export function CreateServerPage() {
 
     setFormError(null);
     // The submitted variables include the type even though its own picker owns the step.
+    creating.current = true;
     create.mutate({
       name: name.trim(),
       description: description.trim(),
@@ -519,10 +523,7 @@ export function CreateServerPage() {
         <form
           className="flex flex-col gap-8"
           noValidate
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (isLastStep) submit();
-          }}
+          onSubmit={(event) => event.preventDefault()}
         >
           <Steps
             count={steps.length}
@@ -780,6 +781,8 @@ export function CreateServerPage() {
                 Back
               </Button>
 
+              {/* Require an explicit click or keyboard activation. Next reuses this button,
+                  so changing its type to submit can submit the form during the same click. */}
               {isLastStep ? (
                 <Button
                   {...(submitBlocker ? { 'aria-describedby': 'create-blocker' } : {})}
@@ -787,7 +790,7 @@ export function CreateServerPage() {
                   disabled={Boolean(submitBlocker) || !blueprint || !limits || create.isPending}
                   isLoading={create.isPending}
                   size="lg"
-                  type="submit"
+                  onClick={submit}
                 >
                   Create server
                 </Button>
