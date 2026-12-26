@@ -276,6 +276,7 @@ describe('Folder pages', () => {
       ).not.toHaveFocus();
       expect(post).not.toHaveBeenCalled();
       await user.keyboard('{Escape}');
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
       expect(post).not.toHaveBeenCalled();
       await user.click(actions);
       await user.click(await screen.findByRole('menuitem', { name: 'Extract…' }));
@@ -374,6 +375,7 @@ describe('Folder pages', () => {
     first.focus();
     await user.keyboard('{ArrowDown}');
     const menu = await screen.findByRole('menu');
+    await waitFor(() => expect(menu).toHaveFocus());
     expect(first).toHaveAttribute('aria-expanded', 'true');
     expect(first).toHaveAttribute('aria-controls', menu.id);
     expect(second).toHaveAttribute('aria-expanded', 'false');
@@ -384,9 +386,13 @@ describe('Folder pages', () => {
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
     expect(first).not.toHaveAttribute('aria-controls');
     await user.click(second);
-    expect(await screen.findByRole('menu')).toHaveAccessibleName('Actions for south.txt');
+    const reopened = await screen.findByRole('menu', { name: 'Actions for south.txt' });
+    // Ark mounts the menu before it transfers focus and installs the Escape handler.
+    await waitFor(() => expect(reopened).toHaveFocus());
     await user.keyboard('{Escape}');
     await waitFor(() => expect(second).toHaveFocus());
+    expect(second).toHaveAttribute('aria-expanded', 'false');
+    expect(second).not.toHaveAttribute('aria-controls');
   });
 
   it('dismisses a menu when its button leaves the viewport after a resize', async () => {
@@ -507,6 +513,7 @@ describe('Folder pages', () => {
     expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
     expect(within(dialog).getByRole('button', { name: /Replace file|Extract/ })).not.toHaveFocus();
     await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     expect(sent).toHaveLength(1);
     await user.click(replace);
     await user.click(

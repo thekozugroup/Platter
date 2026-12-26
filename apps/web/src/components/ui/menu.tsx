@@ -78,12 +78,15 @@ export const menuContentVariants = tv({
 });
 
 export const MenuContent = (props: MenuContentProps) => {
+  const { open } = useMenuContext();
   const { className, children, ...rest } = props;
 
   return (
     <Portal>
       <MenuPositioner>
+        {/* A queued arrow-key focus must not move into a menu during its exit animation. */}
         <ArkMenu.Content
+          inert={!open}
           className={cn(menuContentVariants(), className)}
           data-slot="menu-content"
           {...rest}
