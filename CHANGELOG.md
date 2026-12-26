@@ -18,7 +18,8 @@ change behaviour — the entry will say so.
 > **Bedrock operators** should [review the game port](docs/DEPLOYMENT.md#set-up-bedrock-networking)
 > before starting or restarting a server. `LATEST` now needs TCP and UDP
 > on the same number and an explicit IPv4 address. Older assignments stay
-> UDP-only until you enable TCP. Platter blocks incompatible launches.
+> UDP-only until you enable TCP. Platter blocks incompatible launches
+> and hides the player address until setup is complete.
 
 > [!WARNING]
 > Never forward RCON or the Palworld REST API to the internet. Check existing

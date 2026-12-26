@@ -1061,6 +1061,12 @@ suffixes and public-IP lookup placeholders are rejected. The address is
 shared with players and can appear in logs. Platter never looks it up
 through a public IP service.
 
+When a saved version needs a different port setup, Platter withholds
+the player address and explains the next step. **Stop** remains available
+on a running game. An incomplete setup blocks start, restart and
+reinstall. The API returns a `bedrockIssue` code and a null player
+address until the issue is resolved.
+
 To update a UDP-only server, sign in with permission to view the server,
 edit settings and change ports.
 
