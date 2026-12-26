@@ -1350,7 +1350,7 @@ export async function performPowerAction(
   }
 }
 
-function stopped(state: ContainerState): boolean {
+export function stopped(state: ContainerState): boolean {
   return (
     !state.running && !state.restarting && ['absent', 'created', 'exited'].includes(state.state)
   );

@@ -10,6 +10,7 @@ import {
   powerRequestSchema,
   serverSchema,
   serverDiagnosticsSchema,
+  worldVersionSchema,
   serverStatsSchema,
   serverSubuserSchema,
   serverModpackSchema,
@@ -25,6 +26,7 @@ import { forbidden, unauthenticated } from '../lib/errors.js';
 import { redactCommand } from '../lib/redact.js';
 import {
   assertRequestScope,
+  assertServerPermission,
   assertScope,
   effectiveServerPermissions,
   requireServer,
@@ -32,6 +34,7 @@ import {
   type ServerRecord,
 } from '../plugins/auth.js';
 import { proxiedIconUrl } from '../mods/icon-proxy.js';
+import { inspectWorldVersion } from '../services/world-version.js';
 import { getServerDiagnostics } from '../services/diagnostics.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
@@ -381,6 +384,32 @@ const serverRoutes: FastifyPluginAsync = async (fastify) => {
         metadata: { action, force },
       });
       return loadServerDto(server.id, await callerPermissions(request, server), request.log);
+    },
+  );
+
+  app.get(
+    '/:serverId/world-version',
+    {
+      preHandler: app.requireServerAccess('files.read'),
+      config: { rateLimit: { max: 12, timeWindow: '1 minute' } },
+      schema: {
+        tags: ['servers'],
+        summary:
+          'Check the last Minecraft Java version recorded by a stopped server’s primary save',
+        params: serverIdParamSchema,
+        querystring: z.strictObject({}),
+        response: { 200: worldVersionSchema },
+      },
+    },
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      await assertServerPermission(request, 'server.view');
+      return inspectWorldVersion(
+        requireServer(request),
+        request.auth,
+        request.log,
+        clientAbortSignal(reply),
+      );
     },
   );
 
