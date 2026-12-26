@@ -13,6 +13,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -22,7 +26,7 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (file) => readFileSync(file, 'utf8');
 
 async function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'platter-install-'));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'platter-install-'));
   const socket = join(root, 'docker.sock');
   const daemon = createServer();
   daemon.listen(socket);
@@ -36,6 +40,23 @@ async function fixture(t) {
   script('ss', 'exit 0');
   script('df', 'printf "Filesystem\\nfake 0 0 20000000\\n"');
   script('curl', 'echo "curl $*" >>"$TRACE"');
+  // Run the installer’s actual UID probe against isolated stand-ins. Never
+  // invoke the real Docker daemon or change any directory ownership here.
+  script(
+    'platter-storage',
+    `
+    cat >"$ROOT/storage-request"
+    [ "$FAIL" != storage ] || exit 1
+    echo '{"ok":true,"data":{"entries":0,"bytes":0}}'
+  `,
+  );
+  script(
+    'platter-modpacks',
+    `
+    cat >"$ROOT/modpack-request"
+    if [ "$FAIL" = modpacks ]; then echo '{"ok":false}'; else echo '{"ok":true,"data":{"hits":[]}}'; fi
+  `,
+  );
   script(
     'docker',
     `
@@ -45,10 +66,25 @@ async function fixture(t) {
       "container inspect"*) [ -n "$ACTIVE" ] && echo "$ACTIVE" ;;
       "info --format"*) echo "$SECURITY" ;;
       "build "*) [ "$FAIL" != build ] ;;
-      "run "*"--user 1001:1001"*) [ "$FAIL" != write ] ;;
+      "run "*"--user 1001:1001"*)
+        [ "$FAIL" != write ] || exit 1
+        while [ "$#" -gt 0 ] && [ "$1" != -ec ]; do shift; done
+        body=$(printf '%s' "$2" | sed "s|/app/target/release/|$ROOT/|g")
+        shift 2
+        exec sh -ec "$body" "$@" ;;
       "compose --env-file "*)
         test -z "$PLATTER_BIND$JWT_SECRET$PLATTER_DATA_DIR$PLATTER_IMAGE$DATABASE_URL" || exit 15
-        case "$*" in *" exec "*) [ "$FAIL" != socket ] ;; esac ;;
+        data=$(sed -n 's/^PLATTER_DATA_DIR=//p' .env)
+        case "$data" in "$ROOT"/*) ;; *) exit 16 ;; esac
+        case "$*" in
+          *" up "*)
+            [ "$FAIL" != startup ] || exit 1
+            if ! grep -q '^DATABASE_URL=' .env && [ ! -e "$data/platter.db" ]; then
+              echo "fixture" > "$data/platter.db"
+            fi ;;
+          *" exec "*"mktemp .platter-store."*) (cd "$data" && mktemp .platter-store.XXXXXXXXXXXX) ;;
+          *" exec "*) [ "$FAIL" != socket ] ;;
+        esac ;;
     esac
   `,
   );
@@ -61,7 +97,13 @@ async function fixture(t) {
       [join(repo, 'install.sh'), '--yes', '--public-host', 'play.example.org', ...args],
       {
         cwd: root,
-        env: { PATH: root + ':' + process.env.PATH, TRACE: trace, SOCKET: socket, ...extra },
+        env: {
+          PATH: root + ':' + process.env.PATH,
+          TRACE: trace,
+          SOCKET: socket,
+          ROOT: root,
+          ...extra,
+        },
         encoding: 'utf8',
         timeout: 10000,
       },
@@ -91,6 +133,15 @@ test('checkout build uses a local tag, private settings, UID probe and loopback 
   assert.ok(env.includes('PLATTER_DOCKER_SOCKET=' + f.socket));
   assert.ok(env.includes('DOCKER_GID=' + statSync(f.socket).gid));
   assert.doesNotMatch(result.output, /JWT_SECRET/);
+  assert.match(env, /^PLATTER_STORAGE_ID=\.platter-store\.[A-Za-z0-9]{12}$/m);
+  const storage = JSON.parse(read(join(f.root, 'storage-request')));
+  assert.equal(storage.op, 'usage');
+  assert.equal(dirname(storage.root), f.data);
+  assert.equal(existsSync(storage.root), false);
+  assert.deepEqual(JSON.parse(read(join(f.root, 'modpack-request'))), {
+    op: 'search',
+    response: { hits: [], total_hits: 0, offset: 0, limit: 1 },
+  });
   const changed = f.run(['--build', '--port', '9000'], {
     PLATTER_BIND: '0.0.0.0',
     PLATTER_IMAGE: 'other:latest',
@@ -196,6 +247,141 @@ test('the same container name cannot replace a different installation', async (t
   assert.equal(upgrade.status, 0, upgrade.output);
 });
 
+test('managed settings and the original storage identity are mandatory on upgrades', async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.run(['--build']).status, 0);
+  const env = read(f.env);
+  const missing = () => {
+    const result = f.run(['--build'], { ACTIVE: f.dir });
+    assert.equal(result.status, 1, result.output);
+    assert.doesNotMatch(result.log, / up |--user 0:0/);
+    assert.doesNotMatch(result.output, /Platter is running/);
+    return result;
+  };
+  unlinkSync(f.env);
+  assert.match(missing().output, /missing/);
+  writeFileSync(f.env, env.replace(/^PLATTER_DATA_DIR=.*$/m, ''));
+  renameSync(f.data, f.data + '-moved');
+  assert.match(missing().output, /Restore PLATTER_DATA_DIR/);
+  assert.equal(existsSync(f.data), false);
+  writeFileSync(f.env, env);
+  mkdirSync(f.data);
+  assert.match(missing().output, /Storage identity mismatch/);
+  writeFileSync(join(f.data, 'platter.db'), 'another install');
+  assert.match(missing().output, /Storage identity mismatch/);
+  renameSync(f.data, f.data + '-other');
+  renameSync(f.data + '-moved', f.data);
+  writeFileSync(join(f.data, 'platter.db'), '');
+  assert.match(missing().output, /missing or empty/);
+  assert.equal(read(f.env), env);
+});
+
+test('legacy managed storage is checked before adopting a marker and keeps existing settings', async (t) => {
+  const f = await fixture(t);
+  mkdirSync(f.data, { recursive: true });
+  const before = [
+    'JWT_SECRET=' + 's'.repeat(64),
+    'PLATTER_DATA_DIR=' + f.data,
+    'PLATTER_IMAGE=platter:local',
+    'PLATTER_PORT=9234',
+  ].join('\n');
+  writeFileSync(f.env, before);
+  writeFileSync(
+    join(f.dir, 'docker-compose.yml'),
+    '# Platter. Managed by install.sh — edit .env for configuration, not this file.\n',
+  );
+  const missing = f.run(['--build']);
+  assert.equal(missing.status, 1, missing.output);
+  assert.match(missing.output, /missing or empty/);
+  assert.equal(read(f.env), before);
+  writeFileSync(join(f.data, 'platter.db'), 'existing');
+  const adopted = f.run(['--build']);
+  assert.equal(adopted.status, 0, adopted.output);
+  assert.ok(read(f.env).startsWith(before));
+  assert.match(read(f.env), /^PLATTER_STORAGE_ID=/m);
+  assert.equal(read(join(f.data, 'platter.db')), 'existing');
+  assert.doesNotMatch(adopted.log, /--user 0:0/);
+});
+
+test('a failed first start can be retried without switching the secret or data path', async (t) => {
+  const f = await fixture(t);
+  const failed = f.run(['--build'], { FAIL: 'startup' });
+  assert.equal(failed.status, 1, failed.output);
+  assert.equal(existsSync(join(f.data, 'platter.db')), false);
+  const settings = read(f.env);
+  assert.doesNotMatch(settings, /^PLATTER_STORAGE_ID=/m);
+  const retry = f.run(['--build']);
+  assert.equal(retry.status, 0, retry.output);
+  assert.ok(read(f.env).startsWith(settings));
+  assert.match(read(f.env), /^PLATTER_STORAGE_ID=/m);
+  assert.doesNotMatch(retry.log, /--user 0:0/);
+});
+
+test('an existing custom database still requires a matching storage marker', async (t) => {
+  const f = await fixture(t);
+  mkdirSync(f.data, { recursive: true });
+  writeFileSync(
+    f.env,
+    [
+      'JWT_SECRET=' + 's'.repeat(64),
+      'PLATTER_DATA_DIR=' + f.data,
+      'PLATTER_IMAGE=platter:local',
+      'DATABASE_URL=file:' + f.data + '/custom.db',
+    ].join('\n'),
+  );
+  writeFileSync(join(f.data, 'custom.db'), 'existing');
+  writeFileSync(join(f.dir, 'docker-compose.yml'), '# Platter. Managed by install.sh\n');
+  for (let i = 0; i < 2; i++) {
+    const result = f.run(['--build']);
+    assert.equal(result.status, 0, result.output);
+    assert.equal(existsSync(join(f.data, 'platter.db')), false);
+  }
+  const id = read(f.env).match(/^PLATTER_STORAGE_ID=(.*)$/m)[1];
+  const marker = join(f.data, id);
+  unlinkSync(marker);
+  symlinkSync(join(f.data, 'custom.db'), marker);
+  const blocked = f.run(['--build']);
+  assert.equal(blocked.status, 1, blocked.output);
+  assert.match(blocked.output, /Storage identity mismatch/);
+  assert.equal(read(join(f.data, 'custom.db')), 'existing');
+});
+
+test('refuses mismatched sockets and linked data parents while allowing the same socket alias', async (t) => {
+  const f = await fixture(t);
+  const socket = join(f.root, 'other.sock');
+  const other = createServer();
+  other.listen(socket);
+  await once(other, 'listening');
+  t.after(() => other.close());
+  const mismatch = f.run(['--build'], { PLATTER_DOCKER_SOCKET: socket });
+  assert.equal(mismatch.status, 1, mismatch.output);
+  assert.match(mismatch.output, /differs from the active Docker endpoint/);
+  const alias = join(f.root, 'alias');
+  symlinkSync(f.root, alias);
+  const linked = f.run(['--build', '--data-dir', join(alias, 'hidden')]);
+  assert.equal(linked.status, 1, linked.output);
+  assert.match(linked.output, /symlink/);
+  assert.equal(existsSync(join(f.root, 'hidden')), false);
+  for (const result of [mismatch, linked])
+    assert.doesNotMatch(result.log, /docker build|docker pull|docker run/);
+  const accepted = f.run(['--build'], { PLATTER_DOCKER_SOCKET: join(alias, 'docker.sock') });
+  assert.equal(accepted.status, 0, accepted.output);
+});
+
+test('broken storage and modpack workers fail before starting Compose or configuring an install', async (t) => {
+  const f = await fixture(t);
+  for (const FAIL of ['storage', 'modpacks']) {
+    const result = f.run(['--build'], { FAIL });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /native workers/);
+    assert.doesNotMatch(result.log, / up /);
+    assert.equal(existsSync(f.env), false);
+    const probe = JSON.parse(read(join(f.root, 'storage-request')));
+    assert.equal(existsSync(probe.root), false);
+  }
+  assert.equal(f.run(['--build']).status, 0);
+});
+
 test('checkout and standalone templates resolve identical binds, image and database', async (t) => {
   if (spawnSync('docker', ['compose', 'version']).status !== 0)
     return t.skip('Compose CLI unavailable');
@@ -220,7 +406,11 @@ test('checkout and standalone templates resolve identical binds, image and datab
       {
         cwd: f.root,
         encoding: 'utf8',
-        env: { PATH: process.env.PATH, HOME: f.root },
+        env: {
+          PATH: process.env.PATH,
+          HOME: f.root,
+          DOCKER_HOST: 'unix://' + join(f.root, 'unused.sock'),
+        },
       },
     );
     assert.equal(parsed.status, 0, parsed.stderr);

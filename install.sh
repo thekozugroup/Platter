@@ -460,6 +460,14 @@ env_get() {
 
 env_has() { [ -f "$ENV_FILE" ] && grep -qE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$ENV_FILE"; }
 
+valid_storage_id() {
+  case "$1" in
+    *[!a-zA-Z0-9.-]*) return 1 ;;
+    .platter-store.????????????) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 env_append() {
   env_has "$1" && return 0
   printf '\n%s=%s\n' "$1" "$2" >>"$ENV_FILE"
@@ -494,6 +502,11 @@ if [ -e "$COMPOSE_FILE" ] && ! grep -q '^# Platter. Managed by install.sh' "$COM
 fi
 
 UPGRADE=no
+STORAGE_ID=''
+REQUIRE_DATABASE=no
+if [ -e "$COMPOSE_FILE" ] && [ ! -e "$ENV_FILE" ]; then
+  die "The managed install is missing $ENV_FILE." "Restore the original settings before upgrading."
+fi
 if [ -e "$ENV_FILE" ]; then
   [ -f "$ENV_FILE" ] && [ -r "$ENV_FILE" ] || die "Cannot read $ENV_FILE."
   UPGRADE=yes
@@ -501,11 +514,24 @@ if [ -e "$ENV_FILE" ]; then
   PLATTER_IMAGE=$(env_get PLATTER_IMAGE || echo "$PLATTER_IMAGE")
   PLATTER_BIND=$(env_get PLATTER_BIND || echo "$PLATTER_BIND")
   PLATTER_DOCKER_SOCKET=$(env_get PLATTER_DOCKER_SOCKET || echo "$PLATTER_DOCKER_SOCKET")
-  if env_has PLATTER_DATA_DIR; then
-    PLATTER_DATA_DIR=$(env_get PLATTER_DATA_DIR) || die "Set PLATTER_DATA_DIR in $ENV_FILE."
-    [ -d "$PLATTER_DATA_DIR" ] || die "The configured data directory is missing." \
-      "Check that the existing data is mounted at $PLATTER_DATA_DIR before upgrading."
+  PLATTER_DATA_DIR=$(env_get PLATTER_DATA_DIR) ||
+    die "Restore PLATTER_DATA_DIR in $ENV_FILE." "Upgrades never select a new data directory automatically."
+  [ -d "$PLATTER_DATA_DIR" ] || die "The configured data directory is missing." \
+    "Check that the existing data is mounted at $PLATTER_DATA_DIR before upgrading."
+  if env_has PLATTER_STORAGE_ID; then
+    STORAGE_ID=$(env_get PLATTER_STORAGE_ID || true)
+    valid_storage_id "$STORAGE_ID" || die "Restore the original PLATTER_STORAGE_ID in $ENV_FILE."
+    REQUIRE_DATABASE=yes
+  elif [ -f "$COMPOSE_FILE" ] && ! grep -q '^# Storage identity is recorded after readiness' "$COMPOSE_FILE"; then
+    # Older managed installs predate the marker. Recognise their default
+    # SQLite database before migrating. A first boot that has not reached
+    # readiness yet can still be retried.
+    REQUIRE_DATABASE=yes
   fi
+  case "$(env_get DATABASE_URL || true)" in
+    ''|"file:$PLATTER_DATA_DIR/platter.db"|'file:${PLATTER_DATA_DIR}/platter.db') ;;
+    *) REQUIRE_DATABASE=no ;; # A custom database may live outside the bind.
+  esac
   _secret=$(env_get JWT_SECRET || true)
   [ "${#_secret}" -ge 32 ] || die "Set JWT_SECRET in $ENV_FILE to at least 32 characters." \
     "Keep the original secret to preserve existing sessions."
@@ -543,7 +569,18 @@ case "$PLATTER_DATA_DIR" in
   /root|/root/*|/app|/app/*|/proc|/proc/*|/dev|/dev/*|/sys|/sys/*|/etc|/etc/*|/var/run|/var/run/*|/run/docker.sock)
     die "Choose a dedicated data directory accessible inside the container." "Example: --data-dir /srv/platter/data" ;;
 esac
-[ ! -L "$PLATTER_DATA_DIR" ] || die "Use the actual data directory instead of a symlink."
+# A final-component check misses links higher up the bind source. Walk
+# upwards without needing permission to enter a UID 1001-owned directory.
+_component=$PLATTER_DATA_DIR
+while [ -n "$_component" ]; do
+  if [ -L "$_component" ]; then
+    case "$(uname -s):$_component:$(readlink "$_component")" in
+      Darwin:/tmp:private/tmp|Darwin:/tmp:/private/tmp|Darwin:/var:private/var|Darwin:/var:/private/var) ;;
+      *) die "Use the actual data directory instead of a symlink at $_component." ;;
+    esac
+  fi
+  _component=${_component%/*}
+done
 case "$PLATTER_PUBLIC_HOST" in
   *[!a-zA-Z0-9._:-]*) die "Use a hostname or IP address for --public-host." ;;
 esac
@@ -575,6 +612,11 @@ esac
 validate_path "$PLATTER_DOCKER_SOCKET" PLATTER_DOCKER_SOCKET
 [ -S "$PLATTER_DOCKER_SOCKET" ] && [ -w "$PLATTER_DOCKER_SOCKET" ] ||
   die "Cannot access Docker socket $PLATTER_DOCKER_SOCKET." "Check PLATTER_DOCKER_SOCKET and group membership."
+# A socket alias is fine, but building on one daemon and handing the panel
+# another daemon would invalidate the installer's ownership and mount checks.
+[ "$PLATTER_DOCKER_SOCKET" -ef "${_endpoint#unix://}" ] ||
+  die "The configured Docker socket differs from the active Docker endpoint." \
+    "Select the matching Docker context or correct PLATTER_DOCKER_SOCKET."
 DOCKER_GID=$(env_get DOCKER_GID || detect_docker_gid) || die "Could not determine the Docker socket group."
 case "$DOCKER_GID" in
   ''|*[!0-9]*) die "Invalid Docker socket group. Check DOCKER_GID." ;;
@@ -650,15 +692,42 @@ if [ ! -d "$PLATTER_DATA_DIR" ]; then
 fi
 # Check the actual container path too. Even a writable directory can be
 # inaccessible below one of the image's private parent directories.
-data_probe "$PLATTER_DATA_DIR" --user 1001:1001 --group-add "$DOCKER_GID" "$PLATTER_IMAGE" -ec '
+_probe_script=$(cat <<'PROBE'
   cd "$1"
   for dir in . servers backups; do
+    [ ! -L "$dir" ] || exit 1
     [ ! -e "$dir" ] || { test -d "$dir" && test -r "$dir" && test -w "$dir" && test -x "$dir"; } || exit 1
   done
+  [ ! -L platter.db ] || exit 1
   [ ! -e platter.db ] || { test -f platter.db && test -r platter.db && test -w platter.db; } || exit 1
-  probe=$(mktemp .platter-write.XXXXXXXX)
-  rm "$probe"
-' sh "$PLATTER_DATA_DIR" || die "Container UID 1001 cannot use $PLATTER_DATA_DIR." \
+  if [ -n "$2" ] && { [ -L "$2" ] || [ ! -f "$2" ]; }; then
+    echo "Storage identity mismatch. Mount the original Platter data directory before upgrading." >&2
+    exit 1
+  fi
+  if [ "$3" = yes ] && [ ! -s platter.db ]; then
+    echo "The existing platter.db is missing or empty. Check the data mount before upgrading." >&2
+    exit 1
+  fi
+  # Run the actual binaries. File modes alone cannot catch missing runtime
+  # libraries, incompatible architectures or a broken worker protocol.
+  probe=$(mktemp -d .platter-write.XXXXXXXX)
+  trap 'rmdir "$probe"' EXIT
+  storage=$(printf '{"op":"usage","root":"%s/%s"}\n' "$1" "$probe" | /app/target/release/platter-storage)
+  packs=$(printf '%s\n' '{"op":"search","response":{"hits":[],"total_hits":0,"offset":0,"limit":1}}' | /app/target/release/platter-modpacks)
+  node -e '
+    const storage = JSON.parse(process.argv[1]), packs = JSON.parse(process.argv[2])
+    if (!storage.ok || storage.data.bytes !== 0 || storage.data.entries !== 0 ||
+        !packs.ok || !Array.isArray(packs.data.hits) || packs.data.hits.length !== 0) {
+      console.error("Unexpected response from a Platter native worker.")
+      process.exit(1)
+    }
+  ' "$storage" "$packs"
+PROBE
+)
+data_probe "$PLATTER_DATA_DIR" --user 1001:1001 --group-add "$DOCKER_GID" "$PLATTER_IMAGE" \
+  -ec "$_probe_script" sh "$PLATTER_DATA_DIR" "$STORAGE_ID" "$REQUIRE_DATABASE" ||
+  die "Container UID 1001 could not verify storage and native workers." \
+  "Check the existing mount at $PLATTER_DATA_DIR and use an image with both Platter workers." \
   "Grant container UID 1001 read/write access to this path, including any SQLite database, servers and backups." \
   "For rootless Docker, use its mapped UID. Existing data ownership was left untouched."
 
@@ -714,6 +783,7 @@ fi
 _tmp=$(mktemp "$DIR/.platter-compose.XXXXXXXX")
 cat >"$_tmp" <<'COMPOSE'
 # Platter. Managed by install.sh — edit .env for configuration.
+# Storage identity is recorded after readiness on the first successful start.
 services:
   platter:
     image: ${PLATTER_IMAGE:-platter:local}
@@ -816,6 +886,16 @@ fi
 # A green HTTP probe alone cannot prove the panel has permission to manage games.
 compose exec -T platter sh -ec 'test -S /var/run/docker.sock && test -w /var/run/docker.sock' ||
   die "Platter cannot access the Docker socket." "Check PLATTER_DOCKER_SOCKET and DOCKER_GID in $ENV_FILE."
+
+# The data root may only be readable by UID 1001. Tie this installation to
+# a private random marker created in the running panel's actual mount. The
+# marker travels with the data when an operator copies the entire directory.
+if [ -z "$STORAGE_ID" ]; then
+  STORAGE_ID=$(compose exec -T platter sh -ec 'cd "$DATA_DIR"; umask 077; mktemp .platter-store.XXXXXXXXXXXX') ||
+    die "Could not record the storage identity. Check permissions on $PLATTER_DATA_DIR."
+  valid_storage_id "$STORAGE_ID" || die "Could not read the storage identity from Platter."
+  env_append PLATTER_STORAGE_ID "$STORAGE_ID"
+fi
 
 say ''
 printf '%s  Platter is running.%s\n' "$GRN$B" "$R"
