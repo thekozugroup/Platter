@@ -1,3 +1,4 @@
+import type { Server } from '@platter/shared';
 import {
   expect,
   request as playwrightRequest,
@@ -105,9 +106,8 @@ export interface InstalledMod {
  * the UI: raising a proposal the way an MCP agent does, and guaranteeing a server is gone
  * even when the spec that created it failed half way.
  *
- * Assertions never come from here. Everything a spec claims about the product is claimed
- * about what a person can see on the screen; this is only how the world is arranged before
- * they look at it.
+ * A separate request can also verify things the screen cannot prove on its own,
+ * like whether a staged version has been persisted.
  */
 export class PlatterApi {
   private constructor(
@@ -163,6 +163,17 @@ export class PlatterApi {
     return ((await response.json()) as { id: string }).id;
   }
 
+  /** A separate authenticated request proves a staged pin reached storage. */
+  async server(serverId: string): Promise<Server> {
+    const response = await this.http.get(`/api/v1/servers/${serverId}`, {
+      headers: this.headers,
+    });
+    if (!response.ok()) {
+      throw new Error(`get server failed: ${response.status()} ${await response.text()}`);
+    }
+    return (await response.json()) as Server;
+  }
+
   /**
    * The host the primary allocation binds — `0.0.0.0` in every normal deployment.
    *
@@ -171,15 +182,7 @@ export class PlatterApi {
    * address in the record the screen was built from.
    */
   async primaryBindHost(serverId: string): Promise<string> {
-    const response = await this.http.get(`/api/v1/servers/${serverId}`, {
-      headers: this.headers,
-    });
-    if (!response.ok()) {
-      throw new Error(`get server failed: ${response.status()} ${await response.text()}`);
-    }
-    const body = (await response.json()) as {
-      allocations: Array<{ primary: boolean; hostIp: string }>;
-    };
+    const body = await this.server(serverId);
     const primary = body.allocations.find((allocation) => allocation.primary);
     if (!primary) throw new Error('server has no primary allocation');
     return primary.hostIp;

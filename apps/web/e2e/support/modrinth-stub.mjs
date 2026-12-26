@@ -1,7 +1,7 @@
 /**
- * A stand-in for api.modrinth.com, for the mod-proposal journey.
+ * A stand-in for api.modrinth.com, for the mod-proposal and modpack journeys.
  *
- * The proposal flow is the one place where Platter talks to a third party, and the e2e run
+ * These flows both talk to a third party, and the e2e run
  * has to be able to exercise it on a machine with no egress — the same promise the unit
  * suite makes ("no Docker daemon and no network"). So the API is pointed at this process
  * with `MODRINTH_BASE_URL` and it answers the five v2 endpoints the flow actually calls:
@@ -16,7 +16,7 @@
  * parses these with zod and normalises them, and that normalisation is part of what the
  * journey is testing. Serving Platter's own vocabulary here would skip it.
  *
- * The project is invented rather than copied from a real one. A fixture that claims to be
+ * All projects are invented. A fixture that claims to be
  * somebody's actual plugin, with their name and licence attached, is a fixture that ends up
  * quoted in a screenshot as though it were real.
  */
@@ -136,10 +136,70 @@ const searchHit = {
 
 const members = [{ role: 'Owner', user: { username: AUTHOR, name: AUTHOR } }];
 
-/** Matches the one fixture project by either id or slug, the way Modrinth's refs work. */
-function isOurProject(ref) {
-  const decoded = decodeURIComponent(ref).toLowerCase();
-  return decoded === PROJECT_ID.toLowerCase() || decoded === SLUG;
+const pack = {
+  id: 'PltrPack',
+  project_type: 'modpack',
+  slug: 'alpine-trails',
+  title: 'Alpine Trails',
+  description: 'Climb new peaks with rope bridges, climbing tools and mountain villages.',
+  body: 'A fixture for the modpack flow.',
+  downloads: 32480,
+  icon_url: null,
+  game_versions: ['26.1.1', '26.1.2'],
+  loaders: ['fabric', 'forge'],
+  client_side: 'required',
+  server_side: 'required',
+};
+
+function packBuild(id, number, day, loader, channel = 'release', games = ['26.1.1']) {
+  const filename = `alpine-trails-${number}.mrpack`;
+  return {
+    id,
+    project_id: pack.id,
+    name: `${pack.title} ${number}`,
+    version_number: number,
+    date_published: `2026-05-${day}T10:30:00Z`,
+    version_type: channel,
+    game_versions: games,
+    loaders: [loader],
+    files: [
+      {
+        filename,
+        url: `https://cdn.modrinth.com/data/${pack.id}/versions/${id}/${filename}`,
+        primary: true,
+        size: 528040,
+      },
+    ],
+  };
+}
+
+// Deliberately unsorted. The highest label, newest publication and newest stable release
+// all point to unsuitable builds for the original Fabric server.
+const packBuilds = [
+  packBuild('Trail100', '1.0.0', '01', 'fabric'),
+  packBuild('Trail200', '2.0.0', '23', 'forge'),
+  packBuild('Trail110', '1.1.0', '14', 'fabric'),
+  packBuild('Trail300', '3.0.0-beta', '28', 'fabric', 'beta'),
+  packBuild('Trail210', '2.1.0', '24', 'fabric', 'release', ['26.1.2']),
+];
+
+const packHit = {
+  project_id: pack.id,
+  project_type: pack.project_type,
+  slug: pack.slug,
+  title: pack.title,
+  description: pack.description,
+  icon_url: null,
+  downloads: pack.downloads,
+  server_side: pack.server_side,
+  client_side: pack.client_side,
+  versions: pack.game_versions,
+  author: AUTHOR,
+};
+
+function findProject(ref) {
+  const decoded = decodeURIComponent(ref);
+  return [project, pack].find((item) => decoded === item.id || decoded.toLowerCase() === item.slug);
 }
 
 function send(response, status, body) {
@@ -165,8 +225,12 @@ const server = createServer((request, response) => {
     const query = (url.searchParams.get('query') ?? '').toLowerCase();
     // Substring on the words a person would actually type. Everything else finds nothing,
     // which is itself a state the browser has to render.
+    const packs = url.searchParams.get('facets')?.includes('project_type:modpack');
+    const candidate = packs ? packHit : searchHit;
     const hit =
-      query === '' || TITLE.toLowerCase().includes(query) || SLUG.includes(query) ? [searchHit] : [];
+      candidate.title.toLowerCase().includes(query) || candidate.slug.includes(query)
+        ? [candidate]
+        : [];
     return send(response, 200, {
       hits: hit,
       offset: 0,
@@ -177,30 +241,31 @@ const server = createServer((request, response) => {
 
   const projectMembers = /^\/project\/([^/]+)\/members$/.exec(path);
   if (projectMembers) {
-    return isOurProject(projectMembers[1])
+    return findProject(projectMembers[1])
       ? send(response, 200, members)
       : send(response, 404, { error: 'not_found' });
   }
 
   const projectVersions = /^\/project\/([^/]+)\/version$/.exec(path);
   if (projectVersions) {
-    return isOurProject(projectVersions[1])
-      ? send(response, 200, [version])
+    const match = findProject(projectVersions[1]);
+    return match
+      ? send(response, 200, match === pack ? packBuilds : [version])
       : send(response, 404, { error: 'not_found' });
   }
 
   const projectDetail = /^\/project\/([^/]+)$/.exec(path);
   if (projectDetail) {
-    return isOurProject(projectDetail[1])
-      ? send(response, 200, project)
-      : send(response, 404, { error: 'not_found' });
+    const match = findProject(projectDetail[1]);
+    return match ? send(response, 200, match) : send(response, 404, { error: 'not_found' });
   }
 
   const versionDetail = /^\/version\/([^/]+)$/.exec(path);
   if (versionDetail) {
-    return decodeURIComponent(versionDetail[1]) === VERSION_ID
-      ? send(response, 200, version)
-      : send(response, 404, { error: 'not_found' });
+    const match = [version, ...packBuilds].find(
+      (build) => build.id === decodeURIComponent(versionDetail[1]),
+    );
+    return match ? send(response, 200, match) : send(response, 404, { error: 'not_found' });
   }
 
   send(response, 404, { error: 'not_found', path });

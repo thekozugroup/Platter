@@ -1,4 +1,5 @@
 import { expect, signIn, test } from './support/fixtures';
+import { exerciseModpack } from './support/modpack';
 
 /**
  * The same app on a 390px phone.
@@ -16,6 +17,15 @@ import { expect, signIn, test } from './support/fixtures';
  */
 
 test.describe('on a phone', () => {
+  test('a Modrinth pack opens from a version link and can be updated by touch', async ({
+    page,
+    platter,
+  }) => {
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+    await signIn(page);
+    await exerciseModpack(page, platter, true);
+  });
+
   test('the sidebar becomes a sheet, the bottom bar appears, and both navigate', async ({
     page,
   }) => {
