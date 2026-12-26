@@ -43,6 +43,13 @@ const target: User = {
   serverCount: 1,
 };
 const placeholder = 'example-fixture-input';
+// A nested alert can be visible before Ark moves pointer events from
+// the underlying form. Keep real clicks, including user-event's checks.
+async function activeDialog(role: 'dialog' | 'alertdialog') {
+  const dialog = await screen.findByRole(role);
+  await waitFor(() => expect(dialog.style.pointerEvents).toBe('auto'));
+  return within(dialog);
+}
 function setup(active = 1, row = owner) {
   const client = createQueryClient();
   client.setDefaultOptions({ queries: { retry: false } });
@@ -79,7 +86,7 @@ function setup(active = 1, row = owner) {
   async function edit(name: string) {
     const actions = await menu(name);
     await user.click(actions.getByRole('menuitem', { name: 'Edit account' }));
-    return within(await screen.findByRole('dialog'));
+    return activeDialog('dialog');
   }
   return { client, user, get, patch, post, router, menu, edit };
 }
@@ -134,7 +141,7 @@ describe('User administration', () => {
       'true',
     );
     await user.click(actions.getByRole('menuitem', { name: 'Edit account' }));
-    const form = within(await screen.findByRole('dialog'));
+    const form = await activeDialog('dialog');
     expect(form.getByRole('combobox')).toBeEnabled();
   });
   it('does not offer an administrator the ability to reset an owner password', async () => {
@@ -150,7 +157,7 @@ describe('User administration', () => {
     async (create) => {
       const { user, edit, post, patch, client, router } = setup(1, target);
       if (create) await user.click(screen.getByRole('button', { name: 'New user' }));
-      const form = create ? within(await screen.findByRole('dialog')) : await edit('Sample');
+      const form = create ? await activeDialog('dialog') : await edit('Sample');
       if (create) {
         set(form.getByLabelText('Display name'), 'Example');
         set(form.getByLabelText('Email'), 'new@example.test');
@@ -200,7 +207,7 @@ describe('User administration', () => {
     await act(async () => {
       await router.navigate(-1);
     });
-    const prompt = within(await screen.findByRole('alertdialog'));
+    const prompt = await activeDialog('alertdialog');
     await user.click(prompt.getByRole('button', { name: 'Keep editing' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     expect(field).toHaveValue(placeholder);
@@ -208,7 +215,7 @@ describe('User administration', () => {
       await router.navigate(-1);
     });
     await user.click(
-      within(await screen.findByRole('alertdialog')).getByRole('button', {
+      (await activeDialog('alertdialog')).getByRole('button', {
         name: 'Discard changes',
       }),
     );
@@ -218,7 +225,7 @@ describe('User administration', () => {
   it('warns about suspension and prevents duplicate action while waiting', async () => {
     const { user, menu, patch } = setup(1, target);
     await user.click((await menu('Sample')).getByRole('menuitem', { name: 'Suspend' }));
-    const prompt = within(await screen.findByRole('alertdialog'));
+    const prompt = await activeDialog('alertdialog');
     expect(prompt.getByRole('region', { name: 'Account access details' })).toHaveAttribute(
       'tabindex',
       '0',
