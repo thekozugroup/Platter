@@ -1,5 +1,14 @@
 import { useMutation, useQueryClient, type UseMutationResult } from '@tanstack/react-query';
-import { Fragment, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import {
+  Fragment,
+  useId,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -118,8 +127,8 @@ export const playerApi = {
 // ---------------------------------------------------------------------------------------
 
 export const ROSTER_UNAVAILABLE_TITLE: Record<RosterUnavailableReason, string> = {
-  not_supported: 'This game has no live player list',
-  not_enabled: 'RCON is switched off',
+  not_supported: 'RCON is not supported',
+  not_enabled: 'RCON is not configured',
   no_password: 'RCON has no password yet',
   offline: 'The server is not running',
   unreachable: 'Platter cannot reach RCON',
@@ -129,16 +138,14 @@ export const ROSTER_UNAVAILABLE_TITLE: Record<RosterUnavailableReason, string> =
 };
 
 export const ROSTER_UNAVAILABLE_FIX: Record<RosterUnavailableReason, string> = {
-  not_supported:
-    'This blueprint exposes no way to read who is playing, so everything below is what Platter recorded from the console.',
+  not_supported: 'This server does not support player management over RCON.',
   not_enabled:
-    'Turn on ENABLE_RCON in Settings and restart the server. Kicks, bans and the whitelist all travel over RCON.',
+    'Check “Enable RCON” in Settings and restart after changes. If it is already on, ask the host to check RCON.',
   no_password:
     'Platter generates one the first time a server starts, so starting it once usually fixes this. If it does not, set an RCON password in Settings and restart.',
   offline:
     'Start the server to manage players. Everything below is the history Platter already has.',
-  unreachable:
-    'Check the container is up and the RCON port is mapped. The console tab usually says why.',
+  unreachable: 'Check the server console for startup errors. The RCON port should stay private.',
   timeout: 'The server may be busy or mid-restart. Try again in a moment.',
   auth_failed:
     'The password Platter holds does not match the server’s. Update it in Settings and restart.',
@@ -421,7 +428,8 @@ export interface PlayerActionsProps {
   className?: string;
 }
 
-const ACTION_BUTTON = 'h-11 rounded-button px-4 text-subhead font-medium';
+const ACTION_BUTTON =
+  'h-auto min-h-11 max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal wrap-anywhere';
 
 export function PlayerActions({
   serverId,
@@ -441,8 +449,18 @@ export function PlayerActions({
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState('');
   const actions = buildActions(serverId, serverName, player, blockedReason);
+  const hintPrefix = useId();
+  const controls = useRef<HTMLDivElement>(null);
+  // The roster can change while a confirmation is open. A stale action
+  // must not resume when permission or RCON access returns.
+  const current = pending && actions.find((action) => action.id === pending.id && !action.blocked);
+  const stale = open && !current;
+  useEffect(() => {
+    if (stale) setOpen(false);
+  }, [stale]);
 
   function run(action: ActionSpec, withReason: string | null) {
+    if (action.blocked || command.isPending) return;
     command.mutate({
       id: `${action.id}:${player.name}`,
       done: action.done,
@@ -452,6 +470,7 @@ export function PlayerActions({
   }
 
   function start(action: ActionSpec) {
+    if (action.blocked || command.isPending) return;
     if (action.confirm) {
       setReason('');
       setPending(action);
@@ -462,9 +481,13 @@ export function PlayerActions({
   }
 
   const confirmDialog = (
-    <AlertDialog onOpenChange={(details) => setOpen(details.open)} open={open}>
+    <AlertDialog
+      onOpenChange={(details) => setOpen(details.open)}
+      open={open && !stale}
+      finalFocusEl={() => (!current ? controls.current : null)}
+    >
       {pending?.confirm ? (
-        <AlertDialogContent size="sm">
+        <AlertDialogContent size="sm" className="wrap-anywhere [--space:min(1.5rem,5vw)]">
           <AlertDialogHeader>
             <AlertDialogTitle className="font-sans text-title-3 font-semibold">
               {pending.confirm.title}
@@ -496,11 +519,12 @@ export function PlayerActions({
             <AlertDialogAction
               className={ACTION_BUTTON}
               onClick={() => {
-                const action = pending;
+                if (!current) return;
                 const trimmed = reason.trim();
                 setOpen(false);
-                run(action, trimmed.length > 0 ? trimmed : null);
+                run(current, trimmed.length > 0 ? trimmed : null);
               }}
+              disabled={!current || command.isPending}
               variant={pending.confirm.destructive ? 'destructive' : 'default'}
             >
               {pending.confirm.button}
@@ -513,7 +537,7 @@ export function PlayerActions({
 
   const buttons = actions.map((action) => {
     const busy = command.isPending && command.variables?.id === `${action.id}:${player.name}`;
-    const hintId = action.blocked ? `block-${action.id}-${slug(player.name)}` : undefined;
+    const hintId = action.blocked ? `${hintPrefix}-${action.id}` : undefined;
 
     const button = (
       <Button
@@ -560,7 +584,7 @@ export function PlayerActions({
     // own pointer events while the disabled button drops them — carries it as a tooltip.
     if (action.blocked) {
       return (
-        <span className="inline-flex" key={action.id} title={action.blocked}>
+        <span className="inline-flex max-w-full" key={action.id} title={action.blocked}>
           {button}
           <span className="sr-only" id={hintId}>
             {action.blocked}
@@ -578,21 +602,28 @@ export function PlayerActions({
         <Sheet>
           <SheetTrigger asChild>
             <Button className={cn(ACTION_BUTTON, className)} size="lg" variant="outline">
-              Manage
+              {blockedReason ? 'Command status' : 'Manage'}
               <span className="sr-only"> {player.name}</span>
             </Button>
           </SheetTrigger>
-          <SheetContent placement="bottom">
+          <SheetContent placement="bottom" className="wrap-anywhere [--space:min(1.5rem,5vw)]">
             <SheetHeader>
-              <SheetTitle className="font-sans text-title-3 font-semibold">
+              <SheetTitle className="pe-8 font-sans text-title-3 font-semibold">
                 {player.name}
               </SheetTitle>
+            </SheetHeader>
+            <SheetBody
+              role="region"
+              aria-label="Player commands"
+              tabIndex={0}
+              className="flex flex-col gap-3 pb-6 focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
+            >
               <SheetDescription>
                 {blockedReason ??
                   `Each of these sends a console command to ${serverName} and reports what it answered.`}
               </SheetDescription>
-            </SheetHeader>
-            <SheetBody className="flex flex-col gap-3 pb-6">{buttons}</SheetBody>
+              {buttons}
+            </SheetBody>
           </SheetContent>
         </Sheet>
         {confirmDialog}
@@ -602,12 +633,19 @@ export function PlayerActions({
 
   return (
     <>
-      <div className={cn('flex flex-wrap items-center gap-2', className)}>{buttons}</div>
+      <div
+        ref={controls}
+        role="group"
+        aria-label={`Commands for ${player.name}`}
+        tabIndex={-1}
+        className={cn(
+          'flex max-w-full flex-wrap items-center gap-2 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+          className,
+        )}
+      >
+        {buttons}
+      </div>
       {confirmDialog}
     </>
   );
-}
-
-function slug(value: string): string {
-  return value.replace(/\W+/g, '-').toLowerCase();
 }

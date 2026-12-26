@@ -10,7 +10,7 @@ import {
   rosterDetailFor,
 } from '@/components/players/player-actions';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { usePlayerRoster } from '@/hooks/use-players.js';
+import { usePlayerRoster, type PlayerRoster } from '@/hooks/use-players.js';
 import { SECTION_HEADING, useServerScope } from '@/pages/server/ServerLayout';
 
 /**
@@ -39,6 +39,36 @@ export function PlayersPage() {
   return <PlayerRosterView key={server.id} />;
 }
 
+function commandBlock(data: PlayerRoster | undefined, canModerate: boolean, running: boolean) {
+  if (!canModerate)
+    return {
+      title: 'You have read-only access',
+      reason: 'You need console write access to manage players.',
+    };
+  if (!data)
+    return { title: 'Checking player controls', reason: 'Waiting for the server to respond.' };
+  // Query reads names but cannot issue commands. Older responses did not tell
+  // us whether the RCON transport worked even when its list was unreadable.
+  if (
+    running &&
+    data.source === 'query' &&
+    data.actionsUnavailable === undefined &&
+    !data.unavailable
+  )
+    return {
+      title: 'RCON status unknown',
+      reason:
+        'This panel did not report whether RCON is available. Refresh after updating the panel.',
+    };
+  const code = !running
+    ? 'offline'
+    : data.source === 'query'
+      ? (data.actionsUnavailable ?? data.unavailable)
+      : data.unavailable;
+  if (code === null) return null;
+  return { title: ROSTER_UNAVAILABLE_TITLE[code], reason: blockedReasonFor(code) };
+}
+
 function PlayerRosterView() {
   const { server, status } = useServerScope();
   const serverId = server.id;
@@ -47,7 +77,10 @@ function PlayerRosterView() {
 
   // Polling only while it is running: a stopped server's roster cannot change, and a
   // request every ten seconds that always returns the same answer is just noise.
-  const roster = usePlayerRoster(serverId, { refetchInterval: isRunning ? 10_000 : false });
+  const roster = usePlayerRoster(serverId, {
+    running: isRunning,
+    refetchInterval: isRunning ? 10_000 : false,
+  });
 
   if (roster.isError) {
     return (
@@ -62,14 +95,9 @@ function PlayerRosterView() {
   }
 
   const data = roster.data;
-  const unavailable = data?.unavailable ?? null;
   const canModerate = server.permissions.includes('console.write');
-  const blockedReason = canModerate
-    ? blockedReasonFor(unavailable)
-    : 'You need console write access to manage players.';
   const players = data?.players ?? [];
   const onlineCount = data?.onlineCount ?? 0;
-  const upstreamDetail = rosterDetailFor(unavailable, data?.unavailableMessage);
 
   if (server.blueprintKey !== 'minecraft-java') {
     const sightingsOnly = server.blueprintKey === 'valheim';
@@ -109,6 +137,24 @@ function PlayerRosterView() {
     );
   }
 
+  const block = commandBlock(data, canModerate, isRunning);
+  const blockedReason = block?.reason ?? null;
+  const live = data && isRunning && data.source !== 'logs' ? data.source : null;
+  const listed = players.filter((p) => p.online).length;
+  const partial = live && (data?.namesComplete === false || listed !== onlineCount);
+  const unavailable = !data || live ? null : isRunning ? data.unavailable : 'offline';
+  const upstreamDetail = rosterDetailFor(unavailable, data?.unavailableMessage);
+  const occupancy = data?.maxPlayers
+    ? `${onlineCount} of ${data.maxPlayers} slots in use`
+    : formatCount(onlineCount, 'player online', 'players online');
+  const statusText = !data
+    ? 'Checking who is on…'
+    : !live
+      ? isRunning
+        ? `Estimated from logs · ${onlineCount} online`
+        : 'Live count unavailable'
+      : `${live === 'query' ? 'Query' : 'RCON'} · ${occupancy}`;
+
   return (
     <PageBody>
       <div className="flex flex-col gap-12 lg:gap-16">
@@ -123,13 +169,22 @@ function PlayerRosterView() {
               className="text-subhead text-label-secondary tabular"
               role="status"
             >
-              {roster.isPending
-                ? 'Checking who is on…'
-                : data?.maxPlayers
-                  ? `${onlineCount} of ${data.maxPlayers} slots in use`
-                  : formatCount(onlineCount, 'player online', 'players online')}
+              {statusText}
             </p>
           </div>
+
+          {partial && listed > 0 ? (
+            <p className="max-w-prose text-subhead text-label-secondary">
+              The server reported a count without a complete list. Some names may be missing or out
+              of date.
+            </p>
+          ) : null}
+          {live === 'query' && canModerate && block ? (
+            <Alert variant="warning">
+              <AlertTitle className="font-sans">Player commands unavailable</AlertTitle>
+              <AlertDescription>{block.reason}</AlertDescription>
+            </Alert>
+          ) : null}
 
           {unavailable ? (
             <Alert variant={unavailable === 'offline' ? 'info' : 'warning'}>
@@ -146,24 +201,27 @@ function PlayerRosterView() {
           <PlayerList
             blockedReason={blockedReason}
             canModerate={canModerate}
-            emptyDescription={
-              unavailable
-                ? 'Platter cannot read the live player list right now.'
-                : 'Share the connect address shown above to invite players.'
+            estimatedOnline={!live || !!partial}
+            emptyTitle={
+              !live
+                ? 'Player list unavailable'
+                : onlineCount > 0
+                  ? 'Player names unavailable'
+                  : 'Nobody is playing'
             }
-            emptyTitle={unavailable ? 'Player list unavailable' : 'Nobody is playing'}
+            emptyDescription={
+              !live
+                ? 'Platter cannot read the live player list right now.'
+                : onlineCount > 0
+                  ? 'The server reported players without their names.'
+                  : 'Share the connect address shown above to invite players.'
+            }
             isLoading={roster.isPending}
             players={players}
             scope="online"
             serverId={serverId}
             serverName={serverName}
           />
-
-          {data && data.source === 'logs' && !unavailable ? (
-            <p className="text-caption text-label-tertiary">
-              Built from the console log rather than a live query, so it can lag by a few seconds.
-            </p>
-          ) : null}
         </section>
 
         {/* ------------------------------------------------------------------- Everyone */}
@@ -181,7 +239,8 @@ function PlayerRosterView() {
           <PlayerList
             blockedReason={blockedReason}
             canModerate={canModerate}
-            emptyDescription="No players have joined yet. Players are listed on first connection and remain listed after leaving."
+            estimatedOnline={!live || !!partial}
+            emptyDescription="Platter lists players here once the server reports their names."
             emptyTitle="No players recorded"
             isLoading={roster.isPending}
             players={players}
@@ -200,20 +259,14 @@ function PlayerRosterView() {
             </h2>
             <p className="text-subhead text-label-secondary">
               {canModerate
-                ? 'Changes use console commands and need a running server.'
+                ? 'Changes require RCON on a running server.'
                 : 'You can see these lists. Ask the server owner for console write access to change them.'}
             </p>
           </div>
 
           <AccessLists
             blockedReason={blockedReason}
-            blockedTitle={
-              !canModerate
-                ? 'You have read-only access'
-                : unavailable === null
-                  ? null
-                  : ROSTER_UNAVAILABLE_TITLE[unavailable]
-            }
+            blockedTitle={block?.title ?? null}
             isLoading={roster.isPending}
             players={players}
             serverId={serverId}

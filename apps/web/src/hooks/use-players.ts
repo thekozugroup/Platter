@@ -41,6 +41,10 @@ export type RosterUnavailableReason =
 
 export interface PlayerRoster {
   source: 'rcon' | 'query' | 'logs';
+  /** An incomplete live read can leave previous log names in the roster. */
+  namesComplete?: boolean;
+  /** A Query response confirms visibility only. null means RCON also answered. */
+  actionsUnavailable?: RosterUnavailableReason | null;
   onlineCount: number;
   maxPlayers: number | null;
   unavailable: RosterUnavailableReason | null;
@@ -114,10 +118,12 @@ export interface UsePollingOptions {
  *  playing" is exactly the kind of thing that goes stale the moment nobody is watching it. */
 export function usePlayerRoster(
   serverId: string,
-  options: UsePollingOptions = {},
+  options: UsePollingOptions & { running?: boolean } = {},
 ): UseQueryResult<PlayerRoster> {
   return useQuery({
-    queryKey: playersKeys.roster(serverId),
+    // A stopped server needs an immediate historical read. Never revive an
+    // earlier session's moderation state while waiting for the first poll.
+    queryKey: [...playersKeys.roster(serverId), options.running],
     queryFn: ({ signal }) => api.get<PlayerRoster>(`/servers/${serverId}/players`, { signal }),
     gcTime: 0,
     refetchInterval: options.refetchInterval ?? 10_000,

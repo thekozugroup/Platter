@@ -492,6 +492,13 @@ operator, whitelist and ban flags. `rcon` and `query` indicate a live
 response. `logs` means Platter observed events in the console. A game
 that reports only sightings cannot supply reliable session lengths.
 
+Inspect `namesComplete` before using an online list. A live count can
+include players omitted from the reply or beyond the tool's 200-row cap.
+`truncated` also counts omitted offline history. When `source` is
+`query`, `actionsUnavailable` gives the RCON failure reason if known.
+Query itself cannot send a command. A moderator still needs the matching
+permission and an available RCON connection.
+
 `kick_player` is a nudge, not a ban — they can rejoin immediately. `ban_player` persists in the
 game's own ban list, survives restarts, and needs `confirm: true`; lifting it is a manual step.
 

@@ -128,6 +128,11 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- [Minecraft Query](docs/DEPLOYMENT.md#player-counts-without-rcon)
+  uses one UDP socket and checks each reply before reporting a live count.
+  The Players page flags incomplete lists and unavailable commands.
+  Late replies no longer overwrite newer history, and log messages quoting
+  a join or departure no longer change the roster.
 - Editing [server settings](docs/DEPLOYMENT.md#save-server-settings) in
   two tabs now stops a stale save and keeps your draft. Changing one
   resource limit preserves the others, including large disk allocations.

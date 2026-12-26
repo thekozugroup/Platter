@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useId, useState, type ReactNode } from 'react';
 import { EmptyState } from '@/components/common/empty-state';
 import { ErrorState } from '@/components/common/error-state';
 import {
@@ -55,7 +55,9 @@ import { cn } from '@/lib/utils';
  * "RCON has no password yet…" on one viewport.
  */
 
-const ACTION = 'h-11 rounded-button px-4 text-subhead font-medium';
+const ACTION =
+  'h-auto min-h-11 max-w-full rounded-button px-4 py-2 text-subhead font-medium whitespace-normal wrap-anywhere';
+const CARD = 'min-w-0 wrap-anywhere [--space:min(1.5rem,5vw)]';
 const CARD_TITLE = 'font-sans text-title-3 font-semibold';
 
 // ---------------------------------------------------------------------------------------
@@ -93,15 +95,16 @@ function AddByName({
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (disabledReason) return;
+        if (disabledReason || isPending) return;
         onSubmit(trimmed);
         setValue('');
       }}
     >
       <div className="flex flex-wrap items-end gap-3">
-        <Field className="min-w-0 max-w-xs flex-1">
+        <Field className="min-w-[min(100%,12rem)] max-w-xs flex-1">
           <FieldLabel>{label}</FieldLabel>
           <Input
+            disabled={!!blockedReason}
             autoComplete="off"
             className="h-11"
             maxLength={maxLength}
@@ -121,7 +124,7 @@ function AddByName({
           cards states the same sentence once, in full.
         */}
         {disabledReason ? (
-          <span className="inline-flex" title={disabledReason}>
+          <span className="inline-flex max-w-full" title={disabledReason}>
             <Button
               aria-describedby={hintId}
               className={ACTION}
@@ -177,13 +180,13 @@ function EntryList({
       {rows.map((row) => (
         <li className="flex flex-wrap items-center justify-between gap-3 py-3" key={row.key}>
           <div className="min-w-0">
-            <p className="truncate font-mono text-callout text-label">{row.primary}</p>
+            <p className="font-mono text-callout text-label wrap-anywhere">{row.primary}</p>
             {row.secondary ? (
               <p className="mt-0.5 text-caption text-label-tertiary">{row.secondary}</p>
             ) : null}
           </div>
           {blockedReason ? (
-            <span className="inline-flex" title={blockedReason}>
+            <span className="inline-flex max-w-full" title={blockedReason}>
               <Button
                 aria-describedby={`${row.key}-blocked`}
                 className={ACTION}
@@ -239,7 +242,7 @@ function WhitelistCard({
   const toggleBlocked = blockedReason ?? unknownStateReason;
 
   return (
-    <Card>
+    <Card className={CARD}>
       <CardHeader>
         <CardTitle asChild className={CARD_TITLE}>
           <h3>Whitelist</h3>
@@ -296,6 +299,8 @@ function WhitelistCard({
                   ids={{ label: labelId }}
                   title={toggleBlocked ?? undefined}
                   onCheckedChange={(details) =>
+                    !toggleBlocked &&
+                    !command.isPending &&
                     command.mutate({
                       id: `whitelist-enabled:${String(details.checked)}`,
                       done: details.checked ? 'Whitelist turned on' : 'Whitelist turned off',
@@ -392,16 +397,22 @@ function OperatorsCard({
   isLoading: boolean;
 }) {
   const command = usePlayerCommand(serverId);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [pendingName, setPendingName] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
 
   const operators = players.filter((player) => player.op);
+  useEffect(() => {
+    if (blockedReason) setOpen(false);
+  }, [blockedReason]);
 
   return (
-    <Card>
+    <Card className={CARD}>
       <CardHeader>
         <CardTitle asChild className={CARD_TITLE}>
-          <h3>Operators</h3>
+          <h3 ref={heading} tabIndex={-1}>
+            Operators
+          </h3>
         </CardTitle>
         <CardDescription>
           Operators can run any command on this server, including banning people and granting
@@ -456,9 +467,13 @@ function OperatorsCard({
         </p>
       </CardContent>
 
-      <AlertDialog onOpenChange={(details) => setOpen(details.open)} open={open}>
+      <AlertDialog
+        onOpenChange={(details) => setOpen(details.open)}
+        open={open && !blockedReason}
+        finalFocusEl={() => heading.current}
+      >
         {pendingName ? (
-          <AlertDialogContent size="sm">
+          <AlertDialogContent size="sm" className="wrap-anywhere [--space:min(1.5rem,5vw)]">
             <AlertDialogHeader>
               <AlertDialogTitle className="font-sans text-title-3 font-semibold">
                 Make {pendingName} an operator?
@@ -474,7 +489,9 @@ function OperatorsCard({
               <AlertDialogCancel className={ACTION}>Cancel</AlertDialogCancel>
               <AlertDialogAction
                 className={ACTION}
+                disabled={!!blockedReason || command.isPending}
                 onClick={() => {
+                  if (blockedReason || command.isPending) return;
                   const name = pendingName;
                   setOpen(false);
                   command.mutate({
@@ -510,7 +527,7 @@ function BansCard({ serverId, blockedReason }: { serverId: string; blockedReason
   const bans = useBans(serverId);
 
   return (
-    <Card>
+    <Card className={CARD}>
       <CardHeader>
         <CardTitle asChild className={CARD_TITLE}>
           <h3>Bans</h3>
@@ -648,7 +665,7 @@ export function AccessLists({
         Said once, here, rather than under each of the eleven controls it applies to. Every
         disabled control still carries it as a tooltip and as its accessible description.
       */}
-      {blockedReason ? (
+      {blockedReason && !isLoading ? (
         <Alert variant="warning">
           <AlertTitle className="font-sans">These lists cannot be changed right now</AlertTitle>
           <AlertDescription>
@@ -659,7 +676,7 @@ export function AccessLists({
         </Alert>
       ) : null}
 
-      <div className="grid gap-6 xl:grid-cols-2">
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         <WhitelistCard blockedReason={blockedReason} serverId={serverId} />
         <OperatorsCard
           blockedReason={blockedReason}

@@ -45,6 +45,7 @@ export interface PlayerListProps {
   blockedReason: string | null;
   canModerate?: boolean;
   sightingsOnly?: boolean;
+  estimatedOnline?: boolean;
   /** `online` narrows to players connected now; `all` is the whole roster. */
   scope: 'online' | 'all';
   /** A search box, worth it once a roster runs to dozens of names. */
@@ -62,6 +63,7 @@ export function PlayerList({
   blockedReason,
   canModerate = true,
   sightingsOnly = false,
+  estimatedOnline = false,
   scope,
   searchable = false,
   isLoading = false,
@@ -126,6 +128,7 @@ export function PlayerList({
             <PlayerRow
               blockedReason={blockedReason}
               canModerate={canModerate}
+              estimatedOnline={estimatedOnline}
               sightingsOnly={sightingsOnly}
               compact={compact}
               key={player.name}

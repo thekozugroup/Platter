@@ -831,6 +831,20 @@ binding. If another allocation occupies that private port, choose a free
 number in **Network** and start again. A running container keeps its old
 bindings until it is recreated.
 
+### Player counts without RCON
+
+On supported Minecraft Java servers, **Enable the query protocol** lets
+Platter read counts and player names when RCON is unavailable. Check
+the Query UDP allocation and the game host address if **Players** only
+shows an estimate from logs. The panel needs a route to that address.
+Inside a Compose bridge, `127.0.0.1` reaches the panel itself.
+
+Query has no password. Anyone who can reach its port may be able to see
+names and server details. Limit access to trusted clients. You can leave
+Query off and use [private RCON](#private-rcon-in-docker) instead.
+A live Query count can exceed the names shown. Player commands still need
+RCON and the appropriate server permissions.
+
 ### Private RCON in Docker
 
 For Minecraft Java on a local Docker socket, the Compose panel can run

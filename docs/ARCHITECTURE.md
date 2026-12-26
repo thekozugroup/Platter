@@ -1,7 +1,7 @@
 # Platter architecture
 
 Platter runs one API process and a browser application. Each game runs in its
-own container. Two Rust workers handle registry metadata and filesystem jobs.
+own container. Rust workers handle registry metadata, Minecraft Query and file operations.
 The API owns authorization, server state, scheduling and the Docker connection.
 
 ## 1. How a game starts
@@ -57,15 +57,16 @@ The [Cargo workspace](../Cargo.toml) uses Rust 2024. Its crates inherit
 `unsafe_code = "forbid"`. Dependencies and the game images have their own
 safety properties. The browser and API are TypeScript.
 
-Two workers accept individual jobs from the API. The [private RCON
+Three workers accept individual jobs from the API. The [private RCON
 helper](#console-delivery) streams bytes in a separate container.
 
 | Executable                                     | Responsibility                                                                                                                   |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | [platter-modpacks](../crates/platter-modpacks) | Validate Modrinth projects and versions, match exact pins, enforce Minecraft and loader constraints, select eligible updates     |
 | [platter-storage](../crates/platter-storage)   | Transfer, list and measure files, stream archive data, verify checksums, stage restores and detect retained recovery directories |
+| [platter-query](../crates/platter-query)       | Read Minecraft Java counts and player lists from the configured game address over UDP                                            |
 
-Both workers use [platter-zip](../crates/platter-zip) for bounded ZIP
+The modpack and storage workers use [platter-zip](../crates/platter-zip) for bounded ZIP
 directory lookups, local record checks and ZIP64 data descriptors. The
 file browser checks all entries before publishing. The pack comparison reads
 only the root index. It never unpacks the rest of the archive.
@@ -222,6 +223,29 @@ the request through the full properties parser. Both paths enforce the
 - Shutdown drains active jobs within the service's grace period. Startup
   reports interrupted jobs and retained recovery directories. Inspect both the
   current world and retained files before cleaning up or starting the server.
+
+### Minecraft Java player counts
+
+Platter asks RCON for the player list first. When that fails or the reply
+is unreadable, the [Query client](../apps/api/src/minecraft/query.ts) can
+ask the allocated UDP port. Status and monitoring use the basic Query
+packet. A player roster can request names. The API bounds the work to
+eight active jobs and sixteen waiting. A single deadline includes the
+queue, DNS lookup and both packets. A caller can cancel during DNS. The
+slot stays occupied until the lookup returns.
+
+The Rust worker receives one numeric address and a random session ID.
+A connected UDP socket keeps the client port stable across the challenge
+and status exchanges. It ignores replies from other peers and checks the
+session. A malformed or incomplete packet cannot prove a server is empty.
+Query is unauthenticated. Treat the results as observations.
+
+The [player tracker](../apps/api/src/services/players.ts) keeps up to
+500 recent players per server. A partial list can add names. Only a
+complete list can close sessions for absent players. A more recent log
+event takes precedence over a late reply. Stored sessions from an earlier
+game start no longer accumulate playtime. Games with only log sightings
+can miss arrivals and departures.
 
 ### Console delivery
 

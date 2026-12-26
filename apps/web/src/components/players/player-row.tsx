@@ -106,6 +106,7 @@ export interface PlayerRowProps {
   blockedReason: string | null;
   canModerate?: boolean;
   sightingsOnly?: boolean;
+  estimatedOnline?: boolean;
   /** Under 768px the actions move into a sheet instead of a cramped row. */
   compact: boolean;
   now?: number;
@@ -119,6 +120,7 @@ export function PlayerRow({
   blockedReason,
   canModerate = true,
   sightingsOnly = false,
+  estimatedOnline = false,
   compact,
   now = Date.now(),
   className,
@@ -136,14 +138,14 @@ export function PlayerRow({
     <li
       className={cn(
         'flex flex-col gap-4 py-4',
-        'md:flex-row md:items-center md:justify-between md:gap-6',
+        'md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-6',
         className,
       )}
     >
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-3">
         <PlayerAvatar name={player.name} />
 
-        <div className="min-w-0">
+        <div className="min-w-0 flex-auto basis-48 wrap-anywhere">
           <p className="flex flex-wrap items-center gap-2">
             <bdi className="max-w-full font-mono text-callout font-medium wrap-anywhere text-label">
               {player.name}
@@ -159,8 +161,12 @@ export function PlayerRow({
               colour; the word stays readable.
             */}
             {player.online && !sightingsOnly ? (
-              <StatusCapsule pulse tone="success">
-                Online
+              <StatusCapsule
+                className="h-auto min-h-6 max-w-full whitespace-normal"
+                pulse={!estimatedOnline}
+                tone={estimatedOnline ? 'neutral' : 'success'}
+              >
+                {estimatedOnline ? 'Possibly online' : 'Online'}
               </StatusCapsule>
             ) : null}
             {badges.map((badge) => (
@@ -186,7 +192,8 @@ export function PlayerRow({
               </>
             ) : (
               <>
-                {describePresence(player, now)} · {describeHistory(player)}
+                {player.online && estimatedOnline ? null : `${describePresence(player, now)} · `}
+                {describeHistory(player)}
               </>
             )}
           </p>
@@ -200,7 +207,7 @@ export function PlayerRow({
       {canModerate ? (
         <PlayerActions
           blockedReason={blockedReason}
-          className="md:shrink-0"
+          className="md:ms-auto"
           player={target}
           serverId={serverId}
           serverName={serverName}
