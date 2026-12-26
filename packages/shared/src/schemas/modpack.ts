@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isoDateSchema } from './common.js';
+import { idSchema, isoDateSchema } from './common.js';
 
 /** The image resolves an eight-character ID exactly. Other strings are version labels. */
 export const modpackVersionIdSchema = z.string().regex(/^[a-zA-Z0-9]{8}$/);
@@ -119,6 +119,39 @@ export const modpackUpdateSummarySchema = z.object({
   update: releaseSummary.nullable(),
 });
 export type ModpackUpdateSummary = z.infer<typeof modpackUpdateSummarySchema>;
+
+/** One page, one public Modrinth project. Servers are looked up afresh. */
+export const modpackUpdateBatchRequestSchema = z.strictObject({
+  serverIds: z
+    .array(idSchema)
+    .min(2)
+    .max(24)
+    .refine((ids) => new Set(ids).size === ids.length, 'Choose each server once.'),
+});
+
+const labels = modpackUpdateSummarySchema.shape;
+const batchItem = z.discriminatedUnion('status', [
+  z.object({
+    serverId: idSchema,
+    status: z.literal('ok'),
+    summary: z.object({ project: labels.project, current: releaseSummary, update: labels.update }),
+  }),
+  z.object({
+    serverId: idSchema,
+    status: z.literal('unknown'),
+    summary: z.object({ project: labels.project, current: z.null(), update: z.null() }),
+  }),
+  z.object({
+    serverId: idSchema,
+    status: z.enum(['unavailable', 'incompatible']),
+    summary: z.null(),
+  }),
+]);
+
+export const modpackUpdateBatchResponseSchema = z.object({
+  results: z.array(batchItem).min(2).max(24),
+});
+export type ModpackUpdateBatchResponse = z.infer<typeof modpackUpdateBatchResponseSchema>;
 
 export const pinModpackRequestSchema = z.strictObject({
   projectId: modpackProjectIdSchema,

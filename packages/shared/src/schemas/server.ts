@@ -117,6 +117,8 @@ export const serverSummarySchema = z.object({
   powerPermissions: z.array(z.enum(POWER_PERMISSIONS)).optional(),
   /** Fast local hint for the grid. Older installations omit it. No pack IDs or variables. */
   modpackSource: serverModpackSchema.shape.source.nullable().optional(),
+  /** Page-local position for packs sharing a project. Omitted for singletons. */
+  modpackGroup: z.number().int().min(0).max(99).optional(),
   /** The address a player types — same rule as `serverSchema.connectString`. */
   primaryAddress: z.string().nullable(),
   memoryMb: z.number().int(),

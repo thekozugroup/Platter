@@ -376,7 +376,11 @@ interface SummaryRow extends ServerRecord {
   allocations: Allocation[];
 }
 
-function toServerSummary(row: SummaryRow, connectString: string | undefined): ServerSummary {
+function toServerSummary(
+  row: SummaryRow,
+  connectString: string | undefined,
+  source: ServerSummary['modpackSource'],
+): ServerSummary {
   const primary = row.allocations.find((allocation) => allocation.primary) ?? row.allocations[0];
   return {
     id: row.id,
@@ -384,9 +388,7 @@ function toServerSummary(row: SummaryRow, connectString: string | undefined): Se
     blueprintKey: row.blueprintKey,
     status: presentStatus(row),
     nodeId: row.nodeId,
-    // Parse only Minecraft settings. No network calls or project names belong
-    // on a list request that also feeds the sidebar's polling loop.
-    modpackSource: row.blueprintKey === 'minecraft-java' ? (modpackFor(row)?.source ?? null) : null,
+    modpackSource: source ?? null,
     // The resolved connect string, never `hostIp` — that column is the bind address
     // (`0.0.0.0`), which is not something any player can dial. `publicHost:port` is the
     // fallback when no hostname resolves, which is what `connectString` already returns.
@@ -533,14 +535,25 @@ export async function listServers(
     })),
   );
 
+  // Local to this page. Never expose a project identifier, persist a
+  // fingerprint or call the registry while polling the server list.
+  const groups = new Map<string, { index: number; first: ServerSummary }>();
   return {
-    data: rows.map((row) => {
-      const summary = toServerSummary(row, connectStrings.get(row.id));
+    data: rows.map((row, index) => {
+      const pack = row.blueprintKey === 'minecraft-java' ? modpackFor(row) : null;
+      const summary = toServerSummary(row, connectStrings.get(row.id), pack?.source);
       if (!includePowerPermissions) return summary;
       const held =
         admin || row.ownerId === user.id
           ? SERVER_PERMISSIONS
           : parseServerPermissions(row.subusers?.[0]?.permissions ?? '[]', row.id);
+      if (pack?.source === 'modrinth' && held.includes('server.view')) {
+        const group = groups.get(pack.ref);
+        if (group) {
+          group.first.modpackGroup = group.index;
+          summary.modpackGroup = group.index;
+        } else groups.set(pack.ref, { index, first: summary });
+      }
       // All power routes also require server.view.
       summary.powerPermissions = held.includes('server.view')
         ? POWER_PERMISSIONS.filter((permission) => held.includes(permission))

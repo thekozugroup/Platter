@@ -7,6 +7,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   API_PREFIX,
+  modpackUpdateBatchResponseSchema,
   SERVER_PERMISSIONS,
   type ModpackDetail,
   type ModpackFileCheck,
@@ -376,6 +377,176 @@ describe('Modrinth release notes', () => {
       intervening: null,
     });
   });
+});
+
+describe('grouped Modrinth updates', () => {
+  const batch = (serverIds: string[], auth = headers) =>
+    app.inject({
+      method: 'POST',
+      url: API_PREFIX + '/modpacks/updates',
+      headers: auth,
+      payload: { serverIds },
+    });
+  async function group(overrides: Record<string, string>[]) {
+    const { id } = await configured();
+    const base = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const settings: Record<string, string> = JSON.parse(base.variables);
+    const clones = overrides.map((extra) => ({
+      ...base,
+      id: newId('srv'),
+      variables: JSON.stringify({ ...settings, ...extra }),
+    }));
+    await prisma.server.createMany({ data: clones });
+    return [base, ...clones];
+  }
+
+  it('compares 24 distinct pins in request order with one metadata pair and refreshes the next pass', async () => {
+    const choices = Array.from({ length: 23 }, (_, i) =>
+      version('Build' + String(i).padStart(3, '0'), '0.' + i, 1),
+    );
+    const page = await group(choices.map((item) => ({ MODRINTH_VERSION: item.id })));
+    const ids = page.map((server) => server.id).reverse();
+    const list = await app.inject({ url: servers, query: { perPage: 24 }, headers });
+    expect(list.statusCode).toBe(200);
+    const { data } = list.json<{ data: Array<{ modpackGroup?: number }> }>();
+    expect(data).toHaveLength(24);
+    expect(data.every((server) => server.modpackGroup === 0)).toBe(true);
+    expect(list.body).not.toMatch(/Pack1234|Older123|Sky Isles|keep-private|MODRINTH_VERSION/);
+    expect(requests).toHaveLength(0);
+    for (const update of [next, null]) {
+      rows = [old, ...choices, ...(update ? [update] : [])];
+      requests.length = 0;
+      const response = await batch(ids);
+      expect(response.statusCode, response.body.slice(0, 300)).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.body).not.toMatch(
+        /keep-private|RCON_PASSWORD|MODRINTH_VERSION|gameVersions|\\.mrpack/,
+      );
+      const { results } = modpackUpdateBatchResponseSchema.parse(response.json());
+      expect(results).toHaveLength(24);
+      expect(results).toMatchObject(
+        [old, ...choices].reverse().map((release, i) => ({
+          serverId: ids[i],
+          status: 'ok',
+          summary: {
+            project: { id: project.id, title: project.title },
+            current: { id: release.id },
+            update: update && { id: update.id },
+          },
+        })),
+      );
+      expect(requests.map(({ pathname, search }) => pathname + search).sort()).toEqual([
+        '/v2/project/Pack1234',
+        '/v2/project/Pack1234/version',
+      ]);
+    }
+  });
+
+  it('keeps unknown, incompatible, missing and inaccessible entries separate from successful results', async () => {
+    const page = await group([
+      { MODRINTH_VERSION: 'Gone1234' },
+      { MODRINTH_VERSION: incompatible.id },
+      { MODRINTH_VERSION: next.id },
+      { MODRINTH_VERSION: '1.0' },
+    ]);
+    const member = await createTestUser('member');
+    await prisma.serverSubuser.createMany({
+      data: page.map((s, i) => ({
+        id: newId('sub'),
+        serverId: s.id,
+        userId: member.id,
+        permissions: JSON.stringify([i === 3 ? 'console.read' : 'server.view']),
+      })),
+    });
+    const response = await batch([...page.map((s) => s.id), newId('srv')], authHeaders(member));
+    expect(response.statusCode).toBe(200);
+    expect(response.json().results).toMatchObject([
+      { status: 'ok', summary: { current: { id: old.id }, update: { id: next.id } } },
+      { status: 'unknown', summary: { current: null, update: null } },
+      { status: 'incompatible', summary: null },
+      { status: 'unavailable', summary: null },
+      { status: 'ok', summary: { current: { id: old.id } } },
+      { status: 'unavailable', summary: null },
+    ]);
+    expect(requests).toHaveLength(2);
+  });
+
+  it('rejects invalid groups, mixed projects and missing scope before contacting the registry', async () => {
+    const ids = (await group([{ MODRINTH_MODPACK: 'Other123' }])).map((row) => row.id);
+    for (const list of [
+      [],
+      [ids[0]!],
+      [ids[0]!, ids[0]!],
+      Array.from({ length: 25 }, () => newId('srv')),
+    ]) {
+      expect((await batch(list)).statusCode).toBe(422);
+    }
+    expect((await batch(ids)).statusCode).toBe(409);
+    expect((await batch(ids, await key(['console.read']))).statusCode).toBe(403);
+    const denied = await batch(ids, authHeaders(await createTestUser('member')));
+    expect(denied.json()).toEqual({
+      results: ids.map((serverId) => ({ serverId, status: 'unavailable', summary: null })),
+    });
+    expect(requests).toHaveLength(0);
+  });
+
+  it.each(['key', 'session', 'grant', 'pin'])(
+    'withholds stale results when a %s changes during a grouped check',
+    async (change) => {
+      const page = await group([{ MODRINTH_VERSION: next.id }]);
+      const ids = page.map((row) => row.id);
+      const member = await createTestUser('member');
+      await prisma.serverSubuser.createMany({
+        data: ids.map((serverId) => ({
+          id: newId('sub'),
+          serverId,
+          userId: member.id,
+          permissions: '["server.view"]',
+        })),
+      });
+      const auth = change === 'key' ? await key(['server.view']) : authHeaders(member);
+      vi.stubGlobal('fetch', async (url: string) => {
+        const reply = await fetchRegistry(url);
+        if (url.endsWith('/version')) {
+          switch (change) {
+            case 'key':
+              await prisma.apiKey.deleteMany({ where: { userId: owner.id } });
+              break;
+            case 'session':
+              await prisma.session.updateMany({
+                where: { userId: member.id },
+                data: { revokedAt: new Date() },
+              });
+              break;
+            case 'grant':
+              await prisma.serverSubuser.deleteMany({
+                where: { serverId: ids[0]!, userId: member.id },
+              });
+              break;
+            case 'pin':
+              await prisma.server.update({
+                where: { id: ids[0]! },
+                data: { variables: page[1]!.variables },
+              });
+              break;
+          }
+        }
+        return reply;
+      });
+      const response = await batch(ids, auth);
+      expect(requests).toHaveLength(2);
+      expect(response.body).not.toContain(old.id);
+      if (change === 'key' || change === 'session') {
+        expect(response.statusCode).toBe(401);
+        expect(response.body).not.toContain(project.title);
+      } else {
+        expect(response.json().results).toMatchObject([
+          { status: 'unavailable', summary: null },
+          { status: 'ok', summary: { current: { id: next.id }, update: null } },
+        ]);
+      }
+    },
+  );
 });
 
 describe('Modrinth update summaries', () => {

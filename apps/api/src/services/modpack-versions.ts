@@ -62,7 +62,10 @@ export async function resolveNewPack(
   );
 }
 
-function configuredPack(server: ServerRecord, log: FastifyBaseLogger) {
+export function configuredPack(
+  server: Pick<ServerRecord, 'id' | 'variables' | 'blueprintKey'>,
+  log: FastifyBaseLogger,
+) {
   const variables = parseServerVariables(server.variables, server.id, log);
   if (
     server.blueprintKey !== 'minecraft-java' ||

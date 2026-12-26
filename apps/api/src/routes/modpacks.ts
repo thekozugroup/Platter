@@ -14,6 +14,8 @@ import {
   modpackSearchQuerySchema,
   modpackSearchSchema,
   modpackUpdateSummarySchema,
+  modpackUpdateBatchRequestSchema,
+  modpackUpdateBatchResponseSchema,
   pinModpackRequestSchema,
   serverSchema,
 } from '@platter/shared';
@@ -21,6 +23,7 @@ import { forbidden } from '../lib/errors.js';
 import { inspectModpack, searchModpacks } from '../mods/modpack-catalog.js';
 import { assertServerPermission, requireServer } from '../plugins/auth.js';
 import { previewModpack } from '../mods/pack-comparison.js';
+import { checkPackBatch } from '../services/pack-batch.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
   changePackVersion,
@@ -120,6 +123,30 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
     },
   );
 
+  app.post(
+    '/modpacks/updates',
+    {
+      // Up to twelve distinct pairs per 24-server page, two pages per minute.
+      config: { rateLimit: { max: 24, timeWindow: '1 minute' } },
+      preHandler: app.requireScope('server.view'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Check several servers on the same Modrinth project with one catalog lookup',
+        body: modpackUpdateBatchRequestSchema,
+        response: { 200: modpackUpdateBatchResponseSchema },
+      },
+    },
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return checkPackBatch(
+        request.body.serverIds,
+        request.auth,
+        request.log,
+        clientAbortSignal(reply),
+      );
+    },
+  );
+
   // The server list needs two labels, not the full history of up to 200 releases.
   // Always resolve from the caller's permitted server, never a supplied project.
   app.get(
@@ -135,8 +162,15 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: modpackUpdateSummarySchema },
       },
     },
-    async (request, reply) =>
-      checkPackUpdate(requireServer(request), request.auth, request.log, clientAbortSignal(reply)),
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return checkPackUpdate(
+        requireServer(request),
+        request.auth,
+        request.log,
+        clientAbortSignal(reply),
+      );
+    },
   );
 
   app.get(

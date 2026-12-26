@@ -4,6 +4,7 @@ import {
   modpackProjectRefSchema,
   modpackSearchSchema,
   modpackVersionSchema,
+  modpackUpdateSummarySchema,
   modrinthPackSchema,
   type CheckModpackFilesRequest,
   type CompareModpackRequest,
@@ -106,12 +107,7 @@ export function searchModpacks(
   });
 }
 
-// Reuse one catalogue snapshot when verifying both sides of a comparison.
-async function loadProject(
-  selection: PackSelection,
-  signal: AbortSignal,
-  includeReleaseNotes = false,
-) {
+async function fetchProject(selection: PackSelection, signal: AbortSignal) {
   const project = modpackProjectRefSchema.safeParse(selection.projectRef);
   if (!project.success) throw badRequest('Choose a Modrinth pack ID or slug.');
   const path = `/project/${encodeURIComponent(project.data)}`;
@@ -120,13 +116,91 @@ async function loadProject(
     client.getBytes(path, null, 2 * MIB, signal),
     client.getBytes(`${path}/version`, null, 8 * MIB, signal),
   ]);
+  return { projectRef: project.data, metadata, versions };
+}
+
+const release = modpackVersionSchema.pick({ id: true, versionNumber: true }).strict();
+const groupedSchema = z
+  .object({
+    project: modpackUpdateSummarySchema.shape.project.strict(),
+    results: z
+      .array(
+        z.discriminatedUnion('status', [
+          z
+            .object({ status: z.literal('ok'), current: release, update: release.nullable() })
+            .strict(),
+          z.object({ status: z.literal('unknown'), current: z.null(), update: z.null() }).strict(),
+          z
+            .object({ status: z.literal('incompatible'), current: release, update: z.null() })
+            .strict(),
+        ]),
+      )
+      .min(1)
+      .max(24),
+  })
+  .strict();
+
+/** Load the current authorized selections *after* admission to the
+ * catalog pool. Only public release filters enter the worker. */
+export function inspectModpackUpdates<T extends PackSelection>(
+  select: (signal: AbortSignal) => Promise<T[]>,
+  signal: AbortSignal,
+) {
+  return withCatalog(signal, async (combined) => {
+    const items = await select(combined);
+    combined.throwIfAborted();
+    const first = items[0];
+    if (!first) return [];
+    if (items.length > 24 || items.some((item) => item.projectRef !== first.projectRef))
+      throw conflict(
+        'Check servers with the same Modrinth project together. Refresh the server list and try again.',
+      );
+    const { projectRef, metadata, versions } = await fetchProject(first, combined);
+    const controls = JSON.stringify({
+      op: 'updates',
+      projectRef,
+      checks: items.map(({ currentVersion, gameVersion, loader }) => ({
+        currentVersion,
+        gameVersion,
+        loader,
+      })),
+    });
+    const { project, results } = await runNative(
+      'platter-modpacks',
+      [controls.slice(0, -1), ',"project":', metadata, ',"versions":', versions, '}'],
+      groupedSchema,
+      { timeoutMs: 5_000, maxBuffer: 64 * 1024, signal: combined },
+    );
+    if (results.length !== items.length)
+      throw conflict('The registry returned an incomplete update report. Try again.');
+    return results.map((result, index) => {
+      const item = items[index]!;
+      const { current, update } = result;
+      if (
+        current &&
+        ((current.id !== item.currentVersion && current.versionNumber !== item.currentVersion) ||
+          current.id === update?.id)
+      )
+        throw conflict('Release details changed during the check. Try again.');
+      return { item, project, result };
+    });
+  });
+}
+
+// Reuse one catalogue snapshot when verifying both sides of a comparison.
+async function loadProject(
+  selection: PackSelection,
+  signal: AbortSignal,
+  includeReleaseNotes = false,
+) {
+  const { projectRef, metadata, versions } = await fetchProject(selection, signal);
   return function run<T>(schema: z.ZodType<T>, pin?: Pick<Selection, 'versionId' | 'legacy'>) {
     // Rust rejects duplicate or unknown control fields and borrows the two
     // raw JSON bodies without making intermediate JS objects.
     const controls = JSON.stringify({
       op: pin ? 'pin' : 'detail',
       ...(!pin && includeReleaseNotes && { includeReleaseNotes: true }),
-      projectRef: project.data,
+      projectRef,
       currentVersion: selection.currentVersion ?? null,
       requestedVersion: selection.requestedVersion ?? null,
       gameVersion: selection.gameVersion ?? null,
