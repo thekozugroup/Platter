@@ -1,3 +1,5 @@
+import { Readable } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -269,6 +271,64 @@ describe('file manager over HTTP', () => {
     const stale = await save('older', sha256);
     expect(stale.statusCode, stale.body).toBe(409);
     expect((await read()).json()).toMatchObject({ sha256: next.json().sha256, content: 'newer' });
+  });
+
+  it('escapes editor content and refuses to complete JSON when its source fails', async () => {
+    const owner = authHeaders(await createTestUser('owner'));
+    const created = await app.inject({
+      method: 'POST',
+      url: BASE + '/servers',
+      headers: owner,
+      payload: paperBody(),
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const url = BASE + '/servers/' + created.json().id + '/files/content';
+    const path = 'notes.txt';
+    const read = (headers = owner) => app.inject({ url, headers, query: { path } });
+    const content = '\uFEFF' + 'a'.repeat(65532) + '🎒\n\r\t\\"},"editable":false,"secret":"x';
+    const saved = await app.inject({
+      method: 'PUT',
+      url,
+      headers: owner,
+      payload: { path, content },
+    });
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect((await read(authHeaders(await createTestUser('member')))).statusCode).toBe(404);
+    const response = await read();
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['content-type']).toMatch(/^application\/json/);
+    expect(response.headers['content-security-policy']).toContain("default-src 'self'");
+    expect(response.json()).toEqual({
+      path,
+      content,
+      sizeBytes: Buffer.byteLength(content),
+      mimeType: 'text/plain',
+      sha256: saved.json().sha256,
+      truncated: false,
+      editable: true,
+    });
+
+    const bridge = await import('../../lib/file-stream.js');
+    const stream = Readable.from(
+      (async function* () {
+        yield Buffer.from('"unfinished"');
+        await setImmediate();
+        throw new Error('lost worker acknowledgement');
+      })(),
+    );
+    const failed = vi.spyOn(bridge, 'readNativeFile').mockResolvedValueOnce({
+      sizeBytes: 10,
+      bytes: 10,
+      stream,
+    });
+    try {
+      await expect(read()).rejects.toThrow();
+      expect(failed).toHaveBeenCalledTimes(1);
+      expect(stream.destroyed).toBe(true);
+    } finally {
+      failed.mockRestore();
+    }
+    expect((await read()).json().content).toBe(content);
   });
 
   it('archives only authorized files and reports conflicts without stopping the game', async () => {

@@ -3,6 +3,7 @@
 //! server's lifecycle lock with the game stopped throughout a restore.
 //!
 //!   {"op":"read","root":"/data/servers/srv_abc","path":"latest.log","maxBytes":8388608}
+//!   {"op":"editor","root":"/data/servers/srv_abc","path":"latest.log","maxBytes":8388608}
 //!   {"op":"write","root":"/data/servers/srv_abc","path":"server.properties",
 //!    "maxBytes":2147483648,"createOnly":false,"blueprint":true}
 //!   {"op":"mkdir","root":"/data/servers/srv_abc","path":"plugins"}
@@ -44,6 +45,9 @@
 //! Read returns a JSON line with data {sizeBytes,bytes}, then raw bytes from
 //! one pinned file. maxBytes=null requires an exact-length download. A numeric
 //! cap requests a preview, which may end early if a log is truncated.
+//! Editor reads at most 8 MiB before acknowledging {sizeBytes,bytes,sha256?}.
+//! bytes is the raw prefix read. Only complete UTF-8 without NUL gets a digest.
+//! A single JSON string follows, replacing malformed UTF-8 for display only.
 //! Write requires one compact JSON line followed by binary frames. Each is
 //! a big-endian u32 length and 1..=1048576 bytes. Only a zero length followed
 //! by EOF commits. Never send that marker on abort or a truncated multipart
@@ -159,6 +163,12 @@ enum Request {
         path: PathBuf,
         expected: storage::jar::Fingerprint,
     },
+    Editor {
+        root: PathBuf,
+        path: PathBuf,
+        #[serde(rename = "maxBytes")]
+        max_bytes: u64,
+    },
     Read {
         root: PathBuf,
         path: PathBuf,
@@ -263,6 +273,8 @@ enum Output {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Read(storage::stream::Download),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Editor(storage::stream::Editor),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Written(storage::stream::Written),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Edited(storage::list::Edited),
@@ -366,9 +378,11 @@ fn main() -> io::Result<()> {
     writeln!(output)?;
     output.flush()?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Ok(Output::Read(body)) = result {
-        // After the header, an I/O error must never append JSON to file contents.
-        body.send(&mut output)?;
+    // After the header, an I/O error must never append JSON to file contents.
+    match result {
+        Ok(Output::Read(body)) => body.send(&mut output)?,
+        Ok(Output::Editor(body)) => body.send(&mut output)?,
+        _ => {}
     }
     Ok(())
 }

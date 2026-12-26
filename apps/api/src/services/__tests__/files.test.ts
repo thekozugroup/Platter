@@ -17,9 +17,10 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
+import { json } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { create as tarCreate } from 'tar';
-import { LIMITS } from '@platter/shared';
+import { LIMITS, readFileResponseSchema } from '@platter/shared';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -43,6 +44,11 @@ const { withDataEdit, withRestoreGuard } = await import('../../lib/restore-guard
 const { parseProperties, writeServerProperties } = await import('../../minecraft/properties.js');
 
 const SERVER_ID = 'srv_test';
+
+async function readEditor(name: string) {
+  const response = await files.readServerFile(SERVER_ID, name);
+  return readFileResponseSchema.parse(await json(response));
+}
 
 function root(): string {
   return serverDataDir(SERVER_ID);
@@ -205,7 +211,7 @@ describe('native file transfers', () => {
       );
       for (const request of requests) request.stream.destroy();
     }
-    const last = await files.readServerFile(SERVER_ID, 'large');
+    const last = await readEditor('large');
     expect(last.content.length).toBe(data.length);
   });
 
@@ -213,7 +219,7 @@ describe('native file transfers', () => {
     const original = path.join(root(), 'settings');
     await writeFile(original, 'kept');
     await symlink('settings', path.join(root(), 'pointer'));
-    expect((await files.readServerFile(SERVER_ID, 'pointer')).content).toBe('kept');
+    expect((await readEditor('pointer')).content).toBe('kept');
     await expect(files.writeServerFile(SERVER_ID, 'pointer', 'changed')).rejects.toMatchObject({
       code: 'conflict',
     });
@@ -224,13 +230,13 @@ describe('native file transfers', () => {
 describe('path safety', () => {
   it('rejects a literal .. traversal even without the schema layer in front of it', async () => {
     await writeFile(path.join(path.dirname(root()), 'escape.txt'), 'nope');
-    await expect(files.readServerFile(SERVER_ID, '../escape.txt')).rejects.toMatchObject({
+    await expect(readEditor('../escape.txt')).rejects.toMatchObject({
       code: 'bad_request',
     });
   });
 
   it('rejects an absolute path rather than silently reinterpreting it as relative', async () => {
-    await expect(files.readServerFile(SERVER_ID, '/etc/passwd')).rejects.toMatchObject({
+    await expect(readEditor('/etc/passwd')).rejects.toMatchObject({
       code: 'bad_request',
     });
   });
@@ -240,7 +246,7 @@ describe('path safety', () => {
     await writeFile(secret, 'top secret');
     await symlink(secret, path.join(root(), 'link.txt'));
 
-    await expect(files.readServerFile(SERVER_ID, 'link.txt')).rejects.toMatchObject({
+    await expect(readEditor('link.txt')).rejects.toMatchObject({
       code: 'bad_request',
     });
   });
@@ -263,7 +269,7 @@ describe('path safety', () => {
     await writeFile(path.join(root(), 'real', 'target.txt'), 'inside');
     await symlink(path.join(root(), 'real', 'target.txt'), path.join(root(), 'alias.txt'));
 
-    const result = await files.readServerFile(SERVER_ID, 'alias.txt');
+    const result = await readEditor('alias.txt');
     expect(result.content).toBe('inside');
   });
 
@@ -303,7 +309,7 @@ describe('atomic write', () => {
 
     await expect(files.writeServerFileStream(SERVER_ID, 'config.txt', failing)).rejects.toThrow();
 
-    const after = await files.readServerFile(SERVER_ID, 'config.txt');
+    const after = await readEditor('config.txt');
     expect(after.content).toBe('ORIGINAL-CONTENT');
 
     const remaining = await readdir(root());
@@ -353,7 +359,7 @@ describe('listing and metadata', () => {
     const big = 'A'.repeat(8 * 1024 * 1024 + 100);
     await writeFile(path.join(root(), 'huge.log'), big);
 
-    const result = await files.readServerFile(SERVER_ID, 'huge.log');
+    const result = await readEditor('huge.log');
     expect(result.truncated).toBe(true);
     expect(result.editable).toBe(false);
     expect(result.sha256).toBeUndefined();
@@ -403,7 +409,7 @@ describe('directory pages', () => {
     await link(other, path.join(root(), 'linked'));
     const page = await files.listServerFiles(SERVER_ID, '', { limit: 20 });
     expect(page).toMatchObject({ entries: [], unavailable: 1, total: 0 });
-    await expect(files.readServerFile(SERVER_ID, 'linked')).rejects.toMatchObject({
+    await expect(readEditor('linked')).rejects.toMatchObject({
       code: 'bad_request',
     });
     await expect(files.getServerFileForDownload(SERVER_ID, 'linked')).rejects.toMatchObject({
@@ -444,7 +450,7 @@ describe('mutations', () => {
     expect(outcomes.find((result) => result.status === 'rejected')).toMatchObject({
       reason: { code: 'already_exists' },
     });
-    expect((await files.readServerFile(SERVER_ID, 'fresh.txt')).content).toBe(
+    expect((await readEditor('fresh.txt')).content).toBe(
       outcomes[0]!.status === 'fulfilled' ? 'first' : 'second',
     );
     expect(await readdir(root())).toEqual(['fresh.txt']);
@@ -493,7 +499,7 @@ describe('mutations', () => {
     await files.writeServerFile(SERVER_ID, 'a.txt', 'hi');
     const entry = await files.renameServerPath(SERVER_ID, 'a.txt', 'b.txt');
     expect(entry.path).toBe('b.txt');
-    await expect(files.readServerFile(SERVER_ID, 'a.txt')).rejects.toMatchObject({
+    await expect(readEditor('a.txt')).rejects.toMatchObject({
       code: 'not_found',
     });
   });
@@ -501,8 +507,8 @@ describe('mutations', () => {
   it('copies a file without disturbing the original', async () => {
     await files.writeServerFile(SERVER_ID, 'a.txt', 'hi');
     await files.copyServerPath(SERVER_ID, 'a.txt', 'copy.txt');
-    expect((await files.readServerFile(SERVER_ID, 'a.txt')).content).toBe('hi');
-    expect((await files.readServerFile(SERVER_ID, 'copy.txt')).content).toBe('hi');
+    expect((await readEditor('a.txt')).content).toBe('hi');
+    expect((await readEditor('copy.txt')).content).toBe('hi');
   });
 
   it('preflights an entire delete selection and copies within the server disk allowance', async () => {
@@ -733,7 +739,7 @@ describe('compress / extract', () => {
     await files.deleteServerPaths(SERVER_ID, ['world']);
     await files.extractServerArchive(SERVER_ID, 'backup.tar.gz', 'restored');
 
-    const restored = await files.readServerFile(SERVER_ID, 'restored/world/level.dat');
+    const restored = await readEditor('restored/world/level.dat');
     expect(restored.content).toBe('level-data');
   });
 
@@ -870,7 +876,7 @@ describe('text editor revisions', () => {
   it('round trips exact bytes including BOM, CRLF, Unicode and the empty file', async () => {
     const content = '\uFEFFfirst\r\n世界 🌎\r\n';
     await writeFile(path.join(root(), 'edit.txt'), content);
-    const snapshot = await files.readServerFile(SERVER_ID, 'edit.txt');
+    const snapshot = await readEditor('edit.txt');
     expect(snapshot).toMatchObject({
       content,
       sha256: digest(content),
@@ -879,7 +885,7 @@ describe('text editor revisions', () => {
     });
     const update = await save('', snapshot.sha256);
     expect(update.sha256).toBe(digest(''));
-    expect((await files.readServerFile(SERVER_ID, 'edit.txt')).sha256).toBe(update.sha256);
+    expect((await readEditor('edit.txt')).sha256).toBe(update.sha256);
     const next = await save('now edited', update.sha256);
     expect(next.sha256).toBe(digest('now edited'));
     expect(await readFile(path.join(root(), 'edit.txt'), 'utf8')).toBe('now edited');
@@ -921,7 +927,7 @@ describe('text editor revisions', () => {
     for (const invalid of [[0xff], [0], [0xe2, 0x82]]) {
       const bytes = Buffer.concat([Buffer.alloc(513, 65), Buffer.from(invalid)]);
       await writeFile(path.join(root(), 'edit.txt'), bytes);
-      const preview = await files.readServerFile(SERVER_ID, 'edit.txt');
+      const preview = await readEditor('edit.txt');
       expect(preview).toMatchObject({ editable: false, truncated: false });
       expect(preview.sha256).toBeUndefined();
       expect((await readFile(path.join(root(), 'edit.txt'))).equals(bytes)).toBe(true);
@@ -938,7 +944,7 @@ describe('text editor revisions', () => {
     expect((await lstat(path.join(root(), 'edit.txt'))).size).toBe(LIMITS.maxFileEditBytes);
     const input = exact + '!';
     await writeFile(path.join(root(), 'edit.txt'), input);
-    const read = await files.readServerFile(SERVER_ID, 'edit.txt');
+    const read = await readEditor('edit.txt');
     expect(read).toMatchObject({ editable: false, truncated: false, sha256: digest(input) });
   });
 
@@ -950,7 +956,7 @@ describe('text editor revisions', () => {
     ] as const) {
       const large = 'x'.repeat(limit + 1);
       await writeFile(path.join(root(), name), large);
-      const read = await files.readServerFile(SERVER_ID, name);
+      const read = await readEditor(name);
       expect(read).toMatchObject({ editable: false, truncated: false, sha256: digest(large) });
       await expect(
         files.writeServerFile(SERVER_ID, name, 'small', false, undefined, read.sha256),

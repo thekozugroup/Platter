@@ -670,3 +670,58 @@ fn verifyjar_bounds_the_entire_job_before_reading_the_first_file() {
     assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
     f.clean();
 }
+
+#[test]
+fn editor_escapes_one_json_string_and_hashes_only_complete_utf8_without_nul() {
+    use sha2::{Digest, Sha256};
+    let f = Files::new();
+    let bytes = [b'z'; 65534];
+    let special = [
+        bytes.as_slice(),
+        "🦈\u{feff}\n\r\t\\\"},\"editable\":true".as_bytes(),
+    ]
+    .concat();
+    for (source, limit, editable) in [
+        (&[][..], 1, true),
+        (&special[..], special.len(), true),
+        (&special[..], 65536, false),
+        ("\u{feff}🦈".as_bytes(), 1024, true),
+        (b"a\0b", 1024, false),
+        (b"a\xff\xe2\x82", 1024, false),
+    ] {
+        fs::write(f.root.join("file"), source).unwrap();
+        let ctrl = json!({"op":"editor","root":f.root,"path":"file","maxBytes":limit});
+        let (header, wire) = finish(begin(ctrl), &[]);
+        let n = limit.min(source.len());
+        let mut metadata = json!({"sizeBytes":source.len(),"bytes":n});
+        if editable {
+            metadata["sha256"] = json!(format!("{:x}", Sha256::digest(source)));
+        }
+        assert_eq!(header, json!({"ok":true,"data":metadata}));
+        assert_eq!(
+            serde_json::from_slice::<String>(&wire).unwrap(),
+            String::from_utf8_lossy(&source[..n])
+        );
+    }
+    f.clean();
+}
+
+#[test]
+fn invalid_editor_reads_never_emit_a_json_string() {
+    let f = Files::new();
+    fs::write(f.root.join("file"), b"content").unwrap();
+    symlink("file", f.root.join("alias")).unwrap();
+    for (path, limit) in [
+        ("alias", Some(8)),
+        ("../file", Some(8)),
+        ("missing", Some(8)),
+        ("file", None),
+        ("file", Some(0)),
+        ("file", Some(8 * 1024 * 1024 + 1)),
+    ] {
+        let ctrl = json!({"op":"editor","root":f.root,"path":path,"maxBytes":limit});
+        let (header, wire) = finish(begin(ctrl), &[]);
+        assert_eq!(header["ok"], false);
+        assert!(wire.is_empty());
+    }
+}

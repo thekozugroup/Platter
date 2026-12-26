@@ -68,6 +68,57 @@ pub(super) fn read(root: &Path, path: &Path, max_bytes: Option<u64>) -> Result<D
     })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Editor {
+    size_bytes: u64,
+    bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(skip)]
+    contents: Vec<u8>,
+}
+
+pub(super) fn editor(root: &Path, path: &Path, limit: u64) -> Result<Editor> {
+    let source = read(root, path, Some(limit))?;
+    let mut contents = Vec::with_capacity(source.bytes as usize);
+    source.file.take(source.bytes).read_to_end(&mut contents)?;
+    let bytes = contents.len();
+    let sha256 = (bytes as u64 == source.size_bytes
+        && !contents.contains(&0)
+        && std::str::from_utf8(&contents).is_ok())
+    .then(|| format!("{:x}", Sha256::digest(&contents)));
+    Ok(Editor {
+        size_bytes: source.size_bytes,
+        bytes,
+        sha256,
+        contents,
+    })
+}
+
+// Use serde_json's string escaping even for damaged text. Replacing invalid
+// sequences incrementally avoids allocating a second 24 MiB string per reader.
+impl std::fmt::Display for Editor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for chunk in self.contents.utf8_chunks() {
+            formatter.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                formatter.write_str("�")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Editor {
+    pub(crate) fn send(self, output: &mut impl Write) -> io::Result<()> {
+        use serde::Serializer;
+        let mut buffer = io::BufWriter::with_capacity(64 * 1024, output);
+        serde_json::Serializer::new(&mut buffer).collect_str(&self)?;
+        buffer.flush()
+    }
+}
+
 impl Download {
     pub(crate) fn send(self, output: &mut impl Write) -> io::Result<()> {
         let n = io::copy(&mut self.file.take(self.bytes), output)?;

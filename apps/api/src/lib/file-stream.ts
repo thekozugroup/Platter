@@ -20,6 +20,10 @@ const MAX_FRAME = 1024 * 1024;
 const IDLE_MS = 120_000;
 const COMMIT_MS = 300_000;
 const readSchema = z.object({
+  sha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   sizeBytes: z.number().int().nonnegative().safe(),
   bytes: z.number().int().nonnegative().safe(),
 });
@@ -135,7 +139,7 @@ export async function readNativeFile(
   path: string,
   maxBytes: number | null,
   signal?: AbortSignal,
-  purpose: 'download' | 'internal' = 'download',
+  purpose: 'download' | 'internal' | 'editor' = 'download',
 ) {
   const release = await (purpose === 'internal' ? internalReads : reads).acquire(signal);
   let job: Job;
@@ -148,15 +152,25 @@ export async function readNativeFile(
   void job.done.then(release);
   const { child, done, stop, progress } = job;
   try {
-    child.stdin.end(JSON.stringify({ op: 'read', root, path, maxBytes }) + '\n');
+    const editor = purpose === 'editor';
+    child.stdin.end(
+      JSON.stringify({ op: editor ? 'editor' : 'read', root, path, maxBytes }) + '\n',
+    );
     const chunks: AsyncIterableIterator<Buffer> = child.stdout[Symbol.asyncIterator]();
     const { data, rest } = await header(chunks, readSchema);
-    if (data.bytes !== Math.min(maxBytes ?? data.sizeBytes, data.sizeBytes))
+    const expected = Math.min(maxBytes ?? data.sizeBytes, data.sizeBytes);
+    if (
+      editor
+        ? data.bytes > expected || (data.sha256 && data.bytes !== data.sizeBytes)
+        : data.bytes !== expected
+    )
       throw nativeUnavailable();
     signal?.throwIfAborted();
 
     async function* body() {
-      let left = data.bytes;
+      // Any byte expands to at most one JSON Unicode escape, plus surrounding quotes.
+      const bound = editor ? 6 * data.bytes + 2 : data.bytes;
+      let left = bound;
       try {
         if (rest.length > left) throw nativeUnavailable();
         if (rest.length) {
@@ -172,6 +186,7 @@ export async function readNativeFile(
         // A log may shrink during a preview. Downloads promised Content-Length
         // and must fail rather than return a successful partial file.
         if (!(await done) || (maxBytes === null && left)) throw nativeUnavailable();
+        if (editor && bound - left < data.bytes + 2) throw nativeUnavailable();
       } finally {
         stop();
       }
@@ -180,7 +195,7 @@ export async function readNativeFile(
     const stream = Readable.from(body(), { objectMode: false });
     // An unopened generator has no finally block to run on destroy().
     stream.once('close', stop);
-    return { sizeBytes: data.sizeBytes, stream };
+    return { ...data, stream };
   } catch (error) {
     stop();
     await done;

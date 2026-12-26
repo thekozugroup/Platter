@@ -225,6 +225,11 @@ pub fn run(request: Request) -> Result<Output> {
         } => return edit::copy(&root, &from, &to, max_bytes).map(Output::Edited),
         Request::Delete { root, paths } => return edit::delete(&root, paths).map(Output::Deleted),
         Request::Write(_) => return Err(Error::REQUEST), // Missing frame separator.
+        Request::Editor {
+            root,
+            path,
+            max_bytes,
+        } => return stream::editor(&root, &path, max_bytes).map(Output::Editor),
         Request::Read {
             root,
             path,

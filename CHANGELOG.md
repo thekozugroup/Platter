@@ -82,6 +82,10 @@ change behaviour — the entry will say so.
 - Project Zomboid uses UDP 16262 inside the container for direct connections.
   Palworld, Valheim, Satisfactory, Enshrouded and Factorio use the panel's
   non-root user and group IDs for shared game storage when available.
+- The file editor streams large previews from Rust. Incomplete transfers fail
+  without presenting partial text as a successful read.
+- File selection actions stay above the phone navigation bar. Repeated input
+  while Compress is busy no longer creates multiple archives in that folder.
 - Force-stop cancels earlier queued starts, including restarts that were
   checking storage. A subsequent deliberate start can still proceed.
 - Keep the game's original working directory so relative launch scripts work.

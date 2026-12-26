@@ -146,6 +146,14 @@ the browser, so JavaScript only handles the grant and a small status receipt.
 The API streams the length and bytes from one open handle. The receipt
 indicates whether the stream started. The browser reports completion.
 
+For an editor read, the storage worker captures at most 8 MiB under the same
+file and directory checks as a download. It hashes complete, valid UTF-8
+without NUL bytes. It writes one escaped JSON string through a 64 KiB buffer.
+The API validates the metadata and streams that string with backpressure.
+It writes the final brace only after a successful worker exit, so an
+interrupted read cannot look like a complete JSON response. A truncated
+preview or text with replacement characters from invalid bytes is read-only.
+
 The editor submits the SHA-256 revision it originally read. A conditional
 save rechecks the bytes and the original file identity before publication.
 The browser keeps an unsaved draft until the operator explicitly reloads.

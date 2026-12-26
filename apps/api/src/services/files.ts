@@ -1,8 +1,7 @@
-import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { lstat, realpath as fsRealpath } from 'node:fs/promises';
 import path from 'node:path';
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import { readNativeFile, writeNativeFile, type Upload } from '../lib/file-stream.js';
 import {
   type FileArchive,
@@ -18,7 +17,7 @@ import {
   LIMITS,
   PlatterError,
   serverPathSchema,
-  type ReadFileResponse,
+  readFileResponseSchema,
   type FileEntry,
   type ListFilesQuery,
   type ListFilesResponse,
@@ -243,41 +242,48 @@ function revision(data: string | Buffer) {
   return createHash('sha256').update(data).digest('hex');
 }
 
+// The native encoder contributes exactly one quoted JSON string. Validate
+// the remaining fields with the same response schema used by Fastify.
+const fileMetadataSchema = readFileResponseSchema.omit({ content: true });
+
 export async function readServerFile(
   serverId: string,
   relPath: string,
   signal?: AbortSignal,
-): Promise<ReadFileResponse> {
+): Promise<Readable> {
   const resolved = await resolveServerPath(serverId, relPath);
-  const { sizeBytes, stream } = await readNativeFile(
+
+  const { sizeBytes, bytes, sha256, stream } = await readNativeFile(
     resolved.root,
     resolved.relative,
     MAX_READ_BYTES,
     signal,
+    'editor',
   );
-  const content = Buffer.alloc(Math.min(sizeBytes, MAX_READ_BYTES));
-  let read = 0;
-  for await (const chunk of stream) {
-    read += (chunk as Buffer).copy(content, read);
-  }
-  signal?.throwIfAborted();
-  const bytes = content.subarray(0, read);
-  const truncated = sizeBytes > read;
-  const text = !truncated && !bytes.includes(0) && isUtf8(bytes);
+  const truncated = sizeBytes > bytes;
+
   const name = path.basename(resolved.absolute);
-  return {
+  const metadata = fileMetadataSchema.parse({
     path: resolved.relative,
-    // Buffer.toString preserves a UTF-8 BOM. Never hash a lossy preview.
-    content: bytes.toString('utf8'),
     sizeBytes,
     truncated,
+    sha256,
     editable:
-      text &&
+      !!sha256 &&
       sizeBytes <= editLimit(resolved.relative) &&
       !Object.hasOwn(BINARY_EXTENSIONS, extensionOf(name)),
-    ...(text ? { sha256: revision(bytes) } : {}),
     mimeType: mimeTypeOf(name, 'file'),
-  };
+  });
+  async function* response() {
+    yield Buffer.from(JSON.stringify(metadata).slice(0, -1) + ',"content":');
+    // EOF also checks the worker exit status. Never finish the JSON
+    // object on an interrupted transfer, even if the last quote arrived.
+    yield* stream;
+    yield Buffer.from('}');
+  }
+  const body = Readable.from(response(), { objectMode: false });
+  body.once('close', () => stream.destroy());
+  return body;
 }
 
 export interface DownloadableFile {

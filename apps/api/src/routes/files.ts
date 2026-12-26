@@ -1,6 +1,6 @@
 import path from 'node:path';
 import fastifyMultipart from '@fastify/multipart';
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
@@ -107,8 +107,16 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: readFileResponseSchema },
       },
     },
-    async (request, reply) =>
-      readServerFile(request.params.serverId, request.query.path, clientAbortSignal(reply)),
+    async (request, reply) => {
+      const file = await readServerFile(
+        request.params.serverId,
+        request.query.path,
+        clientAbortSignal(reply),
+      );
+      const response: FastifyReply = reply;
+      response.type('application/json; charset=utf-8').send(file);
+      return reply;
+    },
   );
 
   app.get(
