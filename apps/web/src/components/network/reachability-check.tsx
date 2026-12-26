@@ -105,9 +105,12 @@ export function ReachabilityCheck({ serverId, allocations, className }: Reachabi
   const [portName, setPortName] = useState(primary?.name ?? '');
   const query = useReachabilityCheck(serverId, portName === '' ? undefined : portName);
 
-  const result = query.data;
-  const verdict = result ? describeReachability(result) : null;
   const selected = allocations.find((allocation) => allocation.name === portName) ?? primary;
+  const result =
+    selected && query.data?.port === selected.hostPort && query.data.protocol === selected.protocol
+      ? query.data
+      : undefined;
+  const verdict = result ? describeReachability(result) : null;
 
   if (allocations.length === 0) {
     return (

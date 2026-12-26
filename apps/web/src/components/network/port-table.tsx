@@ -1,5 +1,5 @@
-import { useId, useState } from 'react';
-import { LIMITS, type ServerAllocation } from '@platter/shared';
+import { useId, useRef, useState } from 'react';
+import { LIMITS, type Server, type ServerAllocation } from '@platter/shared';
 import { describeReachability } from '@/components/network/reachability-check';
 import { ErrorState } from '@/components/common/error-state';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -57,7 +57,15 @@ interface PortPurpose {
 const PURPOSE: Record<string, PortPurpose> = {
   game: {
     label: 'Game',
-    hint: 'The port players connect to. Must be reachable from outside.',
+    hint: 'The port players use to join.',
+  },
+  api: {
+    label: 'Server API',
+    hint: 'Uses the game port number over TCP for server management.',
+  },
+  messaging: {
+    label: 'Reliable messaging',
+    hint: 'Player connections also need this separate TCP port.',
   },
   rcon: {
     label: 'RCON',
@@ -111,7 +119,10 @@ function ReachabilityCell({
   allocation: ServerAllocation;
 }) {
   const query = useReachabilityCheck(serverId, allocation.name);
-  const verdict = query.data ? describeReachability(query.data) : null;
+  const verdict =
+    query.data?.port === allocation.hostPort && query.data.protocol === allocation.protocol
+      ? describeReachability(query.data)
+      : null;
 
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -154,12 +165,45 @@ function ReachabilityCell({
 
 // ---------------------------------------------------------------------------------------
 
+type PortServer = Pick<Server, 'id' | 'status' | 'blueprintKey' | 'permissions'>;
+
 export interface PortTableProps {
-  serverId: string;
+  server: PortServer;
   className?: string;
 }
 
-export function PortTable({ serverId, className }: PortTableProps) {
+export function PortTable({ server, className }: PortTableProps) {
+  const satisfactory = server.blueprintKey === 'satisfactory';
+  const isStopped = ['offline', 'provisioning', 'install_failed', 'crashed'].includes(
+    server.status,
+  );
+  const canChange =
+    server.permissions.includes('settings.write') &&
+    server.status !== 'deleting' &&
+    server.status !== 'suspended' &&
+    (!satisfactory || isStopped);
+  return (
+    <PortRows
+      canChange={canChange}
+      className={className}
+      key={server.id + ':' + canChange}
+      satisfactory={satisfactory}
+      serverId={server.id}
+    />
+  );
+}
+
+function PortRows({
+  serverId,
+  className,
+  canChange,
+  satisfactory,
+}: {
+  serverId: string;
+  className: string | undefined;
+  canChange: boolean;
+  satisfactory: boolean;
+}) {
   const query = useServerAllocations(serverId);
   const { advanced } = useAdvancedMode();
   const isWide = useMediaQuery('(min-width: 768px)');
@@ -193,19 +237,15 @@ export function PortTable({ serverId, className }: PortTableProps) {
 
   const all = query.data.data;
 
-  /*
-   * Easy mode shows the one port that matters: the one a player types and the one that goes
-   * in a router forward. The rest are RCON and Query — internal plumbing Platter manages
-   * itself, which the table invited every user to change, and which the page's own copy
-   * says never to expose.
-   *
-   * Anything unreachable or already moved off its allocation is shown regardless. A hidden
-   * row is only acceptable while there is nothing to decide about it.
-   */
+  // Satisfactory players need both transports and a separate messaging port.
+  const game = satisfactory ? all.find((row) => row.name === 'game') : undefined;
+  const api = satisfactory ? all.find((row) => row.name === 'api') : undefined;
+  const split = game && api && game.hostPort !== api.hostPort;
+  const paired = editing?.name === 'game' ? api : editing?.name === 'api' ? game : undefined;
   const notable = all.filter(
     (allocation) => allocation.primary || allocation.hostPort !== allocation.containerPort,
   );
-  const allocations = advanced || notable.length === 0 ? all : notable;
+  const allocations = satisfactory || advanced || notable.length === 0 ? all : notable;
   const hiddenCount = all.length - allocations.length;
 
   if (allocations.length === 0) {
@@ -218,6 +258,28 @@ export function PortTable({ serverId, className }: PortTableProps) {
 
   return (
     <div className={cn('flex flex-col gap-4', className)}>
+      {satisfactory && (!game || !api) ? (
+        <Alert variant="warning">
+          <AlertTitle>Missing game or API port</AlertTitle>
+          <AlertDescription>
+            Ask a node administrator to check the server's port assignments before starting it.
+          </AlertDescription>
+        </Alert>
+      ) : split ? (
+        <Alert variant="warning">
+          <AlertTitle>Game and Server API need the same port number</AlertTitle>
+          <AlertDescription>
+            {canChange
+              ? `Use ${game.hostPort} for both to keep the game address, or choose a new number. Platter checks both UDP and TCP.`
+              : 'Ask an operator to stop the server and set both ports to one number before the next start.'}
+          </AlertDescription>
+        </Alert>
+      ) : satisfactory ? (
+        <p className="max-w-prose text-subhead text-label-secondary">
+          Game and Server API use the same number over UDP and TCP. Stop the server before changing
+          ports.
+        </p>
+      ) : null}
       {isWide ? (
         <Table>
           <TableHeader>
@@ -234,9 +296,11 @@ export function PortTable({ serverId, className }: PortTableProps) {
               <TableHead className="text-subhead" scope="col">
                 Reachable
               </TableHead>
-              <TableHead className="text-subhead" scope="col">
-                <span className="sr-only">Change</span>
-              </TableHead>
+              {canChange ? (
+                <TableHead className="text-subhead" scope="col">
+                  <span className="sr-only">Change</span>
+                </TableHead>
+              ) : null}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -275,15 +339,19 @@ export function PortTable({ serverId, className }: PortTableProps) {
                   <TableCell className="whitespace-normal py-3 align-top">
                     <ReachabilityCell allocation={allocation} serverId={serverId} />
                   </TableCell>
-                  <TableCell className="py-3 text-end align-top">
-                    <Button
-                      className="h-11 rounded-button px-4 text-subhead font-medium"
-                      onClick={() => setEditing(allocation)}
-                      variant="ghost"
-                    >
-                      Change
-                    </Button>
-                  </TableCell>
+                  {canChange ? (
+                    <TableCell className="py-3 text-end align-top">
+                      <Button
+                        aria-label={`Change port for ${purpose.label}`}
+                        className="h-11 rounded-button px-4 text-subhead font-medium"
+                        disabled={satisfactory && (!game || !api)}
+                        onClick={() => setEditing(allocation)}
+                        variant="ghost"
+                      >
+                        Change
+                      </Button>
+                    </TableCell>
+                  ) : null}
                 </TableRow>
               );
             })}
@@ -298,8 +366,8 @@ export function PortTable({ serverId, className }: PortTableProps) {
                 className="flex flex-col gap-3 rounded-md border border-separator-strong bg-surface p-4"
                 key={allocation.name}
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 basis-36 [overflow-wrap:anywhere]">
                     <h4 className="font-sans text-subhead font-semibold text-label">
                       {purpose.label}
                       {allocation.primary ? (
@@ -318,13 +386,17 @@ export function PortTable({ serverId, className }: PortTableProps) {
 
                 <ReachabilityCell allocation={allocation} serverId={serverId} />
 
-                <Button
-                  className="h-11 w-full rounded-button text-subhead font-medium"
-                  onClick={() => setEditing(allocation)}
-                  variant="outline"
-                >
-                  Change port
-                </Button>
+                {canChange ? (
+                  <Button
+                    aria-label={`Change port for ${purpose.label}`}
+                    className="min-h-11 h-auto w-full whitespace-normal rounded-button text-subhead font-medium"
+                    disabled={satisfactory && (!game || !api)}
+                    onClick={() => setEditing(allocation)}
+                    variant="outline"
+                  >
+                    Change port
+                  </Button>
+                ) : null}
               </li>
             );
           })}
@@ -337,7 +409,12 @@ export function PortTable({ serverId, className }: PortTableProps) {
         />
       ) : null}
 
-      <ChangePortDialog allocation={editing} onClose={() => setEditing(null)} serverId={serverId} />
+      <ChangePortDialog
+        allocation={editing}
+        paired={paired}
+        onClose={() => setEditing(null)}
+        serverId={serverId}
+      />
     </div>
   );
 }
@@ -347,10 +424,12 @@ export function PortTable({ serverId, className }: PortTableProps) {
 function ChangePortDialog({
   serverId,
   allocation,
+  paired,
   onClose,
 }: {
   serverId: string;
   allocation: ServerAllocation | null;
+  paired: ServerAllocation | undefined;
   onClose: () => void;
 }) {
   return (
@@ -367,7 +446,12 @@ function ChangePortDialog({
           that would have to know which of them to clear.
         */}
         {allocation ? (
-          <ChangePortForm allocation={allocation} key={allocation.name} serverId={serverId} />
+          <ChangePortForm
+            allocation={allocation}
+            paired={paired}
+            key={allocation.name}
+            serverId={serverId}
+          />
         ) : null}
       </DialogContent>
     </Dialog>
@@ -377,12 +461,16 @@ function ChangePortDialog({
 function ChangePortForm({
   serverId,
   allocation,
+  paired,
 }: {
   serverId: string;
   allocation: ServerAllocation;
+  paired: ServerAllocation | undefined;
 }) {
   const change = useChangeAllocationPort(serverId);
-  const [value, setValue] = useState(String(allocation.hostPort));
+  const submitting = useRef(false);
+  const gamePort = paired?.name === 'game' ? paired.hostPort : allocation.hostPort;
+  const [value, setValue] = useState(String(gamePort));
   const [touched, setTouched] = useState(false);
   const helpId = useId();
 
@@ -404,17 +492,20 @@ function ChangePortForm({
         : null;
 
   const shownError = touched && localError ? localError : serverError;
-  const unchanged = parsed === allocation.hostPort;
+  const unchanged = parsed === allocation.hostPort && (!paired || paired.hostPort === parsed);
 
   return (
     <>
       <DialogHeader>
         <DialogTitle className="font-sans text-title-3 font-semibold">
-          Change the {purposeFor(allocation.name).label.toLowerCase()} port
+          {paired
+            ? 'Change game and API ports'
+            : `Change port for ${purposeFor(allocation.name).label}`}
         </DialogTitle>
         <DialogDescription>
-          Platter checks the new port against every other allocation on the node, and against the
-          operating system itself.
+          {paired
+            ? `Game uses ${gamePort} UDP. Server API uses ${allocation.name === 'api' ? allocation.hostPort : paired.hostPort} TCP. Saving sets both to the number below.`
+            : 'Platter checks for port conflicts on this node.'}
         </DialogDescription>
       </DialogHeader>
 
@@ -424,11 +515,12 @@ function ChangePortForm({
                colour is reserved for status. */
           <Alert variant="info">
             <AlertTitle className="font-sans">
-              Port changed to {change.data.allocation.hostPort}
+              {change.data.pairedAllocation ? 'Game and API ports changed to ' : 'Port changed to '}
+              {change.data.allocation.hostPort}
             </AlertTitle>
             <AlertDescription>
               {change.data.requiresRestart
-                ? 'The running container keeps its current mapping. Restart the server to apply the new port. Players will need the new address.'
+                ? 'Restart the server to apply the new port.'
                 : 'It takes effect the next time this server starts.'}
             </AlertDescription>
           </Alert>
@@ -439,8 +531,17 @@ function ChangePortForm({
             onSubmit={(event) => {
               event.preventDefault();
               setTouched(true);
-              if (localError !== null || unchanged) return;
-              change.mutate({ portName: allocation.name, hostPort: parsed });
+              if (localError !== null || unchanged || change.isPending || submitting.current)
+                return;
+              submitting.current = true;
+              change.mutate(
+                { portName: allocation.name, hostPort: parsed },
+                {
+                  onSettled: () => {
+                    submitting.current = false;
+                  },
+                },
+              );
             }}
           >
             <Field invalid={shownError !== null}>
@@ -448,6 +549,7 @@ function ChangePortForm({
               <Input
                 aria-describedby={helpId}
                 className="h-11"
+                disabled={change.isPending}
                 inputMode="numeric"
                 max={LIMITS.maxPort}
                 min={LIMITS.minPort}
@@ -467,8 +569,15 @@ function ChangePortForm({
             </Field>
 
             <p className="text-caption text-label-tertiary" id={helpId}>
-              Changing this changes the address players type. If you have forwarded a port on your
-              router, forward the new one too.
+              {paired
+                ? 'If you use port forwarding, update both UDP and TCP. Keep messaging on its own TCP port.'
+                : allocation.name === 'rcon'
+                  ? 'Keep the remote console private. Never forward this port to the internet.'
+                  : allocation.name === 'messaging'
+                    ? 'Choose a different number from the game port. Update any TCP forwarding rule for messaging.'
+                    : allocation.primary
+                      ? 'Share the new address with players. Update any existing forwarding rule for this port.'
+                      : purposeFor(allocation.name).hint}
             </p>
           </form>
         )}
@@ -485,12 +594,12 @@ function ChangePortForm({
             <Button
               {...(unchanged ? { 'aria-describedby': `${helpId}-same` } : {})}
               className="h-11 rounded-button px-5 text-subhead font-medium"
-              disabled={unchanged}
+              disabled={unchanged || change.isPending}
               form="change-port-form"
               isLoading={change.isPending}
               type="submit"
             >
-              Change port
+              {paired ? 'Change both' : 'Change port'}
             </Button>
             {unchanged ? (
               <span className="text-caption text-label-tertiary" id={`${helpId}-same`}>

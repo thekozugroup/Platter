@@ -38,11 +38,10 @@ export function NetworkPage() {
               Ports
             </h2>
             <p className="max-w-prose text-subhead text-label-secondary">
-              Each port is published from the node to the container. Changing one takes effect on
-              the next start.
+              Port changes take effect the next time the server starts.
             </p>
           </div>
-          <PortTable serverId={server.id} />
+          <PortTable server={server} />
         </section>
 
         <section aria-labelledby="network-reachability" className="flex flex-col gap-5">
@@ -51,8 +50,8 @@ export function NetworkPage() {
               Reachability
             </h2>
             <p className="max-w-prose text-subhead text-label-secondary">
-              Platter opens a real connection to the port from the machine it runs on. That proves
-              the local side and nothing more.
+              Platter checks from this host. To confirm internet access, have a player connect from
+              outside your network.
             </p>
           </div>
           <ReachabilityCheck allocations={server.allocations} serverId={server.id} />

@@ -76,6 +76,14 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Satisfactory now shares a port number between Game (UDP) and Server API
+  (TCP), with a separate TCP port for messaging. [Check older allocations](docs/DEPLOYMENT.md#satisfactory-ports)
+  before the next start. Changing either shared port updates both while stopped.
+- Project Zomboid uses UDP 16262 inside the container for direct connections.
+  Palworld, Valheim, Satisfactory, Enshrouded and Factorio use the panel's
+  non-root user and group IDs for shared game storage when available.
+- Force-stop cancels earlier queued starts, including restarts that were
+  checking storage. A subsequent deliberate start can still proceed.
 - Keep the game's original working directory so relative launch scripts work.
   Bind Terraria storage at the volume declared by the image. Check that
   nested Docker mounts cannot hide game files before backup or replacement.

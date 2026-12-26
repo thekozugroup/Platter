@@ -796,6 +796,35 @@ it to loopback. Platter reaches it from inside the same host; nothing else on yo
 (On a _remote_ node the port has to be bound normally, because otherwise Platter itself could not
 reach it — a reason to think carefully before adding remote nodes.)
 
+### Satisfactory ports
+
+For Satisfactory, players need **two port numbers and three bindings**.
+Check **Network** for the numbers assigned to your server. For example, if
+Game shows `25000` and Reliable messaging shows `25001`, allow `25000/udp`,
+`25000/tcp` and `25001/tcp` from the intended clients. If you use a router,
+preserve these numbers when forwarding. The server advertises them to clients.
+
+| Purpose            | Transport | Example host and container port |
+| ------------------ | --------- | ------------------------------: |
+| Game               | UDP       |                           25000 |
+| Server API         | TCP       |                           25000 |
+| Reliable messaging | TCP       |                           25001 |
+
+Older servers may have different numbers for Game and Server API. Before
+the next start, schedule downtime and **stop the game**. In **Network**,
+choose **Change** for Game or Server API. Enter the existing Game number
+to keep the player address, or enter a free number for both. Review the
+numbers, then choose **Change both**. Keep messaging on a different number.
+Update your firewall and router, start the server and verify a connection
+from the player network.
+
+The API accepts `PATCH /api/v1/servers/:serverId/network/allocations/game`
+or the same path ending in `/api` with a JSON body such as `{"hostPort":25000}`.
+You need `settings.write`. A successful paired edit returns `allocation`
+for the requested transport and `pairedAllocation` for the other. A conflict
+leaves both assignments intact. During creation you can specify just one of
+`ports.game` or `ports.api`. If you provide both, their numbers must match.
+
 ### Forwarding
 
 For friends outside your network, forward the **game** port — and the query port if you want the

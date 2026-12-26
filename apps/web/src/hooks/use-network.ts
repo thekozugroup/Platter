@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query';
 import type { ServerAllocation } from '@platter/shared';
 import { api } from '@/lib/api-client.js';
+import { queryKeys } from '@/lib/query.js';
 
 /**
  * Friendly addressing. Every shape here is defined only in `routes/network.ts`, not
@@ -74,6 +75,7 @@ export interface ZoneRecords {
 const networkKeys = {
   address: (serverId: string) => ['servers', serverId, 'network'] as const,
   allocations: (serverId: string) => ['servers', serverId, 'network', 'allocations'] as const,
+  reachability: (serverId: string) => ['servers', serverId, 'network', 'reachability'] as const,
   zone: () => ['network', 'zone'] as const,
 };
 
@@ -101,6 +103,7 @@ export interface ChangeAllocationPortInput {
 
 export interface ChangeAllocationPortResult {
   allocation: ServerAllocation;
+  pairedAllocation?: ServerAllocation;
   requiresRestart: boolean;
 }
 
@@ -118,9 +121,20 @@ export function useChangeAllocationPort(
           hostPort,
         },
       ),
+    onSuccess: () => {
+      // Probes only run on request. Drop the previous answers, including
+      // a paired TCP/UDP binding, without probing the new sockets.
+      void queryClient.resetQueries({ queryKey: networkKeys.reachability(serverId) });
+      void queryClient.invalidateQueries({ queryKey: networkKeys.zone() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.servers.lists });
+    },
     onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: networkKeys.allocations(serverId) });
+      // The address key also covers the allocation list.
       void queryClient.invalidateQueries({ queryKey: networkKeys.address(serverId) });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.servers.detail(serverId),
+        exact: true,
+      });
     },
   });
 }
@@ -134,7 +148,7 @@ export function useReachabilityCheck(
   portName?: string,
 ): UseQueryResult<ReachabilityResult> {
   return useQuery({
-    queryKey: ['servers', serverId, 'network', 'reachability', portName ?? null] as const,
+    queryKey: [...networkKeys.reachability(serverId), portName ?? null] as const,
     queryFn: () =>
       api.get<ReachabilityResult>(`/servers/${serverId}/network/reachability`, {
         query: { portName },
