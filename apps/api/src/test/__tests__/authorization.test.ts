@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { Deferred, withTimeout } from '../../lib/async.js';
 import * as scheduler from '../../services/scheduler.js';
 import * as storage from '../../lib/storage.js';
-import { API_PREFIX, SERVER_PERMISSIONS } from '@platter/shared';
+import { API_PREFIX, SERVER_PERMISSIONS, PlatterError, type Backup } from '@platter/shared';
 import { prisma } from '../../db.js';
 import { newId } from '../../lib/ids.js';
 import { generateApiKey } from '../../plugins/auth.js';
@@ -1140,7 +1140,7 @@ describe('manual scheduler dispatch', () => {
         payload: { action },
       });
     const list = () => app.inject({ method: 'GET', url, headers: authHeaders(owner) });
-    return { add, run, read, edit, list, url, owner };
+    return { add, run, read, edit, list, url, owner, serverId };
   }
 
   it('keeps old command schedules manageable on a read-only console without allowing new commands', async () => {
@@ -1225,6 +1225,65 @@ describe('manual scheduler dispatch', () => {
     });
     expect((await run(id)).statusCode).toBe(409);
     expect((await prisma.schedule.findUniqueOrThrow({ where: { id } })).lastRunAt).toBeNull();
+  });
+
+  it('keeps the previous archive usable on a save conflict and reports a failed merge as 409', async () => {
+    const { add, run, read, serverId, owner } = await fixture();
+    await prisma.server.update({ where: { id: serverId }, data: { status: 'offline' } });
+    const id = await add('backup');
+    const headers = authHeaders(owner);
+    const url = BASE + '/servers/' + serverId + '/backups';
+    const snapshots = async () =>
+      (await app.inject({ url, headers })).json<{ data: Backup[] }>().data;
+    const trigger = async () => {
+      expect((await run(id)).statusCode).toBe(202);
+      await scheduler.drainScheduleRuns();
+      return (await read(id)).json();
+    };
+    expect(await trigger()).toMatchObject({ lastRunStatus: 'success' });
+    const [prior] = await snapshots();
+    expect(prior).toMatchObject({ status: 'completed', automatic: true });
+
+    // The worker fails after the request has already been admitted.
+    const changed = 'Server files changed while archiving. Stop the game and retry the archive.';
+    vi.spyOn(storage, 'createServerArchive')
+      .mockRejectedValueOnce(new PlatterError('conflict', changed))
+      .mockRejectedValueOnce(new PlatterError('conflict', changed + ' PRIVATE'));
+    expect(await trigger()).toMatchObject({ lastRunStatus: 'failed', lastRunError: changed });
+    expect(await snapshots()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          status: 'failed',
+          checksum: null,
+          sizeBytes: null,
+          error: changed,
+        }),
+        prior,
+      ]),
+    );
+    expect(await trigger()).toMatchObject({ lastRunStatus: 'failed', lastRunError: null });
+
+    const archive = url + '/' + prior!.id;
+    const merge = 'The server directory changed during the storage operation.';
+    vi.spyOn(storage, 'restoreServerFiles').mockRejectedValueOnce(
+      new PlatterError('conflict', merge),
+    );
+    const response = await app.inject({
+      method: 'POST',
+      url: archive + '/restore',
+      headers,
+      payload: { truncate: false },
+    });
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatchObject({ code: 'conflict', message: merge });
+    expect((await app.inject({ url: archive, headers })).json()).toEqual(prior);
+    const verify = await app.inject({
+      method: 'POST',
+      url: archive + '/verify',
+      payload: {},
+      headers,
+    });
+    expect(verify.statusCode, verify.body).toBe(200);
   });
 
   it('reports the committed archive without writing, exposing a backup id or replaying the run', async () => {

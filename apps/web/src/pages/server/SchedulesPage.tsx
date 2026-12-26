@@ -528,6 +528,8 @@ function runHint(schedule: Schedule) {
     return 'Check the server state before running this task again.';
   }
   if (schedule.lastRunStatus !== 'failed') return null;
+  if (schedule.action === 'backup' && schedule.lastRunError === SCHEDULE_RUN_REASONS.backupChanged)
+    return 'Files changed during the backup. Stop the server before trying again.';
   if (schedule.lastRunError === BACKUP_INTERRUPTED)
     return 'The backup failed. Check Backups before retrying.';
   if (schedule.action === 'backup')

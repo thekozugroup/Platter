@@ -10,7 +10,7 @@ import {
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Schedule } from '@platter/shared';
+import { SCHEDULE_RUN_REASONS, type Schedule } from '@platter/shared';
 import { MemoryRouter } from 'react-router';
 import { api, ApiError } from '@/lib/api-client';
 import { createQueryClient } from '@/lib/query';
@@ -301,6 +301,30 @@ it('shows local dates, previews named timezone rules and returns keyboard focus 
     ).toHaveFocus(),
   );
   expect(post).not.toHaveBeenCalled();
+});
+
+it('offers a stopped backup for a confirmed concurrent save without exposing diagnostics', async () => {
+  const failed = { action: 'backup', lastRunStatus: 'failed' } as const;
+  setup(
+    [
+      job({ ...failed, lastRunError: SCHEDULE_RUN_REASONS.backupChanged }),
+      job({
+        ...failed,
+        id: 'sch_other',
+        lastRunError: SCHEDULE_RUN_REASONS.backupChanged + ' PRIVATE',
+      }),
+    ],
+    [read],
+  );
+  expect(
+    await screen.findByText(
+      'Files changed during the backup. Stop the server before trying again.',
+    ),
+  ).toBeVisible();
+  expect(
+    screen.getByText('Check backup storage and recent backups before retrying.'),
+  ).toBeVisible();
+  expect(screen.queryByText(/PRIVATE/)).toBeNull();
 });
 
 it('shows command acceptance, backup completion and a safe interruption message separately', async () => {

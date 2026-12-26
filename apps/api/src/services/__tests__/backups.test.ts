@@ -1459,6 +1459,36 @@ describe('snapshot integrity and interruption recovery', () => {
     expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
   });
 
+  it.each([
+    ['minecraft-java', 'save-off', 'save-all flush', 'save-on'],
+    ['minecraft-bedrock', 'save hold', 'save query', 'save resume'],
+  ])(
+    'resumes %s after a concurrent save and preserves both recovery instructions',
+    async (blueprintKey, pause, flush, resume) => {
+      const commands = await activeGame();
+      await prisma.server.update({ where: { id: SERVER_ID }, data: { blueprintKey } });
+      commands.mockImplementation(async (_id, command) => {
+        if (command === resume) throw new Error('PRIVATE daemon output');
+      });
+      const changed = 'Server files changed while archiving. Stop the game and retry the archive.';
+      vi.spyOn(storage, 'createServerArchive').mockRejectedValueOnce(
+        new PlatterError('conflict', changed),
+      );
+      const publish = vi.spyOn(storage, 'finishServerArchive');
+      const { id } = await backups.createBackup(SERVER_ID);
+      expect(await settle(id)).toBe('failed');
+      expect(commands.mock.calls.map(([, command]) => command)).toEqual([pause, flush, resume]);
+      expect(publish).not.toHaveBeenCalled();
+      const row = await backups.getBackup(id);
+      expect(row.error).toContain(changed);
+      expect(row.error).toContain('Recent changes may be unsaved.');
+      expect(row.error).toContain('run ' + resume);
+      expect(row.error).not.toContain('PRIVATE');
+      expect(row.checksum).toBeNull();
+      expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
+    },
+  );
+
   it('persists both errors if a flush and resuming game saves fail together', async () => {
     const commands = await activeGame();
     commands.mockResolvedValueOnce(undefined).mockRejectedValue(new Error('node offline'));
@@ -1532,26 +1562,37 @@ describe('snapshot integrity and interruption recovery', () => {
     expect(await readFile(archive)).toEqual(bytes);
   });
 
-  it('recovers only interrupted jobs, resumes the game once, and never replays the backup', async () => {
-    const commands = await activeGame();
-    await prisma.backup.createMany({
-      data: ['pending', 'running', 'completed'].map((status) => ({
-        id: 'bak_' + status,
-        serverId: SERVER_ID,
-        name: status,
-        status,
-      })),
-    });
-    const logger = { warn: vi.fn() };
-    await backups.recoverInterruptedBackups(logger);
-    await backups.recoverInterruptedBackups(logger);
-    expect(logger.warn).toHaveBeenCalledTimes(2);
-    expect(commands.mock.calls).toEqual([[SERVER_ID, 'save-on']]);
-    expect((await backups.getBackup('bak_running')).status).toBe('failed');
-    expect((await backups.getBackup('bak_pending')).status).toBe('failed');
-    expect((await backups.getBackup('bak_completed')).status).toBe('completed');
-    expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
-  });
+  it.each([
+    ['minecraft-java', 'save-on'],
+    ['minecraft-bedrock', 'save resume'],
+  ])(
+    'recovers interrupted %s jobs with one resume request and no replay',
+    async (blueprintKey, resume) => {
+      const commands = await activeGame();
+      await prisma.server.update({ where: { id: SERVER_ID }, data: { blueprintKey } });
+      await prisma.backup.createMany({
+        data: ['pending', 'running', 'completed'].map((status) => ({
+          id: 'bak_' + status,
+          serverId: SERVER_ID,
+          name: status,
+          status,
+        })),
+      });
+      const logger = { warn: vi.fn() };
+      await backups.recoverInterruptedBackups(logger);
+      await backups.recoverInterruptedBackups(logger);
+      expect(logger.warn).toHaveBeenCalledTimes(2);
+      expect(commands.mock.calls).toEqual([[SERVER_ID, resume]]);
+      const running = await backups.getBackup('bak_running');
+      expect(running.status).toBe('failed');
+      expect(running.error).toMatch(/interrupted.*asked.*unsaved/i);
+      expect(running.error).toContain(resume);
+      expect((await backups.getBackup('bak_pending')).error).not.toContain(resume);
+      expect((await backups.getBackup('bak_pending')).status).toBe('failed');
+      expect((await backups.getBackup('bak_completed')).status).toBe('completed');
+      expect(await readdir(serverBackupDir(SERVER_ID)).catch(() => [])).toEqual([]);
+    },
+  );
 
   it.each(['.tar.gz.part', '.tar.gz'])(
     'preserves an existing %s on publication failure',

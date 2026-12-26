@@ -294,9 +294,18 @@ async function beginBackup(
   }
 }
 
+// Never include arbitrary template commands or daemon output in a backup warning.
+function savingHint(blueprintKey: string) {
+  const caution = 'Recent changes may be unsaved. Check the game console and ';
+  if (blueprintKey === 'minecraft-java') return caution + 'run save-on if needed before playing.';
+  if (blueprintKey === 'minecraft-bedrock')
+    return caution + 'run save resume if needed before playing.';
+  return caution + 'ensure saving is enabled before playing.';
+}
+
 /** Re-enable saving before marking a backup complete, including after a failed flush. */
 async function resumeSaving(
-  serverId: string,
+  server: Pick<Server, 'id' | 'blueprintKey'>,
   commands: readonly string[],
   check: CheckGame,
 ): Promise<string | null> {
@@ -304,18 +313,14 @@ async function resumeSaving(
   for (const command of commands) {
     try {
       await check();
-      await sendCommand(serverId, command);
+      await sendCommand(server.id, command);
     } catch {
       failed = true;
     }
   }
   if (!failed) return null;
-  const warning =
-    'Could not resume saving after backup. Check the game console and ' +
-    (commands.includes('save-on')
-      ? 'run save-on if needed before playing.'
-      : 'enable saving before playing.');
-  getLogHub(serverId).system(warning);
+  const warning = 'Could not resume saving after backup. ' + savingHint(server.blueprintKey);
+  getLogHub(server.id).system(warning);
   return warning;
 }
 
@@ -356,13 +361,14 @@ export async function recoverInterruptedBackups(
       try {
         const check = gameCheck(row.server, await getDriver(row.server.nodeId), row.createdAt);
         const commands = saveCommands(row.server);
-        if (commands) warning = await resumeSaving(row.serverId, commands.resume, check);
-        else await check();
+        if (commands) {
+          // A successful stdin write cannot prove the game resumed saving.
+          warning =
+            (await resumeSaving(row.server, commands.resume, check)) ??
+            'Asked the game to resume saving. ' + savingHint(row.server.blueprintKey);
+        } else await check();
       } catch {
-        warning =
-          row.server.blueprintKey === 'minecraft-java'
-            ? 'Check the game console and run save-on if needed before playing.'
-            : 'Check the game console and ensure saving is enabled before playing.';
+        warning = savingHint(row.server.blueprintKey);
       }
     }
     const message = ['Backup interrupted by a restart.', warning].filter(Boolean).join(' ');
@@ -510,8 +516,7 @@ async function takeSnapshot(
   } catch (error) {
     failure = error;
   } finally {
-    if (commands && pauseAttempted)
-      warning = await resumeSaving(row.serverId, commands.resume, check);
+    if (commands && pauseAttempted) warning = await resumeSaving(server, commands.resume, check);
   }
   if (!result) {
     if (!warning) throw failure;

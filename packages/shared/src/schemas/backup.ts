@@ -127,6 +127,9 @@ export const SCHEDULE_RUN_REASONS = {
   interrupted:
     'Run interrupted by a restart. The outcome is unknown. Check the server before retrying.',
   unconfirmed: 'The run ended without a confirmed result. Check the server before retrying.',
+  // Matches platter-storage's SAVE_CHANGED. Only the exact public reason may
+  // be shown to a schedule reader without access to the backup or its errors.
+  backupChanged: 'Server files changed while archiving. Stop the game and retry the archive.',
   backupFailed:
     'Backup failed before the scheduler recorded the result. Check Backups before retrying.',
   stopping: 'Platter is shutting down.',
