@@ -368,6 +368,37 @@ describe('Folder pages', () => {
     expect(next).not.toHaveTextContent(name);
   });
 
+  it('ignores a focus scroll queued before Space and tracks movement after a trigger switch', async () => {
+    const { user } = setup(() => listing(['north.txt', 'south.txt']), true);
+    const first = await screen.findByRole('button', { name: 'Actions for north.txt' });
+    const next = screen.getByRole('button', { name: 'Actions for south.txt' });
+    const position = vi
+      .spyOn(next, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(20, 160, 44, 44));
+    first.focus();
+    const queued = new Event('scroll');
+    Object.defineProperty(queued, 'timeStamp', { value: Date.now() });
+    await user.keyboard(' ');
+    const menu = await screen.findByRole('menu');
+    await waitFor(() => expect(menu).toHaveFocus());
+    fireEvent(document, queued);
+    expect(first).toHaveAttribute('aria-expanded', 'true');
+    expect(menu).toHaveFocus();
+
+    await user.click(next);
+    const switched = await screen.findByRole('menu', { name: 'Actions for south.txt' });
+    await waitFor(() => expect(switched).toHaveFocus());
+    fireEvent.scroll(document);
+    expect(next).toHaveAttribute('aria-expanded', 'true');
+    expect(first).toHaveAttribute('aria-expanded', 'false');
+    position.mockReturnValue(new DOMRect(20, 132, 44, 44));
+    const moved = new Event('scroll');
+    Object.defineProperty(moved, 'timeStamp', { value: 0 });
+    fireEvent(document, moved);
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(next).toHaveAttribute('aria-expanded', 'false');
+  });
+
   it('keeps only the active trigger expanded and dismisses a menu when its list moves', async () => {
     const { user } = setup(() => listing(['north.txt', 'south.txt']), true);
     const first = await screen.findByRole('button', { name: 'Actions for north.txt' });
@@ -382,6 +413,7 @@ describe('Folder pages', () => {
     expect(second).not.toHaveAttribute('aria-controls');
     fireEvent.scroll(menu);
     expect(first).toHaveAttribute('aria-expanded', 'true');
+    vi.spyOn(first, 'getBoundingClientRect').mockReturnValue(new DOMRect(-12, 0, 44, 44));
     fireEvent.scroll(screen.getByRole('table').parentElement!);
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
     expect(first).not.toHaveAttribute('aria-controls');

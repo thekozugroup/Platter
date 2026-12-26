@@ -1,5 +1,14 @@
 import type { ReactNode, RefObject } from 'react';
-import { Fragment, memo, useId, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Fragment,
+  memo,
+  useId,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { FileEntry } from '@platter/shared';
 import { LIMITS, formatBytes, formatCount, formatRelativeTime } from '@platter/shared';
@@ -1397,9 +1406,12 @@ function RowActions({
 }: RowActionsProps) {
   const { triggerValue: value, getTriggerProps, open, setOpen } = useMenu();
   const triggerId = value ? getTriggerProps({ value }).id : null;
+  const close = useEffectEvent(() => setOpen(false));
   useEffect(() => {
     if (!open || !triggerId) return;
     const origin = document.getElementById(triggerId);
+    if (!origin) return;
+    const anchor = origin.getBoundingClientRect();
     // Resizing the viewport or enlarging text can move the anchor offscreen
     // without scrolling, leaving the last menu actions out of reach.
     const visibility =
@@ -1408,26 +1420,30 @@ function RowActions({
             if (!entry || entry.isIntersecting) return;
             observer.disconnect();
             if (document.activeElement?.matches(':focus-visible')) {
-              origin?.scrollIntoView({ block: 'nearest' });
+              origin.scrollIntoView({ block: 'nearest' });
             }
-            setOpen(false);
+            close();
           })
         : null;
     // A right-click menu stays at its pointer coordinates. Dismiss it and
     // ordinary menus when their owning list moves, but let tall menus scroll.
     const dismiss = (event: Event) => {
-      if (event.target instanceof Node && event.target.contains(origin)) {
-        visibility?.disconnect();
-        setOpen(false);
-      }
+      if (!(event.target instanceof Node) || !event.target.contains(origin)) return;
+      // Keyboard focus can queue a scroll just before Space opens this menu.
+      // Only dismiss if the button actually moved since opening. Event timestamps
+      // can be rounded or use a different clock from performance.now().
+      const position = origin.getBoundingClientRect();
+      if (position.top === anchor.top && position.left === anchor.left) return;
+      visibility?.disconnect();
+      close();
     };
-    if (origin) visibility?.observe(origin);
+    visibility?.observe(origin);
     document.addEventListener('scroll', dismiss, true);
     return () => {
       visibility?.disconnect();
       document.removeEventListener('scroll', dismiss, true);
     };
-  }, [open, setOpen, triggerId]);
+  }, [open, triggerId]);
   if (!value) return null;
   const entry = entries.find((item) => encodeURIComponent(item.path) === value);
   if (!entry) return null;
