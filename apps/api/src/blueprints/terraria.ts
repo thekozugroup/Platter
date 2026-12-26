@@ -179,8 +179,8 @@ export const terrariaBlueprint: BlueprintDefinition = {
       'Segmentation fault',
     ],
     // Terraria prints `Bob has joined.` / `Bob has left.` — group 1 is the character name.
-    playerJoin: ['^(.+) has joined\\.'],
-    playerLeave: ['^(.+) has left\\.'],
+    playerJoin: ['^([^<>]+) has joined\\.\\s*$'],
+    playerLeave: ['^([^<>]+) has left\\.\\s*$'],
   },
   stop: {
     // `exit` is Terraria's own save-and-quit. A signal skips the save entirely, and a Terraria

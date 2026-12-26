@@ -176,9 +176,8 @@ export const valheimBlueprint: BlueprintDefinition = {
     ],
     // `Got character ZDOID from Bjorn : 12345:1` — group 1 is the character name.
     playerJoin: ['Got character ZDOID from (.+?) :'],
-    // Valheim only logs the socket on disconnect, so this carries a Steam id and no name. The
-    // players service resolves it against the join it saw earlier.
-    playerLeave: ['Closing socket (\\d+)'],
+    // Disconnects identify a socket, not the character. Track sightings only.
+    playerLeave: [],
   },
   stop: {
     // No console: the server has no stdin command interface. It handles SIGTERM by saving the

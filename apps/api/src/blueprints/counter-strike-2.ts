@@ -210,8 +210,8 @@ export const counterStrike2Blueprint: BlueprintDefinition = {
     ],
     // Source's log format: `"Name<2><[U:1:1234]><>" connected, address "1.2.3.4:27005"`.
     // Group 1 is the display name.
-    playerJoin: ['"(.+?)<\\d+><\\[U:\\d+:\\d+\\]><[^>]*>" connected'],
-    playerLeave: ['"(.+?)<\\d+><\\[U:\\d+:\\d+\\]><[^>]*>" disconnected'],
+    playerJoin: ['"([^"]+?)<\\d+><\\[U:\\d+:\\d+\\]><[^>]*>" connected'],
+    playerLeave: ['"([^"]+?)<\\d+><\\[U:\\d+:\\d+\\]><[^>]*>" disconnected'],
   },
   stop: {
     // Nothing persistent to flush — CS2 keeps no world — so a signal is both correct and fast.

@@ -106,12 +106,13 @@ export async function stopBackgroundServices(logger: FastifyBaseLogger): Promise
   if (!started) return;
   started = false;
 
-  stopPlayerTracking();
+  const playersDrained = stopPlayerTracking();
   stopCrashSupervisor();
   stopScheduler();
   stopMetricsCollection();
   stopTimeseriesMaintenance();
   stopHealthPolling();
+  await playersDrained;
   await drainBackupJobs();
   await drainScheduleRuns();
 

@@ -184,9 +184,9 @@ export const rustBlueprint: BlueprintDefinition = {
       'Failed to bind',
     ],
     // `1.2.3.4:56789/76561198000000000/PlayerName joined [windows/76561198000000000]`.
-    // Group 1 is the SteamID64, group 2 the display name.
-    playerJoin: ['/(\\d{17})/(.+?) joined \\['],
-    playerLeave: ['/(\\d{17})/(.+?) disconnecting'],
+    // Capture only the display name. The numeric account ID is not a player name.
+    playerJoin: ['/\\d{17}/(.+?) joined \\['],
+    playerLeave: ['/\\d{17}/(.+?) disconnecting\\b'],
   },
   stop: {
     // The wrapper traps SIGTERM and requests quit via WebSocket RCON. A save is not confirmed.

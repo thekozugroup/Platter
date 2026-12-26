@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { runNative } from '../lib/native.js';
 import { workerPool } from '../lib/worker-pool.js';
 import { prisma } from '../db.js';
+import { withTimeout } from '../lib/async.js';
 import { notFound } from '../lib/errors.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { getDriverForNode } from '../orchestration/registry.js';
@@ -24,8 +25,10 @@ import {
   parseListOutput,
   parseWhitelistOutput,
   playerCommands,
+  usesDisplayNames,
   type BanEntry,
   type CompiledPlayerSignals,
+  type PlayerEvent,
 } from '../minecraft/players.js';
 import { PropertiesFile, readServerProperties } from '../minecraft/properties.js';
 import { minecraftSupportsQuery, minecraftSupportsRcon } from '../blueprints/index.js';
@@ -132,7 +135,8 @@ function toStoredPlayer(value: unknown): StoredPlayer | null {
   };
 }
 
-async function loadRoster(serverId: string): Promise<Roster> {
+async function loadRoster(server: ServerRow): Promise<Roster> {
+  const serverId = server.id;
   const row = await prisma.setting.findUnique({ where: { key: settingKey(serverId) } });
   const roster: Roster = new Map();
   if (!row) return roster;
@@ -149,7 +153,18 @@ async function loadRoster(serverId: string): Promise<Roster> {
 
   for (const item of parsed) {
     const player = toStoredPlayer(item);
-    if (player) roster.set(player.name.toLowerCase(), player);
+    if (!player) continue;
+    // A panel restart does not end an ongoing game session. A newer game boot does.
+    // Ignore stale starts without guessing an end time or rewriting history on read.
+    if (
+      usesDisplayNames(server.blueprintKey) &&
+      player.onlineSince !== null &&
+      (server.blueprintKey === 'valheim' ||
+        (server.startedAt && player.onlineSince < server.startedAt.getTime()))
+    ) {
+      player.onlineSince = null;
+    }
+    roster.set(player.name.toLowerCase(), player);
   }
   return roster;
 }
@@ -214,6 +229,49 @@ function closeSession(roster: Roster, name: string, now: number): boolean {
   player.playtimeMs += Math.max(0, now - player.onlineSince);
   player.onlineSince = null;
   return true;
+}
+
+// Display names identify observations, not accounts. Never retain a peer ID or
+// infer which character disconnected from a socket number.
+function observeDisplayName(
+  roster: Roster,
+  event: PlayerEvent,
+  at: number,
+  sightingsOnly: boolean,
+): boolean {
+  const key = event.name.toLowerCase();
+  const player = roster.get(key);
+  if (player && at < player.lastSeen) return false;
+  if (event.kind === 'leave') {
+    if (!player || player.onlineSince === null) return false;
+    return closeSession(roster, event.name, at);
+  }
+  if (!player && roster.size >= MAX_TRACKED_PLAYERS) {
+    // Drop the oldest offline sighting, never an open session. Bound even a
+    // burst of join-only output between debounced writes.
+    let oldest: StoredPlayer | undefined;
+    for (const candidate of roster.values()) {
+      if (candidate.onlineSince === null && (!oldest || candidate.lastSeen < oldest.lastSeen))
+        oldest = candidate;
+    }
+    if (!oldest) return false;
+    roster.delete(oldest.name.toLowerCase());
+  }
+  if (sightingsOnly) {
+    if (player) player.lastSeen = at;
+    else
+      roster.set(key, {
+        name: event.name,
+        firstSeen: at,
+        lastSeen: at,
+        sessions: 0,
+        playtimeMs: 0,
+        onlineSince: null,
+      });
+    return true;
+  }
+  if (player && player.onlineSince !== null) return false;
+  return openSession(roster, event.name, at);
 }
 
 function closeAllSessions(roster: Roster, now: number): boolean {
@@ -815,7 +873,7 @@ async function readOnline(context: ServerContext): Promise<LiveOnline> {
 export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
   const context = await loadContext(serverId);
   const tracker = trackers.get(serverId);
-  const roster = tracker?.roster ?? (await loadRoster(serverId));
+  const roster = tracker?.roster ?? (await loadRoster(context.server));
   const now = Date.now();
 
   const reading = readRosterFlags(serverId, settingsProjection(context));
@@ -828,7 +886,11 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
 
   let changed = false;
   if (live.names !== null) changed = reconcileOnline(roster, live.names, now, live.complete);
-  else if (context.server.suspended || context.server.status !== 'running') {
+  else if (
+    context.server.suspended ||
+    (context.server.status !== 'running' &&
+      !(usesDisplayNames(context.server.blueprintKey) && context.server.status === 'starting'))
+  ) {
     // The server is down, so nobody is on it whatever the last log line said.
     changed = closeAllSessions(roster, now);
   }
@@ -850,7 +912,10 @@ export async function getPlayerRoster(serverId: string): Promise<PlayerRoster> {
     onlineCount: live.onlineCount ?? onlineFromRoster,
     maxPlayers: live.maxPlayers ?? properties?.getNumber('max-players') ?? null,
     unavailable: live.unavailable,
-    unavailableMessage: live.unavailableMessage,
+    unavailableMessage:
+      context.server.blueprintKey === 'valheim' && live.unavailable === 'not_supported'
+        ? 'Valheim records character sightings only. Online count, session length and departures are unknown.'
+        : live.unavailableMessage,
     whitelistEnabled: properties?.getBoolean('white-list') ?? null,
     players,
   };
@@ -1088,11 +1153,15 @@ interface Tracker {
   unsubscribe: () => void;
   flushTimer: NodeJS.Timeout | null;
   dirty: boolean;
+  writing?: Promise<void>;
 }
 
 const trackers = new Map<string, Tracker>();
 let syncTimer: NodeJS.Timeout | null = null;
-let syncing = false;
+// A pass owns its snapshot only while current. Deletion can invalidate one row
+// after the query has started, and shutdown invalidates the entire pass.
+let syncing: Set<string> | undefined;
+const retiring = new Map<string, Promise<void>>();
 let trackerLogger: FastifyBaseLogger | undefined;
 
 async function persist(
@@ -1108,6 +1177,7 @@ async function persist(
 }
 
 function markDirty(tracker: Tracker): void {
+  if (trackers.get(tracker.serverId) !== tracker) return;
   tracker.dirty = true;
   if (tracker.flushTimer) return;
   tracker.flushTimer = setTimeout(() => {
@@ -1119,16 +1189,21 @@ function markDirty(tracker: Tracker): void {
 }
 
 async function flush(tracker: Tracker): Promise<void> {
+  // Serialize the final write behind any debounce already in progress.
+  while (tracker.writing) await tracker.writing.catch(() => undefined);
   if (!tracker.dirty) return;
   tracker.dirty = false;
   try {
-    await saveRoster(tracker.serverId, tracker.roster);
+    tracker.writing = saveRoster(tracker.serverId, tracker.roster);
+    await tracker.writing;
   } catch (error) {
     tracker.dirty = true;
     trackerLogger?.warn(
       { err: error, serverId: tracker.serverId },
       'could not save player history',
     );
+  } finally {
+    delete tracker.writing;
   }
 }
 
@@ -1143,11 +1218,14 @@ async function flush(tracker: Tracker): Promise<void> {
 async function startTracker(
   server: ServerRow & { node: NodeRow },
   blueprint: Blueprint,
+  pass: Set<string>,
 ): Promise<void> {
-  if (trackers.has(server.id)) return;
+  if (trackers.has(server.id) || pass.has(server.id)) return;
 
-  const roster = await loadRoster(server.id);
-  const signals = compilePlayerSignals(blueprint.signals);
+  if (retiring.has(server.id)) await retiring.get(server.id);
+  const roster = await loadRoster(server);
+  if (syncing !== pass || pass.has(server.id)) return;
+  const signals = compilePlayerSignals(blueprint.signals, blueprint.key);
   const hub = getLogHub(server.id);
 
   const tracker: Tracker = {
@@ -1159,21 +1237,26 @@ async function startTracker(
     dirty: false,
   };
 
+  let active = true;
   tracker.unsubscribe = hub.subscribe((event) => {
     if (event.type === 'status') {
-      // The container went down; every open session ends with it.
-      if (event.status !== 'running' && event.status !== 'starting') {
-        if (closeAllSessions(roster, Date.now())) markDirty(tracker);
-      }
+      active = event.status === 'running' || event.status === 'starting';
+      if (!active && closeAllSessions(roster, Date.now())) markDirty(tracker);
       return;
     }
-    if (event.type !== 'line' || event.wrapped) return;
+    if (event.type !== 'line' || event.wrapped || !active || event.line.stream === 'system') return;
 
     const match = matchPlayerEvent(event.line.content, signals);
     if (!match) return;
     const now = Date.now();
-    const changed =
-      match.kind === 'join'
+    const changed = signals.displayNames
+      ? observeDisplayName(
+          roster,
+          match,
+          Math.min(now, Date.parse(event.line.timestamp)),
+          blueprint.key === 'valheim',
+        )
+      : match.kind === 'join'
         ? openSession(roster, match.name, now)
         : closeSession(roster, match.name, now);
     if (changed) markDirty(tracker);
@@ -1186,9 +1269,9 @@ async function startTracker(
   hub.attach({ driver: getDriverForNode(server.node), signals: blueprint.signals, tail: 0 });
 }
 
-async function stopTracker(serverId: string, closeSessions: boolean): Promise<void> {
+function stopTracker(serverId: string, closeSessions: boolean): Promise<void> {
   const tracker = trackers.get(serverId);
-  if (!tracker) return;
+  if (!tracker) return retiring.get(serverId) ?? Promise.resolve();
   trackers.delete(serverId);
 
   tracker.unsubscribe();
@@ -1197,9 +1280,12 @@ async function stopTracker(serverId: string, closeSessions: boolean): Promise<vo
     tracker.flushTimer = null;
   }
   if (closeSessions && closeAllSessions(tracker.roster, Date.now())) tracker.dirty = true;
-  await flush(tracker);
-  // The pooled RCON socket belongs to a server that is no longer running.
   closeRcon(serverId);
+  const done = flush(tracker).finally(() => {
+    retiring.delete(serverId);
+  });
+  retiring.set(serverId, done);
+  return done;
 }
 
 /**
@@ -1211,7 +1297,8 @@ async function stopTracker(serverId: string, closeSessions: boolean): Promise<vo
  */
 export async function syncPlayerTrackers(): Promise<void> {
   if (syncing) return;
-  syncing = true;
+  const pass = new Set<string>();
+  syncing = pass;
   try {
     const rows = await prisma.server.findMany({
       where: { status: { in: ['running', 'starting'] }, suspended: false },
@@ -1220,6 +1307,7 @@ export async function syncPlayerTrackers(): Promise<void> {
 
     const wanted = new Set<string>();
     for (const row of rows) {
+      if (syncing !== pass) return;
       let blueprint: Blueprint;
       try {
         blueprint = getBlueprint(row.blueprintKey);
@@ -1232,7 +1320,7 @@ export async function syncPlayerTrackers(): Promise<void> {
 
       wanted.add(row.id);
       try {
-        await startTracker(row, blueprint);
+        await startTracker(row, blueprint, pass);
       } catch (error) {
         trackerLogger?.warn(
           { err: error, serverId: row.id },
@@ -1242,11 +1330,12 @@ export async function syncPlayerTrackers(): Promise<void> {
     }
 
     for (const serverId of [...trackers.keys()]) {
+      if (syncing !== pass) return;
       if (wanted.has(serverId)) continue;
       await stopTracker(serverId, true);
     }
   } finally {
-    syncing = false;
+    if (syncing === pass) syncing = undefined;
   }
 }
 
@@ -1256,7 +1345,7 @@ export interface PlayerTrackingOptions {
 }
 
 export function startPlayerTracking(options: PlayerTrackingOptions = {}): void {
-  stopPlayerTracking();
+  void stopPlayerTracking();
   trackerLogger = options.logger;
 
   const interval = Math.max(MIN_SYNC_INTERVAL_MS, options.intervalMs ?? DEFAULT_SYNC_INTERVAL_MS);
@@ -1279,27 +1368,33 @@ export function startPlayerTracking(options: PlayerTrackingOptions = {}): void {
  * a container. Their `onlineSince` stays set and the next start picks the session back up
  * where it left off.
  */
-export function stopPlayerTracking(): void {
+export async function stopPlayerTracking(): Promise<void> {
+  syncing = undefined;
   if (syncTimer) {
     clearInterval(syncTimer);
     syncTimer = null;
   }
-  // Not awaited: this runs from a Fastify `onClose` hook and from tests, and the only work
-  // outstanding is a debounced write of history that is already in the roster map.
   for (const serverId of [...trackers.keys()]) {
     void stopTracker(serverId, false);
+  }
+  if (!retiring.size) return;
+  try {
+    await withTimeout(Promise.all(retiring.values()), 2000, 'Timed out draining player history.');
+  } catch {
+    trackerLogger?.warn('Player history did not finish saving before shutdown.');
   }
 }
 
 /** Called when a server is deleted: its history has nothing left to describe. */
 export async function forgetPlayerHistory(serverId: string): Promise<void> {
+  syncing?.add(serverId);
   await stopTracker(serverId, false);
   await prisma.setting.deleteMany({ where: { key: settingKey(serverId) } });
 }
 
 /** Test hook. Drops every tracker and pooled socket without touching stored history. */
 export function resetPlayerState(): void {
-  stopPlayerTracking();
+  void stopPlayerTracking();
   closeAllRcon();
   trackerLogger = undefined;
 }
