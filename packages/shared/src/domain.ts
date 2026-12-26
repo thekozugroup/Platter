@@ -279,3 +279,11 @@ export const LIMITS = {
 
 /** Default grace period before a stop escalates to SIGKILL. */
 export const DEFAULT_STOP_TIMEOUT_SECONDS = 30;
+
+/** Minecraft Java switched the minimum runtime to Java 25 with the 26.1 line. */
+export function requiresJava25(version: string): boolean {
+  const release = /^(\d+)\.(\d+)(?:\.\d+)?(?:-(?:pre|rc)\d+)?$/.exec(version.trim());
+  if (!release) return false;
+  const major = Number(release[1]);
+  return major > 26 || (major === 26 && Number(release[2]) >= 1);
+}

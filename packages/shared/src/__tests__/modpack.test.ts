@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { requiresJava25 } from '../domain.js';
 import {
   modpackProjectRefSchema,
   modpackSearchQuerySchema,
@@ -43,6 +44,19 @@ describe('Modrinth modpack contracts', () => {
     ];
     for (const patch of invalid) {
       expect(pinModpackRequestSchema.safeParse({ ...pin, ...patch }).success).toBe(false);
+    }
+  });
+});
+
+describe('Minecraft runtime selection', () => {
+  it('selects Java 25 for the 26.1 release line and later', () => {
+    for (const version of ['26.1', '26.1.1', '26.1-rc1', '26.2-pre2', '27.1']) {
+      expect(requiresJava25(version)).toBe(true);
+    }
+  });
+  it('leaves older versions and moving aliases alone', () => {
+    for (const version of ['1.21.1', '1.21.11', '25w05a', 'LATEST', 'SNAPSHOT', '26.0', 'bad']) {
+      expect(requiresJava25(version)).toBe(false);
     }
   });
 });
