@@ -477,3 +477,26 @@ fn only_unchanged_owned_jars_can_be_replaced_or_removed() {
     assert!(path.is_symlink());
     f.clean();
 }
+
+#[test]
+fn property_revisions_require_an_exact_complete_match_on_an_existing_regular_file() {
+    use sha2::{Digest, Sha256};
+    let f = Files::new();
+    let path = f.root.join("server.properties");
+    let mut edit = f.write("server.properties");
+    edit["ifSha256"] = json!(format!("{:x}", Sha256::digest(b"old")));
+    assert_eq!(write(edit.clone(), b"new")["code"], "conflict");
+    fs::write(&path, b"old").unwrap();
+    assert_eq!(write(edit.clone(), b"new")["ok"], true);
+    assert_eq!(write(edit.clone(), b"stale")["code"], "conflict");
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    edit["ifSha256"] = json!(format!("{:x}", Sha256::digest(b"new")));
+    assert_eq!(
+        write(edit.clone(), &vec![1; 256 * 1024 + 1])["code"],
+        "payload_too_large"
+    );
+    assert_eq!(fs::read(path).unwrap(), b"new");
+    edit["ifSha256"] = json!("not-a-hash");
+    assert_eq!(write(edit, b"invalid")["code"], "bad_request");
+    f.clean();
+}

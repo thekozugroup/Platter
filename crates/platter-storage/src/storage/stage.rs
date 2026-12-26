@@ -15,8 +15,8 @@ const PREFIX: &str = ".platter-restore-";
 const RANDOM_CHARS: usize = 8;
 const POLL_BYTES: u64 = 16 * 1024 * 1024;
 
-// A killed worker can leave either a partial stage or the displaced live world.
-// Names alone cannot distinguish them. Report both without touching their contents.
+// A killed worker can leave a partial stage, a displaced world or the
+// previous JAR. Never guess which data to delete from a directory name.
 pub(super) fn recovery(parent: &Path) -> Result<Stats> {
     use rustix::fs::{AtFlags, Dir, FileType, statat};
     use rustix::io::Errno;
@@ -31,7 +31,10 @@ pub(super) fn recovery(parent: &Path) -> Result<Stats> {
         }
         let entry = entry?;
         let name = entry.file_name();
-        if !name.to_bytes().starts_with(PREFIX.as_bytes()) {
+        if ![PREFIX, ".platter-write-", ".platter-jar-"]
+            .iter()
+            .any(|prefix| name.to_bytes().starts_with(prefix.as_bytes()))
+        {
             continue;
         }
         let info = match statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -44,7 +47,7 @@ pub(super) fn recovery(parent: &Path) -> Result<Stats> {
     }
     if stats.entries > 0 {
         stats.warning = Some(
-            "Found retained .platter-restore-* directories in the servers folder. These may contain previous worlds or incomplete restores. Keep affected servers stopped. Compare the retained files with live worlds and backups, and save a copy before manual cleanup.",
+            "Found retained .platter-restore-*, .platter-write-* or .platter-jar-* folders in the servers directory. They may contain previous worlds, mods or unfinished writes. Keep affected servers stopped. Compare the files with live data, .platter/mods.json and backups. Save a copy before manual cleanup.",
         );
     }
     Ok(stats)

@@ -600,13 +600,21 @@ fn startup_reports_only_retained_directories_and_never_reads_or_removes_their_co
     fs::create_dir_all(partial.join(".platter-restore-nested")).unwrap();
     fs::write(old.join("world/level.dat"), "previous world").unwrap();
     fs::write(partial.join("unfinished"), "partial").unwrap();
+    let previous = root.join(".platter-jar-wxyz9876/mods");
+    fs::create_dir_all(&previous).unwrap();
+    fs::write(previous.join("old.jar"), "old").unwrap();
+    fs::create_dir(root.join(".platter-write-jklm3456")).unwrap();
+    symlink(&f.root, root.join(".platter-jar-link")).unwrap();
+    fs::create_dir(root.join(".platter-unrelated")).unwrap();
     for _ in 0..2 {
         let answer = run(recovery.clone());
         assert_eq!(answer["ok"], true);
-        assert_eq!(answer["data"]["entries"], 2);
+        assert_eq!(answer["data"]["entries"], 4);
         let message = answer["data"]["warning"].as_str().unwrap();
         assert!(message.contains(".platter-restore-*") && message.len() < 512);
-        assert!(!message.contains("abcd1234"));
+        assert!(message.contains(".platter-jar-*") && message.contains(".platter-write-*"));
+        assert!(!message.contains("abcd1234") && !message.contains("wxyz9876"));
+        assert_eq!(fs::read(previous.join("old.jar")).unwrap(), b"old");
         assert_eq!(
             fs::read(old.join("world/level.dat")).unwrap(),
             b"previous world"
@@ -1229,4 +1237,104 @@ fn delete_honours_the_maximum_batch_and_escaped_control_budget() {
     let result = remove(many);
     assert_eq!(result["data"]["deleted"], json!([]), "{result}");
     assert!(f.root.join("world/level.dat").is_file());
+}
+
+#[test]
+fn roster_projects_only_requested_fields_and_distinguishes_missing_from_empty() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let roster = |scope: &str| run(json!({"op":"roster","root":root,"scope":scope}));
+    assert_eq!(
+        roster("whitelist")["data"],
+        json!({"whitelist":{"status":"missing"}})
+    );
+    fs::write(
+        root.join("ops.json"),
+        r#"[{"level":4,"name":"Alex","uuid":"discard","reason":"not needed"}]"#,
+    )
+    .unwrap();
+    fs::write(root.join("whitelist.json"), "[]").unwrap();
+    fs::write(
+        root.join("banned-players.json"),
+        r#"[{"name":"Sue","reason":"reason","source":"Mod","created":"unused"}]"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("banned-ips.json"),
+        r#"[{"ip":"203.0.113.7","source":"Server","name":"ignored"}]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        roster("players")["data"],
+        json!({
+            "ops":{"status":"ready","entries":[{"name":"Alex","level":4}]},
+            "whitelist":{"status":"ready","entries":[]},
+            "bans":{"status":"ready","entries":[{"name":"Sue","reason":"reason"}]}
+        })
+    );
+    assert_eq!(
+        roster("bans")["data"],
+        json!({
+            "bans":{"status":"ready","entries":[{"name":"Sue","source":"Mod","reason":"reason"}]},
+            "ips":{"status":"ready","entries":[{"name":"203.0.113.7","source":"Server"}]}
+        })
+    );
+    assert_eq!(roster("../custom")["code"], "bad_request");
+    assert_eq!(
+        run(json!({"op":"roster","root":root,"scope":"bans","path":"another"}))["code"],
+        "bad_request"
+    );
+}
+
+#[test]
+fn roster_fails_closed_on_malformed_linked_oversized_and_special_sources() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let f = Fixture::new();
+    let root = &f.root;
+    let file = root.join("whitelist.json");
+    let status =
+        || run(json!({"op":"roster","root":root,"scope":"whitelist"}))["data"]["whitelist"].clone();
+    let unavailable = json!({"status":"unavailable"});
+    for raw in [
+        "",
+        "[",
+        r#"[{"name":"A"},{}]"#,
+        "[] []",
+        r#"[["A",null,null,null,null]]"#,
+        r#"[{"name":"A","name":"B"}]"#,
+    ] {
+        fs::write(&file, raw).unwrap();
+        assert_eq!(status(), unavailable, "{raw}");
+    }
+    let exact = r#"[{"name":"A"}]"#;
+    fs::write(
+        &file,
+        format!("{exact}{}", " ".repeat(2 * 1024 * 1024 - exact.len())),
+    )
+    .unwrap();
+    assert_eq!(status()["status"], "ready");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(b" ")
+        .unwrap();
+    assert_eq!(status(), unavailable);
+    fs::write(
+        &file,
+        serde_json::to_vec(&vec![json!({"name":"A"}); 10001]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status(), unavailable);
+    fs::remove_file(&file).unwrap();
+    let outside = f.tmp.path().join("private");
+    fs::write(&outside, exact).unwrap();
+    fs::hard_link(&outside, &file).unwrap();
+    assert_eq!(status(), unavailable);
+    fs::remove_file(&file).unwrap();
+    symlink(outside, &file).unwrap();
+    assert_eq!(status(), unavailable);
+    fs::remove_file(&file).unwrap();
+    mkfifoat(CWD, &file, Mode::RWXU).unwrap();
+    assert_eq!(status(), unavailable);
 }

@@ -5,6 +5,7 @@ use crate::{Error, Result};
 use rustix::fs::{self, AtFlags, FileType, Mode, RenameFlags, Stat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
@@ -15,6 +16,11 @@ use std::time::UNIX_EPOCH;
 const PREVIEW: u64 = 8 * 1024 * 1024;
 const UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FRAME: usize = 1024 * 1024;
+const MAX_PROPERTIES: u64 = 256 * 1024;
+const STALE: Error = Error::new(
+    "conflict",
+    "server.properties changed since it was opened. Reload it and apply your changes again.",
+);
 pub(super) const EXISTS: Error =
     Error::new("already_exists", "That file or folder already exists.");
 const UNSAFE_TARGET: Error = Error::new("conflict", "Choose a regular file without links.");
@@ -79,6 +85,7 @@ pub(crate) struct WriteOptions {
     create_only: bool,
     blueprint: bool,
     jar: Option<jar::Install>,
+    if_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -201,6 +208,36 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
         Some(dir) => existing(dir, name, &opts)?,
         None => None,
     };
+    // The editor's original revision must still be current when the write
+    // starts. The normal identity checks below also protect the transfer.
+    let mut limit = opts.max_bytes;
+    if let Some(digest) = &opts.if_sha256 {
+        if opts.path != Path::new("server.properties")
+            || opts.jar.is_some()
+            || opts.create_only
+            || opts.blueprint
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::REQUEST);
+        }
+        let old = previous.as_ref().ok_or(STALE)?;
+        if old.st_size as u64 > MAX_PROPERTIES {
+            return Err(STALE);
+        }
+        let (source, _) = browser::source(&root, &opts.path)?;
+        if !unchanged(old, &fs::fstat(&source)?) {
+            return Err(STALE);
+        }
+        let mut bytes = Vec::new();
+        source.take(MAX_PROPERTIES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != old.st_size as u64
+            || !digest.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(&bytes)))
+        {
+            return Err(STALE);
+        }
+        limit = limit.min(MAX_PROPERTIES);
+    }
     // The game cannot inspect, rename or replace a partially written file.
     let stage = tempfile::Builder::new()
         .prefix(".platter-write-")
@@ -213,7 +250,7 @@ pub(crate) fn write(opts: WriteOptions, input: impl Read) -> Result<Written> {
         .write(true)
         .mode(0o600)
         .open(&path)?;
-    let verified = receive(input, &mut file, opts.max_bytes, opts.jar.as_ref())?;
+    let verified = receive(input, &mut file, limit, opts.jar.as_ref())?;
     if let (Some(old), Some(expected)) = (
         &previous,
         opts.jar

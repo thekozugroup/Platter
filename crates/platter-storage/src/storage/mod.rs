@@ -8,6 +8,7 @@ pub(crate) mod edit;
 mod ignore;
 pub(crate) mod jar;
 pub(crate) mod list;
+pub(crate) mod roster;
 mod stage;
 pub(crate) mod stream;
 mod sync;
@@ -158,6 +159,7 @@ fn caller_connected() -> Result<()> {
 pub fn run(request: Request) -> Result<Output> {
     match request {
         Request::List(options) => return list::read(options).map(Output::List),
+        Request::Roster { root, scope } => return roster::read(&root, scope).map(Output::Roster),
         Request::Removejar {
             root,
             path,

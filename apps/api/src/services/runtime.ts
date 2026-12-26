@@ -60,7 +60,7 @@ export async function startBackgroundServices(logger: FastifyBaseLogger): Promis
     const state = await checkStorageRecovery(config.serversDir);
     if (state.warning) logger.warn({ count: state.entries }, state.warning);
   } catch (err) {
-    logger.warn({ err }, 'could not check for interrupted restore directories');
+    logger.warn({ err }, 'could not check for retained server files');
   }
 
   // Before anything creates a container: if Platter and the daemon disagree about what a

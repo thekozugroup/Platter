@@ -12,6 +12,7 @@
 //!   {"op":"removejar","root":"/data/servers/srv_abc","path":"mods/a.jar",
 //!    "expected":{"sizeBytes":123,"sha512":"<hex>","sha1":null}}
 //!   {"op":"usage","root":"/data/servers/srv_abc"}
+//!   {"op":"roster","root":"/data/servers/srv_abc","scope":"players"}
 //!   {"op":"list","root":"/data/servers/srv_abc","directory":"world","search":"",
 //!    "sort":"name","direction":"asc","offset":0,"limit":100,
 //!    "maxEditBytes":5242880,"binaryExtensions":[".jar",".dat"]}
@@ -32,6 +33,8 @@
 //! a big-endian u32 length and 1..=1048576 bytes. Only a zero length followed
 //! by EOF commits. Never send that marker on abort or a truncated multipart
 //! upload. Only blueprint writes may create missing parent directories.
+//! A server.properties edit can include ifSha256, the digest of the
+//! complete original file. A disappeared or stale revision is a conflict.
 //! An optional write field jar:{expected,previous?} limits managed artifacts
 //! to 256 MiB. Each fingerprint is {sizeBytes,sha512,sha1}. A zero size means
 //! unknown. All supplied digests must match. A previous fingerprint is
@@ -53,6 +56,12 @@
 //! unsafe file types and entries lost to concurrent changes. The JSON page is
 //! capped at 8 MiB. See storage/list.rs for the ordering and filters.
 //!
+//! Roster scopes are players (ops, whitelist, bans), whitelist (whitelist)
+//! or bans (bans, ips). Each requested file returns {status:"ready",entries}
+//! or {status:"missing"|"unavailable"}. Entries carry name and only the
+//! level, source or reason relevant to that view. Cap each file at 2 MiB
+//! and 10,000 records. Invalid data never becomes an empty list.
+//!
 //! Compress and extract are file manager operations. The API excludes other
 //! edits and passes normalized server-relative paths ("" means the root).
 //! Compress writes a new tar.gz and returns backup stats. Extract reads plain
@@ -66,7 +75,7 @@
 //! file bytes. Backup returns compressed bytes and an additional checksum
 //! field (lowercase SHA-256). All operations count entries excluding root.
 //! Recovery checks only the trusted servers parent at API startup. It counts
-//! retained restore directories without reading or changing their contents.
+//! retained restore, upload and JAR directories without touching their contents.
 //! Log data.warning for an admin on recovery or when a committed restore
 //! could not confirm the exchange was durable or clean up the old world.
 //!
@@ -86,6 +95,11 @@ use std::path::PathBuf;
 enum Request {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Options),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Roster {
+        root: PathBuf,
+        scope: storage::roster::Scope,
+    },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Write(storage::stream::WriteOptions),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -164,6 +178,8 @@ enum Output {
     Stats(Stats),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Page),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Roster(storage::roster::Roster),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Read(storage::stream::Download),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
