@@ -330,6 +330,34 @@ function ServerPackUpdates({ server }: { server: Server }) {
       : (alternatives.find((item) => item.id === explicit) ?? null),
   );
   const { version, loader, gameVersion } = chosen;
+  // A legacy pin can use inferred release metadata for archives only.
+  const canCheckConfig =
+    gameVersion === VERSION?.trim() &&
+    loader === MODRINTH_LOADER?.trim().toLowerCase() &&
+    server.permissions.includes('server.view') &&
+    server.permissions.includes('files.read') &&
+    ['running', 'offline', 'crashed', 'install_failed'].includes(server.status);
+  const metadataAvailable =
+    detail?.current?.fileChecksAvailable !== false && version?.fileChecksAvailable !== false;
+  const comparisonInput =
+    version &&
+    loader &&
+    gameVersion &&
+    detail?.current &&
+    detail.current.id === MODRINTH_VERSION &&
+    version.id !== detail.current.id &&
+    !pin.isPending &&
+    server.status !== 'suspended'
+      ? {
+          projectId: detail.project.id,
+          expectedVersion: detail.current.id,
+          versionId: version.id,
+          loader,
+          gameVersion,
+          currentSize: detail.current.size,
+          targetSize: version.size,
+        }
+      : null;
   const currentJava = server.variables.JAVA_VERSION;
   const runtime = packRuntime(gameVersion, currentJava);
   const duplicateNumber = version && detail?.current?.versionNumber === version.versionNumber;
@@ -587,32 +615,20 @@ function ServerPackUpdates({ server }: { server: Server }) {
                   View this version on Modrinth
                 </a>
               ) : null}
-              {version &&
-              loader &&
-              gameVersion &&
-              detail.current &&
-              detail.current.id === MODRINTH_VERSION &&
-              version.id !== detail.current.id &&
-              !pin.isPending &&
-              server.status !== 'suspended' ? (
+              {comparisonInput ? (
                 <PackComparison
-                  key={`${detail.current.id}-${version.id}`}
+                  key={JSON.stringify([
+                    server.id,
+                    comparisonInput,
+                    metadataAvailable,
+                    canCheckConfig,
+                  ])}
+                  canCheckConfig={canCheckConfig}
                   serverId={server.id}
-                  metadataAvailable={
-                    detail.current.fileChecksAvailable !== false &&
-                    version.fileChecksAvailable !== false
-                  }
+                  metadataAvailable={metadataAvailable}
                   onExpired={setOutdated}
                   returnFocus={checkButton}
-                  input={{
-                    projectId: detail.project.id,
-                    expectedVersion: detail.current.id,
-                    versionId: version.id,
-                    loader,
-                    gameVersion,
-                    currentSize: detail.current.size,
-                    targetSize: version.size,
-                  }}
+                  input={comparisonInput}
                 />
               ) : null}
               <p className="max-w-prose text-subhead text-label-secondary">

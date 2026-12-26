@@ -171,6 +171,39 @@ and loader changes visible when you collapse the list.
   it still shows the index and marks the override comparison unavailable.
   Check the release notes and back up important settings before proceeding.
 
+### Check local configuration
+
+Enable **Check server config files** before choosing **Compare pack files**
+to see how your local settings differ from both releases. The checkbox
+starts off. It appears when you have `files.read` in addition to comparison
+access and the server has an explicit Minecraft version and loader.
+Platter can check a running or stopped server. Wait for startup, shutdown
+or installation to finish.
+
+Platter checks files under `config/` and `defaultconfigs/` that either pack
+bundles as an override. It uses the server copy when both override folders
+supply a file. It skips unrelated local files, worlds and client overrides.
+This check makes no changes. File contents and hashes stay on the server.
+
+| Finding                                   | What to review                                                              |
+| ----------------------------------------- | --------------------------------------------------------------------------- |
+| New file conflicts with a local file      | Decide which settings you want to keep.                                     |
+| Local file differs from both versions     | Save a copy of your edits and compare the new defaults.                     |
+| Locally edited file dropped by the target | Check whether the new release still uses it.                                |
+| Configured file missing                   | Check whether you removed it intentionally or the installer skipped it.     |
+| Unsafe or unchecked path                  | Check the file type, path and storage limits before relying on the results. |
+
+A file that matches both versions counts once as a target match. A file
+found only in the new pack and absent locally counts as a new file. The
+panel checks up to 512 paths and shows up to 30 names per issue. An
+**incomplete check** leaves some paths unverified. An **unavailable**
+check still lets you read the archive comparison when possible.
+
+The time beside the result records when the check finished. A running
+game can change settings afterward. **Recheck** downloads both archives
+again and reads the current files. Stop the game and take a backup before
+updating. Keep a copy of important edits even if the check is clean.
+
 ### Check the mods on disk
 
 After starting a new pack, open **Mods** and select **Check for pack
@@ -296,6 +329,13 @@ Comparing and staging require a signed-in user session with `server.view`,
 current ID as `expectedVersion`, the target `versionId`, `loader`,
 `gameVersion`, `currentSize` and `targetSize` in bytes. Use the values from
 the version response. Platter checks them against the catalog before downloading.
+
+To include a [local configuration check](#check-local-configuration), also
+send `"checkLocalConfig": true` and grant `files.read`. The response includes
+`localConfig` with counts, issue paths and `checkedAt`. A null result means
+the check was unavailable. If you omit the option, Platter compares just the
+two archives and omits `localConfig`. The endpoint accepts no local paths,
+file contents or hashes.
 
 Staging checks the expected previous version, current settings and actual
 container state. Use the web interface for pack creation, file comparison and

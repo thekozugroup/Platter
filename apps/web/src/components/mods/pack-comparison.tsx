@@ -2,12 +2,16 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } f
 import { useQueryClient } from '@tanstack/react-query';
 import {
   formatBytes,
+  formatCount,
+  modpackConfigCheckSchema,
+  type ModpackConfigCheck,
   MAX_PACK_COMPARISON_BYTES,
   type CompareModpackRequest,
   type ModpackComparison,
 } from '@platter/shared';
 import { missingFileMetadata, packCheckProblem } from './pack-check-problem';
 import { packLoaderName } from './pack-version';
+import { Checkbox } from '@/components/ui/checkbox';
 import { PageAction } from '@/components/layout/page-header';
 import { usePackComparison } from '@/hooks/use-modpacks';
 import { ApiError, errorMessage } from '@/lib/api-client';
@@ -31,7 +35,7 @@ export function FileGroup({ label, group }: { label: string; group: ModpackCompa
       ) : null}
       <ul
         aria-labelledby={name}
-        className="flex max-h-[min(45dvh,20rem)] min-w-0 flex-col gap-2 overflow-y-auto pb-3 font-mono text-caption text-label-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        className="flex max-h-[min(45dvh,20rem)] min-w-0 scroll-my-2 flex-col gap-2 overflow-y-auto pb-3 font-mono text-caption text-label-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         tabIndex={0}
       >
         {group.paths.map((path) => (
@@ -148,9 +152,73 @@ function OverrideChanges({ bundle }: { bundle: ModpackComparison['overrides'] })
   );
 }
 
-function Changes({ data, loader }: { data: ModpackComparison; loader: string }) {
+function configSummary(check: ModpackConfigCheck | null) {
+  if (!check) return 'Check unavailable. Review the files on the server.';
+  const issues =
+    check.conflicts.count +
+    check.modified.count +
+    check.removedModified.count +
+    check.missing.count;
+  const partial = !check.complete || check.unsafe.count || check.unchecked.count || check.omitted;
+  if (issues)
+    return `${partial ? 'Incomplete check. ' : ''}${formatCount(issues, 'file')} to review.`;
+  if (partial) return 'Incomplete check. Some paths could not be verified.';
+  if (!check.matchedCurrent && !check.matchedTarget && !check.pending)
+    return 'Neither pack lists bundled config files.';
+  return 'No config issues found among the checked paths.';
+}
+
+function ConfigDetails({ check }: { check: ModpackConfigCheck }) {
+  return (
+    <section className="flex min-w-0 flex-col gap-2" aria-label="Server config findings">
+      {check.omitted ? (
+        <p className="font-medium text-label">
+          {formatCount(check.omitted, 'path')} omitted from the check.
+        </p>
+      ) : null}
+      <div>
+        <FileGroup
+          label="New pack files that conflict with existing files"
+          group={check.conflicts}
+        />
+        <FileGroup label="Local files that differ from both packs" group={check.modified} />
+        <FileGroup
+          label="Locally edited files dropped by the target pack"
+          group={check.removedModified}
+        />
+        <FileGroup label="Configured files missing on this server" group={check.missing} />
+        <FileGroup label="Unsafe paths skipped" group={check.unsafe} />
+        <FileGroup label="Unchecked paths" group={check.unchecked} />
+      </div>
+      <p className="tabular-nums">
+        {formatCount(check.matchedTarget, 'target match', 'target matches')}
+        {' · '}
+        {formatCount(check.matchedCurrent, 'match', 'matches')} with only the configured version
+        {' · '}
+        {formatCount(check.pending, 'new file')} absent locally
+        {' · '}
+        {formatBytes(check.hashedBytes)} hashed
+      </p>
+      <p className="max-w-prose">
+        Files may change after this check. Back up local edits before switching packs. The installer
+        may keep or replace them.
+      </p>
+    </section>
+  );
+}
+
+function Changes({
+  data,
+  loader,
+  config,
+}: {
+  data: ModpackComparison;
+  loader: string;
+  config?: ModpackConfigCheck | null;
+}) {
   return (
     <div className="flex min-w-0 flex-col gap-3">
+      {config ? <ConfigDetails check={config} /> : null}
       <dl className="grid min-w-0 gap-3 sm:grid-cols-2">
         <FileTotals
           label="Configured release"
@@ -175,25 +243,38 @@ function Changes({ data, loader }: { data: ModpackComparison; loader: string }) 
         and added.
       </p>
       <OverrideChanges bundle={data.overrides} />
-      <p className="max-w-prose">Client-only files and files on this server are excluded.</p>
+      <p className="max-w-prose">
+        {config === undefined
+          ? 'Client-only files and files on this server are excluded.'
+          : 'Pack indexes and bundled overrides exclude client-only files.'}
+      </p>
     </div>
   );
 }
 
 export function PackComparison({
   serverId,
+  canCheckConfig,
   input,
   metadataAvailable,
   onExpired,
   returnFocus,
 }: {
   serverId: string;
-  input: CompareModpackRequest;
+  canCheckConfig: boolean;
+  input: Omit<CompareModpackRequest, 'checkLocalConfig'>;
   metadataAvailable: boolean;
   onExpired: (message: string) => void;
   returnFocus: RefObject<HTMLButtonElement | null>;
 }) {
-  const comparison = usePackComparison(serverId, input);
+  const [local, setLocal] = useState(false);
+  const requested = canCheckConfig && local;
+  const comparison = usePackComparison(
+    serverId,
+    requested ? { ...input, checkLocalConfig: true } : input,
+  );
+  const configId = useId();
+  const configHint = useId();
   const [expanded, setExpanded] = useState(true);
   const [cancelled, setCancelled] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -206,9 +287,13 @@ export function PackComparison({
     // the review only on changed access, configuration or invalid input.
     if (!(error instanceof ApiError) || ![400, 401, 403, 404, 409, 422].includes(error.status))
       return;
-    onExpired(errorMessage(error));
+    onExpired(
+      requested
+        ? 'The pack or your access changed. Check for pack updates again.'
+        : errorMessage(error),
+    );
     void client.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId), exact: true });
-  }, [client, error, onExpired, serverId]);
+  }, [client, error, onExpired, requested, serverId]);
 
   // Permission changes can remove the focused action during a transfer.
   useLayoutEffect(() => {
@@ -220,7 +305,21 @@ export function PackComparison({
   }, [returnFocus]);
   const description = useId();
   const report = useId();
-  const { data, isFetching } = comparison;
+  const primary = useRef<HTMLButtonElement>(null);
+  const summary = useRef<HTMLSpanElement>(null);
+  const { isFetching } = comparison;
+  const data = requested && (cancelled || error || isFetching) ? undefined : comparison.data;
+  const size = formatBytes(input.currentSize + input.targetSize);
+  useLayoutEffect(() => {
+    if (requested && data && document.activeElement === primary.current)
+      summary.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [requested, data]);
+  // Older APIs can return just the pack comparison. Never treat an absent
+  // report as a successful local check or show one without explicit consent.
+  const config =
+    requested && data
+      ? (modpackConfigCheckSchema.safeParse(data.localConfig).data ?? null)
+      : undefined;
   if (Math.max(input.currentSize, input.targetSize) > MAX_PACK_COMPARISON_BYTES)
     return (
       <p className="max-w-prose text-subhead text-label-secondary">
@@ -250,11 +349,41 @@ export function PackComparison({
       ref={root}
       className="flex min-w-0 flex-col gap-3 text-subhead text-label-secondary wrap-anywhere"
     >
+      {canCheckConfig ? (
+        <div>
+          <div className="flex min-h-11 items-center gap-3">
+            <Checkbox
+              id={configId}
+              className="hit-target"
+              aria-label="Check server config files"
+              aria-describedby={configHint}
+              checked={requested}
+              onCheckedChange={({ checked }) => {
+                void comparison.dismiss();
+                setLocal(checked === true);
+                setCancelled(isFetching);
+                setExpanded(true);
+              }}
+            />
+            <label
+              htmlFor={configId}
+              className="inline-flex min-h-11 items-center cursor-pointer font-medium text-label"
+            >
+              Check server config files
+            </label>
+          </div>
+          <p id={configHint} className="max-w-prose">
+            Reads only config/ and defaultconfigs/ files listed by either pack. Contents and hashes
+            stay on the server.
+          </p>
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <PageAction
+          ref={primary}
           type="button"
           variant="outline"
-          className="h-auto min-h-11 max-w-full py-2 whitespace-normal"
+          className="h-auto min-h-11 max-w-full px-[min(1.25rem,5vw)] py-2 whitespace-normal"
           aria-describedby={description}
           aria-label={dismiss ? 'Dismiss comparison error' : undefined}
           {...(data && { 'aria-expanded': expanded, 'aria-controls': report })}
@@ -278,7 +407,11 @@ export function PackComparison({
             id={dismiss ? description : undefined}
             className="max-w-prose text-danger"
           >
-            {issue?.message ?? errorMessage(error)} You can still review the version on Modrinth.
+            {issue?.message ??
+              (requested && error instanceof ApiError && error.status === 503
+                ? 'Unable to check server config. Retry or compare just the pack files.'
+                : errorMessage(error))}{' '}
+            You can still review the version on Modrinth.
           </p>
         ) : null}
         <p
@@ -288,17 +421,51 @@ export function PackComparison({
           className="min-w-0"
         >
           {dismiss ? null : isFetching ? (
-            'Downloading and verifying both pack archives…'
+            requested ? (
+              'Comparing both archives and checking server config files…'
+            ) : (
+              'Downloading and verifying both pack archives…'
+            )
           ) : data ? (
-            <ComparisonSummary data={data} loader={input.loader} />
+            <>
+              {config !== undefined ? (
+                <>
+                  <span ref={summary} className="block scroll-my-2">
+                    <span className="font-medium text-label">Server config</span>
+                    {' · '}
+                    {configSummary(config)}
+                  </span>
+                  {config ? (
+                    <time className="block" dateTime={config.checkedAt}>
+                      Checked {new Date(config.checkedAt).toLocaleString()}
+                    </time>
+                  ) : null}
+                </>
+              ) : null}
+              <ComparisonSummary data={data} loader={input.loader} />
+            </>
           ) : (
-            `${cancelled ? 'Comparison cancelled. ' : ''}Downloads ${formatBytes(input.currentSize + input.targetSize)} to the panel host. Server files stay untouched.`
+            `${cancelled ? 'Comparison cancelled. ' : ''}Downloads ${size} to the panel host. ${requested ? 'No server files are changed.' : 'Server files stay untouched.'}`
           )}
         </p>
+        {config !== undefined ? (
+          <PageAction
+            type="button"
+            variant="ghost"
+            className="h-auto min-h-11 max-w-full px-2 py-2 whitespace-normal"
+            onClick={() => {
+              primary.current?.focus();
+              setExpanded(true);
+              void comparison.refetch();
+            }}
+          >
+            Recheck ({size} download)
+          </PageAction>
+        ) : null}
       </div>
       {data ? (
         <div id={report} hidden={!expanded}>
-          <Changes data={data} loader={input.loader} />
+          <Changes data={data} loader={input.loader} config={config} />
         </div>
       ) : null}
     </div>

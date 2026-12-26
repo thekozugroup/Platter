@@ -14,6 +14,11 @@ change behaviour — the entry will say so.
 > before restarting or replacing an existing container. Backups of the host
 > directory alone can miss worlds in that volume.
 
+> [!WARNING]
+> Never forward RCON or the Palworld REST API to the internet. Check existing
+> [administration port rules](docs/DEPLOYMENT.md#forwarding). Palworld's
+> REST port moves to game-host loopback on the next start through Platter.
+
 ### Added
 
 - Search Modrinth for Minecraft Java modpacks, paste an exact version link,
@@ -25,6 +30,8 @@ change behaviour — the entry will say so.
   and see the last confirmed restore time on each archive.
 - Preview a release before creating a server. Review required mods, optional
   file sizes and bundled overrides without installing the pack.
+- Opt in to **Check server config files** when comparing two Modrinth
+  releases. See missing files, local edits and conflicts before updating.
 - Compare the configured Modrinth release with required JARs in the server's
   mods directory. Review missing files and checksum differences without
   stopping the game. The installer can omit some mods intentionally.
@@ -76,6 +83,12 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Read-only game consoles now show logs without offering commands. Scheduled
+  commands, MCP and WebSocket input respect the same game capabilities.
+- Require a confirmed game exit before replacing a container. Satisfactory
+  must pass its API health check before the panel reports it as running.
+- Distinguish player ports from private services in Network. Platter refuses
+  to launch with a conflicting private port instead of opening it to the LAN.
 - Satisfactory now shares a port number between Game (UDP) and Server API
   (TCP), with a separate TCP port for messaging. [Check older allocations](docs/DEPLOYMENT.md#satisfactory-ports)
   before the next start. Changing either shared port updates both while stopped.

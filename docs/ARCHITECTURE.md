@@ -111,6 +111,17 @@ after `server-overrides/` takes precedence over `overrides/`. If either scan is
 incomplete, `overrides` is null. The index remains available. A final settings
 check rejects comparisons that raced a new pin.
 
+When the operator requests a [local config check](MODRINTH.md#check-local-configuration),
+the same transfer produces a [private comparison plan](../crates/platter-modpacks/src/compare/config.rs).
+Only the effective `config/` and `defaultconfigs/` overrides qualify. The API
+rejects ambiguous host paths and withholds the plan from the response.
+The [storage worker](../crates/platter-storage/src/storage/packconfig.rs)
+checks up to 512 paths, opening components relative to the server directory.
+It hashes at most 512 MiB, allows 12 seconds for reads and reserves another
+two seconds to recheck the observed files. The API checks the current server
+state, ownership, permissions and storage mount around the read. It returns
+counts and path samples. An unusable plan leaves the archive diff intact.
+
 For [server mod checks](MODRINTH.md#check-the-mods-on-disk),
 [the pack worker](../crates/platter-modpacks/src/compare/required.rs) derives
 a list of up to 2,048 direct, required JARs and their SHA-512 digests. The API
@@ -176,8 +187,10 @@ the request through the full properties parser. Both paths enforce the
 - Backups stream regular files and directories into a compressed tar archive.
   Platter records SHA-256 over the archive bytes. The worker hands the API
   an identity for the synced stage. After checking the game process, the API
-  asks Rust to promote that exact file or discard it. A running game can
-  still change files between reads. Stop it for a consistent backup.
+  asks Rust to promote that exact file or discard it. Rust rechecks each file
+  after streaming it and checks directory metadata after walking each tree.
+  Concurrent saves or changes to directory entries can require a retry. A game
+  can still change files between reads. Stop it for a consistent backup.
 - The [backup inventory](../crates/platter-storage/src/storage/inventory.rs)
   compares database records with directory entries. At most two checks run
   at once, one per server. A writer cancels the active check. Before

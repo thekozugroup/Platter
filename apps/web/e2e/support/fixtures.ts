@@ -224,6 +224,16 @@ export class PlatterApi {
     return ((await response.json()) as { content: string }).content;
   }
 
+  async editPackConfig(serverId: string) {
+    const folder = await this.http.post(`/api/v1/servers/${serverId}/files/directories`, {
+      headers: this.headers,
+      data: { path: 'config' },
+    });
+    expect(folder.status()).toBe(201);
+    // Same size as both releases' effective server overrides.
+    await this.writeNote(serverId, 'trails = 9', 'config/trails.toml');
+  }
+
   /** Two text fixtures for the original index. No game or JAR ever runs. */
   async stageModSamples(serverId: string) {
     const folder = await this.http.post(`/api/v1/servers/${serverId}/files/directories`, {

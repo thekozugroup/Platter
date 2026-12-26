@@ -101,6 +101,7 @@ function LiveReview({ initial = server }: { initial?: Server }) {
   const { data } = useQuery({
     queryKey: queryKeys.servers.detail(server.id),
     initialData: initial,
+    queryFn: async () => initial,
     enabled: false,
   });
   return <PackUpdates server={data} />;
@@ -273,6 +274,205 @@ describe('Modrinth file comparison', () => {
     added: { count: 1, paths: ['mods/peaks.jar'] },
     unchanged: 1,
   };
+
+  describe('optional server config check', () => {
+    const operator: Server = {
+      ...server,
+      permissions: [...server.permissions, 'server.view', 'files.read'],
+    };
+    const empty = { count: 0, paths: [] };
+    const local = {
+      checkedAt: '2026-04-15T14:00:00Z',
+      complete: true,
+      hashedBytes: 1024,
+      omitted: 0,
+      matchedTarget: 4,
+      matchedCurrent: 3,
+      pending: 2,
+      missing: empty,
+      modified: empty,
+      conflicts: empty,
+      removedModified: empty,
+      unsafe: empty,
+      unchecked: empty,
+    };
+    const compare = () => screen.getByRole('button', { name: 'Compare pack files' });
+    const consent = () => screen.getByRole('checkbox', { name: 'Check server config files' });
+    async function setup(initial = operator) {
+      const api = renderWithApi(<LiveReview initial={initial} />);
+      await api.user.click(screen.getByRole('button', { name: 'Check for pack updates' }));
+      await screen.findByRole('button', { name: 'Compare pack files' });
+      return api;
+    }
+    it.each([
+      { VERSION: 'LATEST', MODRINTH_LOADER: 'fabric' },
+      { VERSION: '1.21.1', MODRINTH_LOADER: '' },
+    ])(
+      'keeps archive comparison available without an exact configured game and loader (%j)',
+      async (variables) => {
+        const { user, post } = await setup({
+          ...operator,
+          variables: { ...operator.variables, ...variables },
+        });
+        post.mockResolvedValueOnce(report);
+        expect(screen.queryByRole('checkbox', { name: 'Check server config files' })).toBeNull();
+        await user.click(compare());
+        await screen.findByText('Pack index');
+        expect(post.mock.calls[0]![1]).not.toHaveProperty('checkLocalConfig');
+      },
+    );
+
+    it('omits the opt-in by default and discards unsolicited local results', async () => {
+      const { user, post } = await setup({
+        ...operator,
+        variables: { ...operator.variables, MODRINTH_LOADER: ' Fabric ' },
+      });
+      post.mockResolvedValue({ ...report, localConfig: local });
+      expect(consent()).not.toBeChecked();
+      await user.click(compare());
+      await screen.findByText('Pack index');
+      expect(post.mock.calls[0]![1]).not.toHaveProperty('checkLocalConfig');
+      expect(screen.queryByText('Server config')).toBeNull();
+      await user.click(consent());
+      expect(screen.queryByText('Pack index')).toBeNull();
+      expect(post).toHaveBeenCalledOnce();
+      await user.click(compare());
+      await screen.findByText(/No config issues/);
+      expect(post.mock.calls[1]![1]).toHaveProperty('checkLocalConfig', true);
+      expect(screen.getByText(/target matches/)).toHaveTextContent(
+        /4 target matches.*3 matches with only.*2 new files/,
+      );
+      await user.click(consent());
+      expect(screen.queryByText('Server config')).toBeNull();
+      expect(screen.getByRole('button', { name: 'Review update' })).toBeEnabled();
+    });
+    it('keeps incomplete findings visible when collapsed and separates local issues', async () => {
+      const { user, post } = await setup({ ...operator, status: 'running' });
+      const finding = { count: 1, paths: ['config/<script>.toml'] };
+      post.mockResolvedValue({
+        ...report,
+        localConfig: {
+          ...local,
+          complete: false,
+          omitted: 3,
+          missing: finding,
+          modified: finding,
+          removedModified: finding,
+          conflicts: { ...finding, count: 31 },
+          unsafe: finding,
+          unchecked: finding,
+        },
+      });
+      consent().focus();
+      await user.keyboard('[Space]');
+      expect(consent()).toBeChecked();
+      expect(post).not.toHaveBeenCalled();
+      await user.click(compare());
+      await screen.findByText(/Incomplete check.*34 files to review/);
+      const findings = within(screen.getByRole('region', { name: 'Server config findings' }));
+      expect(findings.getByText(/3 paths omitted/)).toBeVisible();
+      expect(findings.getAllByRole('list', { hidden: true })).toHaveLength(6);
+      await user.click(findings.getByText(/conflict with existing files/));
+      expect(findings.getByText(/Showing the first 1 of 31/)).toBeVisible();
+      expect(
+        findings.getByRole('list', { name: /conflict with existing files/ }),
+      ).toHaveTextContent('config/<script>.toml');
+      await user.click(screen.getByRole('button', { name: 'Hide comparison' }));
+      expect(screen.getByText(/Incomplete check.*34 files to review/)).toBeVisible();
+      expect(screen.queryByRole('region', { name: 'Server config findings' })).toBeNull();
+    });
+    it.each([null, undefined, { complete: true }])(
+      'does not infer a clean check from an unavailable report (%o)',
+      async (localConfig) => {
+        const { user, post } = await setup();
+        post.mockResolvedValue({ ...report, localConfig });
+        await user.click(consent());
+        await user.click(compare());
+        expect(await screen.findByText(/Check unavailable/)).toBeVisible();
+        expect(screen.getByText('Pack index')).toBeVisible();
+        expect(screen.queryByText(/No config issues/)).toBeNull();
+      },
+    );
+    it('distinguishes an empty scope from a check with skipped paths', async () => {
+      const { user, post } = await setup({ ...operator, status: 'install_failed' });
+      const zero = { ...local, matchedTarget: 0, matchedCurrent: 0, pending: 0, hashedBytes: 0 };
+      post.mockResolvedValueOnce({ ...report, localConfig: zero }).mockResolvedValueOnce({
+        ...report,
+        localConfig: { ...zero, complete: false, omitted: 1 },
+      });
+      await user.click(consent());
+      await user.click(compare());
+      await screen.findByText(/Neither pack lists bundled config files/);
+      await user.click(consent());
+      await user.click(consent());
+      await user.click(compare());
+      await screen.findByText(/Some paths could not be verified/);
+      expect(screen.queryByText(/No config issues/)).toBeNull();
+    });
+    it('retains the checked time after stopping and clears the old report during a recheck', async () => {
+      const { user, post, client } = await setup({ ...operator, status: 'running' });
+      post
+        .mockResolvedValueOnce({ ...report, localConfig: local })
+        .mockImplementation(() => new Promise(() => {}));
+      await user.click(consent());
+      await user.click(compare());
+      const checked = await screen.findByText(/^Checked /);
+      expect(checked).toHaveAttribute('dateTime', local.checkedAt);
+      client.setQueryData(queryKeys.servers.detail(server.id), operator);
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Review update' })).toBeEnabled(),
+      );
+      expect(checked).toBeVisible();
+      await user.click(screen.getByRole('button', { name: /Recheck.*download/ }));
+      expect(checked).not.toBeInTheDocument();
+      const cancel = await screen.findByRole('button', { name: 'Cancel comparison' });
+      expect(cancel).toHaveFocus();
+      await user.click(cancel);
+      expect(await screen.findByText(/Comparison cancelled/)).toBeVisible();
+      expect(screen.queryByText(/No config issues/)).toBeNull();
+      expect(post).toHaveBeenCalledTimes(2);
+    });
+
+    it('aborts when consent is withdrawn or the release changes', async () => {
+      const { user, post } = await setup();
+      post.mockImplementation(() => new Promise(() => {}));
+      await user.click(consent());
+      await user.click(compare());
+      await user.click(consent());
+      await waitFor(() => expect(post.mock.calls[0]![2]?.signal?.aborted).toBe(true));
+      await user.click(consent());
+      await user.click(compare());
+      await user.selectOptions(
+        screen.getByRole('combobox', { name: 'Target version' }),
+        preview.id,
+      );
+      await waitFor(() => expect(post.mock.calls[1]![2]?.signal?.aborted).toBe(true));
+      expect(screen.queryByRole('checkbox', { name: 'Check server config files' })).toBeNull();
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Target version' }), update.id);
+      expect(consent()).not.toBeChecked();
+      expect(post).toHaveBeenCalledTimes(2);
+    });
+    it.each([
+      { ...operator, permissions: server.permissions },
+      { ...operator, status: 'starting' as const },
+    ])(
+      'drops reports and consent when permissions or status stop allowing checks',
+      async (restricted) => {
+        const { client, user, post } = await setup({ ...operator, status: 'crashed' });
+        post.mockResolvedValue({ ...report, localConfig: local });
+        await user.click(consent());
+        await user.click(compare());
+        await screen.findByText('Server config');
+        client.setQueryData(queryKeys.servers.detail(server.id), restricted);
+        await waitFor(() => expect(screen.queryByText('Server config')).toBeNull());
+        expect(screen.queryByRole('checkbox', { name: 'Check server config files' })).toBeNull();
+        expect(compare()).toBeVisible();
+        client.setQueryData(queryKeys.servers.detail(server.id), operator);
+        await waitFor(() => expect(consent()).not.toBeChecked());
+        expect(post).toHaveBeenCalledOnce();
+      },
+    );
+  });
 
   it('separates bundled overrides from indexed files and keeps names as inert text', async () => {
     const { user, post } = renderWithApi(<PackUpdates server={server} />);

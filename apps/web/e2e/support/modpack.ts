@@ -127,9 +127,43 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await expect(review).toBeDisabled();
     await expect(review).toHaveAccessibleDescription(/Stop the server/);
     await fits(picker);
+    const local = picker.getByRole('checkbox', { name: 'Check server config files' });
+    await expect(local).not.toBeChecked();
+    if (mobile) {
+      await platter.editPackConfig(id);
+      await activate(picker.getByText('Check server config files', { exact: true }));
+      await expect(local).toBeChecked();
+    }
     const compare = button('Compare pack files');
     await fits(compare);
+    const comparison = page.waitForResponse((response) =>
+      response.url().endsWith('/modpack/compare'),
+    );
     await activate(compare);
+    const compared = await comparison;
+    expect(compared.ok()).toBe(true);
+    expect(compared.request().postDataJSON().checkLocalConfig ?? false).toBe(mobile);
+    if (mobile) {
+      expect(compared.headers()['cache-control']).toBe('no-store');
+      expect((await compared.json()).localConfig).toMatchObject({
+        complete: true,
+        hashedBytes: 10,
+        modified: { count: 1, paths: ['config/trails.toml'] },
+        missing: { count: 1, paths: ['config/huts.json'] },
+      });
+      expect(await compared.text()).not.toMatch(/trails = 9|configPlan|sha256|[a-f0-9]{64}/);
+      const findings = picker.getByRole('region', { name: 'Server config findings' });
+      await expect(picker.getByText(/2 files to review/)).toBeVisible();
+      await activate(
+        findings.getByText('Local files that differ from both packs (1)', { exact: true }),
+      );
+      await expect(findings.getByText('config/trails.toml')).toBeVisible();
+      await fits(findings);
+      expect(await platter.readNote(id, 'config/trails.toml')).toBe('trails = 9');
+    } else {
+      expect(await compared.json()).not.toHaveProperty('localConfig');
+      await expect(picker.getByRole('region', { name: 'Server config findings' })).toHaveCount(0);
+    }
     await expect(picker.getByText('1 removed · 1 changed · 1 added · 2 unchanged')).toBeVisible();
     await activate(picker.getByText('Removed (1)', { exact: true }));
     await expect(picker.getByText('mods/old-villages.jar')).toBeVisible();
@@ -137,7 +171,11 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     await expect(picker.getByText('Fabric 0.16.0', { exact: true })).toBeVisible();
     await expect(picker.getByText('Fabric 0.17.2', { exact: true })).toBeVisible();
     await activate(picker.getByText('Changed overrides (1)', { exact: true }));
-    await expect(picker.getByText('config/trails.toml')).toBeVisible();
+    await expect(
+      picker
+        .getByRole('region', { name: 'Bundled server overrides' })
+        .getByText('config/trails.toml'),
+    ).toBeVisible();
     await expect(picker).not.toContainText('graphics.ini');
     await expect(review).toBeDisabled();
     expect((await platter.server(id)).variables.MODRINTH_VERSION).toBe('Trail100');
