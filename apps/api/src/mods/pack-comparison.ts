@@ -5,6 +5,9 @@ import { pipeline } from 'node:stream/promises';
 import {
   PlatterError,
   modpackComparisonSchema,
+  modpackPreviewContentsSchema,
+  type ModpackPreview,
+  type PreviewModpackRequest,
   type CheckModpackFilesRequest,
   type CompareModpackRequest,
   type ModpackComparison,
@@ -25,6 +28,7 @@ const active = new Set<string>();
 const TIMEOUT_MS = 180_000;
 const COMPARISON_LIMIT = 512 * 1024;
 const JAR_PLAN_LIMIT = 2 * 1024 * 1024;
+const PREVIEW_LIMIT = 32 * 1024;
 
 function unavailable(message: string) {
   return new PlatterError('service_unavailable', message);
@@ -104,16 +108,23 @@ async function* request(source: Pair | Archive, signal: AbortSignal) {
 }
 
 async function review<T>(
-  source: Pair | Archive,
+  task:
+    | { operation: 'compare'; source: Pair }
+    | { operation: 'required-jars' | 'preview'; source: Archive },
   schema: z.ZodType<T>,
   signal: AbortSignal,
 ): Promise<T> {
-  const pair = 'target' in source;
-  const limit = pair ? COMPARISON_LIMIT : JAR_PLAN_LIMIT;
+  const { source, operation } = task;
+  const limit =
+    operation === 'compare'
+      ? COMPARISON_LIMIT
+      : operation === 'preview'
+        ? PREVIEW_LIMIT
+        : JAR_PLAN_LIMIT;
   signal.throwIfAborted();
   // One anonymous scratch file on Platter's data volume. Keep /tmp and
   // the Node heap out of the path for large packs on memory-limited hosts.
-  const worker = spawn(nativeExecutable('platter-modpacks'), [pair ? 'compare' : 'required-jars'], {
+  const worker = spawn(nativeExecutable('platter-modpacks'), [operation], {
     env: { TMPDIR: config.dataDir },
     stdio: ['pipe', 'pipe', 'ignore'],
     windowsHide: true,
@@ -176,7 +187,32 @@ export function compareIndexedFiles(
     const pair = await resolveComparisonArchives(selection, input, combined);
     checkLocation(pair.current, input.projectId, input.expectedVersion);
     checkLocation(pair.target, input.projectId, input.versionId);
-    return review(pair, modpackComparisonSchema, combined);
+    return review({ operation: 'compare', source: pair }, modpackComparisonSchema, combined);
+  });
+}
+
+/** Catalog-only inspection before a server exists. Never accept an archive URL. */
+export function previewModpack(
+  userId: string,
+  projectId: string,
+  input: PreviewModpackRequest,
+  signal: AbortSignal,
+): Promise<ModpackPreview> {
+  // One preview per account shares the cap with comparisons and disk checks.
+  return withPackReview('preview:' + userId, signal, async (combined) => {
+    const { versionId, gameVersion, loader, size } = input;
+    const archive = await resolveCurrentArchive(
+      { projectRef: projectId, gameVersion, loader },
+      { projectId, expectedVersion: versionId, gameVersion, loader, currentSize: size },
+      combined,
+    );
+    checkLocation(archive, projectId, versionId);
+    const contents = await review(
+      { operation: 'preview', source: archive },
+      modpackPreviewContentsSchema,
+      combined,
+    );
+    return { projectId, versionId, gameVersion, loader, size, ...contents };
   });
 }
 
@@ -193,24 +229,24 @@ export function withRequiredJars<T, U>(
   return withPackReview(serverId, signal, async (combined) => {
     const archive = await resolveCurrentArchive(selection, input, combined);
     checkLocation(archive, input.projectId, input.expectedVersion);
-    const plan = await review(archive, schema, combined);
+    const plan = await review({ operation: 'required-jars', source: archive }, schema, combined);
     combined.throwIfAborted();
     return inspect(plan, combined);
   });
 }
 
 async function withPackReview<T>(
-  serverId: string,
+  key: string,
   signal: AbortSignal,
   run: (combined: AbortSignal) => Promise<T>,
 ) {
   // A comparison can transfer up to 512 MiB. Never queue a second review.
-  if (active.has(serverId) || active.size >= 2)
+  if (active.has(key) || active.size >= 2)
     throw new PlatterError(
       'rate_limited',
-      'A pack comparison or file check is already in progress. Try again shortly.',
+      'A pack review is already in progress. Try again shortly.',
     );
-  active.add(serverId);
+  active.add(key);
   const budget = AbortSignal.timeout(TIMEOUT_MS);
   const combined = AbortSignal.any([signal, budget]);
   try {
@@ -221,6 +257,6 @@ async function withPackReview<T>(
     if (error instanceof PlatterError) throw error;
     throw unavailable('Could not finish checking pack files. Try again later.');
   } finally {
-    active.delete(serverId);
+    active.delete(key);
   }
 }

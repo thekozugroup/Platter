@@ -5,9 +5,71 @@ import {
   parseModrinthReference,
   modpackSearchQuerySchema,
   pinModpackRequestSchema,
+  modpackPreviewSchema,
+  previewModpackRequestSchema,
 } from '../schemas/modpack.js';
 
 describe('Modrinth modpack contracts', () => {
+  const preview = {
+    projectId: 'Pack1234',
+    versionId: 'Trail100',
+    size: 42,
+    gameVersion: '1.21.1',
+    loader: 'fabric',
+    loaderVersion: '0.16.0',
+    required: { count: 2, bytes: 34 },
+    optional: { count: 1, bytes: 11 },
+    requiredMods: { count: 1, paths: ['mods/test.jar'] },
+    overrides: null,
+    clientOnly: 1,
+  };
+
+  it('keeps the catalog preview request independent of any server or download location', () => {
+    const input = {
+      versionId: preview.versionId,
+      size: 42,
+      gameVersion: '1.21.1',
+      loader: 'fabric',
+    };
+    expect(previewModpackRequestSchema.parse(input)).toEqual(input);
+    for (const extra of [{ serverId: 'srv_1' }, { url: 'https://example.org/test' }, { size: 0 }]) {
+      expect(previewModpackRequestSchema.safeParse({ ...input, ...extra }).success).toBe(false);
+    }
+  });
+
+  it('checks the preview sample and rejects inconsistent totals', () => {
+    expect(modpackPreviewSchema.parse(preview)).toEqual(preview);
+    const sample = Array.from({ length: 30 }, (_, i) => 'mods/test-' + i + '.jar');
+    const large = {
+      ...preview,
+      required: { count: 32, bytes: 300 },
+      requiredMods: { count: 31, paths: sample },
+    };
+    expect(modpackPreviewSchema.parse(large)).toEqual(large);
+    for (const invalid of [
+      { clientOnly: 8192 },
+      { required: { count: 4096, bytes: 1 } },
+      { required: { count: 1, bytes: Number.MAX_SAFE_INTEGER } },
+      { requiredMods: { count: 2, paths: ['mods/a.jar', 'mods/a.jar'] } },
+      { requiredMods: { count: 1, paths: [] } },
+      { requiredMods: { count: 31, paths: sample } },
+    ])
+      expect(modpackPreviewSchema.safeParse({ ...preview, ...invalid }).success).toBe(false);
+    for (const path of [
+      'mods/.hidden.jar',
+      'mods/../unsafe.jar',
+      'mods/a\\b.jar',
+      'mods/raw\u202e.jar',
+      'mods/control\n.jar',
+      'config/a.jar',
+    ]) {
+      expect(
+        modpackPreviewSchema.safeParse({ ...preview, requiredMods: { count: 1, paths: [path] } })
+          .success,
+      ).toBe(false);
+    }
+  });
+
   it('bounds search and permits browsing without a query', () => {
     expect(modpackSearchQuerySchema.parse({})).toEqual({ q: '', offset: 0, limit: 12 });
     expect(modpackSearchQuerySchema.parse({ q: '  Create  ', offset: '12' }).q).toBe('Create');

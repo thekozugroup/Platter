@@ -185,6 +185,53 @@ export const checkModpackFilesRequestSchema = compareModpackRequestSchema.omit({
 export type CheckModpackFilesRequest = z.infer<typeof checkModpackFilesRequestSchema>;
 
 const excludedCount = z.number().int().min(0).max(8192);
+/** One explicitly selected archive. No server or file path exists yet. */
+export const previewModpackRequestSchema = z.strictObject({
+  versionId: modpackVersionIdSchema,
+  gameVersion: gameVersionSchema,
+  loader: loaderSchema,
+  size: archiveSize,
+});
+export type PreviewModpackRequest = z.infer<typeof previewModpackRequestSchema>;
+
+const previewTotals = z.object({
+  count: fileCount,
+  bytes: z.number().int().nonnegative().safe(),
+});
+const previewModPath = z
+  .string()
+  .min(10)
+  .max(205)
+  .regex(
+    /^mods\/(?!\.)[^/\\:\p{Cc}\u061C\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF]+\.[Jj][Aa][Rr]$/u,
+  );
+export const modpackPreviewContentsSchema = z
+  .object({
+    loaderVersion,
+    required: previewTotals,
+    optional: previewTotals,
+    clientOnly: excludedCount,
+    requiredMods: z.object({ count: fileCount, paths: z.array(previewModPath).max(30) }),
+    overrides: bundledFiles.nullable(),
+  })
+  .refine(({ required, optional, clientOnly, requiredMods }) => {
+    const total = required.count + optional.count;
+    return (
+      total <= 4096 &&
+      total + clientOnly <= 8192 &&
+      Number.isSafeInteger(required.bytes + optional.bytes) &&
+      requiredMods.count <= required.count &&
+      requiredMods.paths.length === Math.min(30, requiredMods.count) &&
+      new Set(requiredMods.paths).size === requiredMods.paths.length
+    );
+  }, 'Inconsistent pack preview.');
+
+export const modpackPreviewSchema = modpackPreviewContentsSchema.safeExtend({
+  projectId: modpackProjectIdSchema,
+  ...previewModpackRequestSchema.shape,
+});
+export type ModpackPreview = z.infer<typeof modpackPreviewSchema>;
+
 export const excludedModpackFilesSchema = z.object({
   optional: excludedCount,
   clientOnly: excludedCount,

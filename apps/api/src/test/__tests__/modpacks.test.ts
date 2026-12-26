@@ -761,6 +761,142 @@ describe('Modrinth file comparison', () => {
     });
   }
 
+  describe('preview before creation', () => {
+    async function preview(changes: Record<string, unknown> = {}, auth = headers, id = project.id) {
+      return app.inject({
+        method: 'POST',
+        url: catalog + '/' + id + '/preview',
+        headers: auth,
+        remoteAddress: '203.0.113.' + address,
+        payload: {
+          versionId: old.id,
+          gameVersion: '1.21.1',
+          loader: 'fabric',
+          size: current.length,
+          ...changes,
+        },
+      });
+    }
+
+    it('reads one verified archive and only returns server counts, loader and sampled JARs', async () => {
+      const bytes = indexArchive(
+        [
+          indexed('mods/z.jar'),
+          indexed('mods/Á.JAR'),
+          indexed('mods/friendly.jar', 'optional'),
+          indexed('mods/client.jar', 'unsupported'),
+          indexed('config/private.json'),
+        ],
+        [
+          ['overrides/config/hidden.cfg', Buffer.from('obsolete')],
+          ['server-overrides/config/hidden.cfg', Buffer.from('secret')],
+          ['client-overrides/private.conf', Buffer.from('unused')],
+        ],
+      );
+      rows = [published(old, bytes)];
+      fetchFile = () => file(bytes);
+      const response = await preview({ size: bytes.length });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.json()).toEqual({
+        projectId: project.id,
+        versionId: old.id,
+        gameVersion: '1.21.1',
+        loader: 'fabric',
+        loaderVersion: '0.16.0',
+        size: bytes.length,
+        required: { count: 3, bytes: 30 },
+        optional: { count: 1, bytes: 10 },
+        clientOnly: 1,
+        requiredMods: { count: 2, paths: ['mods/z.jar', 'mods/Á.JAR'] },
+        overrides: { count: 1, bytes: 6 },
+      });
+      expect(response.body).not.toMatch(/private|secret|obsolete|hidden|https:|sha512|\.mrpack/);
+      expect(downloads.map((item) => item.url)).toEqual([old.files[0]!.url]);
+      expect(downloads[0]?.headers.has('authorization')).toBe(false);
+      expect(await prisma.server.count()).toBe(0);
+    });
+
+    it('requires a session and an exact project ID even with a scoped API key', async () => {
+      expect((await preview({}, {})).statusCode).toBe(401);
+      expect((await preview({}, await key(['server.create']))).statusCode).toBe(403);
+      expect((await preview({}, headers, project.slug)).statusCode).toBe(422);
+      expect(requests).toHaveLength(0);
+      expect(downloads).toHaveLength(0);
+    });
+
+    it('bounds preview requests and the rate before touching Modrinth', async () => {
+      for (const invalid of [
+        { versionId: '1.0.0' },
+        { size: 0 },
+        { size: 256 * 1024 ** 2 + 1 },
+        { url: old.files[0]!.url, path: 'mods/test.jar' },
+      ]) {
+        expect((await preview(invalid)).statusCode).toBe(422);
+      }
+      expect((await preview()).statusCode).toBe(429);
+      expect(requests).toHaveLength(0);
+      expect(downloads).toHaveLength(0);
+    });
+
+    it('refuses stale release metadata before transferring anything', async () => {
+      for (const invalid of [
+        { size: current.length + 1 },
+        { gameVersion: '1.20.1' },
+        { loader: 'forge' },
+        { versionId: 'Gone1234' },
+      ]) {
+        const response = await preview(invalid);
+        expect(response.statusCode, response.body).toBe(409);
+      }
+      expect(downloads).toHaveLength(0);
+    });
+
+    it('distinguishes a changed download from an invalid index and never creates a server', async () => {
+      const damaged = Buffer.alloc(current.length, 'private');
+      fetchFile = () => file(damaged);
+      const changed = await preview();
+      expect(changed.statusCode).toBe(503);
+      expect(changed.json().error.details).toEqual({ packCheck: ['integrity'] });
+      rows = [published(old, damaged)];
+      const invalid = await preview();
+      expect(invalid.statusCode).toBe(503);
+      expect(invalid.json().error.details).toEqual({ packCheck: ['index'] });
+      expect(invalid.body).not.toContain('private');
+      expect(await prisma.server.count()).toBe(0);
+    });
+
+    it('holds at most one slot per account and two total until both archive workers stop', async () => {
+      const users = [
+        headers,
+        authHeaders(await createTestUser()),
+        authHeaders(await createTestUser()),
+      ];
+      const held = new Deferred<void>();
+      fetchFile = async (bytes) => {
+        await held.promise;
+        return file(bytes);
+      };
+      const a = preview();
+      try {
+        await vi.waitFor(() => expect(downloads).toHaveLength(1), { timeout: 5000 });
+        expect((await preview()).statusCode).toBe(429);
+        const b = preview({}, users[1]);
+        try {
+          await vi.waitFor(() => expect(downloads).toHaveLength(2), { timeout: 5000 });
+          expect((await preview({}, users[2])).statusCode).toBe(429);
+          expect(downloads).toHaveLength(2);
+        } finally {
+          held.resolve();
+          expect((await b).statusCode).toBe(200);
+        }
+      } finally {
+        held.resolve();
+        expect((await a).statusCode).toBe(200);
+      }
+    });
+  });
+
   describe('checking required JARs on disk', () => {
     const content = Buffer.from('match');
     const sha512 = createHash('sha512').update(content).digest('hex');

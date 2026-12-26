@@ -7,6 +7,9 @@ import {
   compareModpackRequestSchema,
   modpackComparisonSchema,
   modpackDetailSchema,
+  modpackPreviewSchema,
+  modpackProjectIdSchema,
+  previewModpackRequestSchema,
   modpackProjectRefSchema,
   modpackSearchQuerySchema,
   modpackSearchSchema,
@@ -21,6 +24,7 @@ import {
   effectiveServerPermissions,
   requireServer,
 } from '../plugins/auth.js';
+import { previewModpack } from '../mods/pack-comparison.js';
 import { recordAuditFromRequest } from '../services/audit.js';
 import {
   changePackVersion,
@@ -84,6 +88,32 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         clientAbortSignal(reply),
       );
       return { ...result, project: withProxiedIcon(catalogScope, result.project) };
+    },
+  );
+
+  app.post(
+    '/modpacks/modrinth/:project/preview',
+    {
+      config: { rateLimit: { max: 4, timeWindow: '1 minute' } },
+      preHandler: app.requireScope('server.create'),
+      schema: {
+        tags: ['mods'],
+        summary: 'Preview a verified Modrinth release before creating a server',
+        params: z.object({ project: modpackProjectIdSchema }),
+        body: previewModpackRequestSchema,
+        response: { 200: modpackPreviewSchema },
+      },
+    },
+    async (request, reply) => {
+      if (request.auth?.via !== 'jwt')
+        throw forbidden('Preview a pack from the Platter web interface.');
+      reply.header('Cache-Control', 'no-store');
+      return previewModpack(
+        request.auth.user.id,
+        request.params.project,
+        request.body,
+        clientAbortSignal(reply),
+      );
     },
   );
 
