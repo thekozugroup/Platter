@@ -62,9 +62,12 @@ export async function checkPackVersions(
   server: ServerRecord,
   log: FastifyBaseLogger,
   signal: AbortSignal,
+  requestedVersion?: string,
 ): Promise<ModpackDetail> {
   const { pack } = configuredPack(server, log);
-  return inspectModpack(pack, signal);
+  // The worker checks the exact release against the stored target before
+  // trimming to 200 choices. A successful lookup puts it first for review.
+  return inspectModpack({ ...pack, ...(requestedVersion && { requestedVersion }) }, signal);
 }
 
 export async function changePackVersion(

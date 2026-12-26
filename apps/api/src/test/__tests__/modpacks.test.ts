@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { API_PREFIX, SERVER_PERMISSIONS, type Server } from '@platter/shared';
+import { API_PREFIX, SERVER_PERMISSIONS, type ModpackDetail, type Server } from '@platter/shared';
 import { prisma } from '../../db.js';
 import { newId } from '../../lib/ids.js';
 import { generateApiKey } from '../../plugins/auth.js';
@@ -137,6 +137,8 @@ const pin = (id: string, payload: Record<string, unknown> = target, auth = heade
   app.inject({ method: 'POST', url: `${servers}/${id}/modpack/version`, headers: auth, payload });
 const check = (id: string, auth = headers) =>
   app.inject({ url: `${servers}/${id}/modpack/versions`, headers: auth });
+const lookup = (id: string, requestedVersion: string) =>
+  app.inject({ url: `${servers}/${id}/modpack/versions`, query: { requestedVersion }, headers });
 async function key(scopes: readonly string[]) {
   const { token, prefix, tokenHash } = generateApiKey();
   await prisma.apiKey.create({
@@ -255,6 +257,56 @@ describe('Modrinth pack catalog', () => {
 });
 
 describe('Modrinth version staging', () => {
+  it('reviews a rollback beyond 200 newer releases without changing the pin until confirmed', async () => {
+    const { id } = await configured();
+    const before = await prisma.server.findUniqueOrThrow({ where: { id } });
+    const previous = {
+      ...version('Prior123', '0.9+build', 1),
+      date_published: '2024-12-01T00:00:00Z',
+    };
+    const recent = Array.from({ length: 205 }, (_, index) => ({
+      ...version(`b${String(index).padStart(7, '0')}`, `1.2-beta-${index}`, 3),
+      version_type: 'beta',
+    }));
+    rows = [previous, old, next, ...recent];
+    const initial = (await check(id)).json<ModpackDetail>();
+    expect(initial.versions).toHaveLength(200);
+    expect(initial.versions.some((item) => item.id === previous.id)).toBe(false);
+    for (const reference of [previous.id, previous.version_number]) {
+      const response = await lookup(id, reference);
+      expect(response.statusCode, response.body).toBe(200);
+      const detail = response.json<ModpackDetail>();
+      expect(detail.current?.id).toBe(old.id);
+      expect(detail.update?.id).toBe(next.id);
+      expect(detail.versions).toHaveLength(200);
+      expect(detail.versions[0]?.id).toBe(previous.id);
+      expect(detail.versions.some((item) => item.id === next.id)).toBe(true);
+    }
+    expect(await prisma.server.findUniqueOrThrow({ where: { id } })).toEqual(before);
+    expect(await prisma.auditLog.count({ where: { targetId: id, action: 'server.updated' } })).toBe(
+      0,
+    );
+    const rollback = await pin(id, { ...target, versionId: previous.id });
+    expect(rollback.statusCode, rollback.body).toBe(200);
+    expect(rollback.json<Server>().variables['MODRINTH_VERSION']).toBe(previous.id);
+  });
+
+  it('rejects incompatible, missing and ambiguous exact targets without substituting a release', async () => {
+    const { id } = await configured();
+    const before = await prisma.server.findUniqueOrThrow({ where: { id } });
+    for (const invalid of ['  ', 'x'.repeat(65)]) {
+      expect((await lookup(id, invalid)).statusCode).toBe(422);
+    }
+    expect(requests).toHaveLength(0);
+    const otherGame = { ...version('MC121234', '1.1', 2), game_versions: ['1.21.2'] };
+    rows = [old, next, incompatible, otherGame];
+    for (const reference of [incompatible.id, otherGame.id, next.version_number]) {
+      expect((await lookup(id, reference)).statusCode).toBe(400);
+    }
+    expect((await lookup(id, 'Absent12')).statusCode).toBe(404);
+    expect(await prisma.server.findUniqueOrThrow({ where: { id } })).toEqual(before);
+  });
+
   it('rechecks the compatible stable build and changes just the configured pin', async () => {
     const server = await configured();
     const detail = await check(server.id);

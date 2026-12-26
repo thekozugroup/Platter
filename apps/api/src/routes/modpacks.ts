@@ -23,6 +23,7 @@ import { clientAbortSignal } from '../lib/client-abort.js';
 import { withProxiedIcon } from './mods.js';
 
 const serverParams = z.object({ serverId: z.string().min(1).max(64) });
+const versionsQuery = z.object({ requestedVersion: z.string().trim().min(1).max(64).optional() });
 const config = { rateLimit: { max: 40, timeWindow: '1 minute' } };
 // The image proxy verifies signed scopes and public CDN origins. The catalog
 // has its own scope because no server exists yet during creation.
@@ -57,7 +58,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         tags: ['mods'],
         summary: 'List installable releases of a Modrinth pack',
         params: z.object({ project: modpackProjectRefSchema }),
-        querystring: z.object({ requestedVersion: z.string().trim().min(1).max(64).optional() }),
+        querystring: versionsQuery,
         response: { 200: modpackDetailSchema },
       },
     },
@@ -82,14 +83,21 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
       preHandler: app.requireServerAccess('server.view'),
       schema: {
         tags: ['mods'],
-        summary: 'Check for compatible updates to the configured Modrinth pack',
+        summary:
+          'Check for compatible updates or look up a specific release of the configured pack',
         params: serverParams,
+        querystring: versionsQuery,
         response: { 200: modpackDetailSchema },
       },
     },
     async (request, reply) => {
       const server = requireServer(request);
-      const result = await checkPackVersions(server, request.log, clientAbortSignal(reply));
+      const result = await checkPackVersions(
+        server,
+        request.log,
+        clientAbortSignal(reply),
+        request.query.requestedVersion,
+      );
       return { ...result, project: withProxiedIcon(server.id, result.project) };
     },
   );
