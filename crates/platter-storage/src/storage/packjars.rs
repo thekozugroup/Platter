@@ -1,16 +1,13 @@
 //! Compare only the required direct mod JARs selected by platter-modpacks.
 //! No directory enumeration, optional artifacts, writes, or executable loading.
-use super::observation::Directory;
-use super::{CHANGED, REGULAR, browser, caller_connected, jar, observation, teardown};
+use super::observation::{Hash, server_dir};
+use super::{CHANGED, caller_connected, jar, observation};
 use crate::{Error, Result};
-use rustix::fs::{self, OFlags, Stat};
+use rustix::fs::Stat;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha512};
+use sha2::Sha512;
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs::File;
-use std::io::Read;
-use std::os::fd::AsFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -101,20 +98,6 @@ fn hash_budget(bytes: u64) -> Duration {
     Duration::from_secs(seconds.max(23))
 }
 
-// Only the configured servers directory may be a mount. Open its direct
-// child and mods/ with the same no-crossing guard as backup inventory.
-fn server_dir(root: &Path) -> Result<Directory> {
-    let (parent, name) = root
-        .to_str()
-        .and_then(|s| s.rsplit_once('/'))
-        .ok_or(Error::REQUEST)?;
-    let parent = browser::server(Path::new(parent))?;
-    observation::folder(&parent, name)?.ok_or(Error::new(
-        "not_found",
-        "The server's files are unavailable.",
-    ))
-}
-
 fn hash(
     dir: &File,
     name: &str,
@@ -124,42 +107,20 @@ fn hash(
     bytes: &mut u64,
     buf: &mut [u8; 64 * 1024],
 ) -> Result<Status> {
-    let name = CString::new(name).map_err(|_| Error::REQUEST)?;
-    let Ok(fd) = teardown::checked_open(dir.as_fd(), &name, REGULAR | OFlags::NOCTTY) else {
-        // Never call a blocked read a checksum mismatch. A replacement is
-        // distinguished by the mandatory final metadata pass.
-        return Ok(Status::Unsafe);
-    };
-    if !observation::same(before, &fs::fstat(&fd)?) {
-        return Err(CHANGED);
-    }
-    let mut file = File::from(fd);
-    let mut hasher = Sha512::new();
-    let mut remaining = expected.size_bytes;
-    while remaining > 0 {
-        if (expected.size_bytes - remaining).is_multiple_of(256 * 1024) {
-            caller_connected()?;
-            if Instant::now() >= until {
-                return Ok(Status::Unchecked);
-            }
-        }
-        let len = buf.len().min(remaining as usize);
-        file.read_exact(&mut buf[..len]).map_err(|_| CHANGED)?;
-        hasher.update(&buf[..len]);
-        remaining -= len as u64;
-        *bytes += len as u64;
-    }
-    if !observation::same(before, &fs::fstat(file)?) {
-        return Err(CHANGED);
-    }
     Ok(
-        if expected
-            .sha512
-            .eq_ignore_ascii_case(&format!("{:x}", hasher.finalize()))
-        {
-            Status::Matched
-        } else {
-            Status::ChecksumMismatch
+        match observation::hash::<Sha512>(
+            dir,
+            name,
+            before,
+            expected.size_bytes,
+            until,
+            bytes,
+            buf,
+        )? {
+            Hash::Unsafe => Status::Unsafe,
+            Hash::Unchecked => Status::Unchecked,
+            Hash::Ready(digest) if expected.sha512.eq_ignore_ascii_case(&digest) => Status::Matched,
+            Hash::Ready(_) => Status::ChecksumMismatch,
         },
     )
 }
@@ -257,7 +218,7 @@ fn recheck(
     // edit or new file appearing at a previously missing name invalidates the
     // scan. No checksum is credited if there was no time to recheck the name.
     caller_connected()?;
-    let reopen = || -> Result<Option<Directory>> {
+    let reopen = || -> Result<Option<observation::Directory>> {
         let current = server_dir(root).map_err(|_| CHANGED)?;
         let now = current.stamp;
         if original.st_dev != now.st_dev || original.st_ino != now.st_ino {
@@ -295,6 +256,8 @@ fn recheck(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::fs;
+    use sha2::Digest;
 
     #[test]
     fn the_read_budget_scales_only_for_large_plans_and_remains_bounded() {
@@ -393,6 +356,7 @@ mod tests {
 #[cfg(test)]
 mod read_tests {
     use super::*;
+    use sha2::Digest;
     use std::fs;
 
     #[test]

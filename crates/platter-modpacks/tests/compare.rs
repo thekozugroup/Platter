@@ -6,6 +6,8 @@ use sha2::{Digest, Sha512};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[path = "compare/config.rs"]
+mod config;
 #[path = "compare/preview.rs"]
 mod preview;
 #[path = "compare/required.rs"]

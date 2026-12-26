@@ -58,6 +58,16 @@ fn refuse_mounted_server() {
     );
     for (path, ok) in [(&control, true), (&mount, false)] {
         let jars = check(path, json!([entry("mods/example.jar", b"test")]));
+        let config = invoke(
+            &serde_json::to_vec(&json!({
+                "op":"checkPackConfig","root":path,
+                "plan":{"omitted":0,"entries":[{
+                    "path":"config/nested/value",
+                    "current":{"size":4,"sha256":"a".repeat(64)}
+                }]}
+            }))
+            .unwrap(),
+        );
         let inventory = invoke(
             &serde_json::to_vec(&json!({
                 "op":"inventory","root":root,"serverId":path.file_name().unwrap().to_str().unwrap(),
@@ -65,7 +75,7 @@ fn refuse_mounted_server() {
             }))
             .unwrap(),
         );
-        for response in [jars, inventory] {
+        for response in [jars, config, inventory] {
             assert_eq!(response["ok"], ok, "{response}");
             if !ok {
                 assert_eq!(response["code"], "bad_request");

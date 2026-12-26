@@ -5,7 +5,11 @@
 //! of embedded server files. A null comparison means unavailable, while
 //! zero counts mean both trees were checked. No payloads or download links
 //! are returned and no archive member is extracted.
+//! includeConfigPlan=true additionally requires includeOverrides. Only
+//! this private mode includes bundled config fingerprints for a separate
+//! read-only storage check. Never forward configPlan to a client.
 mod archive;
+mod config;
 mod overrides;
 mod required;
 
@@ -18,6 +22,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read};
 
+const MAX_PUBLIC_COMPARE: usize = 512 * 1024;
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 const INVALID_INDEX: Error = Error::new(
     "service_unavailable",
@@ -39,6 +44,8 @@ fn object<'de, T: DeserializeOwned, D: Deserializer<'de>>(
 struct Header {
     #[serde(default, rename = "includeOverrides")]
     include_overrides: bool,
+    #[serde(default, rename = "includeConfigPlan")]
+    include_config_plan: bool,
     #[serde(deserialize_with = "object")]
     current: Metadata,
     #[serde(deserialize_with = "object")]
@@ -357,6 +364,9 @@ struct Report<'a> {
     index: Comparison<'a, Summary>,
     loader_versions: LoaderVersions,
     overrides: Option<Comparison<'a, Totals>>,
+    // Absent when not requested, null if either tree was unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_plan: Option<Option<config::Plan<'a>>>,
 }
 
 fn read_header<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T> {
@@ -452,7 +462,10 @@ pub fn preview(input: impl BufRead) -> Result<Vec<u8>> {
 
 pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
     let header: Header = read_header(&mut input)?;
-    if !header.current.valid() || !header.target.valid() {
+    if !header.current.valid()
+        || !header.target.valid()
+        || (header.include_config_plan && !header.include_overrides)
+    {
         return Err(Error::INVALID);
     }
     let (before, current_overrides) = files(&mut input, &header.current, header.include_overrides)?;
@@ -473,7 +486,7 @@ pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
         },
     )?;
     if !header.include_overrides {
-        return success(index);
+        return crate::success_limited(index, MAX_PUBLIC_COMPARE);
     }
     let overrides = match (&current_overrides, &target_overrides) {
         (Some(current), Some(target)) => Some(compare(
@@ -485,12 +498,27 @@ pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
         )?),
         _ => None,
     };
-    success(Report {
+    let mut report = Report {
         index,
         loader_versions: LoaderVersions {
             current: before.loader_version,
             target: after.loader_version,
         },
         overrides,
-    })
+        config_plan: header
+            .include_config_plan
+            .then(|| config::plan(current_overrides.as_ref()?, target_overrides.as_ref()?)),
+    };
+    if !header.include_config_plan {
+        return crate::success_limited(report, MAX_PUBLIC_COMPARE);
+    }
+    // Retain the ordinary report even if future schema growth would put the
+    // private extension beyond the combined 1 MiB worker limit.
+    match success(&report) {
+        Err(_) if report.config_plan.as_ref().is_some_and(Option::is_some) => {
+            report.config_plan = Some(None);
+            success(report)
+        }
+        other => other,
+    }
 }

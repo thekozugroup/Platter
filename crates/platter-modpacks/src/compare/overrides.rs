@@ -15,8 +15,8 @@ const TIME_BUDGET: Duration = Duration::from_secs(8);
 
 #[derive(PartialEq)]
 pub(super) struct Fingerprint {
-    bytes: u64,
-    sha256: [u8; 32],
+    pub(super) bytes: u64,
+    pub(super) sha256: [u8; 32],
 }
 pub(super) type Tree = BTreeMap<String, Fingerprint>;
 

@@ -10,6 +10,7 @@ pub(crate) mod inventory;
 pub(crate) mod jar;
 pub(crate) mod list;
 mod observation;
+pub(crate) mod packconfig;
 pub(crate) mod packjars;
 pub(crate) mod roster;
 mod stage;
@@ -202,6 +203,9 @@ pub fn run(request: Request) -> Result<Output> {
             scope,
             projection,
         } => return roster::read(&root, scope, projection).map(Output::Roster),
+        Request::CheckPackConfig { root, plan } => {
+            return packconfig::read(&root, plan).map(Output::PackConfig);
+        }
         Request::Checkpackjars { root, entries } => {
             return packjars::read(&root, &entries).map(Output::PackJars);
         }
