@@ -445,7 +445,12 @@ reports the problem. A sudden shutdown can also leave temporary directories.
    successful recovery.
 
 A **Modrinth modpack** follows a separate path. Platter verifies the selected
-release metadata and pins its ID. The Minecraft image downloads and installs
+release metadata and pins its ID. The [Rust selector](../crates/platter-modpacks/src/catalog.rs)
+requires a listed release and a CDN path matching the project, build and
+filename. For older paths it accepts an unambiguous release number. A registry
+mirror must include the release status and project type. Missing or unknown
+project types also block individual JAR installs.
+The Minecraft image downloads and installs
 the pack on start. See [pack recovery](MODRINTH.md#recover-from-a-broken-update)
 for the difference between a file restore and a version change.
 

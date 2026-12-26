@@ -56,6 +56,8 @@ change behaviour — the entry will say so.
 
 ### Fixed
 
+- Reject mismatched Modrinth downloads. Flag a pinned pack with an incompatible
+  Minecraft version or loader when checking for updates across servers.
 - Check disk and memory limits again when creating or resizing a server.
   Concurrent creates can no longer claim the same capacity or reuse a port
   that another server just reserved.

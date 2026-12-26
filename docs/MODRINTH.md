@@ -43,8 +43,11 @@ selection. It cannot guarantee the contents or safety of third-party code.
 
 - The project must be a server-compatible Minecraft modpack. Use the individual
   mod browser for a single `.jar`.
-- The selected file must be a published `.mrpack` from Modrinth's CDN. Platter
-  follows the game image's primary-file selection rules.
+- A release must be listed. Platter follows the game image's primary-file
+  selection rules and checks that the `.mrpack` on `cdn.modrinth.com` matches
+  its project, release and filename. Some older URLs use the version number.
+  Platter accepts those for installation only if the number identifies one
+  build. File comparison requires an exact release ID in the URL.
 - Each build must target one concrete Minecraft version and one supported loader
   (Fabric, Forge, NeoForge or Quilt). A listing that advertises multiple targets
   for the same file can be ambiguous about what the image will install.
@@ -158,16 +161,17 @@ Keep the original server and backups until you have verified the migration.
 
 ## Troubleshooting
 
-| Symptom                            | What to check                                                                                             |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| No matching builds                 | Verify the project supports servers and check the file, Minecraft and loader rules above.                 |
-| No stable update                   | A published beta or alpha can be newer without qualifying as the recommended stable release.              |
-| No update controls                 | Confirm the server uses a Modrinth pack and sign in with server update and file write access.             |
-| Backup action missing              | The review needs both backup creation and read access. Ask a server operator to verify a backup.          |
-| Configuration changed              | Another operation changed the saved settings. Refresh and review the target again.                        |
-| Registry unavailable               | Retry later. Check outbound HTTPS access to Modrinth and the node's proxy configuration.                  |
-| Game stays offline                 | Read the console for loader, memory, license, network or dependency errors. Confirm the Java requirement. |
-| Restore reports insufficient space | Check the server disk limit and free space on the host for the complete staged world.                     |
+| Symptom                            | What to check                                                                                                                  |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| No matching builds                 | Verify the project supports servers and check the file, Minecraft and loader rules above.                                      |
+| Runtime mismatch                   | The saved loader or Minecraft version disagrees with the pinned release. Open Mods and check the pin before changing anything. |
+| No stable update                   | A published beta or alpha can be newer without qualifying as the recommended stable release.                                   |
+| No update controls                 | Confirm the server uses a Modrinth pack and sign in with server update and file write access.                                  |
+| Backup action missing              | The review needs both backup creation and read access. Ask a server operator to verify a backup.                               |
+| Configuration changed              | Another operation changed the saved settings. Refresh and review the target again.                                             |
+| Registry unavailable               | Retry later. Check outbound HTTPS access to Modrinth and the node's proxy configuration.                                       |
+| Game stays offline                 | Read the console for loader, memory, license, network or dependency errors. Confirm the Java requirement.                      |
+| Restore reports insufficient space | Check the server disk limit and free space on the host for the complete staged world.                                          |
 
 ## API and permissions
 
