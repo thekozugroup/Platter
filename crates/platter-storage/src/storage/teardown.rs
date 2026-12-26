@@ -39,7 +39,7 @@ fn mount_id(fd: BorrowedFd<'_>) -> Result<u64> {
 // A Linux bind mount can have exactly the parent's device number.
 // Prefer an atomic no-crossing open. Some container profiles only allow
 // statx, in which case compare the opened descriptors before using them.
-fn checked_open(parent: BorrowedFd<'_>, name: &CStr, flags: OFlags) -> Result<OwnedFd> {
+pub(super) fn checked_open(parent: BorrowedFd<'_>, name: &CStr, flags: OFlags) -> Result<OwnedFd> {
     #[cfg(target_os = "linux")]
     match fs::openat2(
         parent,
@@ -161,12 +161,7 @@ fn inspect(root: &Path, id: &CStr) -> Result<Option<Tree>> {
 }
 
 pub(super) fn remove(servers: &Path, backups: &Path, id: &str) -> Result<Stats> {
-    let suffix = id.strip_prefix("srv_").ok_or(Error::REQUEST)?;
-    if suffix.is_empty()
-        || id.len() > 64
-        || !suffix
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    if !super::storage_id(id, "srv_")
         || [servers, backups].iter().any(|p| {
             !p.is_absolute()
                 || p.file_name().is_none()

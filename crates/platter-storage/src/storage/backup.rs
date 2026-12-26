@@ -256,13 +256,7 @@ impl Writer {
 }
 
 fn archive_name(id: &str) -> Result<String> {
-    let suffix = id.strip_prefix("bak_").ok_or(Error::REQUEST)?;
-    if suffix.is_empty()
-        || id.len() > 64
-        || !suffix
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-    {
+    if !super::storage_id(id, "bak_") {
         return Err(Error::REQUEST);
     }
     Ok(format!("{id}.tar.gz"))

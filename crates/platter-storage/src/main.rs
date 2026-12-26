@@ -27,6 +27,8 @@
 //!    "ignore":["*.log","cache/**"],"maxBytes":2147483648}
 //!   {"op":"finishbackup","root":"/data/backups/srv_abc","id":"bak_abc",
 //!    "receipt":"<receipt from backup>","publish":true}
+//!   {"op":"inventory","root":"/data/backups","serverId":"srv_abc",
+//!    "records":[{"id":"bak_abc","completed":true,"sizeBytes":123}]}
 //!   {"op":"removebackup","root":"/data/backups/srv_abc","id":"bak_abc"}
 //!   {"op":"verifybackup","root":"/data/servers/srv_abc","archive":"/data/backups/srv_abc/b.tar.gz",
 //!    "checksum":"<lowercase SHA-256>","sizeBytes":12345,"maxBytes":2147483648}
@@ -89,6 +91,8 @@
 //! without overwriting, or discards it if publish is false. Both check the
 //! receipt before touching the file. Check warning for a failed directory
 //! sync after rename. All operations count entries excluding root.
+//! Inventory checks one server's archive metadata. A partial report or
+//! file size match cannot establish integrity or authorize removal.
 //! Removebackup deletes one regular archive below a private per-server backup
 //! directory. An absent directory or archive counts as an idempotent success.
 //! Verifybackup checks the recorded compressed size (nullable for legacy
@@ -118,6 +122,8 @@ use std::path::PathBuf;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Inventory(storage::inventory::Options),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Options),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -233,6 +239,8 @@ enum Request {
 #[serde(untagged)]
 enum Output {
     Stats(Stats),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Inventory(storage::inventory::Report),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     List(storage::list::Page),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
