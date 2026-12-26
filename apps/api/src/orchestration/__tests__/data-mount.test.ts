@@ -408,3 +408,46 @@ describe('image working directory and server data bind', () => {
     },
   );
 });
+
+describe('Satisfactory readiness', () => {
+  const check = ['CMD-SHELL', 'bash /home/steam/healthcheck.sh'];
+  it.each([
+    [check, 'healthy', 0, 'ready'],
+    [['CMD', 'bash', '/home/steam/healthcheck.sh'], 'healthy', 0, 'ready'],
+    [check, 'starting', 0, 'pending'],
+    [check, 'unhealthy', 0, 'pending'],
+    [check, 'healthy', 1, 'pending'],
+    [check, 'healthy', undefined, 'pending'],
+    [['NONE'], 'healthy', 0, 'unavailable'],
+    [undefined, 'healthy', 0, 'unavailable'],
+    [['CMD-SHELL', 'pgrep FactoryServer'], 'healthy', 0, 'unavailable'],
+  ] as const)(
+    'uses the current API probe for %j %s exit %s',
+    async (test, status, exit, expected) => {
+      engine.inspect.mockResolvedValue({
+        Id: 'ctr',
+        Config: {
+          Labels: { [DRIVER_LABELS.blueprint]: 'satisfactory' },
+          Healthcheck: { Test: test },
+        },
+        State: {
+          Running: true,
+          Status: 'running',
+          Health: {
+            Status: status,
+            Log:
+              exit === undefined
+                ? []
+                : [
+                    { ExitCode: 0, Output: 'true' },
+                    { ExitCode: exit, Output: 'wrapper private output' },
+                  ],
+          },
+        },
+      });
+      const state = await driver().inspect(id);
+      expect(state.satisfactoryHealth).toBe(expected);
+      expect(JSON.stringify(state)).not.toContain('private');
+    },
+  );
+});

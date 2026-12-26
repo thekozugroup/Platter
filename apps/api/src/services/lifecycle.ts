@@ -119,7 +119,14 @@ let logger: FastifyBaseLogger | null = null;
 const operations = new Map<string, Promise<void>>();
 
 /** The watcher for the current boot, shared by the log stream and health checks. */
-const runWatchers = new Map<string, { cleanup: () => void; ready: () => Promise<void> }>();
+const runWatchers = new Map<
+  string,
+  {
+    cleanup: () => void;
+    ready: () => Promise<void>;
+    unavailable?: () => void;
+  }
+>();
 
 interface CrashRecord {
   /** Crash times inside the rolling window, oldest first. */
@@ -873,7 +880,9 @@ async function startInternal(serverId: string, message: string): Promise<void> {
     return;
   }
 
-  await armRunWatcher(serverId, blueprint, driver, isModrinth(server) ? 'pack' : 'boot');
+  const mode =
+    server.blueprintKey === 'satisfactory' ? 'satisfactory' : isModrinth(server) ? 'pack' : 'boot';
+  await armRunWatcher(serverId, blueprint, driver, mode);
 }
 
 /**
@@ -899,7 +908,8 @@ async function armRunWatcher(
   serverId: string,
   blueprint: Blueprint,
   driver: OrchestrationDriver,
-  mode: 'boot' | 'pack' | 'running',
+  mode: 'boot' | 'pack' | 'satisfactory' | 'running',
+  liveOnly = false,
 ): Promise<void> {
   const resumed = mode === 'running';
   if (resumed && runWatchers.has(serverId)) return;
@@ -948,14 +958,27 @@ async function armRunWatcher(
   };
 
   unsubscribe = hub.subscribe((event) => {
-    if (event.type === 'ready' && !booted) finishBootDetached('ready');
+    // An open HTTP listener does not imply that Satisfactory is accepting requests.
+    if (event.type === 'ready' && !booted && mode !== 'satisfactory') finishBootDetached('ready');
     else if (event.type === 'crash') {
       void onCrashSignal(serverId, event.line, cleanup).catch((error: unknown) => {
         report('warn', { err: error, serverId }, 'could not record a log-detected crash');
       });
     }
   });
-  runWatchers.set(serverId, { cleanup, ready: () => finishBoot('ready') });
+  const unavailable = () => {
+    if (booted || timer === null) return;
+    clearTimeout(timer);
+    timer = null;
+    hub.system(
+      'The Satisfactory API health check is unavailable. Stop the server and check that its image includes the supported health check before starting again.',
+    );
+  };
+  runWatchers.set(serverId, {
+    cleanup,
+    ready: () => finishBoot('ready'),
+    ...(mode === 'satisfactory' && { unavailable }),
+  });
 
   if (resumed) {
     // A healthy game needs only live crash evidence. Join the player
@@ -974,6 +997,12 @@ async function armRunWatcher(
   }
 
   timer = setTimeout(() => {
+    if (mode === 'satisfactory') {
+      hub.system(
+        'Still waiting for the Satisfactory API. Check the console for download, disk space or startup errors. You can stop the server while it starts.',
+      );
+      return;
+    }
     if (mode === 'pack') {
       // Retain the subscriber and its ready pattern. A successful Minecraft
       // ping observed by the normal supervisor can also complete this boot.
@@ -987,7 +1016,7 @@ async function armRunWatcher(
   // A boot that nobody is waiting for must not hold the process open at shutdown.
   timer.unref();
 
-  hub.attach({ driver, signals: blueprint.signals });
+  hub.attach({ driver, signals: blueprint.signals, ...(liveOnly && { tail: 0 }) });
 }
 
 function cancelRunWatcher(serverId: string): void {
@@ -1453,7 +1482,13 @@ async function reconcileServer(
   // the container instead of mistaking the installer for the game.
   const waitingForPack =
     derived === 'starting' && state.running && isModrinth(server) && !state.minecraftResponding;
-  if (derived === 'starting' && state.running && !waitingForPack) derived = 'running';
+  const waitingForFactory =
+    server.blueprintKey === 'satisfactory' &&
+    state.running &&
+    !state.restarting &&
+    state.satisfactoryHealth !== 'ready';
+  if (waitingForFactory) derived = 'starting';
+  else if (derived === 'starting' && state.running && !waitingForPack) derived = 'running';
 
   const statusChanged = derived !== server.status;
   if (statusChanged || containerId !== server.containerId) {
@@ -1470,10 +1505,20 @@ async function reconcileServer(
 
   // Attach only after persisting a changed container ID. Its log tail may
   // already contain the ready line and immediately promote the server.
-  if (waitingForPack || (derived === 'running' && server.blueprintKey === 'minecraft-java')) {
+  const factory = server.blueprintKey === 'satisfactory';
+  if (
+    waitingForPack ||
+    waitingForFactory ||
+    (derived === 'running' && (factory || server.blueprintKey === 'minecraft-java'))
+  ) {
     const blueprint = await loadBlueprintOrNull(server);
-    if (blueprint)
-      await armRunWatcher(server.id, blueprint, driver, waitingForPack ? 'pack' : 'running');
+    if (blueprint) {
+      const mode = waitingForFactory ? 'satisfactory' : waitingForPack ? 'pack' : 'running';
+      // Do not replay historical fatal messages from an already live game.
+      await armRunWatcher(server.id, blueprint, driver, mode, factory);
+      if (waitingForFactory && state.satisfactoryHealth === 'unavailable')
+        runWatchers.get(server.id)?.unavailable?.();
+    }
   }
 
   if (server.autoStart && derived === 'offline' && WAS_ACTIVE.includes(server.status)) {
@@ -1606,16 +1651,17 @@ async function checkLiveness(server: ServerRow, now: number): Promise<void> {
 
     const driver = await getDriver(fresh.nodeId);
     const state = await driver.inspect(fresh.id);
-    if (
-      fresh.status === 'starting' &&
-      state.running &&
-      !state.restarting &&
-      state.minecraftResponding &&
-      isModrinth(fresh)
-    ) {
+    if (fresh.status === 'starting' && state.running && !state.restarting) {
       const watcher = runWatchers.get(fresh.id);
-      if (watcher) await watcher.ready();
-      else await promote(fresh.id, 'ready');
+      const factory = fresh.blueprintKey === 'satisfactory' && state.id === fresh.containerId;
+      if (factory && state.satisfactoryHealth === 'unavailable') watcher?.unavailable?.();
+      if (
+        (factory && state.satisfactoryHealth === 'ready') ||
+        (state.minecraftResponding && isModrinth(fresh))
+      ) {
+        if (watcher) await watcher.ready();
+        else await promote(fresh.id, 'ready');
+      }
     }
     if (state.running || state.restarting) {
       const record = crashRecords.get(fresh.id);

@@ -475,9 +475,34 @@ export class DockerDriver implements OrchestrationDriver {
       health?.Status === 'healthy' &&
       probe?.ExitCode === 0 &&
       /:\d+ : (?:version=.* )?online=\d+ max=\d+ motd=/.test(probe.Output);
+    // The pinned image uses pipefail, curl and jq -e on the API's
+    // HealthCheck response. Its exit status is authoritative, not stdout.
+    let satisfactoryHealth: ContainerState['satisfactoryHealth'];
+    if (info.Config?.Labels?.[DRIVER_LABELS.blueprint] === 'satisfactory') {
+      const test = info.Config.Healthcheck?.Test;
+      const apiCheck =
+        (test?.length === 2 &&
+          test[0] === 'CMD-SHELL' &&
+          test[1]?.trim() === 'bash /home/steam/healthcheck.sh') ||
+        (test?.length === 3 &&
+          test[0] === 'CMD' &&
+          test[1] === 'bash' &&
+          test[2] === '/home/steam/healthcheck.sh');
+      if (!apiCheck) satisfactoryHealth = 'unavailable';
+      else if (
+        info.State.Running &&
+        info.State.Status === 'running' &&
+        !info.State.Restarting &&
+        health?.Status === 'healthy' &&
+        probe?.ExitCode === 0
+      )
+        satisfactoryHealth = 'ready';
+      else satisfactoryHealth = 'pending';
+    }
     return {
       exists: true,
       id: info.Id,
+      ...(satisfactoryHealth && { satisfactoryHealth }),
       running: info.State.Running,
       ...(minecraftResponding ? { minecraftResponding: true } : {}),
       state: info.State.Status,

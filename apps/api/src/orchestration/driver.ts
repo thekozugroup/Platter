@@ -59,6 +59,8 @@ export interface ContainerState {
   running: boolean;
   /** The current Docker health probe received a Minecraft server list response. */
   minecraftResponding?: boolean;
+  /** Result of Satisfactory's dedicated HTTP HealthCheck, never raw probe output. */
+  satisfactoryHealth?: 'ready' | 'pending' | 'unavailable';
   /** Docker's own status word: `created`, `running`, `exited`, `paused`, … */
   state: string;
   exitCode: number | null;

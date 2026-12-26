@@ -367,6 +367,10 @@ export class MockDriver implements OrchestrationDriver {
       exists: true,
       id: container.id,
       running: container.running,
+      ...(container.spec.labels[DRIVER_LABELS.blueprint] === 'satisfactory' && {
+        satisfactoryHealth:
+          container.running && container.ready ? ('ready' as const) : ('pending' as const),
+      }),
       state: container.state,
       exitCode: container.exitCode,
       startedAt:

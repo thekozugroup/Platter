@@ -4,6 +4,8 @@ import Fastify from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { createServerRequestSchema } from '@platter/shared';
 import { prisma } from '../../db.js';
+import { getLogHub, resetLogHubs } from '../../orchestration/log-buffer.js';
+import { isMockDriver } from '../../orchestration/mock.js';
 import { getDriver, resetDrivers } from '../../orchestration/registry.js';
 import { changeServerPort, listServerAllocations } from '../network.js';
 import {
@@ -11,6 +13,10 @@ import {
   reinstallServer,
   restartServer,
   resetLifecycleState,
+  reconcile,
+  superviseOnce,
+  killServer,
+  stopServer,
   startServer,
   withServerLock,
 } from '../lifecycle.js';
@@ -91,8 +97,9 @@ beforeEach(async () => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
-  resetDrivers();
   resetLifecycleState();
+  resetLogHubs();
+  resetDrivers();
 });
 afterAll(async () => {
   await app.close();
@@ -425,3 +432,96 @@ it('preserves a pending loopback allocation for the same TCP port', async () => 
   await expect(changeServerPort(id, 'messaging', 25088)).rejects.toMatchObject(failure);
   expect(await listServerAllocations(id)).toEqual(bindings(24000, 24001));
 });
+
+async function factory() {
+  const { id } = await create();
+  const driver = await getDriver(node.id);
+  if (!isMockDriver(driver)) throw new Error('mock required');
+  vi.spyOn(driver, 'pullImage').mockResolvedValue(undefined);
+  await installServer(id);
+  const status = async () => (await prisma.server.findUniqueOrThrow({ where: { id } })).status;
+  return { id, driver, status };
+}
+
+it('waits beyond five minutes and listener logs, then trusts a current game health check once', async () => {
+  const { id, driver, status } = await factory();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  try {
+    await startServer(id);
+    const hub = getLogHub(id);
+    hub.append({ stream: 'stdout', content: 'Server API listening on port 24000' });
+    await withServerLock(id, async () => {});
+    expect(await status()).toBe('starting');
+    const state = await driver.inspect(id);
+    expect(state.satisfactoryHealth).toBe('pending');
+    const inspect = vi.spyOn(driver, 'inspect').mockResolvedValue(state);
+    vi.advanceTimersByTime(300000);
+    await superviseOnce();
+    expect(await status()).toBe('starting');
+    expect(
+      hub.backlog().filter((l) => l.content.includes('Still waiting for the Satisfactory API')),
+    ).toHaveLength(1);
+    inspect.mockResolvedValue({ ...state, id: 'different', satisfactoryHealth: 'ready' });
+    await superviseOnce();
+    expect(await status()).toBe('starting');
+    inspect.mockRestore();
+    driver.advance(5000);
+    await superviseOnce();
+    await superviseOnce();
+    expect(await status()).toBe('running');
+    expect(hub.backlog().filter((l) => l.content.includes(' is ready.'))).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['starting', 'running'] as const)(
+  'rechecks a previous %s game on panel upgrade before declaring readiness',
+  async (previous) => {
+    const { id, driver, status } = await factory();
+    await startServer(id);
+    const state = await driver.inspect(id);
+    resetLifecycleState();
+    resetLogHubs();
+    await prisma.server.update({ where: { id }, data: { status: previous } });
+    const inspect = vi
+      .spyOn(driver, 'inspect')
+      .mockResolvedValue({ ...state, satisfactoryHealth: 'pending' });
+    await reconcile();
+    await superviseOnce();
+    expect(await status()).toBe('starting');
+    inspect.mockResolvedValue({ ...state, satisfactoryHealth: 'ready' });
+    await superviseOnce();
+    expect(await status()).toBe('running');
+    resetLifecycleState();
+    resetLogHubs();
+    await reconcile();
+    expect(await status()).toBe('running');
+  },
+);
+
+it.each(['stop', 'kill'])(
+  'explains a missing health check once and still allows %s',
+  async (action) => {
+    const { id, driver, status } = await factory();
+    await startServer(id);
+    const state = await driver.inspect(id);
+    const inspect = vi
+      .spyOn(driver, 'inspect')
+      .mockResolvedValue({ ...state, satisfactoryHealth: 'unavailable' });
+    await superviseOnce();
+    await superviseOnce();
+    expect(await status()).toBe('starting');
+    expect(
+      getLogHub(id)
+        .backlog()
+        .filter((l) => l.content.includes('API health check is unavailable')),
+    ).toHaveLength(1);
+    inspect.mockRestore();
+    if (action === 'stop') await stopServer(id);
+    else await killServer(id);
+    driver.advance(6000);
+    await superviseOnce();
+    expect(await status()).toBe('offline');
+  },
+);
