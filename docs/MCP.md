@@ -419,7 +419,7 @@ evidence, not a verdict. **It changes nothing**: no restart, no repair.
 | **`search_mods`**         | `serverId*`, `query`, `category`, `gameVersion`, `source`, `limit`=10 (max 25), `offset`=0 | `server.view` |
 | **`get_mod`**             | `serverId*`, `source*`, `project*`                                                         | `server.view` |
 | **`list_installed_mods`** | `serverId*`                                                                                | `server.view` |
-| **`check_mod_updates`**   | `serverId*`                                                                                | `server.view` |
+| **`check_mod_updates`**   | `serverId*`, `cursor`                                                                      | `server.view` |
 | **`propose_mod`**         | `serverId*`, `source*`, `project*`, `rationale*`, `version`                                | `ai.use`      |
 | **`get_proposal_status`** | `serverId*`, `proposalId`, `status`                                                        | `server.view` |
 
@@ -437,10 +437,20 @@ When nothing is compatible, `incompatibleReason` names the constraint that faile
 returning an empty list. Read it before proposing and quote the parts that justify the
 recommendation.
 
-`list_installed_mods` tracks only what Platter installed — files dropped into `mods/` by hand are
-not in the manifest and will not appear. `check_mod_updates` makes one upstream request per
-installed mod, so do not poll it; `prerelease: true` marks an update whose only newer build is a
-beta.
+`list_installed_mods` tracks what Platter installed. Files copied into `mods/` by hand are
+absent from the manifest.
+
+`check_mod_updates` checks up to 60 installed mods per call. Each mod can cost a registry
+lookup, so request a page only when needed. To continue, pass `coverage.nextCursor` as
+`cursor` on the same server. Stop when it is null. If the installed list or compatibility
+settings change, discard the previous results and start again without a cursor.
+
+- `updates` and `total` report the available updates on this page. `prerelease: true` means
+  only alpha or beta builds were newer and compatible.
+- `coverage.checked` counts successful checks on this page. `coverage.unavailable` counts mods
+  Platter could not verify, for example when the registry was offline.
+- `coverage.total` counts all tracked mods. `coverage.revision` identifies the installed list.
+  Only report a complete check after visiting every page once with no unavailable mods.
 
 `propose_mod` is covered in full [below](#the-proposal-flow-end-to-end). `rationale` is the most
 important argument: it is the first thing the reviewer reads.

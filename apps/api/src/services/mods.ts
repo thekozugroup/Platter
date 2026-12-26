@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { prisma } from '../db.js';
 import type { Server as ServerRecord } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import { PlatterError, type Blueprint } from '@platter/shared';
@@ -98,6 +101,7 @@ function requireModCapableBlueprint(server: ServerRecord): Blueprint {
 export async function buildModContext(
   server: ServerRecord,
   log?: FastifyBaseLogger,
+  strictManifest = false,
 ): Promise<ModServerContext> {
   const blueprint = requireModCapableBlueprint(server);
   const values = parseServerVariables(server.variables, server.id, log);
@@ -120,7 +124,7 @@ export async function buildModContext(
     gameVersion,
     loaders: acceptedLoaders(serverType, values['MODRINTH_LOADER']),
     target,
-    installed: await readModManifest(server.id),
+    installed: await readModManifest(server.id, strictManifest),
   };
 }
 
@@ -262,6 +266,29 @@ export interface ModUpdate {
 const UPDATE_CHECK_CONCURRENCY = 4;
 const MAX_UPDATE_CHECKS = 60;
 
+export const modUpdateCursorSchema = z.string().regex(/^[1-9][0-9]{0,2}\.[0-9a-f]{64}$/);
+export const modUpdateCoverageSchema = z.object({
+  // Counts are per page, except for total which covers the entire manifest.
+  checked: z.number().int().nonnegative(),
+  unavailable: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  revision: z.string(),
+  nextCursor: modUpdateCursorSchema.nullable(),
+});
+
+export function modInventoryRevision(mods: readonly InstalledMod[]): string {
+  return createHash('sha256').update(JSON.stringify(mods)).digest('hex');
+}
+
+// A cursor is a position in one server's ordered manifest under one set of
+// loader/version constraints. It confers no access and stores no session state.
+function updateSnapshot(context: ModServerContext, revision: string): string {
+  const { serverId, serverType, loaders, gameVersion } = context;
+  return createHash('sha256')
+    .update(JSON.stringify([serverId, serverType, loaders, gameVersion, revision]))
+    .digest('hex');
+}
+
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,
@@ -282,63 +309,105 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-/**
- * Which installed mods have a newer compatible version.
- *
- * A mod whose source is no longer configured, or whose project has been taken down, is skipped
- * rather than failing the whole check: one dead project must not hide updates for the rest.
- */
 export async function checkModUpdates(
   server: ServerRecord,
   signal?: AbortSignal,
   log?: FastifyBaseLogger,
-): Promise<ModUpdate[]> {
-  const context = await buildModContext(server, log);
-  const candidates = context.installed.slice(0, MAX_UPDATE_CHECKS);
+  cursor?: string,
+): Promise<{ data: ModUpdate[]; coverage: z.infer<typeof modUpdateCoverageSchema> }> {
+  signal?.throwIfAborted();
+  const context = await buildModContext(server, log, true);
+  const revision = modInventoryRevision(context.installed);
+  const snapshot = updateSnapshot(context, revision);
+  const total = context.installed.length;
+  const offset = cursor === undefined ? 0 : Number(cursor.split('.')[0]);
+  const stale = () =>
+    conflict('The installed mods or server settings changed. Start a new update check.');
+  if (
+    cursor !== undefined &&
+    (offset < 1 ||
+      offset >= total ||
+      offset % MAX_UPDATE_CHECKS !== 0 ||
+      cursor !== offset + '.' + snapshot)
+  ) {
+    throw stale();
+  }
+  const candidates = context.installed.slice(offset, offset + MAX_UPDATE_CHECKS);
+  const next = offset + candidates.length;
+  const found = await mapWithConcurrency(
+    candidates,
+    UPDATE_CHECK_CONCURRENCY,
+    async (mod): Promise<ModUpdate | null | 'unavailable'> => {
+      signal?.throwIfAborted();
+      try {
+        const versions = await getModProvider(mod.source).listVersions(
+          mod.projectId,
+          {
+            gameVersion: context.gameVersion,
+            loaders: context.loaders,
+            ...(mod.source === 'modrinth' && !mod.publishedAt
+              ? { installedVersionId: mod.versionId }
+              : {}),
+          },
+          signal,
+        );
+        // Older manifests may lack a publication date. Recover it only from an
+        // exact match. Without a baseline no release can be called newer.
+        const baseline =
+          mod.publishedAt ??
+          versions.find((candidate) => versionBelongsTo(candidate, mod, mod.versionId))
+            ?.publishedAt;
+        const published = Date.parse(baseline ?? '');
+        // A missing baseline or a provider returning no usable builds is not
+        // evidence that this mod is current.
+        const comparable = versions.filter(
+          (candidate) =>
+            versionBelongsTo(candidate, mod) &&
+            Number.isFinite(Date.parse(candidate.publishedAt ?? '')),
+        );
+        if (!Number.isFinite(published) || !chooseCompatibleVersion(context, comparable).version)
+          return 'unavailable';
+        const newer = comparable.filter(
+          (candidate) =>
+            candidate.versionId !== mod.versionId &&
+            Date.parse(candidate.publishedAt ?? '') > published,
+        );
+        const choice = chooseCompatibleVersion(context, newer);
+        if (!choice.version) return null;
+        return {
+          installed: mod,
+          latest: choice.version,
+          prerelease: choice.prerelease,
+        } satisfies ModUpdate;
+      } catch (error) {
+        signal?.throwIfAborted();
+        log?.warn(
+          { err: error, serverId: server.id, projectId: mod.projectId },
+          'mod update check failed',
+        );
+        return 'unavailable';
+      }
+    },
+  );
 
-  const found = await mapWithConcurrency(candidates, UPDATE_CHECK_CONCURRENCY, async (mod) => {
-    try {
-      const versions = await getModProvider(mod.source).listVersions(
-        mod.projectId,
-        {
-          gameVersion: context.gameVersion,
-          loaders: context.loaders,
-          ...(mod.source === 'modrinth' && !mod.publishedAt
-            ? { installedVersionId: mod.versionId }
-            : {}),
-        },
-        signal,
-      );
-      // Older manifests may lack a publication date. Recover it only from an
-      // exact match. Without a baseline no release can be called newer.
-      const baseline =
-        mod.publishedAt ??
-        versions.find((candidate) => versionBelongsTo(candidate, mod, mod.versionId))?.publishedAt;
-      const published = Date.parse(baseline ?? '');
-      if (!Number.isFinite(published)) return null;
-      const newer = versions.filter(
-        (candidate) =>
-          versionBelongsTo(candidate, mod) &&
-          candidate.versionId !== mod.versionId &&
-          Date.parse(candidate.publishedAt ?? '') > published,
-      );
-      const choice = chooseCompatibleVersion(context, newer);
-      if (!choice.version) return null;
-      return {
-        installed: mod,
-        latest: choice.version,
-        prerelease: choice.prerelease,
-      } satisfies ModUpdate;
-    } catch (error) {
-      log?.warn(
-        { err: error, serverId: server.id, projectId: mod.projectId },
-        'mod update check failed',
-      );
-      return null;
-    }
-  });
-
-  return found.filter((entry): entry is ModUpdate => entry !== null);
+  // An upstream check can take long enough for an approval, removal or
+  // loader change. Recheck before presenting even a one-page all-clear.
+  signal?.throwIfAborted();
+  const current = await prisma.server.findUnique({ where: { id: server.id } });
+  if (!current) throw notFound('server');
+  const fresh = await buildModContext(current, log, true);
+  if (updateSnapshot(fresh, modInventoryRevision(fresh.installed)) !== snapshot) throw stale();
+  const unavailable = found.filter((entry) => entry === 'unavailable').length;
+  return {
+    data: found.filter((entry): entry is ModUpdate => entry !== null && entry !== 'unavailable'),
+    coverage: {
+      checked: candidates.length - unavailable,
+      unavailable,
+      total,
+      revision,
+      nextCursor: next < total ? next + '.' + snapshot : null,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------

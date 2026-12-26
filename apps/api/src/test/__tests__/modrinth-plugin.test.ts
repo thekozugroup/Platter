@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
@@ -11,7 +11,8 @@ import {
   version,
 } from '../../../../../scripts/fixtures/modrinth-plugin.mjs';
 import { serverDataDir } from '../../lib/paths.js';
-import { resetModProviders } from '../../mods/registry.js';
+import { prisma } from '../../db.js';
+import { getModProvider, modVersionSchema, resetModProviders } from '../../mods/registry.js';
 import {
   authHeaders,
   buildTestApp,
@@ -34,6 +35,43 @@ afterAll(async () => {
   await app.close();
   await closeTestHarness();
 });
+
+async function paperServer(remoteAddress: string) {
+  const headers = authHeaders(await createTestUser());
+  const created = await app.inject({
+    method: 'POST',
+    url: API_PREFIX + '/servers',
+    headers,
+    payload: {
+      nodeId: await ensureTestNode(),
+      name: 'Lantern',
+      blueprintKey: 'minecraft-java',
+      variables: { TYPE: 'PAPER', VERSION: 'LATEST', EULA: 'true' },
+      limits: { memoryMb: 4096 },
+      startOnCreate: false,
+    },
+  });
+  expect(created.statusCode, created.body).toBe(201);
+  const { id } = created.json<{ id: string }>();
+  async function request<T = unknown>(
+    method: 'POST' | 'GET' | 'DELETE',
+    suffix: string,
+    status: number,
+    payload?: object,
+  ) {
+    const response = await app.inject({
+      remoteAddress,
+      method,
+      headers,
+      url: API_PREFIX + '/servers/' + id + suffix,
+      ...(payload ? { payload } : {}),
+    });
+    expect(response.statusCode, response.body).toBe(status);
+    return response.json<T>();
+  }
+
+  return { id, request };
+}
 
 // Share the browser's upstream fixture. Here the approval gate also exercises
 // the native release parser, stream integrity checks and manifest lifecycle.
@@ -59,39 +97,8 @@ it('installs the reviewed Paper plugin on retry after the CDN recovers', async (
       return Response.json(project);
     return new Response('', { status: 404 });
   });
-  const headers = authHeaders(await createTestUser());
-  const created = await app.inject({
-    method: 'POST',
-    url: API_PREFIX + '/servers',
-    headers,
-    payload: {
-      nodeId: await ensureTestNode(),
-      name: 'Lantern',
-      blueprintKey: 'minecraft-java',
-      variables: { TYPE: 'PAPER', VERSION: 'LATEST', EULA: 'true' },
-      limits: { memoryMb: 4096 },
-      startOnCreate: false,
-    },
-  });
-  expect(created.statusCode, created.body).toBe(201);
-  const { id } = created.json<{ id: string }>();
+  const { id, request } = await paperServer('192.0.2.1');
   const target = path.join(serverDataDir(id), 'plugins', file.filename);
-  async function request<T = unknown>(
-    method: 'POST' | 'GET' | 'DELETE',
-    suffix: string,
-    status: number,
-    payload?: object,
-  ) {
-    const response = await app.inject({
-      method,
-      headers,
-      url: API_PREFIX + '/servers/' + id + suffix,
-      ...(payload ? { payload } : {}),
-    });
-    expect(response.statusCode, response.body).toBe(status);
-    return response.json<T>();
-  }
-
   expect(await request('GET', '/mods?q=lantern&source=modrinth', 200)).toMatchObject({
     hits: [{ projectId: project.id }],
   });
@@ -127,7 +134,89 @@ it('installs the reviewed Paper plugin on retry after the CDN recovers', async (
   expect((await readFile(target)).equals(artifact)).toBe(true);
   expect(downloads).toBe(2);
   expect(await request('GET', '/mods/installed', 200)).toMatchObject({ data: [installed] });
-  expect(await request('GET', '/mods/updates', 200)).toMatchObject({ data: [] });
+  expect(await request('GET', '/mods/updates', 200)).toMatchObject({
+    data: [],
+    coverage: { checked: 1, unavailable: 0, total: 1, nextCursor: null },
+  });
   expect(await request('DELETE', '/mods/modrinth/' + project.id, 200)).toMatchObject(installed);
   await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('can find an update after row 60 and rejects stale cursors before any further lookups', async () => {
+  const { id, request } = await paperServer('192.0.2.2');
+  const mods = Array.from({ length: 61 }, (_, index) => ({
+    source: 'modrinth',
+    projectId: 'Test' + String(index).padStart(4, '0'),
+    versionId: 'Original',
+    versionNumber: '1',
+    title: 'Test ' + index,
+    slug: 'test-' + index,
+    filename: 'test-' + index + '.jar',
+    target: 'plugins',
+    sizeBytes: artifact.length,
+    ...version.files[0].hashes,
+    publishedAt: index === 1 ? null : '2026-01-01T00:00:00Z',
+    installedAt: '2026-02-01T00:00:00Z',
+  }));
+  const folder = path.join(serverDataDir(id), '.platter');
+  await mkdir(folder, { recursive: true });
+  const save = () => writeFile(path.join(folder, 'mods.json'), JSON.stringify({ mods }));
+  await save();
+  const lookup = vi
+    .spyOn(getModProvider('modrinth'), 'listVersions')
+    .mockImplementation(async (projectId) => {
+      if (projectId === 'Test0000') throw new Error('Project unavailable');
+      // Row 1 has no baseline and its original version has been withdrawn.
+      const newer = projectId === 'Test0060' || projectId === 'Test0001';
+      return [
+        modVersionSchema.parse({
+          source: 'modrinth',
+          projectId,
+          versionId: newer ? 'Updated1' : 'Original',
+          versionNumber: newer ? '2' : '1',
+          name: 'Lantern',
+          gameVersions: ['1.21.1'],
+          loaders: ['paper'],
+          publishedAt: newer ? '2026-03-01T00:00:00Z' : '2026-01-01T00:00:00Z',
+          file: { ...version.files[0], ...version.files[0].hashes, sizeBytes: artifact.length },
+        }),
+      ];
+    });
+  const url = '/mods/updates';
+  const { revision } = await request<{ revision: string }>('GET', '/mods/installed', 200);
+  const first = await request<{ coverage: { nextCursor: string } }>('GET', url, 200);
+  expect(first).toMatchObject({
+    data: [],
+    coverage: { checked: 58, unavailable: 2, total: 61, revision },
+  });
+  expect(lookup).toHaveBeenCalledTimes(60);
+  const next = url + '?cursor=' + first.coverage.nextCursor;
+  expect(await request('GET', next, 200)).toMatchObject({
+    data: [{ installed: { projectId: 'Test0060' }, latest: { versionId: 'Updated1' } }],
+    coverage: { checked: 1, unavailable: 0, total: 61, revision, nextCursor: null },
+  });
+  expect(lookup).toHaveBeenCalledTimes(61);
+  await request('GET', url + '?cursor=oops', 422);
+  mods.reverse();
+  await save();
+  await request('GET', next, 409);
+  mods.reverse();
+  await save();
+  await prisma.server.update({
+    where: { id },
+    data: { variables: JSON.stringify({ TYPE: 'PAPER', VERSION: '1.21.1' }) },
+  });
+  await request('GET', next, 409);
+  expect(lookup).toHaveBeenCalledTimes(61);
+
+  lookup.mockImplementationOnce(async () => {
+    mods.pop();
+    await save();
+    return [];
+  });
+  await request('GET', url, 409);
+  // Pagination shares the existing six checks per minute rate limit.
+  lookup.mockClear();
+  await request('GET', url, 429);
+  expect(lookup).not.toHaveBeenCalled();
 });

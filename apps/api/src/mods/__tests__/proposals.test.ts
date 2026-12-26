@@ -436,15 +436,15 @@ describe('approve', () => {
       'wrong',
       version('carpet', 'wrong', { publishedAt: '2026-04-01T00:00:00Z', loaders: ['forge'] }),
     );
-    expect(await checkModUpdates(row)).toEqual([]);
+    expect((await checkModUpdates(row)).data).toEqual([]);
     graph.versions.set('new', version('carpet', 'new', { publishedAt: '2026-03-01T00:00:00Z' }));
-    expect(await checkModUpdates(row)).toMatchObject([{ latest: { versionId: 'new' } }]);
+    expect((await checkModUpdates(row)).data).toMatchObject([{ latest: { versionId: 'new' } }]);
     // Older manifests do not always record the publication date. An exact
     // registry match can establish it, while an unrelated build cannot.
     const installed = (await readModManifest(SERVER_ID)).find((mod) => mod.projectId === 'carpet')!;
     await recordInstalledMod(SERVER_ID, { ...installed, publishedAt: null });
     graph.filters.mockClear();
-    expect(await checkModUpdates(row)).toEqual([]);
+    expect((await checkModUpdates(row)).data).toEqual([]);
     expect(graph.filters).toHaveBeenCalledWith(
       'carpet',
       expect.objectContaining({
@@ -452,7 +452,7 @@ describe('approve', () => {
       }),
     );
     graph.versions.set('carpet-1', version('carpet', 'carpet-1'));
-    expect(await checkModUpdates(row)).toMatchObject([{ latest: { versionId: 'new' } }]);
+    expect((await checkModUpdates(row)).data).toMatchObject([{ latest: { versionId: 'new' } }]);
   });
 
   it('excludes restores from approval through manifest commit, allowing retry after the restore', async () => {

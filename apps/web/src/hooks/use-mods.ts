@@ -5,7 +5,7 @@ import type {
   UseMutationResult,
   UseQueryResult,
 } from '@tanstack/react-query';
-import { api } from '@/lib/api-client.js';
+import { api, ApiError } from '@/lib/api-client.js';
 
 /**
  * The mod browser for one server.
@@ -134,7 +134,8 @@ const modsKeys = {
   search: (serverId: string, query: ModSearchParams) =>
     ['servers', serverId, 'mods', 'search', query] as const,
   installed: (serverId: string) => ['servers', serverId, 'mods', 'installed'] as const,
-  updates: (serverId: string) => ['servers', serverId, 'mods', 'updates'] as const,
+  updates: (serverId: string, revision?: string) =>
+    ['servers', serverId, 'mods', 'updates', revision] as const,
   detail: (serverId: string, source: ModSource, project: string) =>
     ['servers', serverId, 'mods', source, project] as const,
   versions: (serverId: string, source: ModSource, project: string) =>
@@ -177,15 +178,16 @@ export function useModSearch(
   });
 }
 
-export function useInstalledMods(
-  serverId: string,
-): UseQueryResult<{ data: InstalledMod[]; sources: ModSource[] }> {
+interface InstalledList {
+  data: InstalledMod[];
+  sources: ModSource[];
+  revision: string;
+}
+
+export function useInstalledMods(serverId: string): UseQueryResult<InstalledList> {
   return useQuery({
     queryKey: modsKeys.installed(serverId),
-    queryFn: () =>
-      api.get<{ data: InstalledMod[]; sources: ModSource[] }>(
-        `/servers/${serverId}/mods/installed`,
-      ),
+    queryFn: () => api.get<InstalledList>(`/servers/${serverId}/mods/installed`),
   });
 }
 
@@ -195,16 +197,64 @@ export interface ModUpdateCandidate {
   prerelease: boolean;
 }
 
-/** One upstream request per installed mod (see `routes/mods.ts`'s 6/min budget for this
- *  route) — never polled, only fetched when the operator asks. */
-export function useModUpdates(serverId: string): UseQueryResult<{ data: ModUpdateCandidate[] }> {
-  return useQuery({
-    queryKey: modsKeys.updates(serverId),
-    queryFn: () => api.get<{ data: ModUpdateCandidate[] }>(`/servers/${serverId}/mods/updates`),
-    staleTime: 5 * 60_000,
-    refetchOnWindowFocus: false,
+interface UpdatePage {
+  data: ModUpdateCandidate[];
+  coverage: {
+    checked: number;
+    unavailable: number;
+    total: number;
+    revision: string;
+    nextCursor: string | null;
+  };
+}
+
+/** Every page costs registry lookups. Even a retry needs an explicit click. */
+export function useModUpdates(serverId: string, revision: string | undefined) {
+  const client = useQueryClient();
+  const queryKey = modsKeys.updates(serverId, revision);
+  const query = useInfiniteQuery({
+    queryKey,
+    queryFn: ({ pageParam, signal }) =>
+      api.get<UpdatePage>(`/servers/${serverId}/mods/updates`, {
+        query: { cursor: pageParam },
+        signal,
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.coverage.nextCursor,
     enabled: false,
+    retry: false,
+    gcTime: 0,
   });
+  const pages = query.data?.pages ?? [];
+  const stale =
+    (query.error instanceof ApiError && query.error.code === 'conflict') ||
+    pages.some((page) => page.coverage.revision !== revision);
+  async function run() {
+    if (query.isFetching) return;
+    if (!stale && query.hasNextPage) {
+      await query.fetchNextPage();
+      return;
+    }
+    // Infinite-query refetch normally replays every page. Start from page one
+    // instead, and discard old badges before a new scan or inventory refresh.
+    await client.resetQueries({ queryKey, exact: true });
+    if (stale) {
+      await client.invalidateQueries({ queryKey: modsKeys.installed(serverId) });
+    } else {
+      await query.refetch();
+    }
+  }
+  return {
+    data: stale ? [] : pages.flatMap((page) => page.data),
+    checked: pages.reduce((sum, page) => sum + page.coverage.checked, 0),
+    unavailable: pages.reduce((sum, page) => sum + page.coverage.unavailable, 0),
+    hasResults: pages.length > 0 && !stale,
+    more: query.hasNextPage,
+    stale,
+    error: query.error,
+    isFetching: query.isFetching,
+    run,
+  };
 }
 
 export interface ModDetailResponse {
@@ -253,15 +303,16 @@ export function useUninstallMod(
     mutationFn: ({ source, project }: { source: ModSource; project: string }) =>
       api.delete<InstalledMod>(`/servers/${serverId}/mods/${source}/${project}`),
     onSuccess: (removed) => {
-      queryClient.setQueryData<{ data: InstalledMod[]; sources: ModSource[] }>(
-        modsKeys.installed(serverId),
-        (previous) =>
-          previous
-            ? {
-                ...previous,
-                data: previous.data.filter((mod) => mod.projectId !== removed.projectId),
-              }
-            : previous,
+      queryClient.setQueryData<InstalledList>(modsKeys.installed(serverId), (previous) =>
+        previous
+          ? {
+              ...previous,
+              revision: '',
+              data: previous.data.filter(
+                (mod) => mod.source !== removed.source || mod.projectId !== removed.projectId,
+              ),
+            }
+          : previous,
       );
     },
     onSettled: () => void queryClient.invalidateQueries({ queryKey: modsKeys.installed(serverId) }),

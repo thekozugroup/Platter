@@ -30,6 +30,9 @@ import {
   getServerMod,
   listInstalledMods,
   listServerModVersions,
+  modInventoryRevision,
+  modUpdateCoverageSchema,
+  modUpdateCursorSchema,
   removeInstalledMod,
   searchServerMods,
 } from '../services/mods.js';
@@ -91,12 +94,14 @@ const modDetailResponseSchema = z.object({
 });
 
 const installedResponseSchema = z.object({
+  revision: z.string(),
   data: z.array(installedModSchema),
   /** Which sources this deployment can reach, so the UI hides CurseForge when unconfigured. */
   sources: z.array(modSourceSchema),
 });
 
 const updatesResponseSchema = z.object({
+  coverage: modUpdateCoverageSchema,
   data: z.array(
     z.object({
       installed: installedModSchema,
@@ -208,10 +213,10 @@ const modRoutes: FastifyPluginAsync = async (fastify) => {
     },
     // No artwork rewrite here: `installedModSchema` carries no `iconUrl` at all — the
     // installed list is drawn from Platter's own manifest and renders monograms.
-    async (request) => ({
-      data: await listInstalledMods(requireServer(request)),
-      sources: availableModSources(),
-    }),
+    async (request) => {
+      const data = await listInstalledMods(requireServer(request));
+      return { data, revision: modInventoryRevision(data), sources: availableModSources() };
+    },
   );
 
   app.get(
@@ -223,12 +228,17 @@ const modRoutes: FastifyPluginAsync = async (fastify) => {
         tags: ['mods'],
         summary: 'Check installed mods for newer compatible versions',
         params: serverIdParamSchema,
+        querystring: z.object({ cursor: modUpdateCursorSchema.optional() }),
         response: { 200: updatesResponseSchema },
       },
     },
-    async (request, reply) => ({
-      data: await checkModUpdates(requireServer(request), clientAbortSignal(reply), request.log),
-    }),
+    async (request, reply) =>
+      checkModUpdates(
+        requireServer(request),
+        clientAbortSignal(reply),
+        request.log,
+        request.query.cursor,
+      ),
   );
 
   /**

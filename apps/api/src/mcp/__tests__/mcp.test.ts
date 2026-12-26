@@ -504,6 +504,24 @@ describe('destructive tools', () => {
   });
 });
 
+it('forwards update cursors and reports incomplete registry coverage without installing', async () => {
+  const service = await import('../../services/mods.js');
+  const revision = 'a'.repeat(64);
+  const cursor = '60.' + revision;
+  const coverage = { total: 61, checked: 0, unavailable: 1, revision, nextCursor: null };
+  const lookup = vi.spyOn(service, 'checkModUpdates').mockResolvedValue({ data: [], coverage });
+  const session = await connect(fullKey.token);
+  try {
+    const result = await call(session.client, 'check_mod_updates', { serverId: SERVER_ID, cursor });
+    expect(result.structured).toMatchObject({ updates: [], total: 0, coverage });
+    expect(lookup.mock.calls[0]?.[3]).toBe(cursor);
+    expect(installerSpy).not.toHaveBeenCalled();
+  } finally {
+    lookup.mockRestore();
+    await session.close();
+  }
+});
+
 describe('propose_mod', () => {
   function fakePlan(): unknown {
     const detail = modDetailSchema.parse({

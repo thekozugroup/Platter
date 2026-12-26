@@ -40,6 +40,8 @@ import {
 // deliberately absent — see the safety note below.
 import {
   checkModUpdates,
+  modUpdateCoverageSchema,
+  modUpdateCursorSchema,
   getServerMod,
   listInstalledMods,
   searchServerMods,
@@ -2109,15 +2111,14 @@ const checkModUpdatesTool = defineTool({
   name: 'check_mod_updates',
   title: 'Check installed mods for updates',
   description:
-    'Checks every mod Platter installed on this server for a newer version that is still compatible ' +
-    "with the server's loader and game version. `prerelease` is true when the only newer build is a " +
-    'beta or alpha — worth flagging to a human rather than proposing silently.\n' +
-    'A mod whose project has been taken down, or whose provider is unconfigured, is skipped rather ' +
-    'than failing the whole check. This makes one upstream request per installed mod, so do not poll ' +
-    'it. **Updating is not installing**: to act on a result, call propose_mod with the new version ' +
-    'and let a human approve it.',
-  input: z.object({ serverId: serverIdArg }),
+    'Checks up to 60 installed mods for compatible updates. Pass coverage.nextCursor as cursor ' +
+    'to continue until it is null. coverage.checked and coverage.unavailable count this page only. ' +
+    'An unavailable mod could not be verified. Do not report all mods current if any page had ' +
+    'unavailable mods or any pages remain. Prereleases are alpha or beta builds. ' +
+    'Each mod costs a registry lookup, so do not poll. Use propose_mod for human approval.',
+  input: z.object({ serverId: serverIdArg, cursor: modUpdateCursorSchema.optional() }),
   output: z.object({
+    coverage: modUpdateCoverageSchema,
     updates: z.array(
       z.object({
         source: z.string(),
@@ -2141,8 +2142,14 @@ const checkModUpdatesTool = defineTool({
   },
   handler: async (args, context) => {
     const server = await authorizeServer(context.principal, args.serverId, 'server.view');
-    const updates = await checkModUpdates(server, context.signal, context.logger);
+    const { data: updates, coverage } = await checkModUpdates(
+      server,
+      context.signal,
+      context.logger,
+      args.cursor,
+    );
     return {
+      coverage,
       updates: updates.map((update) => ({
         source: update.installed.source,
         projectId: update.installed.projectId,

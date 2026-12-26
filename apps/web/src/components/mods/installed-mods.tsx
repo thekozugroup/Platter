@@ -45,13 +45,13 @@ export interface InstalledModsProps {
 
 export function InstalledMods({ serverId, onOpenMod, className }: InstalledModsProps) {
   const query = useInstalledMods(serverId);
-  const updates = useModUpdates(serverId);
+  const updates = useModUpdates(serverId, query.data?.revision);
   const uninstall = useUninstallMod(serverId);
   const [pendingRemoval, setPendingRemoval] = useState<InstalledMod | null>(null);
 
   const mods = query.data?.data ?? [];
   const updateByMod = new Map<string, ModUpdateCandidate>(
-    (updates.data?.data ?? []).map((candidate) => [modKey(candidate.installed), candidate]),
+    updates.data.map((candidate) => [modKey(candidate.installed), candidate]),
   );
 
   if (query.isPending) {
@@ -97,34 +97,60 @@ export function InstalledMods({ serverId, onOpenMod, className }: InstalledModsP
     );
   }
 
+  const busy = updates.isFetching || query.isFetching;
+  let action = 'Check for updates';
+  if (updates.stale) action = 'Refresh installed mods';
+  else if (updates.more) action = updates.error ? 'Retry this batch' : 'Continue checking';
+
+  const progress: string[] = [];
+  if (updates.hasResults) {
+    progress.push(`Checked ${updates.checked} of ${mods.length}.`);
+    if (updates.unavailable) progress.push(`Could not verify ${updates.unavailable}.`);
+    const count = updateByMod.size;
+    if (count) progress.push(`${count} ${count === 1 ? 'update' : 'updates'} available.`);
+    else if (
+      !busy &&
+      !updates.more &&
+      !updates.error &&
+      updates.unavailable === 0 &&
+      updates.checked === mods.length
+    ) {
+      progress.push('No updates found.');
+    }
+  }
+  if (updates.isFetching)
+    progress.push(updates.more ? 'Checking the next batch…' : 'Checking for updates…');
+  if (updates.error && !updates.isFetching) progress.push(errorMessage(updates.error));
+  else if (updates.stale)
+    progress.push('The installed mods changed. Refresh the list and start again.');
+
   return (
     <div className={cn('flex flex-col gap-4', className)}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-subhead text-label-secondary">
           {mods.length} {mods.length === 1 ? 'mod' : 'mods'} added by Platter
         </p>
-        <div className="flex flex-col items-end gap-1">
-          <Button
-            className="h-11 rounded-button px-5 text-subhead font-medium"
-            isLoading={updates.isFetching}
-            onClick={() => void updates.refetch()}
-            variant="outline"
-          >
-            Check for updates
-          </Button>
-          {updates.isFetched && !updates.isFetching && updateByMod.size === 0 ? (
-            <p className="text-caption text-label-tertiary" role="status">
-              All mods are on their newest compatible version.
-            </p>
-          ) : null}
-        </div>
+        <Button
+          className="h-auto min-h-11 max-w-full whitespace-normal rounded-button px-5 text-subhead font-medium"
+          isLoading={busy}
+          onClick={() => {
+            if (!busy) void updates.run();
+          }}
+          variant="outline"
+        >
+          {action}
+        </Button>
       </div>
 
-      {updates.isError ? (
-        <p className="text-caption text-danger" role="status">
-          {errorMessage(updates.error)}
-        </p>
-      ) : null}
+      <p
+        className={cn(
+          'text-caption wrap-anywhere empty:sr-only',
+          updates.error || updates.stale ? 'text-danger' : 'text-label-secondary',
+        )}
+        role="status"
+      >
+        {progress.join(' ')}
+      </p>
 
       <ul className="flex flex-col gap-3">
         {mods.map((mod) => (
