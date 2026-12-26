@@ -79,6 +79,19 @@ jobs:
         run: rustup toolchain install 1.88.0 --profile minimal
       - name: Test native workers on macOS
         run: cargo +1.88.0 test --workspace --locked --no-fail-fast
+      - name: Check storage boundaries on a disposable macOS volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PLATTER_TEST_MOUNT_ROOT
+          PLATTER_TEST_MOUNT_ROOT="$(mktemp -d "$RUNNER_TEMP/platter-storage.XXXXXX")"
+          volume="$PLATTER_TEST_MOUNT_ROOT/srv_volume"
+          image="$PLATTER_TEST_MOUNT_ROOT/probe.dmg"
+          mkdir "$volume" "$PLATTER_TEST_MOUNT_ROOT/srv_local"
+          hdiutil create -quiet -size 32m -fs HFS+ -volname PlatterProbe "$image"
+          hdiutil attach -nobrowse -mountpoint "$volume" "$image"
+          trap 'hdiutil detach "$volume"' EXIT
+          cargo +1.88.0 test --locked -p platter-storage --test packjars -- --ignored --exact refuse_mounted_server
 
   e2e:
     name: End-to-end

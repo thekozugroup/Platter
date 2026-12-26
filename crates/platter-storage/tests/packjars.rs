@@ -36,6 +36,45 @@ fn entry(path: &str, data: &[u8]) -> Value {
     json!({"path":path, "expected":{"sizeBytes":data.len(),"sha512":format!("{:X}", Sha512::digest(data))}})
 }
 
+// CI attaches a disposable image at an otherwise ordinary server path.
+// Never attach volumes as a side effect of a developer's cargo test.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the isolated volume prepared by the macOS workflow"]
+fn refuse_mounted_server() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = std::env::var_os("PLATTER_TEST_MOUNT_ROOT").unwrap();
+    let root = fs::canonicalize(fixture).unwrap();
+    let mount = root.join("srv_volume");
+    let control = root.join("srv_local");
+    assert_ne!(
+        fs::metadata(&root).unwrap().dev(),
+        fs::metadata(&mount).unwrap().dev(),
+    );
+    assert_eq!(
+        fs::metadata(&root).unwrap().dev(),
+        fs::metadata(&control).unwrap().dev(),
+    );
+    for (path, ok) in [(&control, true), (&mount, false)] {
+        let jars = check(path, json!([entry("mods/example.jar", b"test")]));
+        let inventory = invoke(
+            &serde_json::to_vec(&json!({
+                "op":"inventory","root":root,"serverId":path.file_name().unwrap().to_str().unwrap(),
+                "records":[{"id":"bak_test","completed":true,"sizeBytes":4}]
+            }))
+            .unwrap(),
+        );
+        for response in [jars, inventory] {
+            assert_eq!(response["ok"], ok, "{response}");
+            if !ok {
+                assert_eq!(response["code"], "bad_request");
+                assert!(response.get("data").is_none());
+            }
+        }
+    }
+}
+
 #[test]
 fn reports_required_items_in_order_and_hashes_only_size_matches() {
     let root = TempDir::new().unwrap();
