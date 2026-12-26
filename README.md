@@ -97,18 +97,19 @@ architecture support before starting it.
 
 ## Repository layout
 
-| Path                                                 | Responsibility                                                                            |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| [`crates/platter-modpacks`](crates/platter-modpacks) | Rust validation, selection and file comparison for Modrinth releases                      |
-| [`crates/platter-storage`](crates/platter-storage)   | Rust file transfers, disk scans, streamed archives and atomic restores                    |
-| [`crates/platter-query`](crates/platter-query)       | Minecraft Java player counts and name lists over UDP                                      |
-| [`crates/platter-net`](crates/platter-net)           | Rust stream for private Minecraft RCON in Docker                                          |
-| [`crates/platter-image`](crates/platter-image)       | Packages the network helper during the Docker build                                       |
-| [`crates/platter-zip`](crates/platter-zip)           | ZIP validation for pack reviews, server files and restores                                |
-| [`apps/api`](apps/api)                               | Fastify, Docker orchestration, scheduling, access control, Prisma and SQLite              |
-| [`apps/web`](apps/web)                               | React dashboard, server console and browser tests                                         |
-| [`packages/shared`](packages/shared)                 | API schemas, permissions and lifecycle rules shared across clients                        |
-| [`docs`](docs)                                       | [Architecture](docs/ARCHITECTURE.md), [design](docs/DESIGN.md), deployment and operations |
+| Path                                                       | Responsibility                                                                            |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [`crates/platter-modpacks`](crates/platter-modpacks)       | Rust validation, selection and file comparison for Modrinth releases                      |
+| [`crates/platter-storage`](crates/platter-storage)         | Rust file transfers, disk scans, streamed archives and atomic restores                    |
+| [`crates/platter-diagnostics`](crates/platter-diagnostics) | Classify recent console messages without copying log text into findings                   |
+| [`crates/platter-query`](crates/platter-query)             | Minecraft Java player counts and name lists over UDP                                      |
+| [`crates/platter-net`](crates/platter-net)                 | Rust stream for private Minecraft RCON in Docker                                          |
+| [`crates/platter-image`](crates/platter-image)             | Packages the network helper during the Docker build                                       |
+| [`crates/platter-zip`](crates/platter-zip)                 | ZIP validation for pack reviews, server files and restores                                |
+| [`apps/api`](apps/api)                                     | Fastify, Docker orchestration, scheduling, access control, Prisma and SQLite              |
+| [`apps/web`](apps/web)                                     | React dashboard, server console and browser tests                                         |
+| [`packages/shared`](packages/shared)                       | API schemas, permissions and lifecycle rules shared across clients                        |
+| [`docs`](docs)                                             | [Architecture](docs/ARCHITECTURE.md), [design](docs/DESIGN.md), deployment and operations |
 
 ## Development
 

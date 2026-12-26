@@ -154,8 +154,9 @@ specific image before relying on it.
 
 Use the [development setup](../CONTRIBUTING.md) for local work. Production
 deployments are simplest with the packaged image. If you run Node directly, keep the
-complete built checkout with `target/release/platter-modpacks` and
-`target/release/platter-storage`, the generated Prisma client and the web build.
+complete built checkout with the generated Prisma client, the web build and
+four binaries under `target/release` — `platter-diagnostics`, `platter-modpacks`,
+`platter-query` and `platter-storage`.
 Run the API under its own unprivileged account. This guide assumes Linux or macOS
 for the native storage worker.
 

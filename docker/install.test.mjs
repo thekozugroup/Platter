@@ -90,6 +90,13 @@ async function fixture(t) {
   `,
   );
   script(
+    'platter-diagnostics',
+    `
+    cat >"$ROOT/diagnostics-request"
+    if [ "$FAIL" = diagnostics ]; then echo '{"ok":true,"data":{"findings":[]}}'; else echo '{"ok":true,"data":{"findings":[{"code":"jvm_out_of_memory","line":0}]}}'; fi
+  `,
+  );
+  script(
     'platter-query',
     `
     cat >"$ROOT/query-request"
@@ -214,6 +221,10 @@ test('checkout build uses a local tag, private settings, UID probe and loopback 
   assert.equal(storage.op, 'usage');
   assert.equal(dirname(storage.root), f.data);
   assert.equal(existsSync(storage.root), false);
+  assert.deepEqual(JSON.parse(read(join(f.root, 'diagnostics-request'))), {
+    game: 'minecraft-java',
+    lines: ['java.lang.OutOfMemoryError: Java heap space'],
+  });
   assert.deepEqual(JSON.parse(read(join(f.root, 'query-request'))), {
     host: '127.0.0.1',
     port: 25565,
@@ -635,7 +646,7 @@ test('refuses mismatched sockets and linked data parents while allowing the same
 
 test('broken storage, modpack and query workers fail before starting Compose or configuring an install', async (t) => {
   const f = await fixture(t);
-  for (const FAIL of ['storage', 'modpacks', 'query']) {
+  for (const FAIL of ['storage', 'modpacks', 'diagnostics', 'query']) {
     const result = f.run(['--build'], { FAIL });
     assert.equal(result.status, 1, result.output);
     assert.match(result.output, /native workers/);

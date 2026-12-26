@@ -173,7 +173,7 @@ COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 # Leave application code and dependencies read-only to the runtime user.
 COPY --from=runtime-deps / ./
 COPY --from=assets / ./
-COPY --from=native --chmod=755 /src/target/release/platter-modpacks /src/target/release/platter-query /src/target/release/platter-storage ./target/release/
+COPY --from=native --chmod=755 /src/target/release/platter-diagnostics /src/target/release/platter-modpacks /src/target/release/platter-query /src/target/release/platter-storage ./target/release/
 # A standalone relay keeps each private connection small even on Docker VFS.
 COPY --from=native --chmod=444 /src/target/release/platter-net.tar /src/target/release/platter-net.json ./target/release/
 VOLUME ["/data"]

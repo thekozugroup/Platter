@@ -99,6 +99,10 @@ const refused = worker('query', {
   host: '127.0.0.1', port: 25565, full: false, session: 0, timeoutMs: 1000, denyLoopback: true,
 });
 if (refused.kind !== 'unavailable' || refused.reason !== 'unreachable') process.exit(1);
+const { findings } = worker('diagnostics', {
+  game: 'minecraft-java', lines: ['Failed to load plugin', 'java.lang.OutOfMemoryError: Java heap space'],
+});
+if (findings.length !== 1 || findings[0].line !== 1 || findings[0].code !== 'jvm_out_of_memory') process.exit(1);
 const usage = worker('storage', { op: 'usage', root });
 const page = worker('modpacks', { op: 'search', response: { hits: [], total_hits: 0, offset: 0, limit: 1 } });
 if (usage.bytes !== 5 || usage.entries !== 1 || page.hits.length !== 0) process.exit(1);

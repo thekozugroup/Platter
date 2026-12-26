@@ -57,14 +57,15 @@ The [Cargo workspace](../Cargo.toml) uses Rust 2024. Its crates inherit
 `unsafe_code = "forbid"`. Dependencies and the game images have their own
 safety properties. The browser and API are TypeScript.
 
-Three workers accept individual jobs from the API. The [private RCON
+Four workers accept individual jobs from the API. The [private RCON
 helper](#console-delivery) streams bytes in a separate container.
 
-| Executable                                     | Responsibility                                                                                                                   |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| [platter-modpacks](../crates/platter-modpacks) | Validate Modrinth projects and versions, match exact pins, enforce Minecraft and loader constraints, select eligible updates     |
-| [platter-storage](../crates/platter-storage)   | Transfer, list and measure files, stream archive data, verify checksums, stage restores and detect retained recovery directories |
-| [platter-query](../crates/platter-query)       | Read Minecraft Java counts and player lists from the configured game address over UDP                                            |
+| Executable                                           | Responsibility                                                                                                                   |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| [platter-modpacks](../crates/platter-modpacks)       | Validate Modrinth projects and versions, match exact pins, enforce Minecraft and loader constraints, select eligible updates     |
+| [platter-storage](../crates/platter-storage)         | Transfer, list and measure files, stream archive data, verify checksums, stage restores and detect retained recovery directories |
+| [platter-diagnostics](../crates/platter-diagnostics) | Recognize common startup and runtime messages, returning a category and line number without log text                             |
+| [platter-query](../crates/platter-query)             | Read Minecraft Java counts and player lists from the configured game address over UDP                                            |
 
 The modpack and storage workers use [platter-zip](../crates/platter-zip) for bounded ZIP
 directory lookups, local record checks and ZIP64 data descriptors. The

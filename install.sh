@@ -718,18 +718,20 @@ _probe_script=$(cat <<'PROBE'
   trap 'rmdir "$probe"' EXIT
   storage=$(printf '{"op":"usage","root":"%s/%s"}\n' "$1" "$probe" | /app/target/release/platter-storage)
   packs=$(printf '%s\n' '{"op":"search","response":{"hits":[],"total_hits":0,"offset":0,"limit":1}}' | /app/target/release/platter-modpacks)
+  report=$(printf '%s\n' '{"game":"minecraft-java","lines":["java.lang.OutOfMemoryError: Java heap space"]}' | /app/target/release/platter-diagnostics)
   # Exercise address validation with networking disabled. No packet is sent.
   status=$(printf '%s\n' '{"host":"127.0.0.1","port":25565,"session":0,"full":false,"timeoutMs":1000,"denyLoopback":true}' | /app/target/release/platter-query)
   node -e '
-    const status = JSON.parse(process.argv[3])
+    const status = JSON.parse(process.argv[3]), report = JSON.parse(process.argv[4])
     const storage = JSON.parse(process.argv[1]), packs = JSON.parse(process.argv[2])
     if (!storage.ok || storage.data.bytes !== 0 || storage.data.entries !== 0 ||
+        !report.ok || report.data.findings.length !== 1 || report.data.findings[0].code !== "jvm_out_of_memory" ||
         !status.ok || status.data.kind !== "unavailable" || status.data.reason !== "unreachable" ||
         !packs.ok || !Array.isArray(packs.data.hits) || packs.data.hits.length !== 0) {
       console.error("Unexpected response from a Platter native worker.")
       process.exit(1)
     }
-  ' "$storage" "$packs" "$status"
+  ' "$storage" "$packs" "$status" "$report"
   rmdir "$probe"
   trap - EXIT
   # Refuse an older entrypoint before it can run migrations instead of the probe.
