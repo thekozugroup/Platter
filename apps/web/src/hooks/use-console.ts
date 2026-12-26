@@ -17,38 +17,54 @@ import { throttle } from '@/lib/utils.js';
 const LINE_BUFFER_CAP = 2000;
 const FLUSH_INTERVAL_MS = 150;
 
-/** What makes two log lines the same line. See `onBacklog`. */
+interface BufferState {
+  lines: LogLine[];
+  /** Count arrivals separately from retained lines, including those evicted before a flush. */
+  received: number;
+}
+
+function emptyBuffer(): BufferState {
+  return { lines: [], received: 0 };
+}
+
 function lineKey(line: LogLine): string {
   return `${line.timestamp}\u0000${line.stream}\u0000${line.content}`;
 }
 
-/**
- * Keep repeated messages even when the server emitted them in the same millisecond.
- * Match each previous occurrence against at most one occurrence in the replay.
- */
-function mergeLines(
-  previous: readonly LogLine[],
-  pending: readonly LogLine[],
-  backlog: readonly LogLine[],
-): LogLine[] {
-  const merged = previous.concat(pending);
-  const counts = new Map<string, number>();
-  for (const line of merged) {
-    const key = lineKey(line);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+/** Match each old occurrence at most once. The same hub can prove a line is new by sequence. */
+function append(
+  previous: BufferState,
+  pending: BufferState,
+  backlog?: readonly LogLine[],
+  knownSequence?: number,
+): BufferState {
+  const merged = previous.lines.concat(pending.lines);
+  let received = previous.received + pending.received;
+  if (backlog?.length) {
+    const counts = new Map<string, number>();
+    for (const line of merged) {
+      const key = lineKey(line);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    for (const line of backlog) {
+      const key = lineKey(line);
+      const seen = counts.get(key) ?? 0;
+      if (seen && (knownSequence === undefined || line.seq <= knownSequence)) {
+        counts.set(key, seen - 1);
+      } else {
+        merged.push(line);
+        received++;
+      }
+    }
+    merged.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
   }
-  for (const line of backlog) {
-    const key = lineKey(line);
-    const seen = counts.get(key) ?? 0;
-    if (seen) counts.set(key, seen - 1);
-    else merged.push(line);
-  }
-  merged.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
-  return merged.length > LINE_BUFFER_CAP ? merged.slice(merged.length - LINE_BUFFER_CAP) : merged;
+  return {
+    lines: merged.length > LINE_BUFFER_CAP ? merged.slice(-LINE_BUFFER_CAP) : merged,
+    received,
+  };
 }
 
-export interface UseConsoleResult {
-  lines: LogLine[];
+export interface UseConsoleResult extends BufferState {
   historyGap: boolean;
   connectionState: ConnectionState;
   serverStatus: ServerStatus | null;
@@ -70,7 +86,7 @@ export interface UseConsoleResult {
 export function useConsole(serverId: string): UseConsoleResult {
   const queryClient = useQueryClient();
   const [historyGap, setHistoryGap] = useState(false);
-  const [lines, setLines] = useState<LogLine[]>([]);
+  const [buffer, setBuffer] = useState(emptyBuffer);
   const [connectionState, setConnectionState] = useState<ConnectionState>('closed');
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null);
   const [lastExitCode, setLastExitCode] = useState<number | null>(null);
@@ -78,7 +94,7 @@ export function useConsole(serverId: string): UseConsoleResult {
   const [stats, setStats] = useState<ServerStats | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const pendingRef = useRef<LogLine[]>([]);
+  const pendingRef = useRef(emptyBuffer());
   const mountedRef = useRef(true);
   const socketRef = useRef<ConsoleSocket | null>(null);
 
@@ -87,30 +103,20 @@ export function useConsole(serverId: string): UseConsoleResult {
   const flush = useMemo(
     () =>
       throttle(() => {
-        if (!mountedRef.current || pendingRef.current.length === 0) return;
-        const incoming = pendingRef.current;
-        pendingRef.current = [];
-        setLines((previous) => {
-          const merged = previous.length === 0 ? incoming : previous.concat(incoming);
-          return merged.length > LINE_BUFFER_CAP
-            ? merged.slice(merged.length - LINE_BUFFER_CAP)
-            : merged;
-        });
+        if (!mountedRef.current || !pendingRef.current.received) return;
+        const pending = pendingRef.current;
+        pendingRef.current = emptyBuffer();
+        setBuffer((previous) => append(previous, pending));
       }, FLUSH_INTERVAL_MS),
     [],
   );
 
   useEffect(() => {
     mountedRef.current = true;
-    pendingRef.current = [];
-    setLines([]);
+    pendingRef.current = emptyBuffer();
+    setBuffer(emptyBuffer());
     let lastSequence: number | undefined;
-    const track = (first: LogLine, last: LogLine) => {
-      // Sequence numbers can restart. A forward jump signals a possible gap,
-      // not an exact count of missed lines.
-      if (lastSequence !== undefined && first.seq > lastSequence + 1) setHistoryGap(true);
-      lastSequence = last.seq;
-    };
+    let streamId: string | undefined;
     setHistoryGap(false);
     setServerStatus(null);
     setLastExitCode(null);
@@ -120,36 +126,41 @@ export function useConsole(serverId: string): UseConsoleResult {
 
     const socket = new ConsoleSocket(serverId, {
       onLog: (line) => {
-        track(line, line);
+        if (lastSequence !== undefined && line.seq !== lastSequence + 1) setHistoryGap(true);
+        lastSequence = line.seq;
         // Background tabs can suspend the flush timer. Trim in chunks so a
         // burst cannot accumulate indefinitely or copy the buffer per line.
-        if (pendingRef.current.length >= LINE_BUFFER_CAP * 2) {
-          pendingRef.current = pendingRef.current.slice(-LINE_BUFFER_CAP);
+        const pending = pendingRef.current;
+        if (pending.lines.length >= LINE_BUFFER_CAP * 2) {
+          pending.lines = pending.lines.slice(-LINE_BUFFER_CAP);
         }
-        pendingRef.current.push(line);
+        pending.lines.push(line);
+        pending.received++;
+        if (pending.received === LINE_BUFFER_CAP + 1) setHistoryGap(true);
         flush();
       },
-      onBacklog: (backlog) => {
-        /*
-         * Merged, not replaced.
-         *
-         * The API answers with its whole scrollback rather than the part we are missing, so
-         * this used to overwrite the buffer — which on a reconnect threw away everything
-         * past the server's ring. An operator reading a stack trace had it vanish because
-         * the wifi blinked. It also dropped whatever was sitting in the throttle window,
-         * which is how lines that arrived in the last 150ms went missing entirely.
-         *
-         * Identity is the line's own content and time, not its sequence number: `seq` is
-         * assigned by the hub and restarts at one when Platter does, so two different lines
-         * can share it across a reconnect. Sorting is stable, so lines written within the
-         * same second keep the order they arrived in.
-         */
+      onBacklog: (backlog, nextStreamId) => {
         if (!mountedRef.current) return;
-        const last = backlog.at(-1);
-        if (backlog[0] && last) track(backlog[0], last);
+        // A new hub can renumber hydrated history, even to an apparently contiguous
+        // sequence. Older servers omit the ID, so also check both ends of the replay.
+        const first = backlog[0]?.seq;
+        const last = backlog.at(-1)?.seq;
+        if (
+          lastSequence !== undefined &&
+          (streamId !== nextStreamId ||
+            first === undefined ||
+            last === undefined ||
+            first > lastSequence + 1 ||
+            last < lastSequence)
+        ) {
+          setHistoryGap(true);
+        }
+        const knownSequence = streamId && streamId === nextStreamId ? lastSequence : undefined;
+        streamId = nextStreamId;
+        lastSequence = last;
         const pending = pendingRef.current;
-        pendingRef.current = [];
-        setLines((previous) => mergeLines(previous, pending, backlog));
+        pendingRef.current = emptyBuffer();
+        setBuffer((previous) => append(previous, pending, backlog, knownSequence));
       },
       onStatus: (status, exitCode) => {
         setServerStatus(status);
@@ -194,14 +205,14 @@ export function useConsole(serverId: string): UseConsoleResult {
     [],
   );
   const clear = useCallback(() => {
-    pendingRef.current = [];
+    pendingRef.current = emptyBuffer();
     setHistoryGap(false);
-    setLines([]);
+    setBuffer(emptyBuffer());
   }, []);
   const dismissNotice = useCallback(() => setNotice(null), []);
 
   return {
-    lines,
+    ...buffer,
     historyGap,
     connectionState,
     serverStatus,

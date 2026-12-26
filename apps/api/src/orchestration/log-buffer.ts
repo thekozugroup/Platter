@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { LIMITS } from '@platter/shared';
 import type { BlueprintSignals, LogLine, ServerStatus } from '@platter/shared';
 import { sleep } from '../lib/async.js';
@@ -114,6 +115,9 @@ function compilePatterns(sources: readonly string[]): RegExp[] {
 
 export class LogHub {
   readonly serverId: string;
+  // Sequence numbers restart when a new hub replaces this one, including
+  // after a panel restart. Reattaching the same hub preserves this identity.
+  readonly streamId = randomUUID();
 
   private readonly ring: Array<LogLine | undefined>;
   private readonly listeners = new Set<LogHubListener>();

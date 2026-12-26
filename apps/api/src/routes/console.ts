@@ -321,7 +321,7 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
       });
       await hydrateHistory(serverId, hub, log);
       if (closed) return;
-      send({ type: 'logs', lines: hub.backlog(BACKLOG_LINES) });
+      send({ type: 'logs', streamId: hub.streamId, lines: hub.backlog(BACKLOG_LINES) });
       if (closed) return;
       live = true;
 
@@ -427,7 +427,8 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
             return;
           case 'backlog':
             if (typeof serverId === 'string') {
-              send({ type: 'logs', lines: getLogHub(serverId).backlog(message.lines) });
+              const hub = getLogHub(serverId);
+              send({ type: 'logs', streamId: hub.streamId, lines: hub.backlog(message.lines) });
             }
             return;
           case 'ping':

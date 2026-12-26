@@ -145,6 +145,31 @@ afterEach(async () => {
 });
 
 describe('console flow control', () => {
+  it('identifies the sequence counter across backlogs, reconnects and panel restarts', async () => {
+    const hub = getLogHub(serverId);
+    const first = await viewer();
+    await first.ready();
+    first.client.send(JSON.stringify({ type: 'backlog', lines: 10 }));
+    const histories = () => first.frames.filter((frame) => frame.type === 'logs');
+    await wait(() => expect(histories()).toHaveLength(2));
+    expect(histories().map((history) => history.streamId)).toEqual([hub.streamId, hub.streamId]);
+    first.client.close();
+    await wait(() => expect(hub.subscriberCount).toBe(0));
+
+    const reconnect = await viewer();
+    await reconnect.ready();
+    expect(reconnect.frames.find((frame) => frame.type === 'logs')?.streamId).toBe(hub.streamId);
+    reconnect.client.close();
+    await wait(() => expect(hub.subscriberCount).toBe(0));
+
+    resetLogHubs();
+    const restart = await viewer();
+    await restart.ready();
+    const newId = restart.frames.find((frame) => frame.type === 'logs')?.streamId;
+    expect(newId).toEqual(expect.any(String));
+    expect(newId).not.toBe(hub.streamId);
+  });
+
   it('delivers the entire worst-case escaped scrollback in one frame', async () => {
     const hub = getLogHub(serverId);
     const content = '\u0001'.repeat(LIMITS.maxConsoleLineLength);

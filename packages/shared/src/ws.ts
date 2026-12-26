@@ -50,7 +50,12 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('log'), line: logLineSchema }),
   /** Batched scrollback delivered in one frame on connect. */
-  z.object({ type: z.literal('logs'), lines: z.array(logLineSchema) }),
+  // Identifies the lifetime of the sequence counter. Older panels omit it.
+  z.object({
+    type: z.literal('logs'),
+    streamId: z.string().optional(),
+    lines: z.array(logLineSchema),
+  }),
   z.object({
     type: z.literal('status'),
     status: z.enum(SERVER_STATUSES),

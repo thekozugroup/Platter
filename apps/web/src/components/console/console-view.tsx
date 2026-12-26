@@ -39,8 +39,8 @@ import { cn } from '@/lib/utils';
  *    returns. Printed raw they are garbage, so they are removed here rather than shown.
  *    Minecraft's own legacy `§` codes go the same way.
  *
- * The pane never calls `focus()`. A console that grabs focus as lines land makes the command
- * input unusable and steals the caret out from under a screen reader.
+ * Only an explicit jump moves focus back into the log. Incoming lines must leave a
+ * command in progress and its caret undisturbed.
  */
 
 // --------------------------------------------------------------------------------------
@@ -130,7 +130,7 @@ const STREAM_LABEL: Record<LogLine['stream'], string> = {
 };
 
 interface PreparedLine {
-  key: string;
+  key: number;
   stream: LogLine['stream'];
   text: string;
   time: string;
@@ -141,11 +141,13 @@ interface PreparedLine {
 // A flush reuses the same immutable LogLine objects. Avoid redoing text
 // cleanup and date formatting for every retained line on each new batch.
 const preparedLines = new WeakMap<LogLine, PreparedLine>();
+// Replayed lines from different hubs can share both timestamp and sequence.
+let nextRowKey = 0;
 function prepare(line: LogLine): PreparedLine {
   let row = preparedLines.get(line);
   if (!row) {
     row = {
-      key: `${line.seq}:${line.timestamp}`,
+      key: nextRowKey++,
       stream: line.stream,
       text: normaliseLogText(line.content),
       time: clockTime(line.timestamp),
@@ -157,6 +159,7 @@ function prepare(line: LogLine): PreparedLine {
 
 export interface ConsoleViewProps {
   lines: readonly LogLine[];
+  received?: number;
   connectionState: ConnectionState;
   historyGap?: boolean;
   /** Used in the download filename and the accessible name. */
@@ -168,6 +171,7 @@ export interface ConsoleViewProps {
 
 export function ConsoleView({
   lines,
+  received = lines.length,
   connectionState,
   historyGap,
   serverName,
@@ -195,10 +199,12 @@ export function ConsoleView({
 
   // Hold one bounded snapshot while reading. Otherwise truncating the
   // live buffer scrolls the text under a stationary reader at the 2,000 cap.
-  const [paused, setPaused] = useState<readonly LogLine[] | null>(null);
-  const [missed, setMissed] = useState(0);
+  const [paused, setPaused] = useState<{ lines: readonly LogLine[]; received: number } | null>(
+    null,
+  );
   const following = paused === null;
-  const source = paused ?? lines;
+  const source = paused?.lines ?? lines;
+  const missed = paused ? Math.max(0, received - paused.received) : 0;
   const prepared = useMemo(() => source.map(prepare), [source]);
 
   const trimmedQuery = query.trim();
@@ -306,8 +312,6 @@ export function ConsoleView({
 
   // -- autoscroll ------------------------------------------------------------------------
 
-  const previousTail = useRef(lines.at(-1));
-
   const handleScroll = useCallback(() => {
     const element = scrollerRef.current;
     if (!element) return;
@@ -316,30 +320,13 @@ export function ConsoleView({
       setPaused(null);
     } else {
       setViewport({ top: element.scrollTop, height: element.clientHeight });
-      setPaused((held) => held ?? lines);
+      setPaused((held) => held ?? { lines, received });
     }
-  }, [lines, rowHeight]);
+  }, [lines, received, rowHeight]);
 
   useLayoutEffect(() => {
-    const oldTail = previousTail.current;
-    previousTail.current = lines.at(-1);
-    if (following || !lines.length) {
-      setMissed(0);
-      if (!lines.length) setPaused(null);
-      return;
-    }
-    // Buffer length stops growing at the cap, but the tail keeps moving.
-    const prior = lines.findLastIndex(
-      (line) =>
-        line === oldTail ||
-        (line.seq === oldTail?.seq &&
-          line.timestamp === oldTail.timestamp &&
-          line.stream === oldTail.stream &&
-          line.content === oldTail.content),
-    );
-    const count = lines.length - prior - 1;
-    if (count > 0) setMissed((total) => total + count);
-  }, [lines, following]);
+    if (!lines.length) setPaused(null);
+  }, [lines.length]);
 
   useLayoutEffect(() => {
     const element = scrollerRef.current;
@@ -514,7 +501,10 @@ export function ConsoleView({
               <Button
                 aria-label="Clear the console view"
                 className="hit-target size-11 text-console-dim hover:bg-console-fg/10 hover:text-console-fg"
-                onClick={onClear}
+                onClick={() => {
+                  setPaused(null);
+                  onClear();
+                }}
                 size="icon-lg"
                 variant="ghost"
               >
@@ -652,7 +642,7 @@ export function ConsoleView({
             : formatCount(prepared.length, 'line')}
         </span>
         <span aria-hidden>·</span>
-        {historyGap ? (
+        {historyGap || missed > lines.length ? (
           <span className="text-console-system" role="status">
             Some earlier output may be missing.
           </span>

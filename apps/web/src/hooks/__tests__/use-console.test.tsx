@@ -67,6 +67,7 @@ it('reports a forward gap, clears queued output and resumes at the next live lin
     vi.advanceTimersByTime(500);
   });
   expect(result.current.lines).toEqual([]);
+  expect(result.current.received).toBe(0);
   expect(result.current.historyGap).toBe(false);
   act(() => {
     socket.onLog?.(line(88));
@@ -82,6 +83,64 @@ it('retains the most recent 2000 lines after a burst longer than the timer windo
     vi.advanceTimersByTime(500);
   });
   expect(result.current.lines).toHaveLength(2000);
+  expect(result.current.received).toBe(9600);
+  expect(result.current.historyGap).toBe(true);
   expect(result.current.lines[0]?.seq).toBe(7601);
   expect(result.current.lines.at(-1)?.seq).toBe(9600);
+});
+
+it('counts same-tick arrivals past the retained replay without double counting a repeated frame', () => {
+  const result = setup();
+  act(() => {
+    socket.onBacklog?.([line(1), line(2)], 'one');
+    socket.onLog?.(line(3));
+    socket.onLog?.(line(4));
+    socket.onBacklog?.([line(4), line(5), line(6)], 'one');
+    socket.onBacklog?.([line(4), line(5), line(6)], 'one');
+    vi.advanceTimersByTime(500);
+  });
+  expect(result.current.lines.map(({ seq }) => seq)).toEqual([1, 2, 3, 4, 5, 6]);
+  expect(result.current.received).toBe(6);
+  expect(result.current.historyGap).toBe(false);
+});
+
+it('flags a new hub even if hydrated history appears contiguous and does not duplicate it', () => {
+  const result = setup();
+  act(() => {
+    socket.onBacklog?.([line(1)], 'old');
+    socket.onBacklog?.([line(2), line(3, 'new process')], 'new');
+    socket.onBacklog?.([line(2), line(3, 'new process')], 'new');
+  });
+  expect(result.current.lines.map(({ content }) => content)).toEqual([
+    'same message',
+    'new process',
+  ]);
+  expect(result.current.received).toBe(2);
+  expect(result.current.historyGap).toBe(true);
+});
+
+it('flags a reset to an empty hub without retaining a stale sequence', () => {
+  const result = setup();
+  act(() => {
+    socket.onBacklog?.([line(91)], 'old');
+    socket.onBacklog?.([], 'new');
+  });
+  expect(result.current.historyGap).toBe(true);
+  act(() => {
+    result.current.clear();
+    socket.onLog?.(line(1));
+    vi.advanceTimersByTime(500);
+  });
+  expect(result.current.historyGap).toBe(false);
+  expect(result.current.received).toBe(1);
+});
+
+it('detects a sequence rollback from a server without stream IDs', () => {
+  const result = setup();
+  act(() => {
+    socket.onBacklog?.([line(91)]);
+    socket.onBacklog?.([line(1, 'new process')]);
+  });
+  expect(result.current.historyGap).toBe(true);
+  expect(result.current.received).toBe(2);
 });

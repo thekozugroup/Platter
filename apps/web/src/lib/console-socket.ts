@@ -22,7 +22,7 @@ export type ConnectionState = 'connecting' | 'authenticating' | 'open' | 'reconn
 
 export interface ConsoleSocketHandlers {
   onLog?: (line: LogLine) => void;
-  onBacklog?: (lines: LogLine[]) => void;
+  onBacklog?: (lines: LogLine[], streamId?: string) => void;
   onStatus?: (status: ServerStatus, exitCode: number | null) => void;
   onStats?: (stats: ServerStats) => void;
   onStateChange?: (state: ConnectionState, detail?: { canWrite: boolean }) => void;
@@ -198,7 +198,7 @@ export class ConsoleSocket {
         this.#handlers.onLog?.(message.line);
         break;
       case 'logs':
-        this.#handlers.onBacklog?.(message.lines);
+        this.#handlers.onBacklog?.(message.lines, message.streamId);
         break;
       case 'status':
         this.#handlers.onStatus?.(message.status, message.exitCode);

@@ -198,6 +198,7 @@ describe('ConsoleView', () => {
       <ConsoleView
         connectionState="open"
         lines={lines.slice(100)}
+        received={2100}
         historyGap
         serverName="Alpine"
       />,
@@ -210,6 +211,43 @@ describe('ConsoleView', () => {
     expect(log).toHaveFocus();
     expect(within(log).getByText('line number 2099')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Time' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('keeps distinct entries with the same timestamp and sequence after a hub restart', () => {
+    const first = line('old process');
+    const second = line('new process');
+    const { rerender } = render(
+      <ConsoleView connectionState="open" lines={[first, second]} serverName="Alpine" />,
+    );
+    expect(screen.getByText('old process')).toBeVisible();
+    expect(screen.getByText('new process')).toBeVisible();
+    rerender(<ConsoleView connectionState="open" lines={[second]} serverName="Alpine" />);
+    expect(screen.queryByText('old process')).toBeNull();
+    expect(screen.getByText('new process')).toBeVisible();
+  });
+
+  it('counts all arrivals during a full rollover and resets on clear', () => {
+    const { rerender } = render(
+      <ConsoleView connectionState="open" lines={manyLines(2000)} serverName="Alpine" />,
+    );
+    const log = screen.getByRole('log');
+    measureScroller(log, { scrollHeight: 48000, clientHeight: 400, scrollTop: 0 });
+    fireEvent.scroll(log);
+    rerender(
+      <ConsoleView
+        connectionState="open"
+        lines={manyLines(11600).slice(-2000)}
+        received={11600}
+        serverName="Alpine"
+      />,
+    );
+    expect(screen.getByRole('button', { name: /9,600 new lines/ })).toBeVisible();
+    expect(within(log).getByText('line number 0')).toBeInTheDocument();
+    expect(screen.getByText(/Some earlier output may be missing/)).toBeVisible();
+
+    rerender(<ConsoleView connectionState="open" lines={[]} serverName="Alpine" />);
+    expect(screen.getByText('Following the latest output')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /new lines/ })).toBeNull();
   });
 
   it('returns to following when the jump control is pressed', async () => {

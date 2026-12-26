@@ -138,6 +138,7 @@ export function ConsolePage() {
         className="h-[clamp(18rem,56svh,44rem)]"
         connectionState={live.connectionState}
         lines={live.lines}
+        received={live.received}
         historyGap={live.historyGap}
         onClear={live.clear}
         serverName={server.name}
