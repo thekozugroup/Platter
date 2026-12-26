@@ -1,11 +1,13 @@
-import { constants } from 'node:fs';
-import { cp, lstat, mkdir, open, realpath as fsRealpath, rename, rm } from 'node:fs/promises';
+import { lstat, realpath as fsRealpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { readNativeFile, writeNativeFile, type Upload } from '../lib/file-stream.js';
 import type { z } from 'zod';
 import {
   type FileArchive,
+  type FileChange,
+  changeEntry,
+  removeEntries,
   invalidateDiskUsage,
   listDirectory,
   runFileArchive,
@@ -24,175 +26,60 @@ import { serverDataDir } from '../lib/paths.js';
 import { assertFilesIdle, withDataEdit, withSnapshotGuard } from '../lib/restore-guard.js';
 import { getLogHub } from '../orchestration/log-buffer.js';
 import { withServerLock } from './lifecycle.js';
-import { alreadyExists, badRequest, conflict, internal, notFound } from '../lib/errors.js';
+import { badRequest, conflict, internal, notFound } from '../lib/errors.js';
 
 // Not exported by `packages/shared` alongside its schema (unlike `ListFilesResponse`) — the
 // response shape is still the schema's, just inferred locally rather than left `unknown`.
 type ReadFileResponse = z.infer<typeof readFileResponseSchema>;
 
-/**
- * The server's file manager.
- *
- * Every path here starts as a client-supplied string. `serverPathSchema` (packages/shared)
- * already rejects a literal `..` segment and embedded NUL bytes, but that is a lexical
- * check on the string a client typed — it says nothing about what is actually on disk. A
- * symlink planted inside the volume (an uploaded mod, a careless plugin, or the game itself
- * writing one) can point anywhere, and every fs call below would happily follow it out of
- * the sandbox. Ordinary operations check containment again through `resolveServerPath`.
- * Archives keep the original path components so the native worker can reject any link
- * while opening each directory relative to a verified parent descriptor.
- */
-
-// ---------------------------------------------------------------------------
-// Safe path resolution
-// ---------------------------------------------------------------------------
-
-interface ResolvedServerPath {
-  root: string;
-  /** Absolute, symlink-resolved path. Every fs call below uses this, never the raw input. */
-  absolute: string;
-  /** Normalised, `/`-separated path relative to the server root. `''` is the root itself. */
-  relative: string;
-  /** Whether `absolute` exists right now. A concurrent writer can still invalidate this. */
-  exists: boolean;
-  /** Path segments beyond the deepest existing ancestor. Empty when `exists` is true. */
-  missing: string[];
-  isRoot: boolean;
-}
-
-function isEnoent(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as NodeJS.ErrnoException).code === 'ENOENT'
-  );
-}
-
-/**
- * Walks up from `target` until it finds something that exists, then canonicalises that
- * ancestor. The segments below it are returned untouched: they do not exist, so there is
- * nothing for them to dereference, and treating them literally is what lets `mkdir` and
- * `writeFile` target a path that is not there yet.
- */
-async function realpathDeepestExisting(
-  target: string,
-): Promise<{ real: string; missing: string[] }> {
-  let current = target;
-  const missing: string[] = [];
-  for (;;) {
-    try {
-      const real = await fsRealpath(current);
-      return { real, missing };
-    } catch (error) {
-      if (!isEnoent(error)) throw error;
-      const parent = path.dirname(current);
-      if (parent === current) {
-        // Reached the filesystem root without resolving anything real. Only possible if
-        // the server root itself is unreadable, which `resolveServerPath` checks first.
-        throw internal('Could not resolve a path against the server data directory.');
-      }
-      missing.unshift(path.basename(current));
-      current = parent;
-    }
-  }
-}
-
+// The canonical parent is trusted operator configuration. Preserve the server
+// root's own name so a replacement symlink is never promoted to a trusted root.
 async function serverRoot(serverId: string): Promise<string> {
   const root = serverDataDir(serverId);
   try {
-    if (!(await lstat(root)).isDirectory())
+    const parent = await fsRealpath(path.dirname(root));
+    const directory = path.join(parent, path.basename(root));
+    if (!(await lstat(directory)).isDirectory())
       throw badRequest('The server data directory is invalid.');
-    return await fsRealpath(root);
+    return directory;
   } catch (error) {
-    if (isEnoent(error)) throw notFound('server data directory');
-    throw translateFsError(error, 'Could not resolve the server data directory.');
+    throw pathError(error);
   }
 }
 
-async function resolveServerPath(serverId: string, relPath: string): Promise<ResolvedServerPath> {
-  const realRoot = await serverRoot(serverId);
-
-  // `serverPathSchema` does not forbid a leading slash, and `path.resolve(root, '/etc/passwd')`
-  // would discard `root` entirely and hand back `/etc/passwd` verbatim — rejected outright
-  // rather than reinterpreted as "relative to the root", so an absolute-looking path gets
-  // a clear refusal instead of a confusing 404 for a file that only looks like it exists.
-  if (relPath.startsWith('/')) {
-    throw badRequest('That path is outside the server directory.');
-  }
-  const lexical = path.resolve(path.join(realRoot, relPath));
-
-  const { real, missing } = await realpathDeepestExisting(lexical);
-  const candidate = missing.length === 0 ? real : path.join(real, ...missing);
-
-  // The check that actually matters: a symlink anywhere on the path — including the final
-  // component itself — that resolves outside the server directory is treated exactly like
-  // `../../etc/passwd` typed by hand, because on disk that is precisely what it is.
-  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
-    throw badRequest('That path is outside the server directory.');
-  }
-
-  return {
-    root: realRoot,
-    absolute: candidate,
-    relative: path.relative(realRoot, candidate).split(path.sep).join('/'),
-    exists: missing.length === 0,
-    missing,
-    isRoot: candidate === realRoot,
-  };
-}
-
-/**
- * The final component *without* dereferencing it, when that component is a symlink.
- *
- * `resolveServerPath` deliberately canonicalises everything, which is right for reading and
- * writing — the bytes really do live at the target. It is wrong for deleting and renaming: a
- * link is its own object, and `rm` on the realpath destroys whatever it points at. A user
- * who deletes what the file list showed as a shortcut would lose the world folder behind it.
- *
- * The parent chain is still resolved and containment-checked, so this narrows what is
- * dereferenced to exactly one component and gives up no part of the sandbox. Returns null
- * when the entry is not a link, and the caller falls back to the ordinary resolved path.
- */
-async function resolveLinkItself(
-  serverId: string,
-  relPath: string,
-): Promise<{ absolute: string; relative: string } | null> {
-  if (relPath.startsWith('/')) return null;
-  const realRoot = await serverRoot(serverId);
-  try {
-    const lexical = path.resolve(path.join(realRoot, relPath));
-    if (lexical === realRoot) return null;
-
-    const realParent = await fsRealpath(path.dirname(lexical));
-    if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) return null;
-
-    const absolute = path.join(realParent, path.basename(lexical));
-    const st = await lstat(absolute);
-    if (!st.isSymbolicLink()) return null;
-    return { absolute, relative: path.relative(realRoot, absolute).split(path.sep).join('/') };
-  } catch {
-    // Nothing there, or a parent that does not resolve. Both are the ordinary path's problem.
-    return null;
-  }
-}
-
-/** Maps common fs failures onto the error the client actually needs to hear. */
-function translateFsError(error: unknown, fallback: string): PlatterError {
+function pathError(error: unknown) {
   if (error instanceof PlatterError) return error;
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === 'ENOENT') return notFound('file or folder');
-  if (code === 'ENOTDIR') return badRequest('A parent of that path is a file, not a folder.');
-  if (code === 'EEXIST') return alreadyExists('file or folder');
-  if (code === 'ENOTEMPTY') return conflict('That folder is not empty.');
-  if (code === 'EISDIR') return badRequest('That path is a folder, not a file.');
-  if (code === 'ENOSPC')
-    return new PlatterError('internal_error', 'The node is out of disk space.');
-  return internal(fallback, error);
+  switch ((error as NodeJS.ErrnoException).code) {
+    case 'ENOENT':
+      return notFound('file or folder');
+    case 'ENOTDIR':
+    case 'ELOOP':
+      return badRequest('Choose a path inside the server folder.');
+    default:
+      return internal('Could not resolve the server file.', error);
+  }
 }
 
-// ---------------------------------------------------------------------------
-// Entry metadata: mime sniffing, binary detection, the editable decision
-// ---------------------------------------------------------------------------
+function normalizedPath(value: string): string {
+  const result = serverPathSchema.safeParse(value);
+  if (!result.success || result.data.startsWith('/'))
+    throw badRequest('Choose a path inside the server folder.');
+  const normalized = path.posix.normalize(result.data).replace(/\/$/, '');
+  return normalized === '.' ? '' : normalized;
+}
+
+// Retain the API's support for reading aliases pointing inside a server.
+// The worker opens the resolved relative path again without following links.
+// Every mutation instead uses the original, normalized name.
+async function resolveServerPath(serverId: string, relPath: string) {
+  const root = await serverRoot(serverId);
+  const absolute = await fsRealpath(path.join(root, normalizedPath(relPath))).catch((error) => {
+    throw pathError(error);
+  });
+  if (absolute !== root && !absolute.startsWith(root + path.sep))
+    throw badRequest('That path is outside the server directory.');
+  return { root, absolute, relative: path.relative(root, absolute).split(path.sep).join('/') };
+}
 
 const TEXT_EXTENSIONS: Record<string, string> = {
   '.txt': 'text/plain',
@@ -243,47 +130,6 @@ const BINARY_EXTENSIONS: Record<string, string> = {
   '.schem': 'application/octet-stream',
 };
 
-const MAX_SNIFF_BYTES = 512;
-
-/** Recheck the opened file before using it. A game may rotate logs or
- * replace an entry between resolving its name and opening it. */
-async function openRegular(absolutePath: string) {
-  const handle = await open(
-    absolutePath,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  ).catch((error: unknown) => {
-    throw translateFsError(error, 'Could not open that file.');
-  });
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.nlink !== 1)
-      throw badRequest('Choose a regular file without hard links.');
-    return { handle, stat };
-  } catch (error) {
-    await handle.close();
-    throw error;
-  }
-}
-
-async function sniffIsBinary(absolutePath: string): Promise<boolean> {
-  const { handle } = await openRegular(absolutePath);
-  try {
-    const buffer = Buffer.alloc(MAX_SNIFF_BYTES);
-    const { bytesRead } = await handle.read(buffer, 0, MAX_SNIFF_BYTES, 0);
-    if (bytesRead === 0) return false;
-    const slice = buffer.subarray(0, bytesRead);
-    if (slice.includes(0)) return true; // a NUL byte is the classic tell
-    let control = 0;
-    for (const byte of slice) {
-      // Tab/LF/CR (9, 10, 13) are ordinary text; everything else below 0x20 is not.
-      if (byte < 7 || (byte > 13 && byte < 32)) control += 1;
-    }
-    return control / slice.length > 0.3;
-  } finally {
-    await handle.close();
-  }
-}
-
 function extensionOf(name: string): string {
   const index = name.lastIndexOf('.');
   return index < 0 ? '' : name.slice(index).toLowerCase();
@@ -295,48 +141,26 @@ function mimeTypeOf(name: string, type: FileEntry['type']): string | null {
   return TEXT_EXTENSIONS[ext] ?? BINARY_EXTENSIONS[ext] ?? null;
 }
 
-async function toFileEntry(
-  absolutePath: string,
-  relativePath: string,
-  allowEdit = true,
-): Promise<FileEntry> {
-  const st = await lstat(absolutePath);
-  const name = path.basename(absolutePath);
-  const type: FileEntry['type'] = st.isSymbolicLink()
-    ? 'symlink'
-    : st.isDirectory()
-      ? 'directory'
-      : 'file';
-
-  const ext = extensionOf(name);
-  const knownBinary = Object.hasOwn(BINARY_EXTENSIONS, ext);
-
-  // Sniffing is skipped whenever the answer is already known cheaply: a directory or
-  // symlink is never editable, an oversized file is never editable, and a file whose
-  // extension already says "binary" does not need its bytes read to confirm that. Every
-  // other file — including a `.txt` that turns out to be garbage — gets a real look.
-  const editable =
-    allowEdit &&
-    st.isFile() &&
-    st.nlink === 1 &&
-    st.size <= LIMITS.maxFileEditBytes &&
-    !knownBinary &&
-    !(await sniffIsBinary(absolutePath));
-
+function editedEntry(
+  relative: string,
+  result: Omit<Awaited<ReturnType<typeof changeEntry>>, 'type'> & { type?: FileEntry['type'] },
+): FileEntry {
+  const type = result.type ?? 'file';
+  const name = path.posix.basename(relative);
   return {
     name,
-    path: relativePath,
+    path: relative,
     type,
-    sizeBytes: st.size,
-    mode: (st.mode & 0o7777).toString(8).padStart(4, '0'),
-    modifiedAt: st.mtime.toISOString(),
+    sizeBytes: result.sizeBytes,
+    mode: result.mode,
+    modifiedAt: new Date(result.modifiedMs).toISOString(),
     mimeType: mimeTypeOf(name, type),
-    editable,
+    editable:
+      type === 'file' &&
+      result.text &&
+      result.sizeBytes <= LIMITS.maxFileEditBytes &&
+      !Object.hasOwn(BINARY_EXTENSIONS, extensionOf(name)),
   };
-}
-
-function buildEntry(resolved: ResolvedServerPath): Promise<FileEntry> {
-  return toFileEntry(resolved.absolute, resolved.relative);
 }
 
 function posixJoin(dir: string, name: string): string {
@@ -361,7 +185,6 @@ export async function listServerFiles(
 ): Promise<ListFilesResponse> {
   signal?.throwIfAborted();
   const resolved = await resolveServerPath(serverId, relPath);
-  if (!resolved.exists) throw notFound('folder');
   if (!(await lstat(resolved.absolute)).isDirectory())
     throw badRequest('That path is not a folder.');
 
@@ -413,7 +236,6 @@ export async function readServerFile(
   signal?: AbortSignal,
 ): Promise<ReadFileResponse> {
   const resolved = await resolveServerPath(serverId, relPath);
-  if (!resolved.exists) throw notFound('file');
   const { sizeBytes, stream } = await readNativeFile(
     resolved.root,
     resolved.relative,
@@ -448,7 +270,6 @@ export async function getServerFileForDownload(
   signal?: AbortSignal,
 ): Promise<DownloadableFile> {
   const resolved = await resolveServerPath(serverId, relPath);
-  if (!resolved.exists) throw notFound('file');
   const { sizeBytes, stream } = await readNativeFile(
     resolved.root,
     resolved.relative,
@@ -484,26 +305,13 @@ async function saveFile(
 ): Promise<FileEntry> {
   // Preserve the lexical leaf. Resolving a link first would silently edit or
   // overwrite its target. Rust opens every component relative to a pinned root.
-  const relative = archivePath(relPath);
+  const relative = normalizedPath(relPath);
   if (!relative) throw badRequest('The server root cannot be written to as a file.');
   const root = await serverRoot(serverId);
   const result = await writeNativeFile({ root, path: relative, createOnly }, content, signal);
   invalidateDiskUsage(serverDataDir(serverId));
   if (result.warning) getLogHub(serverId).system(result.warning);
-  const name = path.posix.basename(relative);
-  return {
-    name,
-    path: relative,
-    type: 'file',
-    sizeBytes: result.sizeBytes,
-    mode: result.mode,
-    modifiedAt: new Date(result.modifiedMs).toISOString(),
-    mimeType: mimeTypeOf(name, 'file'),
-    editable:
-      result.text &&
-      result.sizeBytes <= LIMITS.maxFileEditBytes &&
-      !Object.hasOwn(BINARY_EXTENSIONS, extensionOf(name)),
-  };
+  return editedEntry(relative, result);
 }
 
 export const writeServerFile = fileEdit(
@@ -536,103 +344,78 @@ export async function writeServerFileStream(
 // Directories, rename, copy, delete
 // ---------------------------------------------------------------------------
 
-export const createServerDirectory = fileEdit(createDirectory);
-async function createDirectory(serverId: string, relPath: string): Promise<FileEntry> {
-  const resolved = await resolveServerPath(serverId, relPath);
-  // The root always exists, so this also catches an attempt to "create" it.
-  if (resolved.exists) throw alreadyExists('file or folder');
-  if (resolved.missing.length > 1) throw notFound('parent folder');
-
-  try {
-    await mkdir(resolved.absolute);
-  } catch (error) {
-    throw translateFsError(error, 'Could not create that folder.');
-  }
-  return buildEntry(resolved);
+async function applyChange(serverId: string, root: string, change: FileChange) {
+  const result = await changeEntry({ ...change, root }).finally(() =>
+    invalidateDiskUsage(serverDataDir(serverId)),
+  );
+  if (result.warning) getLogHub(serverId).system(result.warning);
+  return editedEntry(change.op === 'mkdir' ? change.path : change.to, result);
 }
 
-export const renameServerPath = fileEdit(renamePath);
-async function renamePath(serverId: string, from: string, to: string): Promise<FileEntry> {
-  // Same rule as delete: renaming a shortcut moves the shortcut, not what it points at.
-  const link = await resolveLinkItself(serverId, from);
-  const source = link ?? (await resolveSourceForRename(serverId, from));
+export const createServerDirectory = fileEdit(async (serverId: string, relPath: string) =>
+  applyChange(serverId, await serverRoot(serverId), { op: 'mkdir', path: normalizedPath(relPath) }),
+);
 
-  const dst = await resolveServerPath(serverId, to);
-  if (dst.isRoot) throw badRequest('Cannot rename onto the server root.');
-  if (dst.exists) throw alreadyExists('file or folder');
-  if (dst.missing.length > 1) throw notFound('destination folder');
+export const renameServerPath = fileEdit(async (serverId: string, from: string, to: string) =>
+  applyChange(serverId, await serverRoot(serverId), {
+    op: 'rename',
+    from: normalizedPath(from),
+    to: normalizedPath(to),
+  }),
+);
 
-  try {
-    await rename(source.absolute, dst.absolute);
-  } catch (error) {
-    throw translateFsError(error, 'Could not rename that.');
-  }
-  return buildEntry(dst);
+// Use one lock order for backups, archives and recursive edits. A cancelled
+// request can leave the queue, but never release a running publisher's lock.
+async function treeChange<T>(
+  serverId: string,
+  signal: AbortSignal | undefined,
+  publish: (root: string) => Promise<T>,
+): Promise<T> {
+  assertFilesIdle(serverId);
+  return withArchiveSlot(
+    () =>
+      withServerLock(serverId, () =>
+        withSnapshotGuard(serverId, async () => {
+          signal?.throwIfAborted();
+          const root = await serverRoot(serverId);
+          signal?.throwIfAborted();
+          return publish(root);
+        }),
+      ),
+    signal,
+  );
 }
 
-async function resolveSourceForRename(
+export async function copyServerPath(
   serverId: string,
   from: string,
-): Promise<{ absolute: string; relative: string }> {
-  const src = await resolveServerPath(serverId, from);
-  if (src.isRoot) throw badRequest('The server root cannot be renamed.');
-  if (!src.exists) throw notFound('file or folder');
-  return src;
+  to: string,
+  { maxTotalBytes = LIMITS.maxUploadBytes, signal }: ArchiveOptions = {},
+): Promise<FileEntry> {
+  return treeChange(serverId, signal, (root) =>
+    applyChange(serverId, root, {
+      op: 'copy',
+      from: normalizedPath(from),
+      to: normalizedPath(to),
+      maxBytes: maxTotalBytes,
+    }),
+  );
 }
 
-export const copyServerPath = fileEdit(copyPath);
-async function copyPath(serverId: string, from: string, to: string): Promise<FileEntry> {
-  const src = await resolveServerPath(serverId, from);
-  if (!src.exists) throw notFound('file or folder');
-
-  const dst = await resolveServerPath(serverId, to);
-  if (dst.isRoot) throw badRequest('Cannot copy onto the server root.');
-  if (dst.exists) throw alreadyExists('file or folder');
-  if (dst.missing.length > 1) throw notFound('destination folder');
-
-  try {
-    // `dereference: false` (the default) copies a symlink as a symlink rather than
-    // resolving it. If that symlink escapes the sandbox, the escape is caught the next
-    // time anything here tries to *access* it — exactly as it would be for one uploaded
-    // directly — so copying does not need to special-case it.
-    await cp(src.absolute, dst.absolute, { recursive: true, force: false, errorOnExist: true });
-  } catch (error) {
-    throw translateFsError(error, 'Could not copy that.');
-  }
-  return buildEntry(dst);
-}
-
-export const deleteServerPaths = fileEdit(deletePaths);
-async function deletePaths(
+export async function deleteServerPaths(
   serverId: string,
   relPaths: readonly string[],
+  signal?: AbortSignal,
 ): Promise<{ deleted: string[] }> {
-  const deleted: string[] = [];
-  for (const relPath of relPaths) {
-    // A link is unlinked, never followed — see `resolveLinkItself`. This also makes a link
-    // pointing outside the sandbox removable, which resolving it never could.
-    const link = await resolveLinkItself(serverId, relPath);
-    if (link) {
-      try {
-        await rm(link.absolute, { force: true });
-      } catch (error) {
-        throw translateFsError(error, `Could not delete ${link.relative}.`);
-      }
-      deleted.push(link.relative);
-      continue;
-    }
-
-    const resolved = await resolveServerPath(serverId, relPath);
-    if (resolved.isRoot) throw badRequest('The server root cannot be deleted.');
-    if (!resolved.exists) continue; // already gone: deleting is idempotent, not an error
-    try {
-      await rm(resolved.absolute, { recursive: true });
-    } catch (error) {
-      throw translateFsError(error, `Could not delete ${resolved.relative}.`);
-    }
-    deleted.push(resolved.relative);
-  }
-  return { deleted };
+  return treeChange(serverId, signal, async (root) => {
+    const paths = relPaths.map(normalizedPath);
+    if (paths.includes('')) throw badRequest('The server root cannot be deleted.');
+    const result = await removeEntries(root, paths).finally(() =>
+      invalidateDiskUsage(serverDataDir(serverId)),
+    );
+    if (result.warning) getLogHub(serverId).system(result.warning);
+    return { deleted: result.deleted };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -652,24 +435,12 @@ export interface ArchiveOptions {
   signal?: AbortSignal;
 }
 
-function archivePath(value: string): string {
-  const result = serverPathSchema.safeParse(value);
-  if (!result.success || result.data.startsWith('/'))
-    throw badRequest('Choose a path inside the server folder.');
-  const normalized = path.posix.normalize(result.data).replace(/\/$/, '');
-  return normalized === '.' ? '' : normalized;
-}
-
 async function fileArchive(
   serverId: string,
   job: FileArchive,
   { maxTotalBytes = LIMITS.maxUploadBytes, signal }: ArchiveOptions,
 ): Promise<FileEntry> {
-  assertFilesIdle(serverId);
-  async function publish(): Promise<FileEntry> {
-    signal?.throwIfAborted();
-    const root = await serverRoot(serverId);
-    signal?.throwIfAborted();
+  return treeChange(serverId, signal, async (root) => {
     // Usage is keyed by the configured directory, which can differ from
     // its canonical pathname (for example, /tmp on macOS).
     const result = await runFileArchive({ ...job, root, maxBytes: maxTotalBytes }).finally(() =>
@@ -680,20 +451,23 @@ async function fileArchive(
     const output = await resolveServerPath(serverId, job.destination);
     const changed = () =>
       conflict('The destination changed. Refresh the folder to check the result.');
-    if (!output.exists || output.relative !== job.destination || output.root !== root)
+    if (output.relative !== job.destination || output.root !== root) throw changed();
+    const stat = await lstat(output.absolute);
+    if (job.op === 'compress' ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory())
       throw changed();
-    // Both directories and archives with custom filenames are non-editable.
-    const entry = await toFileEntry(output.absolute, output.relative, false);
-    if (entry.type !== (job.op === 'compress' ? 'file' : 'directory')) throw changed();
-    return entry;
-  }
-
-  // Match backup and restore lock order. A queued job holds no server lock,
-  // and the game can keep running while edits and deletion are excluded.
-  return withArchiveSlot(
-    () => withServerLock(serverId, () => withSnapshotGuard(serverId, publish)),
-    signal,
-  );
+    const type = job.op === 'compress' ? 'file' : 'directory';
+    const name = path.basename(output.absolute);
+    return {
+      name,
+      path: output.relative,
+      type,
+      sizeBytes: stat.size,
+      mode: (stat.mode & 0o7777).toString(8).padStart(4, '0'),
+      modifiedAt: stat.mtime.toISOString(),
+      mimeType: mimeTypeOf(name, type),
+      editable: false,
+    };
+  });
 }
 
 export async function compressServerPaths(
@@ -702,13 +476,13 @@ export async function compressServerPaths(
   destination?: string,
   options: ArchiveOptions = {},
 ): Promise<FileEntry> {
-  const paths = relPaths.map(archivePath);
+  const paths = relPaths.map(normalizedPath);
   return fileArchive(
     serverId,
     {
       op: 'compress',
       paths,
-      destination: archivePath(destination ?? defaultArchiveName(paths[0] ?? '')),
+      destination: normalizedPath(destination ?? defaultArchiveName(paths[0] ?? '')),
     },
     options,
   );
@@ -724,8 +498,8 @@ export async function extractServerArchive(
     serverId,
     {
       op: 'extract',
-      archive: archivePath(relPath),
-      destination: archivePath(destinationRelPath),
+      archive: normalizedPath(relPath),
+      destination: normalizedPath(destinationRelPath),
     },
     options,
   );

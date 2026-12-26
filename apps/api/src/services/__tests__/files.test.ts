@@ -488,6 +488,54 @@ describe('mutations', () => {
     expect((await files.readServerFile(SERVER_ID, 'copy.txt')).content).toBe('hi');
   });
 
+  it('preflights an entire delete selection and copies within the server disk allowance', async () => {
+    await mkdir(path.join(root(), 'world'));
+    await writeFile(path.join(root(), 'world', 'chunks'), 'saved');
+    await expect(files.deleteServerPaths(SERVER_ID, ['world', ''])).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    await expect(
+      files.copyServerPath(SERVER_ID, 'world', 'copy', { maxTotalBytes: 4 }),
+    ).rejects.toMatchObject({ code: 'insufficient_resources' });
+    expect(await readdir(root())).toEqual(['world']);
+    const result = await files.copyServerPath(SERVER_ID, 'world', 'copy', { maxTotalBytes: 5 });
+    expect(result).toMatchObject({
+      name: 'copy',
+      path: 'copy',
+      type: 'directory',
+      editable: false,
+    });
+    expect(await readFile(path.join(root(), 'copy', 'chunks'), 'utf8')).toBe('saved');
+  });
+
+  it('refuses recursive edits while a file is being uploaded, even on a different path', async () => {
+    await writeFile(path.join(root(), 'world'), 'saved');
+    const input = new PassThrough();
+    const writing = files.writeServerFileStream(SERVER_ID, 'upload', input);
+    try {
+      await expect(files.copyServerPath(SERVER_ID, 'world', 'copy')).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      await expect(files.deleteServerPaths(SERVER_ID, ['world'])).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+    } finally {
+      input.end('done');
+      await writing;
+    }
+    expect(await readFile(path.join(root(), 'world'), 'utf8')).toBe('saved');
+  });
+
+  it('keeps both the source and an existing destination when a rename is refused', async () => {
+    await writeFile(path.join(root(), 'old'), 'initial');
+    await symlink('missing', path.join(root(), 'occupied'));
+    await expect(files.renameServerPath(SERVER_ID, 'old', 'occupied')).rejects.toMatchObject({
+      code: 'already_exists',
+    });
+    expect(await readFile(path.join(root(), 'old'), 'utf8')).toBe('initial');
+    expect((await lstat(path.join(root(), 'occupied'))).isSymbolicLink()).toBe(true);
+  });
+
   it('refuses to delete the server root', async () => {
     await expect(files.deleteServerPaths(SERVER_ID, [''])).rejects.toMatchObject({
       code: 'bad_request',

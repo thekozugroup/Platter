@@ -233,11 +233,18 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
-      const entry = await copyServerPath(
-        request.params.serverId,
-        request.body.from,
-        request.body.to,
-      );
+      const server = requireServer(request);
+      const entry = await copyServerPath(server.id, request.body.from, request.body.to, {
+        maxTotalBytes: server.diskMb * 1024 * 1024,
+        signal: clientAbortSignal(reply),
+      });
+      await recordAuditFromRequest(request, {
+        action: 'file.written',
+        targetType: 'server',
+        targetId: server.id,
+        targetName: server.name,
+        metadata: { operation: 'copy', from: request.body.from, path: entry.path },
+      });
       reply.code(201);
       return entry;
     },
@@ -255,9 +262,13 @@ const fileRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: deleteFilesResponseSchema },
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const server = requireServer(request);
-      const result = await deleteServerPaths(server.id, request.body.paths);
+      const result = await deleteServerPaths(
+        server.id,
+        request.body.paths,
+        clientAbortSignal(reply),
+      );
       await recordAuditFromRequest(request, {
         action: 'file.deleted',
         targetType: 'server',

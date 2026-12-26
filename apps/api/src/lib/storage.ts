@@ -1,4 +1,5 @@
-import { PlatterError } from '@platter/shared';
+import { PlatterError, serverPathSchema } from '@platter/shared';
+import { writtenSchema } from './file-stream.js';
 import { z } from 'zod';
 import { workerPool } from './worker-pool.js';
 import { runNative } from './native.js';
@@ -91,6 +92,37 @@ export const withArchiveSlot = workerPool(
   32,
   'Too many archive, backup and restore jobs are pending. Try again later.',
 );
+
+const editSlot = workerPool(4, 24, 'Too many file edits are queued. Try again shortly.');
+const editedSchema = writtenSchema.extend({
+  type: z.enum(['file', 'directory', 'symlink']),
+  modifiedMs: z.number().int().min(-8.64e15).max(8.64e15),
+});
+const deletedSchema = z.object({
+  deleted: z.array(serverPathSchema).max(500),
+  warning: z.string().min(1).max(512).optional(),
+});
+
+export type FileChange =
+  | { op: 'mkdir'; path: string }
+  | { op: 'rename'; from: string; to: string }
+  | { op: 'copy'; from: string; to: string; maxBytes: number };
+
+export function changeEntry(input: FileChange & { root: string }) {
+  const run = () =>
+    runNative('platter-storage', [JSON.stringify(input)], editedSchema, { timeoutMs: 0 });
+  // The caller already claimed an archive slot for the recursive operations.
+  return input.op === 'copy' ? run() : editSlot(run);
+}
+
+export function removeEntries(root: string, paths: readonly string[]) {
+  return runNative(
+    'platter-storage',
+    [JSON.stringify({ op: 'delete', root, paths })],
+    deletedSchema,
+    { timeoutMs: 0, maxBuffer: 3 * 1024 * 1024 },
+  );
+}
 
 export type FileArchive = { destination: string } & (
   { op: 'compress'; paths: readonly string[] } | { op: 'extract'; archive: string }
