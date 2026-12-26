@@ -1,14 +1,15 @@
-import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { WS_CLOSE } from '@platter/shared';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { WS_CLOSE, LIMITS, PlatterError, type ServerMessage } from '@platter/shared';
+import { Deferred } from '../../lib/async.js';
+import { getLogHub, resetLogHubs } from '../../orchestration/log-buffer.js';
+import authPlugin from '../../plugins/auth.js';
+import consoleRoutes from '../../routes/console.js';
+import { websocketConnections } from '../../services/metrics.js';
+import * as lifecycle from '../../services/lifecycle.js';
+import * as servers from '../../services/servers.js';
 import { prisma } from '../../db.js';
-import {
-  buildTestApp,
-  closeTestHarness,
-  createTestUser,
-  ensureTestNode,
-  resetDatabase,
-} from '../helpers.js';
+import { closeTestHarness, createTestUser, ensureTestNode, resetDatabase } from '../helpers.js';
 
 /**
  * The console handshake, over a real socket.
@@ -28,7 +29,10 @@ let serverId: string;
 
 beforeAll(async () => {
   await resetDatabase();
-  app = await buildTestApp();
+  // Register directly so tests can observe both ends of a real connection.
+  app = Fastify();
+  await app.register(authPlugin);
+  await consoleRoutes(app, {});
   // A real port: `app.inject` cannot upgrade a connection.
   await app.listen({ port: 0, host: '127.0.0.1' });
   const address = app.server.address();
@@ -106,4 +110,276 @@ describe('console socket handshake', () => {
     expect(outcome.code).not.toBe(WS_CLOSE.tooManyConnections);
     expect(outcome.ready).toBe(true);
   });
+});
+
+const wait = (check: () => void | Promise<void>) =>
+  vi.waitFor(check, { timeout: 5000, interval: 10 });
+
+async function viewer() {
+  const previous = new Set(app.websocketServer.clients);
+  const frames: ServerMessage[] = [];
+  const client = open();
+  client.addEventListener('message', (event) =>
+    frames.push(JSON.parse(String(event.data)) as ServerMessage),
+  );
+  await new Promise<void>((resolve, reject) => {
+    client.addEventListener('open', () => resolve(), { once: true });
+    client.addEventListener('error', () => reject(new Error('socket errored')));
+  });
+  const peer = [...app.websocketServer.clients].find((current) => !previous.has(current));
+  if (!peer) throw new Error('missing console transport');
+  const authenticate = () => client.send(JSON.stringify({ type: 'auth', token }));
+  const ready = async () => {
+    authenticate();
+    await wait(() => expect(frames.some((f) => f.type === 'logs')).toBe(true));
+  };
+  return { client, peer, frames, authenticate, ready };
+}
+
+afterEach(async () => {
+  for (const peer of app.websocketServer.clients) peer.terminate();
+  await wait(() => expect(app.websocketServer.clients.size).toBe(0));
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  resetLogHubs();
+});
+
+describe('console flow control', () => {
+  it('delivers the entire worst-case escaped scrollback in one frame', async () => {
+    const hub = getLogHub(serverId);
+    const content = '\u0001'.repeat(LIMITS.maxConsoleLineLength);
+    for (let i = 0; i < LIMITS.consoleScrollback; i++) hub.append({ stream: 'stdout', content });
+    const connection = await viewer();
+    await connection.ready();
+    const frames = connection.frames.filter((frame) => frame.type === 'logs');
+    expect(frames.length).toBe(1);
+    expect(frames[0]?.lines.length).toBe(LIMITS.consoleScrollback);
+    expect(frames[0]?.lines.every((line) => line.content === content)).toBe(true);
+  });
+  it('evicts a saturated transport without disrupting another viewer or the lifecycle', async () => {
+    const hub = getLogHub(serverId);
+    const events: string[] = [];
+    const release = hub.subscribe((event) => events.push(event.type));
+    const slow = await viewer();
+    await slow.ready();
+    const fast = await viewer();
+    await fast.ready();
+    expect(hub.subscriberCount).toBe(3);
+    vi.spyOn(slow.peer, 'bufferedAmount', 'get').mockReturnValue(8 * 1024 * 1024 - 1024);
+    const send = vi.spyOn(slow.peer, 'send');
+    hub.append({ stream: 'stdout', content: '€'.repeat(800) });
+    hub.emitStatus('running', null);
+    expect(send.mock.calls.length).toBe(0);
+    expect(hub.subscriberCount).toBe(2);
+    expect(events.slice(-2)).toEqual(['line', 'status']);
+    await wait(() => expect(slow.client.readyState).toBe(WebSocket.CLOSED));
+    slow.peer.emit('error', new Error('late socket failure'));
+    expect((await websocketConnections.get()).values[0]?.value).toBe(1);
+    await wait(() =>
+      expect(fast.frames.some((f) => f.type === 'status' && f.status === 'running')).toBe(true),
+    );
+    fast.client.close();
+    await wait(() => expect(hub.subscriberCount).toBe(1));
+    release();
+    expect(hub.attached).toBe(false);
+  });
+  it('never attaches a stream when the subscriber goes away during the database lookup', async () => {
+    const hub = getLogHub(serverId);
+    const attach = vi.spyOn(hub, 'attach');
+    const entered = new Deferred<void>();
+    const release = new Deferred<void>();
+    const done = new Deferred<void>();
+    vi.spyOn(hub, 'hydrate').mockImplementationOnce(async () => {
+      const find = prisma.server.findUnique.bind(prisma.server);
+      vi.spyOn(prisma.server, 'findUnique').mockImplementationOnce(async (args) => {
+        entered.resolve();
+        await release.promise;
+        const result = await find(args);
+        done.resolve();
+        return result;
+      });
+    });
+    const connection = await viewer();
+    try {
+      connection.authenticate();
+      await entered.promise;
+      connection.client.close();
+      await wait(() => expect(hub.subscriberCount).toBe(0));
+      release.resolve();
+      await done.promise;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(attach.mock.calls.length).toBe(0);
+    } finally {
+      release.resolve();
+    }
+  });
+  it('has one stats lookup in flight even across several poll intervals', async () => {
+    const connection = await viewer();
+    const hold = new Deferred<void>();
+    const stats = vi.spyOn(servers, 'getServerStats').mockImplementation(async () => {
+      await hold.promise;
+      throw new Error('test poll complete');
+    });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      await connection.ready();
+      await wait(() => expect(stats.mock.calls.length).toBe(1));
+      vi.advanceTimersByTime(16000);
+      await prisma.server.count();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(stats.mock.calls.length).toBe(1);
+      connection.client.close();
+      await wait(() => expect(vi.getTimerCount()).toBe(0));
+    } finally {
+      hold.resolve();
+    }
+  });
+  it('sends status transitions during hydration without sending log lines twice', async () => {
+    const hub = getLogHub(serverId);
+    const waiting = new Deferred<void>();
+    const resume = new Deferred<void>();
+    vi.spyOn(hub, 'hydrate').mockImplementationOnce(async () => {
+      waiting.resolve();
+      await resume.promise;
+    });
+    const connection = await viewer();
+    connection.authenticate();
+    try {
+      await waiting.promise;
+      hub.system('Installing pack');
+      hub.emitStatus('starting', null);
+      resume.resolve();
+      await wait(() => expect(connection.frames.some((f) => f.type === 'logs')).toBe(true));
+      const statuses = connection.frames.filter((f) => f.type === 'status');
+      expect(statuses.map((f) => f.status)).toContain('starting');
+      const lines = connection.frames.flatMap((f) =>
+        f.type === 'logs' ? f.lines : f.type === 'log' ? [f.line] : [],
+      );
+      expect(lines.filter((line) => line.content === 'Installing pack')).toHaveLength(1);
+    } finally {
+      resume.resolve();
+    }
+  });
+
+  it.each(['ready', 'backlog', 'callback'])(
+    'releases its subscription and slot on %s write failure',
+    async (failure) => {
+      const hub = getLogHub(serverId);
+      const connection = await viewer();
+      const send = connection.peer.send.bind(connection.peer);
+      vi.spyOn(connection.peer, 'send').mockImplementation((frame, callback) => {
+        const message = JSON.parse(String(frame)) as ServerMessage;
+        if (failure === 'ready' && message.type === 'ready') throw new Error('closed');
+        if (message.type === 'logs') {
+          if (failure === 'backlog') throw new Error('closed');
+          if (typeof callback === 'function')
+            setImmediate(() => callback(new Error('write failed')));
+          return;
+        }
+        send(frame, callback);
+      });
+      connection.authenticate();
+      await wait(() => expect(connection.client.readyState).toBe(WebSocket.CLOSED));
+      expect(hub.subscriberCount).toBe(0);
+      expect(hub.attached).toBe(false);
+      expect((await websocketConnections.get()).values[0]?.value).toBe(0);
+    },
+  );
+
+  it('bounds tiny pending writes even when the OS reports an empty buffer', async () => {
+    const connection = await viewer();
+    await connection.ready();
+    let sent = 0;
+    vi.spyOn(connection.peer, 'send').mockImplementation(() => {
+      sent++;
+    });
+    const ping = Buffer.from('{"type":"ping"}');
+    for (let i = 0; i < 8200; i++) connection.peer.emit('message', ping);
+    expect(sent).toBeLessThanOrEqual(8192);
+    expect(sent).toBeGreaterThan(8000);
+    expect(getLogHub(serverId).subscriberCount).toBe(0);
+  });
+
+  it('echoes protocol pings while enforcing the same transport budget', async () => {
+    const connection = await viewer();
+    await connection.ready();
+    const pong = vi.spyOn(connection.peer, 'pong');
+    const payload = Buffer.from([0, 255, 7]);
+    connection.peer.emit('ping', payload);
+    expect(pong).toHaveBeenCalledWith(payload, false, expect.any(Function));
+    vi.spyOn(connection.peer, 'bufferedAmount', 'get').mockReturnValue(8 * 1024 * 1024);
+    connection.peer.emit('ping', payload);
+    expect(pong).toHaveBeenCalledTimes(1);
+    expect(getLogHub(serverId).subscriberCount).toBe(0);
+    await wait(() => expect(connection.client.readyState).toBe(WebSocket.CLOSED));
+  });
+
+  it('declines excess commands during an outstanding write without closing the viewer', async () => {
+    const connection = await viewer();
+    await connection.ready();
+    const hold = new Deferred<void>();
+    const command = vi.spyOn(lifecycle, 'sendCommand').mockImplementation(async () => {
+      await hold.promise;
+      throw new PlatterError('invalid_state', 'Stopped');
+    });
+    try {
+      const frame = Buffer.from('{"type":"command","command":"status"}');
+      for (let i = 0; i < 17; i++) connection.peer.emit('message', frame);
+      expect(command.mock.calls.length).toBe(16);
+      await wait(() =>
+        expect(connection.frames.some((f) => f.type === 'error' && f.code === 'rate_limited')).toBe(
+          true,
+        ),
+      );
+      expect(connection.client.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      hold.resolve();
+    }
+  });
+
+  it('disconnects a reader when a small write makes no progress for a minute', async () => {
+    const connection = await viewer();
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
+    await connection.ready();
+    await wait(() => expect(connection.frames.some((f) => f.type === 'stats')).toBe(true));
+    vi.spyOn(connection.peer, 'send').mockImplementation(() => {});
+    connection.peer.emit('message', Buffer.from('{"type":"ping"}'));
+    vi.advanceTimersByTime(58_000);
+    expect(connection.client.readyState).toBe(WebSocket.OPEN);
+    vi.advanceTimersByTime(8_000);
+    await wait(() => expect(connection.client.readyState).toBe(WebSocket.CLOSED));
+    expect(getLogHub(serverId).subscriberCount).toBe(0);
+  });
+
+  it('takes a single slot and subscription when auth frames arrive together', async () => {
+    const connection = await viewer();
+    const gate = new Deferred<void>();
+    const verify = app.verifySocketToken.bind(app);
+    const verification = vi.spyOn(app, 'verifySocketToken').mockImplementation(async (value) => {
+      await gate.promise;
+      return verify(value);
+    });
+    connection.authenticate();
+    await wait(() => expect(verification.mock.calls.length).toBe(1));
+    connection.peer.emit('message', Buffer.from(JSON.stringify({ type: 'auth', token })));
+    const count = verification.mock.calls.length;
+    gate.resolve();
+    await wait(() => expect(connection.frames.some((f) => f.type === 'logs')).toBe(true));
+    expect(count).toBe(1);
+    expect(getLogHub(serverId).subscriberCount).toBe(1);
+    connection.client.close();
+    await wait(() => expect(getLogHub(serverId).subscriberCount).toBe(0));
+    expect((await websocketConnections.get()).values[0]?.value).toBe(0);
+  });
+});
+
+it('releases viewers before Fastify closes the transport', async () => {
+  const connection = await viewer();
+  await connection.ready();
+  const end = new Deferred<number>();
+  connection.client.addEventListener('close', (event) => end.resolve(event.code), { once: true });
+  await app.close();
+  expect(await end.promise).toBe(WS_CLOSE.shuttingDown);
+  expect(getLogHub(serverId).subscriberCount).toBe(0);
+  expect((await websocketConnections.get()).values[0]?.value).toBe(0);
 });

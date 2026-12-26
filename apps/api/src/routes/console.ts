@@ -73,6 +73,17 @@ const MAX_PENDING_SOCKETS = 64;
 /** Frames a client may send before authenticating (just the one). */
 const MAX_FRAME_BYTES = 8 * 1024;
 
+// JSON can escape each UTF-16 code unit as six bytes. A full 500 × 2,000
+// scrollback still fits in one frame, with room for simultaneous live output.
+const MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
+const FRAME_HEADER_BYTES = 10; // Largest unmasked server WebSocket header.
+// Even tiny pongs retain a pending write and callback until the transport drains.
+const MAX_PENDING_WRITES = 8192;
+// Match the browser's pong deadline. Even an otherwise quiet server must
+// eventually release a transport that has stopped accepting all output.
+const WRITE_STALL_MS = 60_000;
+const MAX_PENDING_COMMANDS = 16;
+
 const openSockets = new Map<string, number>();
 let pendingSockets = 0;
 
@@ -121,21 +132,31 @@ async function resolveAccess(
 }
 
 const consoleRoutes: FastifyPluginAsync = async (fastify) => {
+  // Release subscriptions and timers before the WebSocket plugin begins
+  // waiting for its close handshakes. A stalled reader may never acknowledge.
+  const connections = new Set<() => void>();
+  fastify.addHook('preClose', async () => {
+    for (const stop of connections) stop();
+  });
   await fastify.register(fastifyWebsocket, {
-    options: { maxPayload: MAX_FRAME_BYTES },
+    // Route protocol pongs through the same budget as application frames.
+    options: { maxPayload: MAX_FRAME_BYTES, autoPong: false },
   });
 
   fastify.get(WS_PATH, { websocket: true, schema: { hide: true } }, (socket, request) => {
-    // Not `async`: @fastify/websocket's handler is synchronous, and an async body's
-    // rejection would have nowhere to go once the socket is already open.
-    void runConsole(socket, request);
+    runConsole(socket, request);
   });
 
-  async function runConsole(socket: WebSocket, request: FastifyRequest): Promise<void> {
+  function runConsole(socket: WebSocket, request: FastifyRequest): void {
     const { serverId } = request.params as { serverId?: string };
     const log = request.log;
 
     let authed: AuthContext | null = null;
+    let authStarted = false;
+    let writes = 0;
+    let pendingBytes = 0;
+    let writeProgressAt = 0;
+    let commands = 0;
     let canWrite = false;
     let unsubscribe: (() => void) | null = null;
     let statsTimer: NodeJS.Timeout | null = null;
@@ -143,26 +164,16 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
     /** Cleared exactly once, by whichever happens first: authenticating, or shutdown. */
     let counted = true;
 
-    pendingSockets += 1;
-    if (pendingSockets > MAX_PENDING_SOCKETS) {
-      pendingSockets -= 1;
-      counted = false;
-      closed = true;
-      socket.close(WS_CLOSE.tooManyConnections, 'too many connections');
-      return;
-    }
-
-    const send = (message: ServerMessage): void => {
-      // readyState is checked rather than caught: writing to a closing socket throws
-      // asynchronously in ws, which would surface as an unhandled rejection.
-      if (closed || socket.readyState !== socket.OPEN) return;
-      socket.send(JSON.stringify(message));
-    };
+    const stop = () => shutdown(WS_CLOSE.shuttingDown, 'server shutting down');
 
     /** Every exit path funnels through here, so no listener or timer outlives the socket. */
     const shutdown = (code?: number, reason?: string): void => {
       if (closed) return;
       closed = true;
+      connections.delete(stop);
+      clearTimeout(authTimer);
+      socket.off('message', onMessage);
+      socket.off('ping', send);
       if (counted) {
         counted = false;
         pendingSockets -= 1;
@@ -176,7 +187,14 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
         statsTimer = null;
       }
       if (authed) countSocket(authed.user.id, -1);
-      if (code !== undefined) socket.close(code, reason);
+      if (code !== undefined) {
+        // ws normally allows 30 seconds for a close handshake. Keep stalled
+        // clients inside the panel's shutdown grace period.
+        const timeout = setTimeout(() => socket.terminate(), 2_000);
+        timeout.unref();
+        socket.once('close', () => clearTimeout(timeout));
+        socket.close(code, reason);
+      }
     };
 
     const authTimer = setTimeout(() => {
@@ -184,15 +202,52 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
     }, AUTH_TIMEOUT_MS);
     authTimer.unref();
 
-    socket.on('close', () => {
-      clearTimeout(authTimer);
+    // A graceful close would queue behind the same blocked writes. Discard
+    // this transport only, so the client reconnects and replays the hub.
+    const abort = (): void => {
+      if (closed) return;
       shutdown();
-    });
+      socket.terminate();
+    };
+
+    socket.once('close', () => shutdown());
     socket.on('error', (error: Error) => {
       log.debug({ err: error, serverId }, 'console socket errored');
-      clearTimeout(authTimer);
-      shutdown();
+      abort();
     });
+    pendingSockets += 1;
+    if (pendingSockets > MAX_PENDING_SOCKETS) {
+      shutdown(WS_CLOSE.tooManyConnections, 'too many connections');
+      return;
+    }
+    connections.add(stop);
+
+    function send(message: ServerMessage | Buffer): void {
+      if (closed) return;
+      if (socket.readyState !== socket.OPEN) return shutdown();
+      // Pending callbacks can temporarily outlive the socket's writable
+      // buffer. Count their reservations, without charging a write twice.
+      const buffered = Math.max(socket.bufferedAmount, pendingBytes);
+      if (buffered >= MAX_BUFFERED_BYTES || writes >= MAX_PENDING_WRITES) return abort();
+      try {
+        const frame = Buffer.isBuffer(message) ? message : JSON.stringify(message);
+        const size = Buffer.byteLength(frame) + FRAME_HEADER_BYTES;
+        if (buffered + size > MAX_BUFFERED_BYTES) return abort();
+        if (writes === 0) writeProgressAt = performance.now();
+        writes += 1;
+        pendingBytes += size;
+        const done = (error?: Error) => {
+          pendingBytes -= size;
+          writes -= 1;
+          if (writes > 0) writeProgressAt = performance.now();
+          if (error) abort();
+        };
+        if (typeof frame === 'string') socket.send(frame, done);
+        else socket.pong(frame, false, done);
+      } catch {
+        abort();
+      }
+    }
 
     // ---------------------------------------------------------------------
     // Frames
@@ -210,7 +265,8 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
      * "shutdown released everything" true.
      */
     const handleAuth = async (token: string): Promise<void> => {
-      if (authed || closed) return; // a second auth frame is a no-op, not a re-key
+      if (authStarted || closed) return;
+      authStarted = true; // Reserve this handshake before the first asynchronous check.
 
       let context: AuthContext;
       try {
@@ -251,42 +307,47 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
 
       send({ type: 'ready', serverId, status: access.status, canWrite: access.canWrite });
 
+      if (closed) return;
       const hub = getLogHub(serverId);
 
-      // History first, then the backlog frame, then the live stream — in that order.
-      //
-      // Reversed, the console flashes empty and the server's existing output arrives
-      // afterwards looking like live output: it auto-scrolls, it is announced to a screen
-      // reader as new, and on a hub attached without history (the player tracker does that
-      // on every boot) it never arrives at all.
-      await hydrateHistory(serverId, hub, log);
-      if (closed) return;
-
-      send({ type: 'logs', lines: hub.backlog(BACKLOG_LINES) });
-
+      // Status changes during hydration must reach the client too. Lines
+      // already enter the ring, so deliver them only in the initial backlog.
+      let live = false;
       unsubscribe = hub.subscribe((event) => {
-        if (event.type === 'line') send({ type: 'log', line: event.line });
+        if (event.type === 'line' && live) send({ type: 'log', line: event.line });
         else if (event.type === 'status') {
           send({ type: 'status', status: event.status, exitCode: event.exitCode });
         }
-        // `ready` and `crash` already arrived as ordinary lines; the lifecycle turns them
-        // into the status frames a client actually renders.
       });
+      await hydrateHistory(serverId, hub, log);
+      if (closed) return;
+      send({ type: 'logs', lines: hub.backlog(BACKLOG_LINES) });
+      if (closed) return;
+      live = true;
 
-      // Opening a console is a reason to have a live stream even when the lifecycle did
-      // not start one — a server that was already running when Platter booted has a hub
-      // with no producer until someone looks at it. `attach` is idempotent and reference
-      // counted, so this joins the existing stream when there is one.
-      await attachStream(serverId, hub, log);
-      // `shutdown` has already run and cleared `statsTimer` if the socket closed in there;
-      // assigning a fresh interval now would outlive the socket with nothing left to clear it.
+      await attachStream(serverId, hub, log, () => !closed);
       if (closed) return;
 
-      statsTimer = setInterval(() => {
-        void pushStats(serverId, send, log);
-      }, STATS_INTERVAL_MS);
+      let polling = false;
+      const pushStats = async (): Promise<void> => {
+        if (closed) return;
+        if (writes > 0 && performance.now() - writeProgressAt >= WRITE_STALL_MS) return abort();
+        if (polling) return;
+        polling = true;
+        try {
+          const server = await prisma.server.findUnique({ where: { id: serverId } });
+          if (closed) return;
+          if (!server) return shutdown(WS_CLOSE.gone, 'no such server');
+          send({ type: 'stats', stats: await getServerStats(server) });
+        } catch (error) {
+          log.debug({ err: error, serverId }, 'console stats poll failed');
+        } finally {
+          polling = false;
+        }
+      };
+      statsTimer = setInterval(() => void pushStats(), STATS_INTERVAL_MS);
       statsTimer.unref();
-      void pushStats(serverId, send, log);
+      void pushStats();
     };
 
     const handleCommand = async (command: string): Promise<void> => {
@@ -296,6 +357,15 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
         return;
       }
 
+      if (commands >= MAX_PENDING_COMMANDS) {
+        send({
+          type: 'error',
+          code: 'rate_limited',
+          message: 'Wait for pending commands to finish.',
+        });
+        return;
+      }
+      commands += 1;
       try {
         await sendCommand(serverId, command, authed.user.id);
         await recordAudit({
@@ -317,10 +387,13 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
           message: platter?.message ?? 'That command could not be sent.',
         });
         if (!platter) log.error({ err: error, serverId }, 'console command failed');
+      } finally {
+        commands -= 1;
       }
     };
 
-    socket.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
+    function onMessage(raw: Buffer | ArrayBuffer | Buffer[]): void {
+      if (closed) return;
       void (async () => {
         let parsed: unknown;
         try {
@@ -361,21 +434,14 @@ const consoleRoutes: FastifyPluginAsync = async (fastify) => {
             send({ type: 'pong' });
             return;
         }
-      })();
-    });
-  }
-
-  /**
-   * Closes every open console when Platter shuts down, with the code that tells the client
-   * to reconnect with backoff rather than treat it as a permanent failure.
-   */
-  fastify.addHook('onClose', async () => {
-    for (const client of fastify.websocketServer.clients) {
-      client.close(WS_CLOSE.shuttingDown, 'server shutting down');
+      })().catch((error: unknown) => {
+        log.warn({ err: error, serverId }, 'console frame failed');
+        abort();
+      });
     }
-    openSockets.clear();
-    websocketConnections.set(0);
-  });
+    socket.on('message', onMessage);
+    socket.on('ping', send);
+  }
 };
 
 /**
@@ -417,6 +483,7 @@ async function attachStream(
   serverId: string,
   hub: ReturnType<typeof getLogHub>,
   log: FastifyRequest['log'],
+  active: () => boolean,
 ): Promise<void> {
   if (hub.attached) return;
   try {
@@ -424,10 +491,12 @@ async function attachStream(
       where: { id: serverId },
       include: { node: true },
     });
-    if (!server) return;
+    if (!server || !active()) return;
     const blueprint = await getBlueprintOrNull(server.blueprintKey);
+    if (!active()) return;
     hub.attach({ driver: getDriverForNode(server.node), signals: blueprint?.signals });
   } catch (error) {
+    if (!active()) return;
     log.warn({ err: error, serverId }, 'could not open a console log stream');
     hub.system(
       `Live output is unavailable: ${error instanceof Error ? error.message : 'unknown error'}. Scrollback above is what Platter already had.`,
@@ -442,21 +511,6 @@ async function getBlueprintOrNull(key: string): Promise<Blueprint | null> {
     return await getBlueprint(key);
   } catch {
     return null;
-  }
-}
-
-async function pushStats(
-  serverId: string,
-  send: (message: ServerMessage) => void,
-  log: FastifyRequest['log'],
-): Promise<void> {
-  try {
-    const server = await prisma.server.findUnique({ where: { id: serverId } });
-    if (!server) return;
-    send({ type: 'stats', stats: await getServerStats(server) });
-  } catch (error) {
-    // A stats poll that fails is not worth a frame — the next tick will try again.
-    log.debug({ err: error, serverId }, 'console stats poll failed');
   }
 }
 
