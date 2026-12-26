@@ -797,7 +797,7 @@ describe('Modrinth pack lifecycle', () => {
     const before = await row(id);
     const save = path.join(lifecycle.serverDataDir(id), 'level.dat');
     await writeFile(save, 'operator world');
-    await stageModrinthPack(before, next, app.log);
+    await stageModrinthPack(before, next, app.log, OWNER_ID);
     expect(recreate).not.toHaveBeenCalled();
     expect(await row(id)).toMatchObject({ status: 'offline', containerId: before.containerId });
     await lifecycle.startServer(id);
@@ -816,7 +816,7 @@ describe('Modrinth pack lifecycle', () => {
       }),
     );
     expect(await readFile(save, 'utf8')).toBe('operator world');
-    await expect(stageModrinthPack(await row(id), pin, app.log)).rejects.toMatchObject({
+    await expect(stageModrinthPack(await row(id), pin, app.log, OWNER_ID)).rejects.toMatchObject({
       code: 'invalid_state',
     });
   });
@@ -827,7 +827,7 @@ describe('Modrinth pack lifecycle', () => {
     const save = path.join(lifecycle.serverDataDir(id), 'server.properties');
     await writeFile(save, 'manual edits');
     const driver = await driverFor();
-    await stageModrinthPack(await row(id), next, app.log);
+    await stageModrinthPack(await row(id), next, app.log, OWNER_ID);
     // Docker can lose the old container before the replacement is created.
     const recreate = vi.spyOn(driver, 'recreate').mockImplementationOnce(async () => {
       await driver.remove(id);
@@ -835,7 +835,7 @@ describe('Modrinth pack lifecycle', () => {
     });
     await expect(lifecycle.startServer(id)).rejects.toMatchObject({ code: 'driver_error' });
     expect(await statusOf(id)).toBe('offline');
-    await stageModrinthPack(await row(id), pin, app.log);
+    await stageModrinthPack(await row(id), pin, app.log, OWNER_ID);
     await lifecycle.startServer(id);
     expect(recreate.mock.lastCall?.[0].env['MODRINTH_VERSION']).toBe(pin.versionId);
     expect(await readFile(save, 'utf8')).toBe('manual edits');
@@ -859,7 +859,7 @@ describe('Modrinth pack lifecycle', () => {
     await expect(
       updateServer(legacy, { variables: { TYPE: 'PAPER' } }, [], app.log),
     ).rejects.toMatchObject({ code: 'forbidden' });
-    await stageModrinthPack(legacy, next, app.log);
+    await stageModrinthPack(legacy, next, app.log, OWNER_ID);
     const staged = await row(id);
     expect(staged.status).toBe('provisioning');
     expect(staged.containerId).toBeNull();
@@ -880,7 +880,7 @@ describe('Modrinth pack lifecycle', () => {
     // Joining the queue waits for the created server's background install to settle.
     expect(await lifecycle.withServerLock(id, () => statusOf(id))).toBe('install_failed');
     const recreate = vi.spyOn(driver, 'recreate');
-    await stageModrinthPack(await row(id), next, app.log);
+    await stageModrinthPack(await row(id), next, app.log, OWNER_ID);
     expect(recreate).not.toHaveBeenCalled();
     await lifecycle.startServer(id);
     expect(recreate.mock.lastCall?.[0].env['MODRINTH_VERSION']).toBe(next.versionId);
@@ -952,7 +952,7 @@ describe('Modrinth pack lifecycle', () => {
     const server = await row(created.id);
     await updateServer(server, { variables: { JAVA_VERSION: '25' } }, [], app.log);
     const changed = { ...verified, versionId: next.versionId };
-    await stageModrinthPack(await row(server.id), changed, app.log);
+    await stageModrinthPack(await row(server.id), changed, app.log, OWNER_ID);
     const staged = await row(server.id);
     expect(JSON.parse(staged.variables)).toMatchObject({
       JAVA_VERSION: '25',
@@ -1025,7 +1025,7 @@ describe('Modrinth pack lifecycle', () => {
         }),
       },
     });
-    await stageModrinthPack(legacy, modern, app.log);
+    await stageModrinthPack(legacy, modern, app.log, OWNER_ID);
     const driver = await driverFor();
     const recreate = vi.spyOn(driver, 'recreate');
     await lifecycle.startServer(created.id);
@@ -1055,12 +1055,12 @@ describe('Modrinth pack lifecycle', () => {
     await expect(
       updateServer(other, { variables: created.variables }, [], app.log),
     ).rejects.toMatchObject({ code: 'forbidden' });
-    await expect(stageModrinthPack(other, next, app.log)).rejects.toMatchObject({
+    await expect(stageModrinthPack(other, next, app.log, OWNER_ID)).rejects.toMatchObject({
       code: 'bad_request',
     });
 
-    await stageModrinthPack(server, next, app.log);
-    await expect(stageModrinthPack(server, pin, app.log)).rejects.toMatchObject({
+    await stageModrinthPack(server, next, app.log, OWNER_ID);
+    await expect(stageModrinthPack(server, pin, app.log, OWNER_ID)).rejects.toMatchObject({
       code: 'conflict',
     });
     const patch = { variables: { MOTD: 'Hello' } };
@@ -1080,7 +1080,7 @@ describe('Modrinth pack lifecycle', () => {
     const { id } = await create();
     const deferred = await row(id);
     const installing = lifecycle.installServer(id);
-    await expect(stageModrinthPack(deferred, next, app.log)).rejects.toMatchObject({
+    await expect(stageModrinthPack(deferred, next, app.log, OWNER_ID)).rejects.toMatchObject({
       code: 'invalid_state',
       retryable: true,
     });
@@ -1088,16 +1088,16 @@ describe('Modrinth pack lifecycle', () => {
     const before = await row(id);
     const driver = await driverFor();
     driver.failNext('inspect', new PlatterError('node_unreachable', 'offline'));
-    await expect(stageModrinthPack(before, next, app.log)).rejects.toMatchObject({
+    await expect(stageModrinthPack(before, next, app.log, OWNER_ID)).rejects.toMatchObject({
       code: 'node_unreachable',
     });
     await driver.start(id);
-    await expect(stageModrinthPack(before, next, app.log)).rejects.toMatchObject({
+    await expect(stageModrinthPack(before, next, app.log, OWNER_ID)).rejects.toMatchObject({
       code: 'invalid_state',
     });
     await driver.kill(id);
     await prisma.server.update({ where: { id }, data: { suspended: true } });
-    await expect(stageModrinthPack(before, next, app.log)).rejects.toMatchObject({
+    await expect(stageModrinthPack(before, next, app.log, OWNER_ID)).rejects.toMatchObject({
       code: 'invalid_state',
     });
     expect((await row(id)).variables).toBe(before.variables);
@@ -1112,7 +1112,7 @@ describe('Modrinth pack lifecycle', () => {
       await updateServer(before, { variables: { MOTD: 'Concurrent edit' } }, [], app.log);
       return state;
     });
-    await expect(stageModrinthPack(before, next, app.log)).rejects.toMatchObject({
+    await expect(stageModrinthPack(before, next, app.log, OWNER_ID)).rejects.toMatchObject({
       code: 'conflict',
     });
     expect(JSON.parse((await row(id)).variables)).toMatchObject({
@@ -1147,10 +1147,10 @@ describe('Modrinth pack lifecycle', () => {
         return inspect(serverId);
       });
       if (success) {
-        await stageModrinthPack(crashed, next, app.log);
+        await stageModrinthPack(crashed, next, app.log, OWNER_ID);
       } else {
         driver.failNext('inspect');
-        await expect(stageModrinthPack(crashed, next, app.log)).rejects.toMatchObject({
+        await expect(stageModrinthPack(crashed, next, app.log, OWNER_ID)).rejects.toMatchObject({
           code: 'driver_error',
         });
         expect((await row(id)).variables).toBe(crashed.variables);

@@ -6,6 +6,7 @@ import {
   type CompareModpackRequest,
   type PinModpackRequest,
 } from '@platter/shared';
+import type { Prisma } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import { prisma } from '../db.js';
 import { getDriver } from '../orchestration/registry.js';
@@ -70,7 +71,12 @@ async function assertPackUnchanged(server: ServerRecord, signal: AbortSignal): P
   // A pin can change during an upstream read. Check the authorized row
   // again before reporting the previously saved release as current.
   const matches = await prisma.server.findFirst({
-    where: { id: server.id, blueprintKey: server.blueprintKey, variables: server.variables },
+    where: {
+      id: server.id,
+      ownerId: server.ownerId,
+      blueprintKey: server.blueprintKey,
+      variables: server.variables,
+    },
     select: { id: true },
   });
   if (!matches) throw conflict('The server settings changed. Check for pack updates again.');
@@ -109,26 +115,33 @@ function assertReadableState(server: ServerRecord) {
 
 // A slow archive download can outlive a change in owner, access, pack,
 // lifecycle or storage. Check before reading disk and again before disclosure.
-function diskReviewGuard(server: ServerRecord, checkAccess: () => Promise<void>) {
+type AccessCheck = (db?: Prisma.TransactionClient) => Promise<void>;
+
+function diskReviewGuard(server: ServerRecord, checkAccess: AccessCheck) {
   return async (signal: AbortSignal) => {
     signal.throwIfAborted();
-    const matches = await prisma.server.findFirst({
-      where: {
-        id: server.id,
-        nodeId: server.nodeId,
-        ownerId: server.ownerId,
-        blueprintKey: server.blueprintKey,
-        variables: server.variables,
-        status: server.status,
-        suspended: false,
-      },
-      select: { id: true },
-    });
-    if (!matches) throw conflict('The server or pack changed. Check for updates again.');
-    await checkAccess();
-    signal.throwIfAborted();
+    // Mount inspection can block on Docker. Finish it before sampling the
+    // server, user and grant together, outside any slow network operation.
     const driver = await getDriver(server.nodeId);
     await driver.assertDataMount(server.id);
+    signal.throwIfAborted();
+    await prisma.$transaction(async (tx) => {
+      const matches = await tx.server.findFirst({
+        where: {
+          id: server.id,
+          nodeId: server.nodeId,
+          ownerId: server.ownerId,
+          containerId: server.containerId,
+          blueprintKey: server.blueprintKey,
+          variables: server.variables,
+          status: server.status,
+          suspended: false,
+        },
+        select: { id: true },
+      });
+      if (!matches) throw conflict('The server or pack changed. Check for updates again.');
+      await checkAccess(tx);
+    });
     signal.throwIfAborted();
   };
 }
@@ -138,7 +151,7 @@ export async function comparePackVersions(
   input: CompareModpackRequest,
   log: FastifyBaseLogger,
   signal: AbortSignal,
-  checkAccess: () => Promise<void>,
+  checkAccess: AccessCheck,
 ) {
   if (server.suspended) throw invalidState('This server is suspended.');
   const { pack, expected } = configuredPack(server, log);
@@ -157,6 +170,7 @@ export async function comparePackVersions(
     signal,
     diskReviewGuard(server, checkAccess),
   );
+  if (!input.checkLocalConfig) await checkAccess();
   await assertPackUnchanged(server, signal);
   return report;
 }
@@ -166,7 +180,7 @@ export async function checkPackFiles(
   input: CheckModpackFilesRequest,
   log: FastifyBaseLogger,
   signal: AbortSignal,
-  checkReadAccess: () => Promise<void>,
+  checkReadAccess: AccessCheck,
 ) {
   assertReadableState(server);
   const { pack, expected } = configuredPack(server, log);
@@ -192,6 +206,7 @@ export async function changePackVersion(
   input: PinModpackRequest,
   log: FastifyBaseLogger,
   signal: AbortSignal,
+  actorId: string,
 ) {
   const { pack, expected } = configuredPack(server, log);
   if (
@@ -223,7 +238,7 @@ export async function changePackVersion(
   }
   if (pin.projectId !== input.projectId)
     throw conflict('The configured project changed. Check for updates again.');
-  await stageModrinthPack(server, pin, log);
+  await stageModrinthPack(server, pin, log, actorId, signal);
   invalidatePackSummaries(pack.projectRef, pin.projectId);
   return pin;
 }

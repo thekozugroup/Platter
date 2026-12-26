@@ -33,7 +33,8 @@ import {
   checkPackUpdate,
   comparePackVersions,
 } from '../services/modpack-versions.js';
-import { loadServerDto } from '../services/servers.js';
+import type { Prisma } from '@prisma/client';
+import { assertPackAccess, loadServerDto, PACK_WRITE_PERMISSIONS } from '../services/servers.js';
 import { clientAbortSignal } from '../lib/client-abort.js';
 import { withProxiedIcon } from './mods.js';
 
@@ -178,11 +179,16 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
     async (request, reply) => {
       if (request.auth?.via !== 'jwt')
         throw forbidden('Check server mods from the Platter web interface.');
-      const checkReadAccess = async () => {
-        await assertServerPermission(request, 'files.read');
-        await assertServerPermission(request, 'server.view');
-      };
-      await assertServerPermission(request, 'files.read');
+      const actorId = request.auth.user.id;
+      const checkReadAccess = (db?: Prisma.TransactionClient) =>
+        assertPackAccess(
+          requireServer(request),
+          actorId,
+          ['server.view', 'files.read'],
+          request.log,
+          db,
+        );
+      await checkReadAccess();
       reply.header('Cache-Control', 'no-store');
       return checkPackFiles(
         requireServer(request),
@@ -213,11 +219,17 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
     async (request, reply) => {
       if (request.auth?.via !== 'jwt')
         throw forbidden('Compare modpack releases from the Platter web interface.');
-      const checkAccess = async () => {
-        await assertServerPermission(request, 'files.write');
-        await assertServerPermission(request, 'server.view');
-        if (request.body.checkLocalConfig) await assertServerPermission(request, 'files.read');
-      };
+      const actorId = request.auth.user.id;
+      const checkAccess = (db?: Prisma.TransactionClient) =>
+        assertPackAccess(
+          requireServer(request),
+          actorId,
+          request.body.checkLocalConfig
+            ? [...PACK_WRITE_PERMISSIONS, 'files.read']
+            : PACK_WRITE_PERMISSIONS,
+          request.log,
+          db,
+        );
       await checkAccess();
       reply.header('Cache-Control', 'no-store');
       return comparePackVersions(
@@ -225,10 +237,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         request.body,
         request.log,
         clientAbortSignal(reply),
-        async () => {
-          await assertServerPermission(request, 'server.update');
-          await checkAccess();
-        },
+        checkAccess,
       );
     },
   );
@@ -257,6 +266,7 @@ const modpackRoutes: FastifyPluginAsync = async (fastify) => {
         request.body,
         request.log,
         clientAbortSignal(reply),
+        request.auth.user.id,
       );
       await recordAuditFromRequest(request, {
         action: 'server.updated',

@@ -5,6 +5,7 @@ import {
   PlatterError,
   POWER_PERMISSIONS,
   SERVER_PERMISSIONS,
+  USER_ROLES,
   SERVER_STATUSES,
   formatAddress,
   formatMegabytes,
@@ -148,15 +149,42 @@ export async function serverPermissionsFor(
   server: { id: string; ownerId: string },
   user: { id: string; role: UserRole },
   log?: FastifyBaseLogger,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<ReadonlySet<ServerPermission> | null> {
   if (roleAtLeast(user.role, 'admin') || server.ownerId === user.id) return ALL_SERVER_PERMISSIONS;
 
-  const subuser = await prisma.serverSubuser.findUnique({
+  const subuser = await db.serverSubuser.findUnique({
     where: { serverId_userId: { serverId: server.id, userId: user.id } },
     select: { permissions: true },
   });
   if (!subuser) return null;
   return new Set(parseServerPermissions(subuser.permissions, server.id, log));
+}
+
+export const PACK_WRITE_PERMISSIONS = [
+  'server.view',
+  'server.update',
+  'files.write',
+] as const satisfies readonly ServerPermission[];
+
+// Browser-only operations can outlive a grant or an administrator role while
+// fetching a release. Read the principal and grants in the caller's transaction.
+export async function assertPackAccess(
+  server: Pick<ServerRecord, 'id' | 'ownerId'>,
+  actorId: string,
+  required: readonly ServerPermission[],
+  log: FastifyBaseLogger,
+  db: Prisma.TransactionClient = prisma,
+): Promise<void> {
+  const user = await db.user.findUnique({
+    where: { id: actorId },
+    select: { role: true, suspended: true },
+  });
+  const role = USER_ROLES.find((value) => value === user?.role);
+  const denied = () => forbidden('You do not have permission to do that on this server.');
+  if (!user || user.suspended || !role) throw denied();
+  const held = await serverPermissionsFor(server, { id: actorId, role }, log, db);
+  if (!held || required.some((permission) => !held.has(permission))) throw denied();
 }
 
 /**
@@ -808,10 +836,17 @@ export async function stageModrinthPack(
   server: ServerRecord,
   pin: ModrinthPackPin,
   log: FastifyBaseLogger,
+  actorId: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   await withStoppedServer(server.id, async (fresh) => {
     const changed = () => conflict('The server settings changed. Review the modpack again.');
-    if (fresh.variables !== server.variables || fresh.nodeId !== server.nodeId) throw changed();
+    if (
+      fresh.variables !== server.variables ||
+      fresh.nodeId !== server.nodeId ||
+      fresh.ownerId !== server.ownerId
+    )
+      throw changed();
     const stored = parseServerVariables(fresh.variables, fresh.id, log);
     if (fresh.blueprintKey !== 'minecraft-java' || detectModpack(stored)?.source !== 'modrinth') {
       throw badRequest(
@@ -831,18 +866,26 @@ export async function stageModrinthPack(
       fresh.memoryMb,
       { value: stored['MEMORY'], memoryMb: fresh.memoryMb },
     );
-    const result = await prisma.server.updateMany({
-      where: {
-        id: server.id,
-        nodeId: fresh.nodeId,
-        blueprintKey: fresh.blueprintKey,
-        suspended: false,
-        status: fresh.status,
-        variables: fresh.variables,
-      },
-      data: { variables: JSON.stringify(values) },
+    await prisma.$transaction(async (tx) => {
+      signal?.throwIfAborted();
+      await assertPackAccess(fresh, actorId, PACK_WRITE_PERMISSIONS, log, tx);
+      signal?.throwIfAborted();
+      const result = await tx.server.updateMany({
+        where: {
+          id: server.id,
+          ownerId: server.ownerId,
+          containerId: fresh.containerId,
+          memoryMb: fresh.memoryMb,
+          nodeId: fresh.nodeId,
+          blueprintKey: fresh.blueprintKey,
+          suspended: false,
+          status: fresh.status,
+          variables: fresh.variables,
+        },
+        data: { variables: JSON.stringify(values) },
+      });
+      if (result.count !== 1) throw changed();
     });
-    if (result.count !== 1) throw changed();
   });
 }
 

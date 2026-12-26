@@ -542,6 +542,53 @@ describe('Modrinth version staging', () => {
     const response = await pin(id, target, auth);
     expect(response.statusCode, response.body).toBe(200);
   });
+  it.each(['grant', 'account', 'role', 'ownership'] as const)(
+    'rechecks %s inside the write after a registry lookup',
+    async (change) => {
+      const { id } = await configured();
+      const actor = await createTestUser(change === 'role' ? 'admin' : 'member');
+      const nextOwner = await createTestUser('member');
+      const auth = authHeaders(actor);
+      const sub = await prisma.serverSubuser.create({
+        data: {
+          id: newId('sub'),
+          serverId: id,
+          userId: actor.id,
+          permissions: JSON.stringify(
+            change === 'role' ? ['server.view'] : ['server.view', 'files.write', 'server.update'],
+          ),
+        },
+      });
+      const before = await prisma.server.findUniqueOrThrow({ where: { id } });
+      resetModpackCache();
+      let changed = false;
+      vi.stubGlobal('fetch', async (url: string) => {
+        const reply = await fetchRegistry(url);
+        if (!changed) {
+          changed = true;
+          if (change === 'ownership')
+            await prisma.server.update({ where: { id }, data: { ownerId: nextOwner.id } });
+          if (change === 'grant')
+            await prisma.serverSubuser.update({
+              where: { id: sub.id },
+              data: { permissions: JSON.stringify(['server.view', 'server.update']) },
+            });
+          if (change === 'role')
+            await prisma.user.update({ where: { id: actor.id }, data: { role: 'member' } });
+          if (change === 'account')
+            await prisma.user.update({ where: { id: actor.id }, data: { suspended: true } });
+        }
+        return reply;
+      });
+      const response = await pin(id, target, auth);
+      expect(changed).toBe(true);
+      expect(response.statusCode).toBe(change === 'ownership' ? 409 : 403);
+      const after = await prisma.server.findUniqueOrThrow({ where: { id } });
+      expect(after.variables).toBe(before.variables);
+      expect(response.body).not.toContain('keep-private');
+    },
+  );
+
   it('cannot move to another game, loader or pack, or bypass checks by patching settings', async () => {
     const { id } = await configured();
     expect((await pin(id, { ...target, gameVersion: '1.21.2' })).statusCode).toBe(400);
@@ -1537,6 +1584,42 @@ describe('Modrinth file comparison', () => {
       expect(downloads).toHaveLength(0);
       expect(requests).toHaveLength(0);
     });
+
+    it.each(['suspended', 'revoked', 'moved'] as const)(
+      'withholds the report if the caller is %s during the last mount check',
+      async (change) => {
+        const { id } = await provision();
+        const reader = await createTestUser('member');
+        const sub = await prisma.serverSubuser.create({
+          data: {
+            id: newId('sub'),
+            userId: reader.id,
+            serverId: id,
+            permissions: JSON.stringify([...grants, 'files.read']),
+          },
+        });
+        const { MockDriver } = await import('../../orchestration/mock.js');
+        let checks = 0;
+        const probe = vi
+          .spyOn(MockDriver.prototype, 'assertDataMount')
+          .mockImplementation(async () => {
+            if (++checks !== 2) return;
+            if (change === 'suspended')
+              await prisma.user.update({ where: { id: reader.id }, data: { suspended: true } });
+            if (change === 'revoked') await prisma.serverSubuser.delete({ where: { id: sub.id } });
+            if (change === 'moved')
+              await prisma.server.update({ where: { id }, data: { status: 'starting' } });
+          });
+        try {
+          const result = await compare(id, optedIn, authHeaders(reader));
+          expect(checks).toBe(2);
+          expect(result.statusCode).toBe(change === 'moved' ? 409 : 403);
+          expect(result.body).not.toMatch(/localConfig|configPlan|hashedBytes/);
+        } finally {
+          probe.mockRestore();
+        }
+      },
+    );
 
     it('checks again after downloading and refuses a revoked collaborator', async () => {
       const { id } = await provision();

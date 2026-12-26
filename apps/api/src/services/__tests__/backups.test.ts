@@ -606,7 +606,7 @@ describe('configured Modrinth pack at snapshot time', () => {
     const row = await backups.createBackup(SERVER_ID, { automatic: true });
     try {
       expect(backups.toBackupWire(row).configuredModpack).toBeNull();
-      await stageModrinthPack(before, pin, app.log);
+      await stageModrinthPack(before, pin, app.log, OWNER_ID);
     } finally {
       release.open();
       await Promise.all(busy);
@@ -622,6 +622,7 @@ describe('configured Modrinth pack at snapshot time', () => {
       await server(),
       { ...pin, versionId: variables.MODRINTH_VERSION },
       app.log,
+      OWNER_ID,
     );
     const current = await server();
     await backups.restoreBackup(row.id, { truncate: true });
