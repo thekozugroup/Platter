@@ -165,15 +165,15 @@ export function useDeleteSchedule(
 // The job can already have finished by then. Only the GET reports its result.
 export function useRunScheduleNow(
   serverId: string,
-): UseMutationResult<{ ok: true }, Error, ScheduleTarget> {
+): UseMutationResult<{ ok: true }, Error, ScheduleTarget & { confirmUnknownAt?: string | null }> {
   const queryClient = useQueryClient();
   const queryKey = queryKeys.schedules.all(serverId);
   return useMutation({
     mutationKey: [...queryKey, 'run'],
-    mutationFn: ({ scheduleId, revision }: ScheduleTarget) =>
+    mutationFn: ({ scheduleId, revision, confirmUnknownAt }) =>
       api.post<{ ok: true }>(
         `/servers/${serverId}/schedules/${scheduleId}/run`,
-        undefined,
+        confirmUnknownAt === undefined ? undefined : { confirmUnknownAt },
         condition(revision),
       ),
     onSuccess: async (_, { scheduleId }) => {

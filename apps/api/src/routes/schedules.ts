@@ -5,9 +5,13 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import {
   SCHEDULE_ACTIONS,
+  SCHEDULE_RUN_REASONS,
+  type ServerPermission,
   SCHEDULE_ACTION_PERMISSION,
   createScheduleRequestSchema,
   idSchema,
+  isUnknownRun,
+  runScheduleRequestSchema,
   okSchema,
   scheduleSchema,
   updateScheduleRequestSchema,
@@ -15,7 +19,11 @@ import {
   type ScheduleAction,
 } from '@platter/shared';
 import { prisma } from '../db.js';
-import { assertServerPermission, requireServer } from '../plugins/auth.js';
+import {
+  assertServerPermission,
+  effectiveServerPermissions,
+  requireServer,
+} from '../plugins/auth.js';
 import { badRequest, conflict, isPrismaKnownError, notFound } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { recordAuditFromRequest } from '../services/audit.js';
@@ -70,29 +78,42 @@ function revisionOf(row: ScheduleRow) {
     .digest('hex');
 }
 
-function toScheduleWire(row: ScheduleRow): Schedule {
+// Runtime exceptions can contain file paths or commands. Only fixed
+// scheduler explanations belong on the wire, including mutation replies.
+const publicReasons = new Set<string>(Object.values(SCHEDULE_RUN_REASONS));
+
+function toScheduleWire(row: ScheduleRow, permissions: ReadonlySet<ServerPermission>): Schedule {
   return {
-    revision: revisionOf(row),
+    // Writers can replace an action or delete a schedule even when they
+    // cannot run it. A read-only caller never needs the conditional token.
+    ...(permissions.has('schedules.write') ? { revision: revisionOf(row) } : {}),
     id: row.id,
     serverId: row.serverId,
     name: row.name,
     cron: row.cron,
     timezone: row.timezone,
     action: toScheduleAction(row.action),
-    payload: row.payload,
+    payload: row.action === 'command' && permissions.has('console.write') ? row.payload : null,
     enabled: row.enabled,
     onlyWhenOnline: row.onlyWhenOnline,
     lastRunAt: row.lastRunAt?.toISOString() ?? null,
-    lastRunStatus: toLastRunStatus(row.lastRunStatus),
-    lastRunError: row.lastRunError,
+    lastRunStatus: isUnknownRun(row) ? 'unknown' : toLastRunStatus(row.lastRunStatus),
+    lastRunError: row.lastRunError && publicReasons.has(row.lastRunError) ? row.lastRunError : null,
     nextRunAt: row.nextRunAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
   };
 }
 
-async function singleSchedule(row: ScheduleRow): Promise<Schedule> {
+type AccessRequest = Parameters<typeof assertServerPermission>[0];
+async function scheduleAccess(request: AccessRequest): Promise<ReadonlySet<ServerPermission>> {
+  return request.auth
+    ? effectiveServerPermissions(request.auth, requireServer(request), request.log)
+    : new Set();
+}
+
+async function singleSchedule(row: ScheduleRow, request: AccessRequest): Promise<Schedule> {
   const [current] = await visibleRuns([row]);
-  return toScheduleWire(current ?? row);
+  return toScheduleWire(current ?? row, await scheduleAccess(request));
 }
 
 /** Every handler re-checks this: a schedule id alone would let one server's schedule be
@@ -148,8 +169,10 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       });
       // A workstation clock can be hours off. Use one response to anchor
       // the panel's next refresh to the clock that drives the scheduler.
+      const current = await visibleRuns(rows);
+      const permissions = await scheduleAccess(request);
       return {
-        data: (await visibleRuns(rows)).map(toScheduleWire),
+        data: current.map((row) => toScheduleWire(row, permissions)),
         serverTime: new Date().toISOString(),
       };
     },
@@ -184,7 +207,7 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
           cron: body.cron,
           timezone: body.timezone,
           action: body.action,
-          payload: body.payload,
+          payload: body.action === 'command' ? body.payload : null,
           enabled: body.enabled,
           onlyWhenOnline: body.onlyWhenOnline,
           nextRunAt,
@@ -200,7 +223,7 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       });
 
       reply.code(201);
-      return singleSchedule(row);
+      return singleSchedule(row, request);
     },
   );
 
@@ -215,8 +238,13 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
         response: { 200: scheduleSchema },
       },
     },
-    async (request) =>
-      singleSchedule(await loadOwnedSchedule(request.params.serverId, request.params.id)),
+    async (request, reply) => {
+      reply.header('cache-control', 'no-store');
+      return singleSchedule(
+        await loadOwnedSchedule(request.params.serverId, request.params.id),
+        request,
+      );
+    },
   );
 
   app.patch(
@@ -240,12 +268,24 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       );
       const patch = request.body;
 
+      const action = patch.action ?? toScheduleAction(existing.action);
       const merged = {
         name: patch.name ?? existing.name,
         cron: patch.cron ?? existing.cron,
         timezone: patch.timezone ?? existing.timezone,
-        action: patch.action ?? toScheduleAction(existing.action),
-        payload: patch.payload !== undefined ? patch.payload : existing.payload,
+        action,
+        // Ignore unrelated input. A toggle on a legacy row must not reset
+        // its active marker solely because an unused payload was present.
+        payload:
+          action === 'command'
+            ? patch.payload !== undefined
+              ? patch.payload
+              : existing.action === 'command'
+                ? existing.payload
+                : null
+            : action === existing.action
+              ? existing.payload
+              : null,
         enabled: patch.enabled ?? existing.enabled,
         onlyWhenOnline: patch.onlyWhenOnline ?? existing.onlyWhenOnline,
       };
@@ -294,7 +334,7 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
         metadata: { serverId: row.serverId },
       });
 
-      return singleSchedule(row);
+      return singleSchedule(row, request);
     },
   );
 
@@ -339,6 +379,7 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
         summary: 'Run a schedule now, independent of its cron (does not move its next run)',
         headers: mutationHeaders,
         params: scheduleIdParamSchema,
+        body: runScheduleRequestSchema,
         response: { 202: okSchema },
       },
     },
@@ -351,7 +392,12 @@ const scheduleRoutes: FastifyPluginAsync = async (fastify) => {
       // The synchronous escalation primitive, if this is missing: no cron wait between
       // storing an action and having it performed.
       await assertMayScheduleAction(request, toScheduleAction(existing.action));
-      await runScheduleNow(existing, request.auth?.user.id ?? null);
+      const confirmation = request.body?.confirmUnknownAt;
+      if (confirmation !== undefined && !request.headers[revisionHeader])
+        throw conflict(
+          'GET the schedule and send its revision in X-Platter-Schedule-Revision to confirm a repeat.',
+        );
+      await runScheduleNow(existing, request.auth?.user.id ?? null, confirmation);
       reply.code(202);
       return { ok: true as const };
     },

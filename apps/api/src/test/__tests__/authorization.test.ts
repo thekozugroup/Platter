@@ -512,6 +512,79 @@ describe('a schedule costs what its action costs', () => {
     expect(await prisma.schedule.findUnique({ where: { id } })).toBeNull();
   });
 
+  it('keeps command text and diagnostics out of schedule reads without the matching permissions', async () => {
+    const owner = await createTestUser('owner');
+    const serverId = await createServer(owner);
+    const base = BASE + '/servers/' + serverId + '/schedules';
+    const create = await app.inject({
+      method: 'POST',
+      url: base,
+      headers: authHeaders(owner),
+      payload: { name: 'Retry', cron: '0 3 * * *', action: 'command', payload: 'say private-test' },
+    });
+    const { id, revision } = create.json<{ id: string; revision: string }>();
+    await prisma.schedule.update({
+      where: { id },
+      data: { lastRunStatus: 'unknown', lastRunError: 'private-engine-output' },
+    });
+    const reader = await addCollaborator(serverId, ['server.view', 'schedules.read']);
+    const writer = await addCollaborator(serverId, [
+      'server.view',
+      'schedules.read',
+      'schedules.write',
+      'backups.create',
+    ]);
+    const operator = await addCollaborator(serverId, [
+      'server.view',
+      'schedules.read',
+      'console.write',
+    ]);
+    const token = await issueKey(owner.id, ['server.view', 'schedules.read']);
+    for (const headers of [
+      authHeaders(reader),
+      apiKeyHeaders(token),
+      authHeaders(writer),
+      authHeaders(operator),
+      authHeaders(owner),
+    ]) {
+      const list = await app.inject({ method: 'GET', url: base, headers });
+      const item = await app.inject({ method: 'GET', url: base + '/' + id, headers });
+      expect(item.statusCode).toBe(200);
+      expect(item.headers['cache-control']).toBe('no-store');
+      expect(list.json()).toMatchObject({ data: [item.json()] });
+      expect(item.body + list.body).not.toContain('private-engine-output');
+      expect(item.json()).toMatchObject({ lastRunStatus: 'unknown', lastRunError: null });
+    }
+    const get = async (headers: ReturnType<typeof authHeaders>) =>
+      (await app.inject({ method: 'GET', url: base + '/' + id, headers })).json();
+    for (const headers of [authHeaders(reader), apiKeyHeaders(token)]) {
+      const info = await get(headers);
+      expect(info.payload).toBeNull();
+      expect(info.revision).toBeUndefined();
+    }
+    const restricted = await get(authHeaders(writer));
+    expect(restricted).toMatchObject({ payload: null, revision });
+    const allowed = await get(authHeaders(operator));
+    expect(allowed.payload).toBe('say private-test');
+    expect(allowed.revision).toBeUndefined();
+    expect(await get(authHeaders(owner))).toMatchObject({ payload: 'say private-test', revision });
+    const unauthorized = await app.inject({
+      method: 'POST',
+      url: base + '/' + id + '/run',
+      headers: { ...authHeaders(writer), 'X-Platter-Schedule-Revision': revision },
+      payload: { confirmUnknownAt: null },
+    });
+    expect(unauthorized.statusCode).toBe(403);
+    const replacement = await app.inject({
+      method: 'PATCH',
+      url: base + '/' + id,
+      headers: authHeaders(writer),
+      payload: { action: 'backup', payload: 'unused' },
+    });
+    expect(replacement.json()).toMatchObject({ action: 'backup', payload: null });
+    expect((await prisma.schedule.findUniqueOrThrow({ where: { id } })).payload).toBeNull();
+  });
+
   it('anchors the next refresh to the server clock for a read-only collaborator', async () => {
     const owner = await createTestUser('owner');
     const serverId = await createServer(owner);
@@ -952,7 +1025,7 @@ describe('manual scheduler dispatch', () => {
         payload: { action },
       });
     const list = () => app.inject({ method: 'GET', url, headers: authHeaders(owner) });
-    return { add, run, read, edit, list };
+    return { add, run, read, edit, list, url, owner };
   }
 
   it('rejects a changed schedule after the original action was authorized', async () => {
@@ -967,7 +1040,7 @@ describe('manual scheduler dispatch', () => {
     expect((await prisma.schedule.findUniqueOrThrow({ where: { id } })).lastRunAt).toBeNull();
   });
 
-  it('reports an unrecorded outcome without writing, exposing a backup id or replaying the run', async () => {
+  it('reports the committed archive without writing, exposing a backup id or replaying the run', async () => {
     const { add, run, read, list } = await fixture();
     const id = await add('backup');
     const update = prisma.schedule.updateMany.bind(prisma.schedule);
@@ -980,15 +1053,86 @@ describe('manual scheduler dispatch', () => {
     const before = attempts.mock.calls.length;
     const get = await read(id);
     expect(get.json()).toMatchObject({
-      lastRunStatus: 'failed',
-      lastRunError: expect.stringContaining('without a confirmed result'),
+      lastRunStatus: 'success',
+      lastRunError: null,
     });
     expect(get.body).not.toContain('bak_');
-    expect((await list()).json()).toMatchObject({ data: [{ id, lastRunStatus: 'failed' }] });
+    expect((await list()).json()).toMatchObject({ data: [{ id, lastRunStatus: 'success' }] });
     expect(attempts).toHaveBeenCalledTimes(before);
     const row = await prisma.schedule.findUniqueOrThrow({ where: { id } });
     expect(row.lastRunStatus).toMatch(/^running-backup:bak_/);
     expect(await prisma.backup.count({ where: { serverId: row.serverId } })).toBe(1);
+  });
+
+  it('requires the exact displayed uncertain occurrence and definition before a manual repeat', async () => {
+    const { add, read, list, run, url, owner } = await fixture();
+    const id = await add('backup');
+    const at = new Date('2026-01-01T01:00:00.000Z');
+    const row = await prisma.schedule.update({
+      where: { id },
+      data: { lastRunAt: at, lastRunStatus: 'running:private' },
+    });
+    const current = await read(id);
+    expect(current.body).not.toContain('private');
+    expect(current.json()).toMatchObject({ lastRunStatus: 'unknown', lastRunAt: at.toISOString() });
+    expect((await list()).json()).toMatchObject({ data: [{ id, lastRunStatus: 'unknown' }] });
+    const { revision } = current.json<{ revision: string }>();
+    const confirm = (confirmUnknownAt: string | null, token: string | null = revision) =>
+      app.inject({
+        method: 'POST',
+        url: url + '/' + id + '/run',
+        headers: {
+          ...authHeaders(owner),
+          ...(token ? { 'X-Platter-Schedule-Revision': token } : {}),
+        },
+        payload: { confirmUnknownAt },
+      });
+    const ordinary = await run(id);
+    expect(ordinary.statusCode).toBe(409);
+    expect(ordinary.body).toContain('confirmUnknownAt');
+    expect((await confirm(null)).statusCode).toBe(409);
+    expect((await confirm(at.toISOString(), null)).statusCode).toBe(409);
+    expect((await confirm(at.toISOString(), 'b'.repeat(64))).statusCode).toBe(409);
+    expect((await confirm(new Date(0).toISOString())).statusCode).toBe(409);
+    expect((await confirm('not a date')).statusCode).toBe(422);
+    expect(await prisma.backup.count()).toBe(0);
+    expect((await confirm(at.toISOString())).statusCode).toBe(202);
+    await scheduler.drainScheduleRuns();
+    expect((await confirm(at.toISOString())).statusCode).toBe(409);
+    expect((await read(id)).json()).toMatchObject({
+      lastRunStatus: 'success',
+      nextRunAt: row.nextRunAt?.toISOString(),
+    });
+    expect(await prisma.backup.count()).toBe(1);
+  });
+
+  it('keeps legacy interrupted rows intact and accepts explicit null for a missing timestamp', async () => {
+    const { add, read, run, url, owner } = await fixture();
+    const id = await add('backup');
+    await prisma.schedule.update({
+      where: { id },
+      data: {
+        lastRunStatus: 'failed',
+        lastRunAt: null,
+        lastRunError:
+          'Run interrupted by a restart. The outcome is unknown. Check the server before retrying.',
+      },
+    });
+    const row = (await read(id)).json<{ revision: string }>();
+    expect(row).toMatchObject({ lastRunStatus: 'unknown', lastRunAt: null });
+    expect((await run(id)).statusCode).toBe(409);
+    expect((await prisma.schedule.findUniqueOrThrow({ where: { id } })).lastRunStatus).toBe(
+      'failed',
+    );
+    const confirmed = await app.inject({
+      method: 'POST',
+      url: url + '/' + id + '/run',
+      headers: { ...authHeaders(owner), 'X-Platter-Schedule-Revision': row.revision },
+      payload: { confirmUnknownAt: null },
+    });
+    expect(confirmed.statusCode).toBe(202);
+    await scheduler.drainScheduleRuns();
+    expect(await prisma.backup.count()).toBe(1);
   });
 
   it('rechecks detached markers once if a task finished after a list read', async () => {

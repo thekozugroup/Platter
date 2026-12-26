@@ -1,7 +1,13 @@
 import { CronExpressionParser } from 'cron-parser';
 import type { Schedule as ScheduleRow } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
-import { PlatterError, SCHEDULE_ACTIONS, type ScheduleAction } from '@platter/shared';
+import {
+  SCHEDULE_RUN_REASONS,
+  isUnknownRun,
+  PlatterError,
+  SCHEDULE_ACTIONS,
+  type ScheduleAction,
+} from '@platter/shared';
 import { prisma } from '../db.js';
 import { badRequest, conflict, notFound } from '../lib/errors.js';
 import { redactCommand } from '../lib/redact.js';
@@ -149,7 +155,7 @@ async function executeAction(
     select: { status: true, suspended: true },
   });
   if (!server) return { status: 'failed', error: 'The server no longer exists.' };
-  if (stopping) return { status: 'skipped', error: 'Platter is shutting down.' };
+  if (stopping) return { status: 'skipped', error: SCHEDULE_RUN_REASONS.stopping };
 
   // `onlyWhenOnline` skips rather than waking a stopped server: the alternative — quietly
   // starting it just to run an unrelated action — is a surprise no schedule should spring
@@ -157,7 +163,7 @@ async function executeAction(
   // would defeat the one action whose entire purpose is turning it on.
   const isOnline = !server.suspended && server.status === 'running';
   if (row.action !== 'start' && row.onlyWhenOnline && !isOnline) {
-    return { status: 'skipped', error: 'The server was offline.' };
+    return { status: 'skipped', error: SCHEDULE_RUN_REASONS.offline };
   }
 
   try {
@@ -272,6 +278,7 @@ async function actorDisplayName(actorId: string): Promise<string | null> {
 export async function runScheduleNow(
   selection: string | ScheduleRow,
   actorId: string | null = null,
+  confirmUnknownAt?: string | null,
 ): Promise<void> {
   const where = typeof selection === 'string' ? { id: selection } : scheduleDefinition(selection);
   const row = await prisma.schedule.findUnique({ where });
@@ -280,8 +287,23 @@ export async function runScheduleNow(
       throw conflict('The schedule changed. Refresh it before running it.');
     throw notFound('schedule');
   }
-  if (stopping) throw conflict('Platter is shutting down.');
+  // The definition token intentionally does not track executions. A user
+  // must also acknowledge this particular run, never a newer outcome.
+  const status =
+    isActiveRun(row.lastRunStatus) && !running.has(row.id)
+      ? (await resolveDetached([row], SCHEDULE_RUN_REASONS.unconfirmed))[0]!
+      : row;
+  // Check after the optional lookup. A new worker may have started.
+  if (stopping) throw conflict(SCHEDULE_RUN_REASONS.stopping);
   if (running.has(row.id)) throw conflict('This schedule is already running.');
+  const required = isUnknownRun(status) ? (row.lastRunAt?.toISOString() ?? null) : undefined;
+  if (required !== confirmUnknownAt) {
+    throw conflict(
+      required === undefined
+        ? 'The run result changed. Refresh the schedule before running it again.'
+        : 'The last run may have taken effect. Check the server, then GET the schedule and send its revision in X-Platter-Schedule-Revision and lastRunAt as confirmUnknownAt to repeat it.',
+    );
+  }
   await dispatch(row, actorId, true);
 }
 
@@ -290,7 +312,7 @@ export async function runScheduleNow(
 function dispatch(row: ScheduleRow, actorId: string | null, manual: boolean) {
   const exclusive = row.action !== 'command';
   const busy = exclusive && (busyServers.has(row.serverId) || backupInProgress(row.serverId));
-  const message = 'A backup or scheduled power action is already running for this server.';
+  const message = SCHEDULE_RUN_REASONS.busy;
   if (busy && manual) throw conflict(message);
   const claimed = exclusive && !busy;
   if (claimed) busyServers.add(row.serverId);
@@ -303,6 +325,7 @@ function dispatch(row: ScheduleRow, actorId: string | null, manual: boolean) {
         ...scheduleDefinition(row),
         lastRunAt: row.lastRunAt,
         lastRunStatus: row.lastRunStatus,
+        lastRunError: row.lastRunError,
       },
       data: { lastRunAt: new Date(), lastRunStatus: marker, lastRunError: null },
     })
@@ -431,6 +454,40 @@ export function isActiveRun(value: string | null): boolean {
   return !!value && (value.startsWith(RUN_PREFIX) || value.startsWith(BACKUP_RUN_PREFIX));
 }
 
+// Resolve only exact, automatic archives on the same server. A completed
+// row without a valid checksum is insufficient evidence. No disk reads,
+// commands or archive writes are triggered by this lookup.
+type RunMarker = Pick<ScheduleRow, 'serverId' | 'action' | 'lastRunStatus'>;
+async function resolveDetached<T extends RunMarker>(rows: T[], reason: string) {
+  const ids = rows.flatMap((row) =>
+    row.action === 'backup' && row.lastRunStatus?.startsWith(BACKUP_RUN_PREFIX)
+      ? [row.lastRunStatus.slice(BACKUP_RUN_PREFIX.length)]
+      : [],
+  );
+  const records = ids.length
+    ? await prisma.backup.findMany({
+        where: { id: { in: ids }, automatic: true },
+        select: { id: true, serverId: true, status: true, checksum: true },
+      })
+    : [];
+  const archives = new Map(records.map((record) => [BACKUP_RUN_PREFIX + record.id, record]));
+  return rows.map((row) => {
+    const backup =
+      row.action === 'backup' && row.lastRunStatus ? archives.get(row.lastRunStatus) : undefined;
+    if (backup?.serverId === row.serverId) {
+      if (backup.status === 'completed' && /^[0-9a-f]{64}$/i.test(backup.checksum ?? ''))
+        return { ...row, lastRunStatus: 'success', lastRunError: null };
+      if (backup.status === 'failed')
+        return {
+          ...row,
+          lastRunStatus: 'failed',
+          lastRunError: SCHEDULE_RUN_REASONS.backupFailed,
+        };
+    }
+    return { ...row, lastRunStatus: 'unknown', lastRunError: reason };
+  });
+}
+
 // Only markers without a local worker need a second read. The task may have
 // finished after SELECT but before its result reached the route. Never write
 // here. Boot recovery still needs the durable marker to check a backup.
@@ -439,26 +496,26 @@ export async function visibleRuns(rows: ScheduleRow[]): Promise<ScheduleRow[]> {
   if (!detached.length) return rows;
   const fresh = new Map<string, ScheduleRow>();
   for (let i = 0; i < detached.length; i += MAX_DUE_PER_TICK) {
-    const ids = detached.slice(i, i + MAX_DUE_PER_TICK).map((row) => row.id);
-    for (const row of await prisma.schedule.findMany({ where: { id: { in: ids } } }))
+    const batch = detached.slice(i, i + MAX_DUE_PER_TICK);
+    const old = new Map(batch.map((row) => [row.id, row]));
+    const current = await prisma.schedule.findMany({ where: { id: { in: [...old.keys()] } } });
+    const stillDetached = current.filter((row) => {
+      const before = old.get(row.id);
+      if (
+        !before ||
+        row.serverId !== before.serverId ||
+        row.action !== before.action ||
+        row.payload !== before.payload
+      )
+        return false;
+      if (row.lastRunStatus === before.lastRunStatus && !running.has(row.id)) return true;
+      fresh.set(row.id, row);
+      return false;
+    });
+    for (const row of await resolveDetached(stillDetached, SCHEDULE_RUN_REASONS.unconfirmed))
       fresh.set(row.id, row);
   }
-  return rows.map((row) => {
-    const current = fresh.get(row.id);
-    if (
-      !current ||
-      current.serverId !== row.serverId ||
-      current.action !== row.action ||
-      current.payload !== row.payload
-    )
-      return row;
-    if (current.lastRunStatus !== row.lastRunStatus) return current;
-    return {
-      ...current,
-      lastRunStatus: 'failed',
-      lastRunError: 'The run ended without a confirmed result. Check the server before retrying.',
-    };
-  });
+  return rows.map((row) => fresh.get(row.id) ?? row);
 }
 
 // Boot runs after backup recovery. A completed worker may have committed
@@ -478,34 +535,16 @@ async function recoverInterruptedRuns() {
       take: MAX_DUE_PER_TICK,
       select: { id: true, serverId: true, action: true, lastRunStatus: true },
     });
-    for (const row of rows) {
+    const results = await resolveDetached(rows, SCHEDULE_RUN_REASONS.interrupted);
+    for (const [index, row] of rows.entries()) {
       if (!started) return;
       after = row.id;
       const marker = row.lastRunStatus;
       if (running.has(row.id) || !marker || !isActiveRun(marker)) continue;
-      const backup =
-        row.action === 'backup' && marker.startsWith(BACKUP_RUN_PREFIX)
-          ? await prisma.backup.findUnique({
-              where: {
-                id: marker.slice(BACKUP_RUN_PREFIX.length),
-                serverId: row.serverId,
-                automatic: true,
-              },
-              select: { status: true, checksum: true },
-            })
-          : null;
-      const confirmed =
-        backup?.status === 'completed' && /^[0-9a-f]{64}$/i.test(backup.checksum ?? '');
-      const error =
-        backup?.status === 'failed'
-          ? 'Backup failed before the scheduler recorded the result. Check Backups before retrying.'
-          : 'Run interrupted by a restart. The outcome is unknown. Check the server before retrying.';
+      const { lastRunStatus, lastRunError } = results[index]!;
       await prisma.schedule.updateMany({
         where: { id: row.id, serverId: row.serverId, action: row.action, lastRunStatus: marker },
-        data: {
-          lastRunStatus: confirmed ? 'success' : 'failed',
-          lastRunError: confirmed ? null : error,
-        },
+        data: { lastRunStatus, lastRunError },
       });
     }
     if (rows.length < MAX_DUE_PER_TICK) return;

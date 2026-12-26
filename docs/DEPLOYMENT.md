@@ -350,9 +350,15 @@ panel was down. Leave time between backups and power actions on the same
 server. An overlapping manual request can return `409`. Refresh and check
 the active job before retrying. Independent console schedules can still run.
 
-After a panel restart, Platter checks interrupted backup runs against their
-saved results. If it cannot confirm an outcome, check **Backups** and the
-console before trying again. Platter never replays an interrupted command.
+After a restart, Platter checks whether the automatic backup for an
+interrupted run recorded a failure or a completed archive with a checksum.
+Use **Verify** in Backups to check the archive itself.
+
+**Outcome unknown** means Platter lost the result and the action may have
+taken effect. Check the server status, console or backup history. Platter
+never replays the interrupted occurrence. An enabled schedule still runs
+at future scheduled times. **Run now** asks for confirmation before
+repeating an uncertain action. Cancel is selected by default.
 
 When several people manage a server, the panel checks that the action,
 command and timing still match what you saw before running, editing,
@@ -360,6 +366,14 @@ pausing or deleting a schedule. Refresh after a conflict and review the
 new settings. API clients can send the schedule's `revision` in the
 `X-Platter-Schedule-Revision` header on PATCH, DELETE and POST to `/run`.
 Ordinary run history and the next run time leave the revision unchanged.
+
+For `lastRunStatus: "unknown"`, first check the effects of that occurrence.
+Fetch the schedule again and, if you choose to repeat it, send its revision
+header and a JSON body containing `confirmUnknownAt` equal to its exact
+`lastRunAt`. An older record with no timestamp needs an explicit
+`{"confirmUnknownAt":null}`. A missing or outdated confirmation can return
+`409`. A normal run still accepts a bodyless POST. Only schedule writers
+receive the revision. Reading command text also requires `console.write`.
 
 ### Automatic backup retention
 

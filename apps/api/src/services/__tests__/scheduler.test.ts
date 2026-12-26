@@ -575,7 +575,7 @@ describe('scheduled backup completion and retention', () => {
     expect(await prisma.auditLog.count()).toBe(0);
   });
 
-  it('marks interrupted and unprovable runs failed, including disabled schedules, without replay', async () => {
+  it('distinguishes interrupted from failed runs, including disabled schedules, without replay', async () => {
     await seedServer({ status: 'offline' });
     const source = await prisma.server.findUniqueOrThrow({ where: { id: SERVER_ID } });
     await prisma.server.create({ data: { ...source, id: 'srv_foreign' } });
@@ -609,10 +609,23 @@ describe('scheduled backup completion and retention', () => {
     }
     const check = vi.spyOn(lifecycle, 'sendCommand');
     await backups.recoverInterruptedBackups({ warn: vi.fn() });
+    const reads = vi.spyOn(prisma.backup, 'findMany');
+    const visible = await scheduler.visibleRuns(await prisma.schedule.findMany());
+    expect(reads).toHaveBeenCalledOnce();
+    expect(visible.filter((row) => row.lastRunStatus === 'failed').map((row) => row.id)).toEqual([
+      'sch_running',
+    ]);
+    expect(visible.filter((row) => row.lastRunStatus === 'unknown')).toHaveLength(cases.length - 1);
+    expect(
+      await prisma.schedule.count({ where: { lastRunStatus: { startsWith: 'running' } } }),
+    ).toBe(cases.length);
     await scheduler.startScheduler();
     for (const kind of cases) {
       const row = await runStatus('sch_' + kind);
-      expect(row).toMatchObject({ lastRunAt: past, lastRunStatus: 'failed' });
+      expect(row).toMatchObject({
+        lastRunAt: past,
+        lastRunStatus: kind === 'running' ? 'failed' : 'unknown',
+      });
       expect(row.lastRunError).toMatch(
         kind === 'running' ? /check backups/i : /outcome is unknown/i,
       );
@@ -621,6 +634,31 @@ describe('scheduled backup completion and retention', () => {
     expect(check).not.toHaveBeenCalled();
     expect(await prisma.backup.count()).toBe(5);
     expect((await backups.getBackup('bak_running')).status).toBe('failed');
+  });
+
+  it('keeps a future automatic occurrence distinct from the interrupted one', async () => {
+    await seedServer({ status: 'running' });
+    const next = new Date(Date.now() + 60_000);
+    const row = await seedSchedule({ nextRunAt: next });
+    const past = new Date(Date.now() - 60_000);
+    const command = vi.spyOn(lifecycle, 'sendCommand').mockResolvedValue(undefined);
+    await prisma.schedule.update({
+      where: { id: row.id },
+      data: { lastRunAt: past, lastRunStatus: 'running:old' },
+    });
+    await scheduler.startScheduler({ intervalMs: 40 });
+    expect(await runStatus(row.id)).toMatchObject({
+      lastRunAt: past,
+      lastRunStatus: 'unknown',
+      nextRunAt: next,
+    });
+    await expect(scheduler.runScheduleNow(row.id)).rejects.toMatchObject({ code: 'conflict' });
+    expect(command).not.toHaveBeenCalled();
+    await prisma.schedule.update({ where: { id: row.id }, data: { nextRunAt: new Date() } });
+    await waitFor(async () => (await runStatus(row.id)).lastRunStatus === 'success');
+    await scheduler.drainScheduleRuns();
+    expect(command).toHaveBeenCalledOnce();
+    expect((await runStatus(row.id)).nextRunAt!.getTime()).toBeGreaterThan(Date.now());
   });
 
   it('discards a stale recovery result if another outcome already replaced the marker', async () => {

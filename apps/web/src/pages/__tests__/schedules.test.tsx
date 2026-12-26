@@ -14,6 +14,7 @@ import type { Schedule } from '@platter/shared';
 import { MemoryRouter } from 'react-router';
 import { api, ApiError } from '@/lib/api-client';
 import { createQueryClient } from '@/lib/query';
+import { queryKeys } from '@/lib/query';
 import { toast } from '@/components/ui/toast';
 import { scheduleRefreshDelay, useSchedules } from '@/hooks/use-schedules';
 import { SchedulesPage } from '@/pages/server/SchedulesPage';
@@ -315,7 +316,7 @@ it('shows command acceptance, backup completion and a safe interruption message 
   );
   expect(await screen.findByText('Command sent')).toBeVisible();
   expect(screen.getByText('Backup complete')).toBeVisible();
-  expect(screen.getByText(/The outcome is unknown/)).toBeVisible();
+  expect(screen.getByText('Outcome unknown')).toBeVisible();
   expect(screen.queryByText('Run completed')).toBeNull();
 });
 it('allows permitted creation without fetching or exposing a schedule list', async () => {
@@ -456,4 +457,118 @@ it('brings a conflicting edit back to its warning while retaining the draft', as
   expect(save).toBeDisabled();
   expect(name).toHaveValue('Keep this draft');
   expect(patch).toHaveBeenCalledOnce();
+});
+
+it('confirms the uncertain run first, returns focus on Escape and submits the exact display once', async () => {
+  const { user, post, get } = setup([job({ lastRunStatus: 'unknown', lastRunError: 'SECRET' })]);
+  expect(await screen.findByText('Outcome unknown')).toBeVisible();
+  expect(screen.getByText(/another restart will disconnect/i)).toBeVisible();
+  expect(screen.queryByText(/SECRET/)).toBeNull();
+  const trigger = await actions();
+  const open = async () => {
+    await user.click(trigger);
+    await user.click(await screen.findByRole('menuitem', { name: 'Run it now' }));
+    const dialog = await screen.findByRole('alertdialog', { name: 'Restart again?' });
+    // Ark uses the dialog as a fallback in jsdom without layout.
+    const cancel = within(dialog).getByRole('button', { name: 'Cancel' });
+    await waitFor(() => expect([cancel, dialog]).toContain(document.activeElement));
+    expect(dialog).toHaveAccessibleDescription(/outcome unknown/i);
+    return within(dialog);
+  };
+  await open();
+  await user.keyboard('{Escape}');
+  await waitFor(() => expect(trigger).toHaveFocus());
+  const dialog = await open();
+  expect(post).not.toHaveBeenCalled();
+  get.mockResolvedValue({ data: [job({ lastRunStatus: 'running' })] });
+  const confirm = dialog.getByRole('button', { name: 'Restart again' });
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  expect(await screen.findByText('Running')).toBeVisible();
+  expect(post).toHaveBeenCalledOnce();
+  expect(post).toHaveBeenCalledWith(
+    '/servers/srv_a/schedules/sch_1/run',
+    { confirmUnknownAt: moment },
+    condition,
+  );
+});
+
+it('rejects an open confirmation after a new uncertain occurrence or permission change', async () => {
+  const { user, client, update, post } = setup([
+    job({ lastRunStatus: 'unknown', action: 'backup' }),
+  ]);
+  await user.click(await actions());
+  await user.click(await screen.findByRole('menuitem', { name: 'Run it now' }));
+  const dialog = within(await screen.findByRole('alertdialog'));
+  expect(dialog.getByText(/Check Backups for an archive/)).toBeVisible();
+  const confirm = dialog.getByRole('button', { name: 'Back up again' });
+  act(() =>
+    client.setQueryData(queryKeys.schedules.all('srv_a'), {
+      data: [
+        job({ action: 'backup', lastRunStatus: 'unknown', lastRunAt: new Date(0).toISOString() }),
+      ],
+    }),
+  );
+  await waitFor(() => expect(confirm).toBeDisabled());
+  expect(dialog.getByText(/result changed/)).toHaveFocus();
+  fireEvent.click(confirm);
+  update([read]);
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  expect(post).not.toHaveBeenCalled();
+});
+
+it('requires explicit confirmation for a legacy interrupted command without a timestamp', async () => {
+  const { user, post } = setup(
+    [
+      job({
+        action: 'command',
+        payload: 'say test',
+        lastRunAt: null,
+        lastRunStatus: 'failed',
+        lastRunError: 'The run ended without a confirmed result. Check the server before retrying.',
+      }),
+    ],
+    [...grants, 'console.write'],
+  );
+  expect(await screen.findByText('Outcome unknown')).toBeVisible();
+  await user.click(await actions());
+  await user.click(await screen.findByRole('menuitem', { name: 'Run it now' }));
+  const dialog = within(await screen.findByRole('alertdialog'));
+  expect(dialog.getByText(/command may have run/)).toBeVisible();
+  await user.click(dialog.getByRole('button', { name: 'Send again' }));
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/servers/srv_a/schedules/sch_1/run',
+      { confirmUnknownAt: null },
+      condition,
+    ),
+  );
+});
+
+it('removes cached command text from the list and dialog as soon as console permission is lost', async () => {
+  const row = job({
+    action: 'command',
+    payload: 'say hidden-test',
+    lastRunStatus: 'unknown',
+    lastRunError: 'private-error',
+  });
+  const { user, update, post } = setup([row], [read, 'console.write']);
+  expect(await screen.findByText('say hidden-test')).toBeVisible();
+  expect(screen.queryByRole('button', { name: /Actions for/ })).toBeNull();
+  update([...grants, 'console.write']);
+  const trigger = await actions();
+  await waitFor(() => expect(trigger).toBeEnabled());
+  await user.click(trigger);
+  await user.click(await screen.findByRole('menuitem', { name: 'Run it now' }));
+  expect(await screen.findByRole('alertdialog')).toBeVisible();
+  update(grants);
+  expect(screen.queryByText(/hidden-test|private-error/)).toBeNull();
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  const restricted = await actions();
+  await waitFor(() => expect(restricted).toBeEnabled());
+  await user.click(restricted);
+  await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
+  expect(await screen.findByRole('dialog')).not.toHaveTextContent(/hidden-test/);
+  expect(screen.queryByDisplayValue('say hidden-test')).toBeNull();
+  expect(post).not.toHaveBeenCalled();
 });

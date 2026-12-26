@@ -114,12 +114,43 @@ export const scheduleSchema = z.object({
   /** Skip this run if the server is offline, instead of waking it. */
   onlyWhenOnline: z.boolean(),
   lastRunAt: isoDateSchema.nullable(),
-  lastRunStatus: z.enum(['running', 'success', 'failed', 'skipped']).nullable(),
+  lastRunStatus: z.enum(['running', 'success', 'failed', 'skipped', 'unknown']).nullable(),
   lastRunError: z.string().nullable(),
   nextRunAt: isoDateSchema.nullable(),
   createdAt: isoDateSchema,
 });
 export type Schedule = z.infer<typeof scheduleSchema>;
+
+// Only fixed scheduler explanations are safe on the wire. Match legacy
+// interrupted runs by their exact messages, never arbitrary game output.
+export const SCHEDULE_RUN_REASONS = {
+  interrupted:
+    'Run interrupted by a restart. The outcome is unknown. Check the server before retrying.',
+  unconfirmed: 'The run ended without a confirmed result. Check the server before retrying.',
+  backupFailed:
+    'Backup failed before the scheduler recorded the result. Check Backups before retrying.',
+  stopping: 'Platter is shutting down.',
+  offline: 'The server was offline.',
+  busy: 'A backup or scheduled power action is already running for this server.',
+} as const;
+
+export function isUnknownRun(row: { lastRunStatus: string | null; lastRunError: string | null }) {
+  return (
+    row.lastRunStatus === 'unknown' ||
+    (row.lastRunStatus === 'failed' &&
+      (row.lastRunError === SCHEDULE_RUN_REASONS.interrupted ||
+        row.lastRunError === SCHEDULE_RUN_REASONS.unconfirmed))
+  );
+}
+
+/** A manual repeat acknowledges the exact uncertain occurrence shown to
+ * the operator. A legacy row can lack a timestamp. Omission never confirms. */
+export const runScheduleRequestSchema = z
+  .object({
+    confirmUnknownAt: isoDateSchema.nullable().optional(),
+  })
+  .strict()
+  .nullish();
 
 export const createScheduleRequestSchema = z
   .object({

@@ -5,6 +5,8 @@ import { StatusCapsule } from '@/components/common/status-pill';
 import type { CreateScheduleRequest, Schedule, ScheduleAction } from '@platter/shared';
 import {
   cronExpressionSchema,
+  isUnknownRun,
+  SCHEDULE_RUN_REASONS,
   SCHEDULE_ACTION_PERMISSION,
   type ServerPermission,
 } from '@platter/shared';
@@ -458,13 +460,14 @@ const ACTION_LABELS: Record<ScheduleAction, string> = {
 
 const LAST_RUN = {
   running: { label: 'Running', tone: 'warning' },
+  unknown: { label: 'Outcome unknown', tone: 'warning' },
   success: { label: 'Run completed', tone: 'success' },
   failed: { label: 'Failed', tone: 'danger' },
   skipped: { label: 'Skipped', tone: 'neutral' },
 } as const;
 
 function runLabel(schedule: Schedule) {
-  const status = schedule.lastRunStatus;
+  const status = isUnknownRun(schedule) ? 'unknown' : schedule.lastRunStatus;
   if (!status) return null;
   if (status === 'success') {
     if (schedule.action === 'backup') return 'Backup complete';
@@ -473,12 +476,35 @@ function runLabel(schedule: Schedule) {
   return LAST_RUN[status].label;
 }
 
-const BUSY = 'A backup or scheduled power action is already running for this server.';
-const INTERRUPTED =
-  'Run interrupted by a restart. The outcome is unknown. Check the server before retrying.';
-const UNCONFIRMED = 'The run ended without a confirmed result. Check the server before retrying.';
-const BACKUP_INTERRUPTED =
-  'Backup failed before the scheduler recorded the result. Check Backups before retrying.';
+const BUSY = SCHEDULE_RUN_REASONS.busy;
+const REPEAT = {
+  command: {
+    title: 'Repeat command?',
+    action: 'Send again',
+    hint: 'The command may have run. Check the console first.',
+  },
+  backup: {
+    title: 'Back up again?',
+    action: 'Back up again',
+    hint: 'Check Backups for an archive from this run.',
+  },
+  restart: {
+    title: 'Restart again?',
+    action: 'Restart again',
+    hint: 'Check the console. Another restart will disconnect players.',
+  },
+  start: {
+    title: 'Start again?',
+    action: 'Start again',
+    hint: 'Check server status. It may already be online.',
+  },
+  stop: {
+    title: 'Stop again?',
+    action: 'Stop again',
+    hint: 'Check server status first. You could stop a new session.',
+  },
+} as const;
+const BACKUP_INTERRUPTED = SCHEDULE_RUN_REASONS.backupFailed;
 
 function localDate(iso: string) {
   return new Date(iso).toLocaleString(undefined, {
@@ -493,15 +519,15 @@ function localDate(iso: string) {
 
 // Do not echo runtime exceptions, paths or commands in operator-facing failures.
 function runHint(schedule: Schedule) {
+  if (isUnknownRun(schedule)) return REPEAT[schedule.action].hint;
   if (schedule.lastRunStatus === 'skipped') {
     if (schedule.lastRunError === BUSY) return 'A backup or power action was already running.';
-    if (schedule.lastRunError === 'The server was offline.') return 'The server was offline.';
-    if (schedule.lastRunError === 'Platter is shutting down.') return 'Platter was shutting down.';
+    if (schedule.lastRunError === SCHEDULE_RUN_REASONS.offline) return 'The server was offline.';
+    if (schedule.lastRunError === SCHEDULE_RUN_REASONS.stopping)
+      return 'Platter was shutting down.';
     return 'Check the server state before running this task again.';
   }
   if (schedule.lastRunStatus !== 'failed') return null;
-  if (schedule.lastRunError === INTERRUPTED) return INTERRUPTED;
-  if (schedule.lastRunError === UNCONFIRMED) return UNCONFIRMED;
   if (schedule.lastRunError === BACKUP_INTERRUPTED)
     return 'The backup failed. Check Backups before retrying.';
   if (schedule.action === 'backup')
@@ -688,10 +714,19 @@ const ScheduleBoard = memo(function ScheduleBoard({
   const [editing, setEditing] = useState<Schedule | null>(null);
   const [deleting, setDeleting] = useState<Schedule | null>(null);
 
+  // Permission changes can precede a refreshed response. Do not pass
+  // cached command text to a row or edit form after access was lost.
+  const canSeeCommands = permissions.includes('console.write');
   const rows =
     !canRead || denied
       ? []
-      : (schedules.data?.data ?? []).filter((row) => row.serverId === serverId);
+      : (schedules.data?.data ?? [])
+          .filter((row) => row.serverId === serverId)
+          .map((row) =>
+            row.payload && (!canSeeCommands || row.action !== 'command')
+              ? { ...row, payload: null }
+              : row,
+          );
   useEffect(() => {
     if (!denied) return;
     setEditing(null);
@@ -1113,7 +1148,7 @@ function ScheduleFields({
         </NativeSelect>
       </Field>
 
-      {value.action === 'command' ? (
+      {value.action === 'command' && allowed.includes('command') ? (
         <Field invalid={Boolean(errors.payload)} required>
           <FieldLabel>Command</FieldLabel>
           <Input
@@ -1316,23 +1351,54 @@ function ScheduleRow({
   const running = schedule.lastRunStatus === 'running';
   const starting = !running && (runPending || run.isPending);
   const busy = starting || running;
-  const result = schedule.lastRunStatus ? LAST_RUN[schedule.lastRunStatus] : null;
+  const uncertain = isUnknownRun(schedule);
+  const result = uncertain
+    ? LAST_RUN.unknown
+    : schedule.lastRunStatus
+      ? LAST_RUN[schedule.lastRunStatus]
+      : null;
   const hint = runHint(schedule);
   const blocked = stale || toggle.isPending;
-  function start() {
+  const [repeat, setRepeat] = useState<Schedule | null>(null);
+  const actions = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const notice = useRef<HTMLDivElement>(null);
+  const changed =
+    blocked ||
+    busy ||
+    !uncertain ||
+    !repeat ||
+    !unchanged(repeat, schedule) ||
+    repeat.lastRunAt !== schedule.lastRunAt;
+  useEffect(() => {
+    if (repeat && changed) notice.current?.focus();
+  }, [repeat, changed]);
+
+  function start(confirmation: Schedule | null = null) {
     if (!canRun || blocked || busy || sent.current) return;
+    if (!confirmation && uncertain) {
+      setRepeat(schedule);
+      return;
+    }
+    if (confirmation && changed) return;
     sent.current = true;
-    run.mutate(target(schedule), {
-      onError: (cause) =>
-        toast.create({
-          title: 'Could not confirm the run',
-          description: failureHint(cause),
-          type: 'error',
-        }),
-      onSettled: () => {
-        sent.current = false;
+    setRepeat(null);
+    run.mutate(
+      confirmation
+        ? { ...target(confirmation), confirmUnknownAt: confirmation.lastRunAt }
+        : target(schedule),
+      {
+        onError: (cause) =>
+          toast.create({
+            title: 'Could not confirm the run',
+            description: failureHint(cause),
+            type: 'error',
+          }),
+        onSettled: () => {
+          sent.current = false;
+        },
       },
-    });
+    );
   }
 
   return (
@@ -1386,7 +1452,7 @@ function ScheduleRow({
               </StatusCapsule>
               {!starting && schedule.lastRunAt ? (
                 <span>
-                  {running ? 'Started ' : null}
+                  {running || uncertain ? 'Started ' : null}
                   <time dateTime={schedule.lastRunAt}>{localDate(schedule.lastRunAt)}</time>
                 </span>
               ) : null}
@@ -1431,6 +1497,7 @@ function ScheduleRow({
           <Menu>
             <MenuTrigger asChild>
               <Button
+                ref={actions}
                 aria-label={`Actions for ${schedule.name}`}
                 className="hit-target size-11 text-label-secondary hover:text-label"
                 size="icon-lg"
@@ -1442,7 +1509,7 @@ function ScheduleRow({
             </MenuTrigger>
             <MenuContent className="w-56 max-w-[calc(100vw-2rem)] [&_[role=menuitem]]:min-h-11 [&_[role=menuitem]]:whitespace-normal [&_[role=menuitem]]:wrap-anywhere">
               {canRun ? (
-                <MenuItem disabled={blocked || busy} onClick={start} value="run">
+                <MenuItem disabled={blocked || busy} onClick={() => start()} value="run">
                   <Play aria-hidden />
                   {running ? 'Running' : starting ? 'Starting…' : 'Run it now'}
                 </MenuItem>
@@ -1471,6 +1538,67 @@ function ScheduleRow({
               </MenuItem>
             </MenuContent>
           </Menu>
+          {canRun && (uncertain || repeat) ? (
+            <AlertDialog
+              open={!!repeat}
+              onOpenChange={({ open }) => {
+                if (!open) setRepeat(null);
+              }}
+              initialFocusEl={() => cancel.current}
+              finalFocusEl={() => actions.current}
+            >
+              <AlertDialogContent size="sm" className="[--space:min(1.5rem,24px)]">
+                <AlertDialogBody
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Repeat details"
+                  className="flex flex-col gap-3 text-subhead text-label-secondary wrap-anywhere focus-visible:ring-2 focus-visible:ring-ring/72 focus-visible:ring-inset"
+                >
+                  <AlertDialogTitle className="font-sans text-title-3 font-semibold text-label">
+                    {repeat && REPEAT[repeat.action].title}
+                  </AlertDialogTitle>
+                  <AlertDialogDescription
+                    ref={notice}
+                    tabIndex={-1}
+                    className="text-subhead text-label-secondary"
+                  >
+                    {changed ? (
+                      'The schedule or its result changed. Close and refresh.'
+                    ) : (
+                      <>Outcome unknown. {REPEAT[repeat.action].hint}</>
+                    )}
+                  </AlertDialogDescription>
+                  {repeat ? (
+                    <p className="text-label">
+                      <bdi>{repeat.name}</bdi>
+                      {repeat.lastRunAt ? (
+                        <>
+                          {' '}
+                          · <time dateTime={repeat.lastRunAt}>{localDate(repeat.lastRunAt)}</time>
+                        </>
+                      ) : null}
+                    </p>
+                  ) : null}
+                  {!changed ? <p>This runs once and keeps the schedule unchanged.</p> : null}
+                </AlertDialogBody>
+                <AlertDialogFooter>
+                  <AlertDialogCancel ref={cancel} className={ACTION}>
+                    Cancel
+                  </AlertDialogCancel>
+                  <AlertDialogAction
+                    variant="destructive"
+                    className={ACTION}
+                    disabled={changed}
+                    onClick={() => {
+                      if (repeat) start(repeat);
+                    }}
+                  >
+                    {repeat && REPEAT[repeat.action].action}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          ) : null}
         </div>
       ) : null}
     </li>

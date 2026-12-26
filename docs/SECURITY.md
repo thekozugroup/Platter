@@ -319,6 +319,12 @@ Two rules make this hold up:
   attacker nothing. The MCP path follows the identical rule, and it is stated in both files
   precisely so they cannot drift.
 
+**Schedules.** A reader needs `schedules.read` and `console.write` to see
+a scheduled command. Only callers with `schedules.write` receive the
+conditional revision. Schedule responses include only fixed failure
+explanations. Creating, changing or running a task requires the corresponding
+action permission in addition to schedule write access.
+
 ### API key scopes
 
 The scope vocabulary is the 20 server permissions verbatim, plus two that have no per-server
