@@ -1,3 +1,4 @@
+import { jvmHeapMb } from '@platter/shared';
 import type { BlueprintDefinition, EnvironmentHook } from './index.js';
 
 /**
@@ -603,29 +604,7 @@ export function minecraftVersionAtLeast(version: string, minimum: string): boole
 // Memory
 // ---------------------------------------------------------------------------
 
-/**
- * How much of the container limit is kept away from the Java heap.
- *
- * `-Xmx` bounds the heap and nothing else. Metaspace, code cache, thread stacks, GC
- * structures and the direct byte buffers Netty uses for every connection all live outside
- * it, and on a modded server they are easily half a gigabyte. Set the heap to the container
- * limit and the process grows past the cgroup ceiling with a heap that still looks healthy —
- * the kernel then kills it with no Java exception, no crash report and nothing in the log
- * except the container exiting. Reserving a slice up front is the whole fix.
- */
-const NON_HEAP_RESERVE_RATIO = 0.2;
-const MIN_NON_HEAP_RESERVE_MB = 512;
-const MAX_NON_HEAP_RESERVE_MB = 2048;
-const MIN_HEAP_MB = 512;
-
-export function jvmHeapMb(containerMemoryMb: number): number {
-  const proportional = Math.ceil(containerMemoryMb * NON_HEAP_RESERVE_RATIO);
-  const reserve = Math.min(
-    MAX_NON_HEAP_RESERVE_MB,
-    Math.max(MIN_NON_HEAP_RESERVE_MB, proportional),
-  );
-  return Math.max(MIN_HEAP_MB, containerMemoryMb - reserve);
-}
+export { jvmHeapMb };
 
 /** Any of these being set means the operator has taken the sizing decision themselves. */
 const MEMORY_OVERRIDES = ['MEMORY', 'INIT_MEMORY', 'MAX_MEMORY'] as const;

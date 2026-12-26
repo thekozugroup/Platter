@@ -1,6 +1,7 @@
 export * from './domain.js';
 export * from './errors.js';
 export * from './format.js';
+export * from './minecraft.js';
 export * from './ws.js';
 
 export * from './schemas/audit.js';
