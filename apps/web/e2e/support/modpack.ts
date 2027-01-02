@@ -310,7 +310,7 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
     }
     await activate(dialog.getByRole('button', { name: 'Take a backup' }));
     await expect(dialog).toContainText('Backup completed', { timeout: 90_000 });
-    const { id: backupId, digest } = await platter.verifySingleBackup(id);
+    const { id: backupId, digest, size } = await platter.verifySingleBackup(id);
     expect(await platter.server(id)).toMatchObject({ status: 'offline', variables: pin });
     await fits(dialog);
     const pinButton = dialog.getByRole('button', { name: 'Pin version' });
@@ -379,6 +379,16 @@ export async function exerciseModpack(page: Page, platter: PlatterApi, mobile: b
       digest,
     );
     expect(filename).toMatch(/^Before_a_Modrinth_pack_change.*\.tar\.gz$/);
+    const details = button('Download details');
+    await expect(details).toHaveAttribute('aria-expanded', 'true');
+    const checksum = page.getByRole('group', { name: 'SHA-256' }).locator('pre');
+    await expect(checksum).toHaveText(digest);
+    await fits(checksum);
+    const recorded = page.getByText(/^Archive size ·/);
+    await expect(recorded).toBeVisible();
+    expect((await recorded.innerText()).replace(/\D/g, '')).toBe(String(size));
+    await activate(details);
+    await expect(checksum).toBeHidden();
     await expect(validation).toBeVisible();
     expect((await platter.server(id)).status).toBe('running');
     expect(await platter.readNote(id)).toBe('After the upgrade');

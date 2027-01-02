@@ -434,7 +434,7 @@ export class PlatterApi {
     expect(bytes.length).toBe(backup.sizeBytes);
     const digest = createHash('sha256').update(bytes).digest('hex');
     expect(digest).toBe(backup.checksum);
-    return { id: backup.id, digest };
+    return { id: backup.id, digest, size: bytes.length };
   }
 
   /** A separate authenticated request proves a staged pin reached storage. */
