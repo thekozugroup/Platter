@@ -1149,6 +1149,124 @@ describe('Modrinth file comparison', () => {
     });
   }
 
+  describe('verified NeoForge incompatibility', () => {
+    const neoForgeArchive = (build: string) =>
+      storedZip(
+        'modrinth.index.json',
+        Buffer.from(
+          JSON.stringify({
+            formatVersion: 1,
+            game: 'minecraft',
+            name: 'Sky Isles',
+            versionId: 'test',
+            dependencies: { minecraft: '1.21.1', neoforge: build },
+            files: [],
+          }),
+        ),
+      );
+    const compatible = neoForgeArchive('21.1.161');
+    const mismatch = neoForgeArchive('21.4.161');
+    const selectNeoForge = { MODRINTH_LOADER: 'neoforge' };
+    const setArchives = (a: Buffer, b: Buffer) => {
+      rows = [
+        { ...published(old, a), loaders: ['neoforge'] },
+        { ...published(next, b), loaders: ['neoforge'] },
+      ];
+      fetchFile = (bytes) => file(bytes === current ? a : b);
+      resetModpackCache();
+    };
+
+    it('reports the wrong target and rejects the same pin until its digest changes', async () => {
+      setArchives(compatible, mismatch);
+      const server = await create(selectNeoForge);
+      expect(server.statusCode, server.body).toBe(201);
+      const { id } = server.json<Server>();
+      const checked = await compare(id, {
+        loader: 'neoforge',
+        currentSize: compatible.length,
+        targetSize: mismatch.length,
+      });
+      expect(checked.statusCode, checked.body).toBe(503);
+      expect(checked.json().error.details).toEqual({
+        packCheck: ['index'],
+        incompatibleArchive: ['target'],
+      });
+      const rejected = await pin(id);
+      expect(rejected.statusCode, rejected.body).toBe(409);
+      expect(rejected.body).toContain('targets a different Minecraft version');
+
+      expect(compatible.length).toBe(mismatch.length);
+      setArchives(compatible, compatible);
+      const updated = await pin(id);
+      expect(updated.statusCode, updated.body).toBe(200);
+      expect(updated.json().variables.MODRINTH_VERSION).toBe(next.id);
+    });
+
+    it('reports a wrong current release and still lets the operator move away from it', async () => {
+      setArchives(mismatch, compatible);
+      const server = await create(selectNeoForge);
+      expect(server.statusCode, server.body).toBe(201);
+      const { id } = server.json<Server>();
+      const checked = await compare(id, {
+        loader: 'neoforge',
+        currentSize: mismatch.length,
+        targetSize: compatible.length,
+      });
+      expect(checked.statusCode, checked.body).toBe(503);
+      expect(checked.json().error.details).toEqual({
+        packCheck: ['index'],
+        incompatibleArchive: ['current'],
+      });
+      const moved = await pin(id);
+      expect(moved.statusCode, moved.body).toBe(200);
+      const rejected = await create(selectNeoForge);
+      expect(rejected.statusCode, rejected.body).toBe(409);
+    });
+
+    it('blocks creation after previewing a verified incompatible archive', async () => {
+      const bad = neoForgeArchive('21.4.163');
+      setArchives(bad, compatible);
+      const checked = await app.inject({
+        method: 'POST',
+        url: catalog + '/' + project.id + '/preview',
+        headers,
+        remoteAddress: '203.0.113.' + address,
+        payload: {
+          versionId: old.id,
+          gameVersion: '1.21.1',
+          loader: 'neoforge',
+          size: bad.length,
+        },
+      });
+      expect(checked.statusCode, checked.body).toBe(503);
+      expect(checked.json().error.details).toEqual({
+        packCheck: ['index'],
+        incompatibleArchive: ['single'],
+      });
+      const rejected = await create(selectNeoForge);
+      expect(rejected.statusCode, rejected.body).toBe(409);
+      expect(await prisma.server.count()).toBe(0);
+    });
+
+    it('does not conclude incompatibility when the downloaded digest is wrong', async () => {
+      const differentMismatch = neoForgeArchive('21.4.162');
+      setArchives(compatible, differentMismatch);
+      fetchFile = (bytes) => file(bytes === current ? compatible : mismatch);
+      const server = await create(selectNeoForge);
+      expect(server.statusCode, server.body).toBe(201);
+      const { id } = server.json<Server>();
+      const checked = await compare(id, {
+        loader: 'neoforge',
+        currentSize: compatible.length,
+        targetSize: differentMismatch.length,
+      });
+      expect(checked.statusCode, checked.body).toBe(503);
+      expect(checked.json().error.details).toEqual({ packCheck: ['integrity'] });
+      const updated = await pin(id);
+      expect(updated.statusCode, updated.body).toBe(200);
+    });
+  });
+
   describe('preview before creation', () => {
     async function preview(changes: Record<string, unknown> = {}, auth = headers, id = project.id) {
       return app.inject({

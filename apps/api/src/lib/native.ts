@@ -18,6 +18,7 @@ const workerFailure = z.object({
   ]),
   message: z.string().min(1).max(512),
   packCheck: modpackCheckProblemSchema.optional(),
+  incompatibleArchive: z.enum(['single', 'current', 'target']).optional(),
 });
 
 /**
@@ -101,10 +102,16 @@ export function nativeResult<T>(output: string, schema: z.ZodType<T>): T {
     .safeParse(result);
   if (!envelope.success) throw nativeUnavailable();
   if (!envelope.data.ok) {
-    const { code, message, packCheck } = envelope.data;
+    const { code, message, packCheck, incompatibleArchive } = envelope.data;
     if (code === 'service_unavailable' && packCheck)
       throw new PlatterError(code, message, {
-        details: { packCheck: [packCheck] },
+        details: {
+          packCheck: [packCheck],
+          ...(packCheck === 'index' &&
+            incompatibleArchive && {
+              incompatibleArchive: [incompatibleArchive],
+            }),
+        },
         retryable: packCheck === 'scratch' || packCheck === 'integrity',
       });
     throw new PlatterError(code, message);

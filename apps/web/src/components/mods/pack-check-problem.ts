@@ -34,6 +34,14 @@ const guidance = {
   },
 } satisfies Record<ModpackCheckProblem, { message: string; retryable: boolean }>;
 
+const neoForgeMismatch = {
+  single: 'This NeoForge build targets a different Minecraft version. Choose a compatible release.',
+  current:
+    'The configured release uses a NeoForge build for a different Minecraft version. This check could not assess the target.',
+  target:
+    'The target release uses a NeoForge build for a different Minecraft version. Choose a different target.',
+};
+
 export const missingFileMetadata = guidance.metadata.message;
 
 // Only use recognized hints. Registry text, local paths and digests do not
@@ -41,6 +49,14 @@ export const missingFileMetadata = guidance.metadata.message;
 export function packCheckProblem(error: unknown) {
   if (!(error instanceof ApiError) || error.status !== 503) return null;
   const reason = modpackCheckProblemSchema.safeParse(error.details?.['packCheck']?.[0]);
+  const side = error.details?.['incompatibleArchive']?.[0];
+  if (
+    reason.success &&
+    reason.data === 'index' &&
+    (side === 'single' || side === 'current' || side === 'target')
+  ) {
+    return { message: neoForgeMismatch[side], retryable: false };
+  }
   if (reason.success) {
     const hint = guidance[reason.data];
     if (hint.retryable && error.retryableOverride === false)

@@ -25,9 +25,9 @@ panel and its SQLite database run on your own machine.
 
 ## Installation
 
-On a Linux host with Git, Docker Engine, Compose v2 and OpenSSL, build the current
-checkout. The installer creates a private configuration and checks that the panel
-can access the host's server directory.
+On Linux, install Git, Docker Engine with BuildKit, Compose v2, OpenSSL and
+either curl or wget. The installer builds the current checkout, creates a private
+configuration and checks access to the server directory.
 
 ```sh
 git clone https://github.com/thekozugroup/Platter.git

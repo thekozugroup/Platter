@@ -227,6 +227,14 @@ status counts as a change at that path. Compare the loader versions as well.
 Two releases can share a Minecraft version and still require different builds
 of Fabric, Forge, NeoForge or Quilt.
 
+An archive check can detect when an exact NeoForge build targets a different
+Minecraft version than the index declares. If the **target** fails, choose another
+release. If the **configured release** fails, keep a backup and review the
+target's compatibility separately. Platter remembers verified mismatches until
+the panel restarts or its cache fills. During that time, it rejects attempts to
+create a server or stage a version with the same archive and settings. Use a
+preview or file comparison to check the archive before relying on the pin.
+
 **Bundled server overrides** covers files inside the two archives, such as
 configuration and scripts. When `overrides/` and `server-overrides/` provide
 the same path, the server copy wins. Platter compares the resulting contents

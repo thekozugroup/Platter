@@ -15,6 +15,7 @@ import {
 import { config } from '../config.js';
 import { nativeExecutable, nativeResult, nativeUnavailable } from '../lib/native.js';
 import {
+  rememberIncompatibleArchive,
   resolveComparisonArchives,
   resolveCurrentArchive,
   type PackSelection,
@@ -180,7 +181,21 @@ async function review<T>(task: Review, schema: z.ZodType<T>, signal: AbortSignal
     signal.throwIfAborted();
     if (failure || code !== 0) throw nativeUnavailable(failure);
     if (inputError instanceof PlatterError) throw inputError;
-    const result = nativeResult(Buffer.concat(chunks).toString('utf8'), schema);
+    let result: T;
+    try {
+      result = nativeResult(Buffer.concat(chunks).toString('utf8'), schema);
+    } catch (error) {
+      if (error instanceof PlatterError) {
+        const side = error.details?.['incompatibleArchive']?.[0];
+        const { source } = task;
+        if ('target' in source) {
+          if (side === 'current' || side === 'target') rememberIncompatibleArchive(source[side]);
+        } else if (side === 'single') {
+          rememberIncompatibleArchive(source);
+        }
+      }
+      throw error;
+    }
     if (inputError) throw unavailable('The pack download was interrupted. Try again.');
     return result;
   } finally {

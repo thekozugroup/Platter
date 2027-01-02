@@ -192,21 +192,30 @@ it('rejects mismatched releases and malformed paths, and reports safe retry and 
   expect(post).toHaveBeenCalledTimes(4);
 });
 
-it('uses known pack verification hints instead of exposing private error details', async () => {
-  const { user, post } = setup();
-  post.mockRejectedValueOnce(
-    new ApiError({
-      status: 503,
-      code: 'service_unavailable',
-      details: { packCheck: ['index'] },
-      message: 'SECRET',
-    }),
-  );
-  await user.click(start());
-  expect(await screen.findByRole('alert')).toHaveTextContent(/pack index/);
-  expect(screen.queryByText(/SECRET/)).toBeNull();
-  expect(button('Dismiss preview error')).toHaveFocus();
-});
+it.each([
+  [{ packCheck: ['index'] }, /pack index/],
+  [
+    { packCheck: ['index'], incompatibleArchive: ['single'] },
+    /NeoForge build targets a different Minecraft version/,
+  ],
+])(
+  'uses known pack verification hints instead of exposing private error details',
+  async (details, message) => {
+    const { user, post } = setup();
+    post.mockRejectedValueOnce(
+      new ApiError({
+        status: 503,
+        code: 'service_unavailable',
+        details,
+        message: 'SECRET',
+      }),
+    );
+    await user.click(start());
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.queryByText(/SECRET/)).toBeNull();
+    expect(button('Dismiss preview error')).toHaveFocus();
+  },
+);
 
 it.each([{ size: 268435457 }, { fileChecksAvailable: false }])(
   'does not offer an unsupported preview %#',

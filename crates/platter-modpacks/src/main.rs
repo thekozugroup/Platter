@@ -80,6 +80,15 @@ enum PackCheck {
     Scratch,
 }
 
+/// Set only on a verified incompatibility in one identified archive.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ArchiveRole {
+    Single,
+    Current,
+    Target,
+}
+
 #[derive(Serialize)]
 struct Error {
     ok: bool,
@@ -87,6 +96,11 @@ struct Error {
     message: &'static str,
     #[serde(rename = "packCheck", skip_serializing_if = "Option::is_none")]
     pack_check: Option<PackCheck>,
+    #[serde(
+        rename = "incompatibleArchive",
+        skip_serializing_if = "Option::is_none"
+    )]
+    incompatible_archive: Option<ArchiveRole>,
 }
 
 impl Error {
@@ -96,6 +110,7 @@ impl Error {
             code,
             message,
             pack_check: None,
+            incompatible_archive: None,
         }
     }
 

@@ -268,11 +268,40 @@ async function verifyPin(read: ReadProject, selection: Pick<Selection, 'versionI
   };
 }
 
+type Pin = Awaited<ReturnType<typeof verifyPin>>;
+type ArchiveIdentity = Pick<Pin, 'projectId' | 'versionId' | 'gameVersion' | 'loader' | 'size'> & {
+  sha512: string;
+};
+
+// Only remember conclusive mismatches from verified archives. Keep memory
+// bounded and key on the current registry digest so corrected releases work.
+const incompatibleArchives = new Set<string>();
+const MAX_INCOMPATIBLE_ARCHIVES = 1024;
+
+function archiveKey({ projectId, versionId, gameVersion, loader, size, sha512 }: ArchiveIdentity) {
+  return JSON.stringify([projectId, versionId, gameVersion, loader, size, sha512.toLowerCase()]);
+}
+
+export function rememberIncompatibleArchive(archive: ArchiveIdentity) {
+  const key = archiveKey(archive);
+  incompatibleArchives.delete(key);
+  incompatibleArchives.add(key);
+  if (incompatibleArchives.size > MAX_INCOMPATIBLE_ARCHIVES) {
+    const oldest = incompatibleArchives.values().next().value;
+    if (oldest !== undefined) incompatibleArchives.delete(oldest);
+  }
+}
+
 export function resolveModpackPin(selection: Selection, signal?: AbortSignal) {
   return withCatalog(signal, async (combined) => {
     const read = await loadProject(selection, combined);
-    const { projectId, versionId, gameVersion, loader } = await verifyPin(read, selection);
-    return { projectId, versionId, gameVersion, loader };
+    const { archive, size, ...pin } = await verifyPin(read, selection);
+    if (archive && incompatibleArchives.has(archiveKey({ ...pin, size, sha512: archive.sha512 }))) {
+      throw conflict(
+        'The NeoForge build in this modpack targets a different Minecraft version. Choose a different release.',
+      );
+    }
+    return pin;
   });
 }
 
@@ -305,7 +334,8 @@ async function archiveFor(
       'File checks need a published SHA-512 checksum and a direct Modrinth release download.',
       { details: { packCheck: ['metadata'] }, retryable: false },
     );
-  return { ...pin.archive, size: pin.size, gameVersion: pin.gameVersion, loader: pin.loader };
+  const { archive, ...identity } = pin;
+  return { ...archive, ...identity };
 }
 
 export function resolveCurrentArchive(

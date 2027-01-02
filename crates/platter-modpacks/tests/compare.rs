@@ -177,6 +177,86 @@ fn requires_exact_loader_and_game_metadata() {
     }
 }
 
+fn neo_pack(game: &str, version: &str) -> (Value, Vec<u8>) {
+    let mut doc = index(json!([row("mods/test.jar")]));
+    doc["dependencies"] = json!({"minecraft":game,"neoforge":version});
+    let bytes = pack(&doc);
+    let mut meta = header(&bytes, b"")["current"].take();
+    meta["loader"] = json!("neoforge");
+    meta["gameVersion"] = json!(game);
+    (meta, bytes)
+}
+
+#[test]
+fn accepts_matching_neoforge_builds_and_the_legacy_forge_artifact() {
+    for (game, version) in [
+        ("1.20.1", "47.1.106"),
+        ("1.20.4", "20.4.253"),
+        ("1.21", "21.0.0-beta"),
+        ("1.21.1", "21.1.268"),
+        ("26.1", "26.1.0.19-beta"),
+        ("26.1.2", "26.1.2.59-beta"),
+        ("26.4.1", "26.4.1.5-beta"),
+    ] {
+        let (meta, bytes) = neo_pack(game, version);
+        for command in ["preview", "required-jars"] {
+            let result = invoke_command(command, &meta.to_string(), &bytes, b"");
+            assert_eq!(result["data"]["loaderVersion"], version, "{result}");
+        }
+        let pair = json!({"current":meta,"target":meta,"includeOverrides":true});
+        let result = invoke(&pair.to_string(), &bytes, &bytes);
+        assert_eq!(
+            result["data"]["loaderVersions"]["target"], version,
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn binds_neoforge_mismatches_to_the_verified_archive_only() {
+    for (game, wrong, valid) in [
+        ("1.21.1", "21.4.161", "21.1.268"),
+        ("1.21.1", "26.4.1.5-beta", "21.1.268"),
+        ("26.1.1", "26.1.2.59-beta", "26.1.1.0-beta"),
+        ("26.4", "26.4.1.5-beta", "26.4.0.34-beta"),
+    ] {
+        let (bad, bytes) = neo_pack(game, wrong);
+        let (good, valid_bytes) = neo_pack(game, valid);
+        let mismatch = |result: Value, side: &str| {
+            assert_eq!(result["incompatibleArchive"], side, "{result}");
+            assert_eq!(result["packCheck"], "index");
+            assert!(result["message"].as_str().unwrap().contains("NeoForge"));
+            assert!(!result.to_string().contains(wrong));
+            rejected(result);
+        };
+        for command in ["preview", "required-jars"] {
+            mismatch(
+                invoke_command(command, &bad.to_string(), &bytes, b""),
+                "single",
+            );
+        }
+        let pair = json!({"current":bad,"target":good});
+        // A failure on the first archive cannot implicate the unread target.
+        mismatch(invoke(&pair.to_string(), &bytes, b""), "current");
+        let pair = json!({"current":good,"target":bad,"includeOverrides":true});
+        mismatch(invoke(&pair.to_string(), &valid_bytes, &bytes), "target");
+    }
+}
+
+#[test]
+fn distinguishes_unsupported_neoforge_and_unverified_archives_from_a_proven_mismatch() {
+    let (meta, bytes) = neo_pack("26.1", "26.1.0.0-alpha.15+pre-3");
+    let unsupported = invoke_command("preview", &meta.to_string(), &bytes, b"");
+    assert!(unsupported.get("incompatibleArchive").is_none());
+    rejected(unsupported);
+    let (mut meta, bytes) = neo_pack("1.21.1", "21.4.161");
+    meta["sha512"] = json!("0".repeat(128));
+    let invalid = invoke_command("required-jars", &meta.to_string(), &bytes, b"");
+    assert!(invalid.get("incompatibleArchive").is_none());
+    assert_eq!(invalid["packCheck"], "integrity");
+    rejected(invalid);
+}
+
 #[test]
 fn rejects_bad_shapes_untrusted_paths_and_ambiguous_files() {
     let good = pack(&index(json!([row("good")])));

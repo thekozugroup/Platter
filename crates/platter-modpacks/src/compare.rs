@@ -17,7 +17,7 @@ mod required;
 pub use required::required_jars;
 
 use crate::catalog::{List, MAX_SAFE_INTEGER, valid_digest, valid_game, valid_loader};
-use crate::{Error, Result, success, upstream};
+use crate::{ArchiveRole, Error, Result, success, upstream};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -102,7 +102,7 @@ struct Dependencies {
 }
 
 impl Dependencies {
-    fn loader_version(self, meta: &Metadata) -> Result<Option<String>> {
+    fn loader_version(self, meta: &Metadata, role: ArchiveRole) -> Result<Option<String>> {
         let loaders = [
             ("fabric", self.fabric_loader),
             ("quilt", self.quilt_loader),
@@ -118,6 +118,9 @@ impl Dependencies {
             || version.chars().any(char::is_control)
         {
             return Err(INVALID_INDEX);
+        }
+        if name == "neoforge" {
+            installer::check_neoforge(&self.minecraft, &version, role)?;
         }
         // Preserve the existing binding check even for labels that cannot
         // be safely displayed as versions, e.g. a URL supplied in the index.
@@ -221,7 +224,7 @@ struct Pack {
 // Validate the complete index before choosing a subset.
 // A preview or comparison needs a valid hash on every row. The optional
 // disk check instead counts unsupported hashes and never emits them.
-fn parse_index(zip: &platter_zip::Directory, meta: &Metadata) -> Result<Pack> {
+fn parse_index(zip: &platter_zip::Directory, meta: &Metadata, role: ArchiveRole) -> Result<Pack> {
     let bytes = archive::read_index(zip)?;
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(INVALID_INDEX);
@@ -231,7 +234,7 @@ fn parse_index(zip: &platter_zip::Directory, meta: &Metadata) -> Result<Pack> {
         return Err(INVALID_INDEX);
     }
 
-    let loader_version = index.dependencies.loader_version(meta)?;
+    let loader_version = index.dependencies.loader_version(meta, role)?;
     let mut summary = Summary::default();
     let mut files = Files::new();
     for row in index.files.0 {
@@ -286,10 +289,11 @@ fn retain_server_files(pack: &mut Pack) -> Result<usize> {
 fn files(
     input: &mut impl Read,
     meta: &Metadata,
+    role: ArchiveRole,
     include_overrides: bool,
 ) -> Result<(Pack, Option<overrides::Tree>)> {
     let zip = archive::receive(input, meta)?;
-    let mut pack = parse_index(&zip, meta)?;
+    let mut pack = parse_index(&zip, meta, role)?;
     retain_server_files(&mut pack)?;
     let overrides = if include_overrides {
         overrides::read(&zip, &pack.files)
@@ -419,7 +423,7 @@ fn single(mut input: impl BufRead, metadata: Metadata) -> Result<(platter_zip::D
     if !input.fill_buf().map_err(|_| Error::INVALID)?.is_empty() {
         return Err(Error::INVALID);
     }
-    let pack = parse_index(&zip, &metadata)?;
+    let pack = parse_index(&zip, &metadata, ArchiveRole::Single)?;
     Ok((zip, pack))
 }
 
@@ -480,9 +484,19 @@ pub fn run(mut input: impl BufRead) -> Result<Vec<u8>> {
     {
         return Err(Error::INVALID);
     }
-    let (before, current_overrides) = files(&mut input, &header.current, header.include_overrides)?;
+    let (before, current_overrides) = files(
+        &mut input,
+        &header.current,
+        ArchiveRole::Current,
+        header.include_overrides,
+    )?;
     // A comparison needs both trees. Skip extra work if one was unavailable.
-    let (after, target_overrides) = files(&mut input, &header.target, current_overrides.is_some())?;
+    let (after, target_overrides) = files(
+        &mut input,
+        &header.target,
+        ArchiveRole::Target,
+        current_overrides.is_some(),
+    )?;
     if !input.fill_buf().map_err(|_| Error::INVALID)?.is_empty() {
         return Err(Error::INVALID);
     }

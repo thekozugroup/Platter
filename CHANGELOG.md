@@ -130,6 +130,11 @@ change behaviour — the entry will say so.
   If a CPU reading needs another sample, memory and network measurements
   stay available. **API and MCP clients** must handle `cpuPercent: null`,
   including on the console socket and in node capacity responses.
+- Modrinth archive checks now flag exact NeoForge builds that target a different
+  Minecraft version from the index. The panel remembers verified mismatches for
+  the current process and blocks attempts to pin the same archive and settings.
+- Console copy restores keyboard focus and text selection when a browser needs
+  the clipboard fallback.
 - New keys created in **Account → API keys** expire after 90 days by
   default. Pick another lifetime or **No expiry** before creating the
   key. Existing keys and the API's default lifetime stay unchanged.
