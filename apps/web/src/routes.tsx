@@ -26,7 +26,12 @@ import { useAuth } from '@/lib/auth.js';
  * Each page module should export either a default component or a named export matching the
  * file's basename — both are accepted.
  */
-const pageModules = import.meta.glob('./pages/**/*.tsx');
+const pageModules = import.meta.glob([
+  './pages/**/*.tsx',
+  '!./pages/**/__tests__/**',
+  '!./pages/**/*.test.tsx',
+  '!./pages/**/*.spec.tsx',
+]);
 
 function MissingScreen({ modulePath }: { modulePath: string }) {
   return (
