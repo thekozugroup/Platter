@@ -181,6 +181,7 @@ export function backoffDelay(attempt: number): number {
  * kept deliberately: it is the only clipboard API that works over `http://`.
  */
 export async function copyToClipboard(value: string): Promise<boolean> {
+  const origin = typeof document === 'undefined' ? null : document.activeElement;
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(value);
@@ -190,22 +191,66 @@ export async function copyToClipboard(value: string): Promise<boolean> {
     // Permission denied, or a non-secure context. The legacy path below may still work.
   }
 
-  if (typeof document === 'undefined') return false;
+  // A permission prompt can outlive the control, or the user can move on.
+  // Never take focus away from their new task to try the synchronous fallback.
+  if (
+    !origin ||
+    !(origin instanceof HTMLElement) ||
+    !origin.isConnected ||
+    document.activeElement !== origin
+  )
+    return false;
 
+  const field =
+    origin instanceof HTMLInputElement || origin instanceof HTMLTextAreaElement ? origin : null;
+  const start = field?.selectionStart;
+  const end = field?.selectionEnd;
+  const direction = field?.selectionDirection;
+  const selection = document.getSelection();
+  const anchor = selection?.anchorNode;
+  const focus = selection?.focusNode;
+  const from = selection?.anchorOffset;
+  const to = selection?.focusOffset;
   const staging = document.createElement('textarea');
   try {
+    // Formatting a hidden, wrapped console log can stall the entire tab.
+    staging.wrap = 'off';
+    staging.spellcheck = false;
     staging.value = value;
     staging.setAttribute('readonly', '');
     staging.style.position = 'fixed';
     staging.style.top = '0';
     staging.style.opacity = '0';
     document.body.appendChild(staging);
+    staging.focus({ preventScroll: true });
+    if (document.activeElement !== staging) return false;
     staging.select();
+    if (
+      document.activeElement !== staging ||
+      staging.selectionStart !== 0 ||
+      staging.selectionEnd !== value.length
+    )
+      return false;
     return document.execCommand('copy');
   } catch {
     return false;
   } finally {
+    const ownsFocus = document.activeElement === staging;
     staging.remove();
+    if (ownsFocus && origin.isConnected && document.activeElement === document.body) {
+      try {
+        origin.focus({ preventScroll: true });
+        if (document.activeElement === origin) {
+          if (field && start != null && end != null) {
+            field.setSelectionRange(start, end, direction ?? undefined);
+          } else if (anchor?.isConnected && focus?.isConnected) {
+            selection?.setBaseAndExtent(anchor, from ?? 0, focus, to ?? 0);
+          }
+        }
+      } catch {
+        // A focus handler may have changed the field or replaced the selected text.
+      }
+    }
   }
 }
 

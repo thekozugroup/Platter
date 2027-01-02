@@ -20,7 +20,7 @@ import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { ConnectionState } from '@/lib/console-socket.js';
 import { saveBlob } from '@/hooks/use-files.js';
-import { cn } from '@/lib/utils';
+import { cn, copyToClipboard } from '@/lib/utils';
 
 /**
  * The console output pane.
@@ -60,6 +60,10 @@ const SECTION_CODE_PATTERN = /§[0-9a-fk-orA-FK-OR]/g;
 const CONTROL_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 
 const TAB_WIDTH = 4;
+
+// Keep copy feedback in view even when large text wraps the toolbar on a phone.
+const TOOLBAR_ICON =
+  'hit-target size-[var(--pl-hit-target)] text-console-dim hover:bg-console-fg/10 hover:text-console-fg focus-visible:ring-console-fg/80';
 
 /**
  * One log line as it should actually be read.
@@ -190,7 +194,10 @@ export function ConsoleView({
   const [query, setQuery] = useState('');
   const [wrap, setWrap] = useState(true);
   const [showTimes, setShowTimes] = useState(true);
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+  const copying = useRef(false);
+  const copyTimer = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   const [columns, setColumns] = useState(0);
   const [rowHeight, setRowHeight] = useState(24);
@@ -347,36 +354,17 @@ export function ConsoleView({
   );
 
   const copyAll = useCallback(async () => {
+    if (copying.current || !visible.length) return;
+    copying.current = true;
+    window.clearTimeout(copyTimer.current);
+    setCopyState('copying');
     const text = plainText();
-    let ok = false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        ok = true;
-      }
-    } catch {
-      // Permission refused, or a non-secure context — the panel is often served over plain
-      // HTTP on a LAN, where the async clipboard API simply is not available.
-    }
-    if (!ok) {
-      const staging = document.createElement('textarea');
-      try {
-        staging.value = text;
-        staging.setAttribute('readonly', '');
-        staging.style.position = 'fixed';
-        staging.style.opacity = '0';
-        document.body.appendChild(staging);
-        staging.select();
-        ok = document.execCommand('copy');
-      } catch {
-        ok = false;
-      } finally {
-        staging.remove();
-      }
-    }
+    const ok = !!text && (await copyToClipboard(text));
+    copying.current = false;
+    if (!scrollerRef.current) return;
     setCopyState(ok ? 'copied' : 'failed');
-    window.setTimeout(() => setCopyState('idle'), ok ? 2000 : 6000);
-  }, [plainText]);
+    copyTimer.current = window.setTimeout(() => setCopyState('idle'), ok ? 3000 : 8000);
+  }, [plainText, visible.length]);
 
   const download = useCallback(() => {
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
@@ -455,7 +443,7 @@ export function ConsoleView({
               aria-pressed={showTimes}
               className={cn(
                 'h-11 rounded-button px-3 text-caption font-medium',
-                'text-console-dim hover:bg-console-fg/10 hover:text-console-fg',
+                'text-console-dim hover:bg-console-fg/10 hover:text-console-fg focus-visible:ring-console-fg/80',
                 showTimes && 'text-console-fg',
               )}
               onClick={() => setShowTimes((value) => !value)}
@@ -473,7 +461,9 @@ export function ConsoleView({
           <TooltipTrigger asChild>
             <Button
               aria-label={filtering ? 'Copy the filtered lines' : 'Copy the whole console buffer'}
-              className="hit-target size-11 text-console-dim hover:bg-console-fg/10 hover:text-console-fg"
+              className={TOOLBAR_ICON}
+              disabled={empty}
+              isLoading={copyState === 'copying'}
               onClick={() => void copyAll()}
               size="icon-lg"
               variant="ghost"
@@ -482,7 +472,11 @@ export function ConsoleView({
             </Button>
           </TooltipTrigger>
           <TooltipContent>
-            {filtering ? `Copy ${formatCount(visible.length, 'matching line')}` : 'Copy all lines'}
+            {empty
+              ? 'No lines to copy'
+              : filtering
+                ? `Copy ${formatCount(visible.length, 'matching line')}`
+                : 'Copy all lines'}
           </TooltipContent>
         </Tooltip>
 
@@ -490,7 +484,7 @@ export function ConsoleView({
           <TooltipTrigger asChild>
             <Button
               aria-label="Download the console log"
-              className="hit-target size-11 text-console-dim hover:bg-console-fg/10 hover:text-console-fg"
+              className={TOOLBAR_ICON}
               onClick={download}
               size="icon-lg"
               variant="ghost"
@@ -506,7 +500,7 @@ export function ConsoleView({
             <TooltipTrigger asChild>
               <Button
                 aria-label="Clear the console view"
-                className="hit-target size-11 text-console-dim hover:bg-console-fg/10 hover:text-console-fg"
+                className={TOOLBAR_ICON}
                 onClick={() => {
                   setPaused(null);
                   onClear();
@@ -522,6 +516,18 @@ export function ConsoleView({
             </TooltipContent>
           </Tooltip>
         ) : null}
+        <span
+          className={cn(
+            'min-w-0 basis-full text-caption wrap-anywhere',
+            copyState === 'idle' && 'sr-only',
+            copyState === 'failed' ? 'text-console-stderr' : 'text-console-fg',
+          )}
+          role="status"
+        >
+          {copyState === 'copying' ? 'Copying…' : null}
+          {copyState === 'copied' ? 'Copied to clipboard' : null}
+          {copyState === 'failed' ? 'Could not copy. Use Download to save the log.' : null}
+        </span>
       </div>
 
       {/* ---- output ---- */}
@@ -635,8 +641,7 @@ export function ConsoleView({
         changes on every arriving line, so `role="status"` here re-announced "24 lines ·
         Following the latest output", "25 lines · …" on top of the `role="log"` region
         already announcing the lines themselves — on a busy server a screen reader never
-        stopped talking. The live region is now scoped to the two things that change on a
-        *user action*: whether the view is following, and whether a copy landed.
+        stopped talking. Announce following separately from the copy result in the toolbar.
       */}
       <p
         className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-console-dim/25 px-3 py-2 text-caption-2 text-console-dim"
@@ -653,16 +658,8 @@ export function ConsoleView({
             Some earlier output may be missing.
           </span>
         ) : null}
-        <span aria-live="polite" className="contents" role="status">
-          <span>{following ? 'Following the latest output' : 'Paused while you scroll'}</span>
-          {copyState === 'copied' ? (
-            <span className="text-console-fg">Copied to clipboard</span>
-          ) : null}
-          {copyState === 'failed' ? (
-            <span className="text-console-stderr">
-              Could not reach the clipboard. Select the text and press Ctrl+C.
-            </span>
-          ) : null}
+        <span aria-live="polite" role="status">
+          {following ? 'Following the latest output' : 'Paused while you scroll'}
         </span>
       </p>
     </div>

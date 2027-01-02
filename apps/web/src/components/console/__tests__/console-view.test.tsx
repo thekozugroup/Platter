@@ -445,3 +445,58 @@ describe('ConsoleInput', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(/not sent/i);
   });
 });
+
+describe('Copy console output', () => {
+  it('copies the entire filtered snapshot once and offers the download if writing fails', async () => {
+    const user = userEvent.setup();
+    let rejectCopy!: () => void;
+    const write = vi.spyOn(navigator.clipboard, 'writeText').mockImplementation(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectCopy = () => reject(new Error('denied'));
+        }),
+    );
+    try {
+      const lines = manyLines(500);
+      const last = 'match-' + 'x'.repeat(65000);
+      lines.push(line(last, 500));
+      lines.unshift(line('match-first', -1));
+      render(<ConsoleView connectionState="open" lines={lines} serverName="Survival" />);
+      await user.click(screen.getByRole('button', { name: 'Time' }));
+      const filter = screen.getByRole('searchbox');
+      await user.type(filter, 'match');
+      const copy = screen.getByRole('button', { name: 'Copy the filtered lines' });
+      await user.click(copy);
+      expect(copy).toHaveAttribute('aria-disabled', 'true');
+      await user.keyboard('{Enter}');
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(write.mock.calls[0]?.[0]).toBe('match-first\n' + last);
+      filter.focus();
+      rejectCopy();
+      expect(await screen.findByText(/Could not copy.*Download/)).toBeVisible();
+      expect(screen.queryByText(/Copied to clipboard/)).toBeNull();
+      expect(filter).toHaveFocus();
+      write.mockResolvedValueOnce();
+      await user.click(copy);
+      expect(await screen.findByText('Copied to clipboard')).toBeVisible();
+      expect(screen.queryByText(/Could not copy/)).toBeNull();
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('leaves the clipboard alone when no lines match', async () => {
+    const user = userEvent.setup();
+    const write = vi.spyOn(navigator.clipboard, 'writeText');
+    try {
+      render(<ConsoleView connectionState="open" lines={manyLines(3)} serverName="Survival" />);
+      await user.type(screen.getByRole('searchbox'), 'absent');
+      const copy = screen.getByRole('button', { name: 'Copy the filtered lines' });
+      expect(copy).toBeDisabled();
+      fireEvent.click(copy);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+    }
+  });
+});
