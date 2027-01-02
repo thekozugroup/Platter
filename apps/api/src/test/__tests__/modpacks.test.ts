@@ -90,6 +90,7 @@ let app: FastifyInstance;
 let owner: TestUser;
 let headers: Record<string, string>;
 let nodeId: string;
+let pinClient = 0;
 const requests: URL[] = [];
 const fetchRegistry = async (url: string) => {
   const request = new URL(url);
@@ -118,6 +119,7 @@ afterAll(async () => {
   await closeTestHarness();
 });
 beforeEach(async () => {
+  pinClient++;
   nodeId = await ensureTestNode();
   owner = await createTestUser();
   headers = authHeaders(owner);
@@ -165,7 +167,14 @@ async function configured() {
   return server;
 }
 const pin = (id: string, payload: Record<string, unknown> = target, auth = headers) =>
-  app.inject({ method: 'POST', url: `${servers}/${id}/modpack/version`, headers: auth, payload });
+  app.inject({
+    method: 'POST',
+    url: `${servers}/${id}/modpack/version`,
+    headers: auth,
+    payload,
+    // Fastify retains rate-limit buckets across database fixture resets.
+    remoteAddress: `2001:db8::${pinClient.toString(16)}`,
+  });
 const summary = (id: string, auth = headers) =>
   app.inject({ url: `${servers}/${id}/modpack/update`, headers: auth });
 const check = (id: string, auth = headers) =>
